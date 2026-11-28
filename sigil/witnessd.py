@@ -48,7 +48,6 @@ import os
 import signal
 import sqlite3
 import sys
-import threading
 import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -251,18 +250,42 @@ def build_standby(key: str, registry: str, cid: str, store: str, wait: bool = Fa
     return m
 
 
+class _StopRequest:
+    """A signal handler must not acquire the lock used by the waiting thread."""
+
+    def __init__(self) -> None:
+        self.requested = False
+
+    def __call__(self, *_args) -> None:
+        self.requested = True
+
+
+def _install_stop_handler() -> _StopRequest:
+    stop = _StopRequest()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, stop)
+    return stop
+
+
+def _wait_for_stop(stop: _StopRequest) -> None:
+    # A short poll lets the signal handler do only a plain assignment. Calling
+    # Event.set() from a signal handler can deadlock if the signal interrupts
+    # Event.wait() while it owns the same non-reentrant condition lock.
+    while not stop.requested:
+        time.sleep(0.1)
+
+
 def standby(args) -> None:
     token = load_admin_token(args.admin_token)
     m = build_standby(args.key, args.registry, args.constellation, args.store, args.wait)
     server = StandbyServer(m, args.host, args.port, admin_token=token, members=args.members,
                            probe_every=args.probe_every, rate_limit=args.rate_limit,
-                           rate_burst=args.rate_burst).start()
-    stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
+                           rate_burst=args.rate_burst)
+    stop = _install_stop_handler()
+    server.start()
     where = f"{m.cid[:12]} v{m.version}" if m.cid else f"(awaiting STANDBY into {args.constellation[:12]})"
     print(f"standby {m.pk[:12]} for {where} listening on {server.url}", flush=True)
-    stop.wait()
+    _wait_for_stop(stop)
     server.stop()
     with server._lock:
         m.store.close()
@@ -274,16 +297,15 @@ def run(args) -> None:
     w = build_witness(args.key, args.registry, args.constellation, args.store, args.stamps, args.adopt,
                       args.init_stamps)
     server = WitnessServer(w, args.host, args.port, admin_token=token, rate_limit=args.rate_limit,
-                           rate_burst=args.rate_burst).start()
-    stop = threading.Event()
-    for sig in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(sig, lambda *_: stop.set())
+                           rate_burst=args.rate_burst)
+    stop = _install_stop_handler()
+    server.start()
     if w.cid is None:
         print(f"witness {w.pk[:12]} awaiting ADOPT into {args.constellation[:12]} listening on {server.url}",
               flush=True)
     else:
         print(f"witness {w.pk[:12]} of {w.cid[:12]} v{w.version} listening on {server.url}", flush=True)
-    stop.wait()
+    _wait_for_stop(stop)
     print("stopping", flush=True)
     server.stop()
     print("http stopped", flush=True)
