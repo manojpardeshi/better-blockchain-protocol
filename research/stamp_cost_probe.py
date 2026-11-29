@@ -9,6 +9,7 @@ Use --http to include loopback HTTP handling through the Python witness server.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 import platform
 import secrets
@@ -85,6 +86,17 @@ def _check_rows(phase: dict, *, stamps: int, records: int) -> None:
         raise RuntimeError(f"unexpected durable rows: {changes!r}")
 
 
+def _latency_summary(samples_ms: list[float]) -> dict:
+    """Nearest-rank request latency percentiles, including client HTTP work."""
+    ordered = sorted(samples_ms)
+    if not ordered:
+        raise RuntimeError("no requests were timed")
+    return {"count": len(ordered), "min": ordered[0],
+            "p50": ordered[math.ceil(len(ordered) * 0.50) - 1],
+            "p95": ordered[math.ceil(len(ordered) * 0.95) - 1],
+            "max": ordered[-1]}
+
+
 def _run(count: int, stamp_bits: int, *, http: bool, concurrency: int) -> dict:
     if count <= 0:
         raise ValueError("count must be positive")
@@ -112,10 +124,20 @@ def _run(count: int, stamp_bits: int, *, http: bool, concurrency: int) -> dict:
             try:
                 target = RemoteWitness(server.url) if server is not None else witness
 
-                def execute(fn, values):
-                    if executor is None:
-                        return [fn(value) for value in values]
-                    return list(executor.map(fn, values))
+                def execute(fn, values, latencies_ms=None):
+                    def call(value):
+                        if latencies_ms is None:
+                            return fn(value)
+                        started = time.perf_counter()
+                        result = fn(value)
+                        return result, (time.perf_counter() - started) * 1000
+
+                    completed = ([call(value) for value in values] if executor is None
+                                 else list(executor.map(call, values)))
+                    if latencies_ms is None:
+                        return completed
+                    latencies_ms.extend(elapsed for _, elapsed in completed)
+                    return [result for result, _ in completed]
 
                 return _measure(store, target, mint, owner, cid, count, stamp_bits,
                                 execute, http=http, concurrency=concurrency)
@@ -135,11 +157,14 @@ def _measure(store, target, mint, owner, cid, count, stamp_bits, execute, *, htt
         blinded, factor = blind(mint.public, serial)
         prepared.append((serial, blinded, factor))
     signatures = []
+    sale_latencies = [] if http else None
 
     def sell():
-        signatures.extend(execute(target.sell_stamp, [blinded for _, blinded, _ in prepared]))
+        signatures.extend(execute(target.sell_stamp, [blinded for _, blinded, _ in prepared], sale_latencies))
 
     sale = _phase(store, len(prepared), sell)
+    if http:
+        sale["request_latency_ms"] = _latency_summary(sale_latencies)
     _check_rows(sale, stamps=0, records=0)
     stamps = []
     for (serial, _, factor), signed in zip(prepared, signatures):
@@ -156,14 +181,17 @@ def _measure(store, target, mint, owner, cid, count, stamp_bits, execute, *, htt
                          for i in range(count)]
 
     accepted_votes = []
+    accepted_latencies = [] if http else None
 
     def accept():
-        accepted_votes.extend(execute(target.spend, accepted_requests))
+        accepted_votes.extend(execute(target.spend, accepted_requests, accepted_latencies))
         for req, vote in zip(accepted_requests, accepted_votes):
             if vote.get("sigil") != req["sigil"]:
                 raise RuntimeError("accepted SPEND returned the wrong vote")
 
     accepted = _phase(store, count, accept)
+    if http:
+        accepted["request_latency_ms"] = _latency_summary(accepted_latencies)
     _check_rows(accepted, stamps=count, records=count)
 
     def expected_rejection(req, message):
@@ -176,21 +204,29 @@ def _measure(store, target, mint, owner, cid, count, stamp_bits, execute, *, htt
         raise RuntimeError(f"SPEND was accepted instead of {message!r}")
 
     wrong_home_rejections = []
+    wrong_home_latencies = [] if http else None
 
     def reject_valid_stamp():
         wrong_home_rejections.extend(execute(
-            lambda req: expected_rejection(req, "sigil does not live here"), rejected_requests))
+            lambda req: expected_rejection(req, "sigil does not live here"), rejected_requests,
+            wrong_home_latencies))
 
     rejected = _phase(store, count, reject_valid_stamp)
+    if http:
+        rejected["request_latency_ms"] = _latency_summary(wrong_home_latencies)
     _check_rows(rejected, stamps=count, records=0)
 
     replay_rejections = []
+    replay_latencies = [] if http else None
 
     def reject_replay():
         replay_rejections.extend(execute(
-            lambda req: expected_rejection(req, "missing or spent stamp"), accepted_requests))
+            lambda req: expected_rejection(req, "missing or spent stamp"), accepted_requests,
+            replay_latencies))
 
     replayed = _phase(store, count, reject_replay)
+    if http:
+        replayed["request_latency_ms"] = _latency_summary(replay_latencies)
     _check_rows(replayed, stamps=0, records=0)
     result = {"probe": "python_witness_http_stamp_cost" if http else "python_witness_stamp_cost",
             "count_per_spend_path": count,

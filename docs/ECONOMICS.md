@@ -127,7 +127,13 @@ redeemed before the request is rejected. `spend_rejected_replay` retries the
 accepted requests with already redeemed stamps, so it should add no rows.
 The script checks these outcomes and fails if an operation has an unexpected
 result. HTTP mode also reports the concurrency setting and verified outcome
-counts. The existing default mode still invokes the witness directly.
+counts. Each HTTP phase now reports `request_latency_ms` with the count, minimum,
+50th percentile, 95th percentile, and maximum elapsed time of individual client
+calls. Percentiles use nearest rank. These timings include loopback HTTP and
+client work, but exclude time waiting for a worker in the probe's thread pool.
+`wall_ms_per_operation` is the phase wall time divided by its operation count:
+under concurrency it is an amortized throughput measure, **not** a request
+latency. The existing default mode still invokes the witness directly.
 
 Request construction, RSA key generation, client blinding and unblinding, and
 store checkpoints are outside the timed phases. Default mode invokes the witness

@@ -1,9 +1,14 @@
+import math
 import unittest
 
-from research.stamp_cost_probe import run, run_http
+from research.stamp_cost_probe import _latency_summary, run, run_http
 
 
 class StampCostProbeTests(unittest.TestCase):
+    def test_request_latency_uses_nearest_rank_percentiles(self):
+        self.assertEqual(_latency_summary([5.0, 1.0, 4.0, 2.0, 3.0]),
+                         {"count": 5, "min": 1.0, "p50": 3.0, "p95": 5.0, "max": 5.0})
+
     def test_phases_exercise_durable_stamp_paths(self):
         result = run(count=2, stamp_bits=1024)
         phases = result["phases"]
@@ -42,6 +47,14 @@ class StampCostProbeTests(unittest.TestCase):
         self.assertEqual(phases["spend_rejected_valid_stamp"]["rows_delta_by_kind"]["record"], 0)
         self.assertEqual(phases["spend_rejected_valid_stamp"]["rows_delta_by_kind"]["stamp"], 2)
         self.assertEqual(phases["spend_rejected_replay"]["rows_delta_by_kind"]["stamp"], 0)
+        for name, phase in phases.items():
+            latency = phase["request_latency_ms"]
+            self.assertEqual(latency["count"], phase["operations"], name)
+            self.assertTrue(all(math.isfinite(v) and v >= 0 for k, v in latency.items()
+                                if k != "count"), name)
+            self.assertLessEqual(latency["min"], latency["p50"], name)
+            self.assertLessEqual(latency["p50"], latency["p95"], name)
+            self.assertLessEqual(latency["p95"], latency["max"], name)
 
 
 if __name__ == "__main__":
