@@ -84,6 +84,16 @@ python -m sigil.witnessd run --key /private/w1.json \
   --admin-token /private/w1-admin-token
 ```
 
+The command above is for a **one-time bootstrap** of a new witness store. Run it
+outside the process supervisor and verify that the witness joined the agreed
+charter. Then add `--require-existing-store` to the supervisor's `run` command
+and every restart. Both Python and
+Rust witness daemons then refuse a missing store or a store without a persisted
+witness identity and membership before opening a listener. Do not use the flag
+for a fresh member waiting for ADOPT. The flag cannot identify a stale but
+nonempty backup; operators must still protect, back up and quarantine state as
+described above.
+
 The token file must contain a nonempty secret. The daemon checks it for
 operator calls; it does not provision the file or protect the network. If
 rotation will not be exercised, omitting `--admin-token` disables those calls.
