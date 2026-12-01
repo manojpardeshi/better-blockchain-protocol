@@ -117,6 +117,63 @@ class DaemonLifecycleTests(unittest.TestCase):
                         self.assertEqual(http(dmn.url, "/v0/info")[1]["ok"]["pk"], pk)
                         dmn.stop()
 
+    def test_require_existing_store_refuses_missing_or_unjoined_state(self):
+        for kind in KINDS:
+            with self.subTest(kind=kind):
+                ext = "redb" if kind == "rust" else "db"
+                store = os.path.join(self.d, f"resume-{kind}.{ext}")
+                port = free_port()
+                base = ["run", "--key", self.c["keys"][0], "--registry", self.c["registry"],
+                        "--constellation", self.c["cid"], "--store", store,
+                        "--port", str(port), "--require-existing-store"]
+
+                missing = run_cli(daemon_cmd(kind, *base), timeout=15)
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn("require-existing-store", missing.stderr)
+                self.assertFalse(os.path.exists(store), "a guarded restart created a missing store")
+                self.assertTrue(port_free(port), "a guarded restart opened a listener")
+
+                with open(store, "wb"):
+                    pass
+                empty = run_cli(daemon_cmd(kind, *base), timeout=15)
+                self.assertNotEqual(empty.returncode, 0)
+                self.assertTrue(port_free(port), "an empty store opened a listener")
+                os.unlink(store)
+
+                waiting = self.daemon(kind, store=store, args=["--adopt"]).start()
+                self.assertEqual(waiting.stop(), 0)
+                unjoined = run_cli(daemon_cmd(kind, *base), timeout=15)
+                self.assertNotEqual(unjoined.returncode, 0)
+                self.assertIn("joined witness identity", unjoined.stderr)
+                self.assertTrue(port_free(port), "an unjoined store opened a listener")
+                if kind == "rust":
+                    memory = run_cli(daemon_cmd(kind, *base, "--unsafe-memory-store"), timeout=15)
+                    self.assertNotEqual(memory.returncode, 0)
+                    self.assertIn("--unsafe-memory-store", memory.stderr)
+
+    def test_require_existing_store_resumes_votes(self):
+        for kind in KINDS:
+            with self.subTest(kind=kind):
+                ext = "redb" if kind == "rust" else "db"
+                store = os.path.join(self.d, f"voted-{kind}.{ext}")
+                c = new_constellation(os.path.join(self.d, f"voted-{kind}-c"), "voted", 4)
+                dmn = Daemon(kind, c["keys"][0], c["registry"], c["cid"], store, store + ".log")
+                self.addCleanup(lambda: dmn.proc and dmn.stop(signal.SIGKILL))
+                dmn.start()
+                req = Spender(c["cid"]).request(f"resume-{kind}")
+                code, body, _ = http(dmn.url, "/v0/spend", {"request": req})
+                self.assertEqual(code, 200, body)
+                vote = body["ok"]
+                self.assertEqual(dmn.stop(), 0)
+
+                resumed = Daemon(kind, c["keys"][0], c["registry"], c["cid"], store, store + ".log",
+                                 args=["--require-existing-store"])
+                self.addCleanup(lambda: resumed.proc and resumed.stop(signal.SIGKILL))
+                resumed.start()
+                status = http(resumed.url, "/v0/status", {"sigil": req["sigil"]})[1]["ok"]
+                self.assertEqual(status["votes"], [vote])
+                self.assertEqual(resumed.stop(), 0)
+
     def test_sigterm_under_load_keeps_every_answered_vote(self):
         for kind in KINDS:
             with self.subTest(kind=kind):

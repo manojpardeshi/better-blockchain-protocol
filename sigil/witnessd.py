@@ -4,7 +4,7 @@
     python -m sigil.witnessd genesis --name orion --keys k1.pub k2.pub k3.pub k4.pub --out registry.json \\
                                      [--committee m1.pub m2.pub m3.pub m4.pub --dead-man SECONDS]
     python -m sigil.witnessd run     --key key.json --registry registry.json --constellation <cid> \\
-                                     --store data.db [--host 127.0.0.1] [--port 7000] [--stamps] \\
+                                     --store data.db [--require-existing-store] [--host 127.0.0.1] [--port 7000] [--stamps] \\
                                      [--init-stamps] [--admin-token FILE] [--adopt] [--rate-limit R] [--rate-burst B]
     python -m sigil.witnessd standby --key key.json --registry registry.json --constellation <cid> \\
                                      --store standby.db [--host 127.0.0.1] [--port 7100] [--wait] \\
@@ -183,14 +183,20 @@ def load_admin_token(path: str | None) -> str | None:
 
 
 def build_witness(key: str, registry: str, cid: str, store: str, stamps: bool = False,
-                  adopt: bool = False, init_stamps: bool = False) -> Witness:
+                  adopt: bool = False, init_stamps: bool = False,
+                  require_existing_store: bool = False) -> Witness:
     kp = load_key(key)
     reg = load_registry(registry)
     if cid not in reg:
         raise SystemExit(f"constellation {cid} is not in {registry}")
     store_existed = os.path.lexists(store)
+    if require_existing_store and not os.path.exists(store):
+        raise ValueError(f"{store}: --require-existing-store needs the original initialized witness store")
     witness_store = WitnessStore(store)
     state = witness_store.load()
+    if require_existing_store and (state["pk"] is None or state["member"] is None):
+        witness_store.close()
+        raise ValueError(f"{store}: --require-existing-store needs a store with a joined witness identity")
     mint = None
     if stamps:
         key_path = store + ".stamps.json"
@@ -295,7 +301,7 @@ def standby(args) -> None:
 def run(args) -> None:
     token = load_admin_token(args.admin_token)
     w = build_witness(args.key, args.registry, args.constellation, args.store, args.stamps, args.adopt,
-                      args.init_stamps)
+                      args.init_stamps, args.require_existing_store)
     server = WitnessServer(w, args.host, args.port, admin_token=token, rate_limit=args.rate_limit,
                            rate_burst=args.rate_burst)
     stop = _install_stop_handler()
@@ -366,6 +372,8 @@ def main(argv=None) -> None:
     r.add_argument("--registry", required=True)
     r.add_argument("--constellation", required=True)
     r.add_argument("--store", required=True)
+    r.add_argument("--require-existing-store", action="store_true",
+                   help="restart only from an initialized witness store; refuse missing or empty state")
     r.add_argument("--host", default="127.0.0.1")
     r.add_argument("--port", type=int, default=7000)
     r.add_argument("--stamps", action="store_true", help="require a stamp with every spend")

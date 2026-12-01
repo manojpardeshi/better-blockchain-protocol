@@ -5,7 +5,7 @@
 //! sigil-witness genesis --name orion --keys k1.pub k2.pub k3.pub k4.pub --out registry.json \
 //!                       [--committee m1.pub m2.pub m3.pub m4.pub --dead-man SECONDS]
 //! sigil-witness run     --key key.json --registry registry.json --constellation <cid> \
-//!                       --store data.redb [--host 127.0.0.1] [--port 7000] [--stamps] \
+//!                       --store data.redb [--require-existing-store] [--host 127.0.0.1] [--port 7000] [--stamps] \
 //!                       [--init-stamps] [--admin-token FILE] [--adopt] [--rate-limit R] [--rate-burst B]
 //! sigil-witness standby --key key.json --registry registry.json --constellation <cid> \
 //!                       --store standby.redb [--host 127.0.0.1] [--port 7100] [--wait] \
@@ -118,6 +118,9 @@ enum Cmd {
         constellation: String,
         #[arg(long)]
         store: String,
+        /// Restart only from an initialized witness store; refuse missing or empty state.
+        #[arg(long, conflicts_with = "unsafe_memory_store")]
+        require_existing_store: bool,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 7000)]
@@ -211,6 +214,7 @@ fn main() {
             registry,
             constellation,
             store,
+            require_existing_store,
             host,
             port,
             stamps,
@@ -227,6 +231,7 @@ fn main() {
             registry,
             cid: constellation,
             store,
+            require_existing_store,
             host,
             port,
             stamps,
@@ -320,6 +325,7 @@ struct RunArgs {
     registry: String,
     cid: String,
     store: String,
+    require_existing_store: bool,
     host: String,
     port: u16,
     stamps: bool,
@@ -341,6 +347,9 @@ fn run(a: RunArgs) -> Result<(), String> {
         return Err(format!("constellation {cid} is not in {}", a.registry));
     }
     let token = a.admin_token.as_deref().map(load_admin_token).transpose()?;
+    if a.require_existing_store && !std::path::Path::new(&a.store).exists() {
+        return Err(format!("{}: --require-existing-store needs the original initialized witness store", a.store));
+    }
     let store_existed = !a.memory && std::path::Path::new(&a.store).symlink_metadata().is_ok();
     let (store, loaded) = if a.memory {
         eprintln!("sigil-witness: WARNING --unsafe-memory-store: state is not durable (benchmarks only)");
@@ -348,6 +357,9 @@ fn run(a: RunArgs) -> Result<(), String> {
     } else {
         Store::open(&a.store)?
     };
+    if a.require_existing_store && (loaded.pk.is_none() || loaded.member.is_none()) {
+        return Err(format!("{}: --require-existing-store needs a store with a joined witness identity", a.store));
+    }
     let pinned_stamp_key = loaded.stamp_key.clone();
     let existing_store = store_existed || loaded.pk.is_some();
     let redeemed_stamps = !loaded.stamps.is_empty();
