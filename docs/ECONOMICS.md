@@ -141,7 +141,7 @@ in process and omits HTTP; HTTP mode includes loopback transport and client/serv
 work in the same process, so its CPU time is process-wide and cannot separate
 client from server cost. Both modes omit production network transfer, payment
 collection, wallet work, key storage, and fixed operations. The HTTP mode measures
-the Python server only; the production Rust witness needs its own measurements.
+the Python server only.
 Its wrong-home rejection is an early validation failure, not a worst-case malformed
 request. The SQLite byte
 delta is **database file growth after a checkpoint**, not bytes written to the
@@ -152,6 +152,37 @@ These measurements are resource observations, **not monetary prices**. To fill
 `variable_sale_cost` or `variable_spend_cost`, measure the missing production
 work and apply the operator's actual CPU, storage, bandwidth, payment, and
 maintenance costs. The open sale endpoint still collects no payment.
+
+### Rust witness loopback probe
+
+To exercise the release Rust daemon's stamp paths through its HTTP API, build it
+and run the separate opt-in probe:
+
+```sh
+cargo build --release --locked --manifest-path rust/Cargo.toml -p sigil-witness
+python3 research/rust_stamp_cost_probe.py --count 100 --stamp-bits 2048 --concurrency 4 > rust-stamp-http-probe.json
+```
+
+This starts a temporary one-member Rust witness on loopback with stamps enabled
+and a redb store. It checks sold signatures, accepted SPEND votes, wrong-home
+rejections carrying fresh valid stamps, and replays of already spent stamps.
+Each phase reports client request latency (minimum, nearest-rank p50/p95,
+maximum), elapsed phase wall time, amortized wall milliseconds per operation,
+and the change in the redb file's size. The output includes verified outcome
+counts and the release binary's SHA-256 hash. Client request preparation,
+blinding and unblinding, RSA key generation, and daemon startup are outside the
+timed phases. As above, request latency excludes waiting for a probe worker;
+amortized wall milliseconds per operation is a throughput measure when requests
+run concurrently.
+
+The redb file-size delta is a footprint observation, **not** bytes written or a
+count of durable rows. It can be zero after committed operations when redb uses
+already allocated space. This probe does not report per-phase daemon CPU or
+disk-write bytes; those require separate daemon or host instrumentation. It also
+omits production networking, payment collection, fixed operations, and workload
+mixes beyond these four paths. Run repeated trials on the intended host and
+retain the raw JSON before using the observations in a cost model. The Rust
+probe does not by itself close the production cost or paid stamp release gates.
 
 ## How to populate it with evidence
 
