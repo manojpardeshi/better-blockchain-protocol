@@ -7,7 +7,7 @@
                                      --store data.db [--require-existing-store] [--host 127.0.0.1] [--port 7000] [--stamps] \\
                                      [--init-stamps] [--admin-token FILE] [--adopt] [--rate-limit R] [--rate-burst B]
     python -m sigil.witnessd standby --key key.json --registry registry.json --constellation <cid> \\
-                                     --store standby.db [--host 127.0.0.1] [--port 7100] [--wait] \\
+                                     --store standby.db [--require-existing-store] [--host 127.0.0.1] [--port 7100] [--wait] \\
                                      [--admin-token FILE] [--members URL ...] [--probe-every S] \\
                                      [--rate-limit R] [--rate-burst B]
 
@@ -231,7 +231,8 @@ def build_witness(key: str, registry: str, cid: str, store: str, stamps: bool = 
     return w
 
 
-def build_standby(key: str, registry: str, cid: str, store: str, wait: bool = False) -> Standby:
+def build_standby(key: str, registry: str, cid: str, store: str, wait: bool = False,
+                  require_existing_store: bool = False) -> Standby:
     """A successor-committee member (SPEC §5.5), restored from its store.
 
     A fresh store stands by for version 0 at once if the key is in version 0's
@@ -242,7 +243,15 @@ def build_standby(key: str, registry: str, cid: str, store: str, wait: bool = Fa
     reg = load_registry(registry)
     if cid not in reg:
         raise SystemExit(f"constellation {cid} is not in {registry}")
-    m = Standby(kp, reg, lambda: int(time.time()), store=StandbyStore(store))
+    if require_existing_store and not os.path.exists(store):
+        raise ValueError(f"{store}: --require-existing-store needs the original initialized standby store")
+    standby_store = StandbyStore(store)
+    if require_existing_store:
+        state = standby_store.load()
+        if state["pk"] is None or state["standby"] is None:
+            standby_store.close()
+            raise ValueError(f"{store}: --require-existing-store needs a store with a joined standby identity")
+    m = Standby(kp, reg, lambda: int(time.time()), store=standby_store)
     if m.cid is None and not wait:
         chain = reg.chain(cid)
         succ = chain[0]["body"].get("successor")
@@ -283,7 +292,8 @@ def _wait_for_stop(stop: _StopRequest) -> None:
 
 def standby(args) -> None:
     token = load_admin_token(args.admin_token)
-    m = build_standby(args.key, args.registry, args.constellation, args.store, args.wait)
+    m = build_standby(args.key, args.registry, args.constellation, args.store, args.wait,
+                      args.require_existing_store)
     server = StandbyServer(m, args.host, args.port, admin_token=token, members=args.members,
                            probe_every=args.probe_every, rate_limit=args.rate_limit,
                            rate_burst=args.rate_burst)
@@ -353,6 +363,8 @@ def main(argv=None) -> None:
     sb.add_argument("--registry", required=True)
     sb.add_argument("--constellation", required=True)
     sb.add_argument("--store", required=True)
+    sb.add_argument("--require-existing-store", action="store_true",
+                    help="restart only from an initialized standby store; refuse missing or unjoined state")
     sb.add_argument("--host", default="127.0.0.1")
     sb.add_argument("--port", type=int, default=7100)
     sb.add_argument("--admin-token", metavar="FILE",

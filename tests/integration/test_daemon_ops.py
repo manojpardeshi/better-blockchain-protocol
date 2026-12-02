@@ -174,6 +174,36 @@ class DaemonLifecycleTests(unittest.TestCase):
                 self.assertEqual(status["votes"], [vote])
                 self.assertEqual(resumed.stop(), 0)
 
+    def test_require_existing_standby_store_refuses_missing_or_unjoined_state(self):
+        for kind in KINDS:
+            with self.subTest(kind=kind):
+                ext = "redb" if kind == "rust" else "db"
+                store = os.path.join(self.d, f"standby-resume-{kind}.{ext}")
+                port = free_port()
+                base = ["standby", "--key", self.c["committee"][0], "--registry", self.c["registry"],
+                        "--constellation", self.c["cid"], "--store", store,
+                        "--port", str(port), "--require-existing-store"]
+
+                missing = run_cli(daemon_cmd(kind, *base), timeout=15)
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn("require-existing-store", missing.stderr)
+                self.assertFalse(os.path.exists(store), "a guarded restart created a missing store")
+                self.assertTrue(port_free(port), "a guarded restart opened a listener")
+
+                with open(store, "wb"):
+                    pass
+                empty = run_cli(daemon_cmd(kind, *base), timeout=15)
+                self.assertNotEqual(empty.returncode, 0)
+                self.assertTrue(port_free(port), "an empty store opened a listener")
+                os.unlink(store)
+
+                waiting = self.daemon(kind, role="standby", store=store, args=["--wait"]).start()
+                self.assertEqual(waiting.stop(), 0)
+                unjoined = run_cli(daemon_cmd(kind, *base, "--wait"), timeout=15)
+                self.assertNotEqual(unjoined.returncode, 0)
+                self.assertIn("joined standby identity", unjoined.stderr)
+                self.assertTrue(port_free(port), "an unjoined store opened a listener")
+
     def test_sigterm_under_load_keeps_every_answered_vote(self):
         for kind in KINDS:
             with self.subTest(kind=kind):

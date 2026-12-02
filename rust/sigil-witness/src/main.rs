@@ -8,7 +8,7 @@
 //!                       --store data.redb [--require-existing-store] [--host 127.0.0.1] [--port 7000] [--stamps] \
 //!                       [--init-stamps] [--admin-token FILE] [--adopt] [--rate-limit R] [--rate-burst B]
 //! sigil-witness standby --key key.json --registry registry.json --constellation <cid> \
-//!                       --store standby.redb [--host 127.0.0.1] [--port 7100] [--wait] \
+//!                       --store standby.redb [--require-existing-store] [--host 127.0.0.1] [--port 7100] [--wait] \
 //!                       [--admin-token FILE] [--members URL ...] [--probe-every S] \
 //!                       [--rate-limit R] [--rate-burst B]
 //! ```
@@ -85,6 +85,9 @@ enum Cmd {
         constellation: String,
         #[arg(long)]
         store: String,
+        /// Restart only from an initialized standby store; refuse missing or unjoined state.
+        #[arg(long)]
+        require_existing_store: bool,
         #[arg(long, default_value = "127.0.0.1")]
         host: String,
         #[arg(long, default_value_t = 7100)]
@@ -187,6 +190,7 @@ fn main() {
             registry,
             constellation,
             store,
+            require_existing_store,
             host,
             port,
             admin_token,
@@ -200,6 +204,7 @@ fn main() {
             registry,
             cid: constellation,
             store,
+            require_existing_store,
             host,
             port,
             admin_token,
@@ -425,6 +430,7 @@ struct StandbyArgs {
     registry: String,
     cid: String,
     store: String,
+    require_existing_store: bool,
     host: String,
     port: u16,
     admin_token: Option<String>,
@@ -444,7 +450,13 @@ fn standby(a: StandbyArgs) -> Result<(), String> {
         return Err(format!("constellation {cid} is not in {}", a.registry));
     }
     let token = a.admin_token.as_deref().map(load_admin_token).transpose()?;
+    if a.require_existing_store && !std::path::Path::new(&a.store).exists() {
+        return Err(format!("{}: --require-existing-store needs the original initialized standby store", a.store));
+    }
     let (store, loaded) = Store::open(&a.store)?;
+    if a.require_existing_store && (loaded.pk.is_none() || loaded.standby.is_none()) {
+        return Err(format!("{}: --require-existing-store needs a store with a joined standby identity", a.store));
+    }
     let m = Arc::new(Standby::open(kp, reg, cid, store.clone(), loaded, system_clock(), a.wait)?);
     let rate = a.rate_limit.unwrap_or(if ratelimit::is_loopback(host) { 0.0 } else { ratelimit::DEFAULT_RATE });
     let limiter = if rate > 0.0 { Some(Arc::new(ratelimit::RateLimiter::new(rate, a.rate_burst)?)) } else { None };

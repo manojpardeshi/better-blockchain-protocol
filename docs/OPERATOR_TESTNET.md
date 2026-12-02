@@ -94,6 +94,15 @@ for a fresh member waiting for ADOPT. The flag cannot identify a stale but
 nonempty backup; operators must still protect, back up and quarantine state as
 described above.
 
+For a successor committee member, bootstrap the standby store once without
+`--require-existing-store`. A version 0 standby joins immediately; a fresh
+`--wait` standby remains unjoined until `/v0/standby` completes. After the
+standby has joined, add `--require-existing-store` to its supervised `standby`
+command. Both daemons then refuse a missing store or one without a persisted
+standby identity and membership before opening a listener. The flag cannot
+identify a stale but nonempty backup, so the same store protection and backup
+rules apply.
+
 The token file must contain a nonempty secret. The daemon checks it for
 operator calls; it does not provision the file or protect the network. If
 rotation will not be exercised, omitting `--admin-token` disables those calls.

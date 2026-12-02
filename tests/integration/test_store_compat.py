@@ -199,6 +199,7 @@ class StandbyRestartTests(unittest.TestCase):
                         self.assertEqual(http(dmn.url, "/v0/succeed", {"charter": nxt, "sigs": sigs}, headers=tok)[0], 200)
                     before = (http(dmn.url, "/v0/info")[1], http(dmn.url, "/v0/succeed", {"charter": nxt, "sigs": sigs},
                                                                     headers=tok)[1] if fence else None)
+                    dmn.args.append("--require-existing-store")
                     for sig in (signal.SIGTERM, signal.SIGKILL):
                         self.assertEqual(dmn.stop(sig), 0 if sig == signal.SIGTERM else -signal.SIGKILL)
                         dmn.start()
