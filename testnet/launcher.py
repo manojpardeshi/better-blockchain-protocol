@@ -191,8 +191,13 @@ class Testnet:
             deadline = time.monotonic() + timeout
             while _alive(pid) and time.monotonic() < deadline:
                 time.sleep(0.05)
-            if _alive(pid):
-                os.kill(pid, signal.SIGKILL)
+            # The detached process can exit while we wait, and its PID can be
+            # reused. Check its command again before the forced signal.
+            if _alive(pid) and _runs(pid, w["store"]):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         self.witnesses[i]["pid"] = None
         self._save()
 
@@ -205,15 +210,28 @@ def _runs(pid: int, store: str) -> bool:
     """Is ``pid`` a witnessd process serving ``store``? (pids get reused)"""
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as f:
-            cmd = f.read().decode(errors="replace").replace("\0", " ")
+            argv = [os.fsdecode(arg) for arg in f.read().split(b"\0") if arg]
     except FileNotFoundError:
         if os.path.isdir("/proc"):
             return False
-        r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
-        cmd = r.stdout
+        # macOS has no /proc. `ps` flattens argv without shell quoting, so
+        # identify the store between the known --store and --host options.
+        r = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
+                           capture_output=True, text=True)
+        cmd = r.stdout.strip()
+        marker = " -m sigil.witnessd run "
+        if (r.returncode or cmd.count(marker) != 1 or cmd.count(" --store ") != 1
+                or cmd.count(" --host ") != 1):
+            return False
+        return cmd.split(" --store ", 1)[1].split(" --host ", 1)[0] == store
     except OSError:
         return False
-    return "sigil.witnessd" in cmd and store in cmd
+    if len(argv) < 6 or argv[1:4] != ["-m", "sigil.witnessd", "run"]:
+        return False
+    if argv.count("--store") != 1:
+        return False
+    index = argv.index("--store")
+    return index + 1 < len(argv) and argv[index + 1] == store
 
 
 def _alive(pid: int) -> bool:

@@ -7,6 +7,7 @@ checks that it remembers every vote it gave (durability across a real
 process crash, SPEC §5).
 """
 
+import io
 import os
 import shutil
 import signal
@@ -14,12 +15,15 @@ import socket
 import tempfile
 import threading
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from sigil import Wallet, model
 from sigil.server import RemoteNetwork, RemoteWitness
 from sigil.swap import atomic_swap
 from sigil.witness import Conflict, Rejected
 from testnet import Testnet
+from testnet.launcher import _runs
 from tests.test_security import manual_spend
 
 
@@ -201,6 +205,81 @@ class TestnetReadinessTests(unittest.TestCase):
                     tn.wait_ready(1, timeout=2)
             finally:
                 tn.stop_all(signal.SIGKILL)
+
+
+class DetachedProcessIdentityTests(unittest.TestCase):
+    def test_reopened_launcher_stops_its_detached_witness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            original = Testnet(directory)
+            original.create(constellations=1, witnesses=1)
+            original.start_all(detach=True)
+            try:
+                detached = Testnet(directory)
+                witness = detached.witnesses[0]
+                self.assertTrue(_runs(witness["pid"], witness["store"]))
+                detached.stop_all()
+                self.assertIsNone(detached.witnesses[0]["pid"])
+            finally:
+                original.stop_all(signal.SIGKILL)
+
+    def test_linux_cmdline_requires_exact_module_and_store_argument(self):
+        store = "/tmp/sigil testnet/data/orion-0.db"
+
+        def matches(argv):
+            data = b"\0".join(os.fsencode(arg) for arg in argv) + b"\0"
+            with mock.patch("builtins.open", return_value=io.BytesIO(data)):
+                return _runs(12345, store)
+
+        command = ["/usr/bin/python3", "-m", "sigil.witnessd", "run",
+                   "--store", store, "--host", "127.0.0.1"]
+        self.assertTrue(matches(command))
+        self.assertFalse(matches([*command[:5], store + ".backup", *command[6:]]))
+        self.assertFalse(matches(["/usr/bin/python3", "-m", "other.sigil.witnessd", "run",
+                                  "--store", store, "--host", "127.0.0.1"]))
+        self.assertFalse(matches(["/usr/bin/python3", "-m", "sigil.witnessd", "run",
+                                  "--note", store, "--host", "127.0.0.1"]))
+
+    def test_macos_ps_fallback_uses_store_option_boundary(self):
+        store = "/tmp/sigil testnet/data/orion-0.db"
+
+        def matches(command):
+            result = SimpleNamespace(returncode=0, stdout=command + "\n")
+            with (mock.patch("builtins.open", side_effect=FileNotFoundError),
+                  mock.patch("testnet.launcher.os.path.isdir", return_value=False),
+                  mock.patch("testnet.launcher.subprocess.run", return_value=result)):
+                return _runs(12345, store)
+
+        command = ("/usr/bin/python3 -m sigil.witnessd run --key key.json "
+                   f"--store {store} --host 127.0.0.1 --port 7000")
+        self.assertTrue(matches(command))
+        self.assertFalse(matches(command.replace(store, store + ".backup")))
+        self.assertFalse(matches(command.replace(" -m sigil.witnessd run ",
+                                                 " -m unrelated.sigil.witnessd run ")))
+
+    def test_detached_pid_is_rechecked_before_forced_kill(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tn = Testnet(directory)
+            tn.witnesses = [{"pid": 12345, "store": "/tmp/sigil-store.db"}]
+            with (mock.patch("testnet.launcher._runs", side_effect=[True, False]) as identity,
+                  mock.patch("testnet.launcher._alive", return_value=True),
+                  mock.patch("testnet.launcher.time.monotonic", side_effect=[0.0, 11.0]),
+                  mock.patch("testnet.launcher.os.kill") as send):
+                tn.kill(0, signal.SIGTERM, timeout=10)
+            self.assertEqual(identity.call_count, 2)
+            send.assert_called_once_with(12345, signal.SIGTERM)
+            self.assertIsNone(tn.witnesses[0]["pid"])
+
+    def test_detached_process_still_gets_forced_kill_when_identity_matches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tn = Testnet(directory)
+            tn.witnesses = [{"pid": 12345, "store": "/tmp/sigil-store.db"}]
+            with (mock.patch("testnet.launcher._runs", return_value=True),
+                  mock.patch("testnet.launcher._alive", return_value=True),
+                  mock.patch("testnet.launcher.time.monotonic", side_effect=[0.0, 11.0]),
+                  mock.patch("testnet.launcher.os.kill") as send):
+                tn.kill(0, signal.SIGTERM, timeout=10)
+            self.assertEqual(send.call_args_list, [mock.call(12345, signal.SIGTERM),
+                                                   mock.call(12345, signal.SIGKILL)])
 
 
 if __name__ == "__main__":
