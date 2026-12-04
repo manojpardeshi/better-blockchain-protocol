@@ -163,6 +163,29 @@ class StampedTestnetTests(unittest.TestCase):
 
 
 class TestnetReadinessTests(unittest.TestCase):
+    def test_start_refuses_to_replace_a_live_witness_pid(self):
+        with tempfile.TemporaryDirectory(prefix="sigil-testnet-start-") as directory:
+            tn = Testnet(directory)
+            tn.create(constellations=1, witnesses=1)
+            tn.start_all()
+            reopened = Testnet(directory)
+            try:
+                pid = tn.witnesses[0]["pid"]
+                with self.assertRaisesRegex(RuntimeError, "already running"):
+                    tn.start(0)
+                with self.assertRaisesRegex(RuntimeError, "already running"):
+                    reopened.start(0)
+                self.assertEqual(tn.witnesses[0]["pid"], pid)
+                self.assertEqual(reopened.witnesses[0]["pid"], pid)
+                self.assertIsNone(tn.procs[0].poll())
+
+                tn.kill(0, signal.SIGKILL)
+                reopened.start(0)  # its saved PID is stale, so restart is allowed
+                reopened.wait_ready(0)
+            finally:
+                tn.stop_all(signal.SIGKILL)
+                reopened.stop_all(signal.SIGKILL)
+
     def test_wait_ready_reports_daemon_log_if_startup_fails(self):
         with tempfile.TemporaryDirectory(prefix="sigil-testnet-ready-") as d:
             tn = Testnet(d)
