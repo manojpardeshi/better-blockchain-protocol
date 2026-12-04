@@ -114,6 +114,10 @@ class Testnet:
     def start(self, i: int, *, detach: bool = False) -> None:
         """Start witness ``i`` (on its fixed port and store); does not wait for it."""
         w = self.witnesses[i]
+        p = self.procs.get(i)
+        if ((p is not None and p.poll() is None)
+                or (w["pid"] is not None and _runs(w["pid"], w["store"]))):
+            raise RuntimeError(f"{w['name']} is already running; stop it before restarting")
         cmd = [sys.executable, "-m", "sigil.witnessd", "run", "--key", w["key"],
                "--registry", self.path("registry.json"), "--constellation", w["cid"],
                "--store", w["store"], "--host", self.host, "--port", str(w["port"])]
