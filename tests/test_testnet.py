@@ -163,6 +163,44 @@ class StampedTestnetTests(unittest.TestCase):
 
 
 class TestnetReadinessTests(unittest.TestCase):
+    def test_start_all_cleans_up_after_a_later_launch_fails(self):
+        with tempfile.TemporaryDirectory(prefix="sigil-testnet-start-") as directory:
+            tn = Testnet(directory)
+            tn.create(constellations=1, witnesses=2)
+            original_start = tn.start
+
+            def fail_second(i, *, detach=False):
+                if i == 1:
+                    raise OSError("cannot launch witness")
+                original_start(i, detach=detach)
+
+            try:
+                with mock.patch.object(tn, "start", side_effect=fail_second):
+                    with self.assertRaisesRegex(OSError, "cannot launch witness"):
+                        tn.start_all()
+                self.assertEqual([w["pid"] for w in tn.witnesses], [None, None])
+                self.assertFalse(tn.procs)
+            finally:
+                tn.stop_all(signal.SIGKILL)
+
+    def test_start_all_cleans_up_witnesses_after_readiness_failure(self):
+        with tempfile.TemporaryDirectory(prefix="sigil-testnet-start-") as directory:
+            tn = Testnet(directory)
+            tn.create(constellations=1, witnesses=2)
+            with socket.socket() as occupied:
+                occupied.bind(("127.0.0.1", 0))
+                occupied.listen()
+                tn.witnesses[1]["port"] = occupied.getsockname()[1]
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "Address already in use"):
+                        tn.start_all(timeout=5)
+                    self.assertEqual([w["pid"] for w in tn.witnesses], [None, None])
+                    self.assertFalse(tn.procs)
+                    reopened = Testnet(directory)
+                    self.assertEqual([w["pid"] for w in reopened.witnesses], [None, None])
+                finally:
+                    tn.stop_all(signal.SIGKILL)
+
     def test_start_refuses_to_replace_a_live_witness_pid(self):
         with tempfile.TemporaryDirectory(prefix="sigil-testnet-start-") as directory:
             tn = Testnet(directory)
@@ -177,6 +215,9 @@ class TestnetReadinessTests(unittest.TestCase):
                     reopened.start(0)
                 self.assertEqual(tn.witnesses[0]["pid"], pid)
                 self.assertEqual(reopened.witnesses[0]["pid"], pid)
+                self.assertIsNone(tn.procs[0].poll())
+                with self.assertRaisesRegex(RuntimeError, "already running"):
+                    tn.start_all()
                 self.assertIsNone(tn.procs[0].poll())
 
                 tn.kill(0, signal.SIGKILL)

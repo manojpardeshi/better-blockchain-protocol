@@ -131,10 +131,18 @@ class Testnet:
         self._save()
 
     def start_all(self, *, detach: bool = False, timeout: float = 30) -> None:
-        for i in range(len(self.witnesses)):
-            self.start(i, detach=detach)
-        for i in range(len(self.witnesses)):
-            self.wait_ready(i, timeout)
+        """Start every witness, rolling back this call's starts on failure."""
+        started = []
+        try:
+            for i in range(len(self.witnesses)):
+                self.start(i, detach=detach)
+                started.append(i)
+            for i in started:
+                self.wait_ready(i, timeout)
+        except BaseException:
+            for i in reversed(started):
+                self.kill(i, signal.SIGKILL)
+            raise
 
     def wait_ready(self, i: int, timeout: float = 30) -> None:
         w = self.witnesses[i]
