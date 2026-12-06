@@ -11,6 +11,7 @@ Commands (all print JSON on stdout):
     mint ASSET AMOUNT                    spend part of the issuer's mint right
     balance [ASSET]                      balances (of one asset, or all)
     assets                               assets held, with names
+    pending                              list locally saved pending transaction IDs
     pay ADDRESS_FILE ASSET AMOUNT --out PAYMENT_FILE
                                          seal a payment; writes the file the payee needs
     receive PAYMENT_FILE [--deep]        verify a payment file and take custody (a file
@@ -141,6 +142,10 @@ def cmd_balance(args):
     return _balances(w)
 
 
+def cmd_pending(args):
+    return {"pending": wallet_store.pending_ids(args.wallet)}
+
+
 def cmd_assets(args):
     w = _load(args)
     return [{"asset": a, "name": _asset_name(w, a), "balance": b} for a, b in _balances(w).items()]
@@ -269,7 +274,7 @@ def cmd_export_dossier(args):
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sigil", description="Sigil command-line wallet")
     p.add_argument("--wallet", required=True, help="wallet directory (BACK IT UP)")
-    p.add_argument("--directory", required=True, help="network directory JSON (docs/WIRE.md)")
+    p.add_argument("--directory", help="network directory JSON (required except for pending)")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("init"); s.set_defaults(fn=cmd_init)
     s.add_argument("--home", required=True); s.add_argument("--name", default="wallet")
@@ -282,6 +287,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("asset"); s.add_argument("amount", type=int)
     s = sub.add_parser("balance"); s.set_defaults(fn=cmd_balance); s.add_argument("asset", nargs="?")
     s = sub.add_parser("assets"); s.set_defaults(fn=cmd_assets)
+    s = sub.add_parser("pending", help="list locally saved pending transaction IDs")
+    s.set_defaults(fn=cmd_pending)
     s = sub.add_parser("pay"); s.set_defaults(fn=cmd_pay)
     s.add_argument("address"); s.add_argument("asset"); s.add_argument("amount", type=int)
     s.add_argument("--out", required=True)
@@ -297,7 +304,10 @@ def parser() -> argparse.ArgumentParser:
 def main(argv=None, out=None) -> int:
     """Run one command. Returns 0 on success, 1 on error (message on stderr as JSON)."""
     out = out or sys.stdout
-    args = parser().parse_args(argv)
+    p = parser()
+    args = p.parse_args(argv)
+    if args.directory is None and args.cmd != "pending":
+        p.error("--directory is required for this command")
     try:
         result = args.fn(args)
     except (CliError, InvalidDossier, SealFailed, ValueError, OSError) as e:
