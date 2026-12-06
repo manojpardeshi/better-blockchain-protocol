@@ -80,6 +80,8 @@ $S --wallet bob   trust <other-cid>               # accept parcels homed there t
 $S --wallet alice buy-stamps <cid> 10             # for homes whose witnesses require stamps
 ```
 
+After a quorum outage, `python3 -m sigil.cli --wallet alice pending` lists the full transaction IDs still pending in the saved wallet. This read-only command works offline and reports the wallet’s local view.
+
 If a `pay` completes an earlier payment that had been left pending (for example after a witness outage), it writes that payment's file next to `--out` and lists it under `completed` in its output: hand it to the payee.
 
 Payments are handed from holder to holder as files; no server stores them. Receiving the same payment twice is a no-op; a tampered or already-spent payment is rejected. **Back up the wallet directory**: it holds your key seeds and your dossier, and in Sigil the dossier is the money. There is no ledger to recover it from.

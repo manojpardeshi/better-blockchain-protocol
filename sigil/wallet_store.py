@@ -21,6 +21,7 @@ before handing a payment to anyone (a pledge must never be forgotten).
 
 import json
 import os
+import re
 import tempfile
 from collections import defaultdict
 
@@ -51,6 +52,18 @@ def _atomic_write(path: str, data: str, mode: int = 0o600) -> None:
 
 def exists(wallet_dir: str) -> bool:
     return os.path.exists(os.path.join(wallet_dir, STATE))
+
+
+def pending_ids(wallet_dir: str) -> list[str]:
+    """Read the IDs in the atomic state snapshot, including pre-pending wallets."""
+    with open(os.path.join(wallet_dir, STATE)) as f:
+        state = json.load(f)
+    if not isinstance(state, dict):
+        raise ValueError("invalid wallet state")
+    pending = state.get("pending", {})
+    if not isinstance(pending, dict) or any(not re.fullmatch(r"[0-9a-f]{64}", tid) for tid in pending):
+        raise ValueError("invalid pending transaction IDs in wallet state")
+    return sorted(pending)
 
 
 def save(wallet: Wallet, wallet_dir: str) -> None:

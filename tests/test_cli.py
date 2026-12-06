@@ -7,6 +7,7 @@ import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from pathlib import Path
 from unittest import mock
 
 from sigil import Network, cli, model, wallet_store
@@ -196,6 +197,25 @@ class CliTests(unittest.TestCase):
         result = self.run_cli("alice", "mint", asset, "6")
         self.assertEqual((result["balance"], result["remaining_mint_cap"]), (16, 1))
         self.assertEqual(self.balance("alice", right), 1)
+
+    def test_pending_lists_saved_transaction_during_quorum_outage(self):
+        self.run_cli("alice", "init", "--home", self.X)
+        self.run_cli("bob", "init", "--home", self.X)
+        asset = self.run_cli("alice", "issue", "TEST", "10")["asset"]
+        address = self.address_file("bob")
+        self.assertEqual(self.run_cli("alice", "pending"), {"pending": []})
+        for server in self.servers[:2]:
+            server.stop()
+        error = self.run_cli("alice", "pay", address, asset, "2", "--out", self.path("payment"), ok=False)
+        self.assertEqual(error["error"], "SealFailed")
+        wallet = Path(self.path("alice"))
+        snapshot = {p: p.read_bytes() for p in wallet.iterdir()}
+        tid, = json.loads(snapshot[wallet / wallet_store.STATE])["pending"]
+        out = io.StringIO()
+        with mock.patch.object(cli, "_network", side_effect=AssertionError("must work offline")):
+            self.assertEqual(cli.main(["--wallet", str(wallet), "pending"], out=out), 0)
+        self.assertEqual(json.loads(out.getvalue()), {"pending": [tid]})
+        self.assertEqual({p: p.read_bytes() for p in wallet.iterdir()}, snapshot)
 
     def test_failed_mint_retries_the_same_durable_transition(self):
         self.run_cli("alice", "init", "--home", self.X)
