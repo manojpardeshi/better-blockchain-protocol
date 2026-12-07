@@ -46,6 +46,14 @@ class PledgeEpochChecks(unittest.TestCase):
         release = self.obs.mark()
         violations, uncertain = self.check_s6(self.release(release, start_clock=110, end_clock=110))
         self.assertEqual([v["kind"] for v in violations], ["S6-release-despite-prior-vote"])
+        alert, = violations
+        self.assertEqual((alert["version"], alert["release_version"]), (2, 1))
+        self.assertEqual((alert["vote_seen_order"], alert["sweep_started_order"],
+                          alert["released_order"]), (1, release, release + 1))
+        self.assertEqual((alert["time"], alert["sweep_started_clock"], alert["released_clock"],
+                          alert["max_skew"]), (100, 110, 110, 3))
+        self.assertIsNone(alert["reauthorised_order"])
+        self.assertIsNone(alert["reauthorised_clock"])
         self.assertEqual(uncertain, [])
 
     def test_older_version_vote_before_sweep_is_excluded(self):

@@ -245,13 +245,18 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
         k = (v["sigil"], v["gen"], v["tid"])
         if v["witness"] not in honest or v["witness"] not in clocked:
             continue
-        seen = vote_seen.get(_vote_key(v), float("inf"))
+        seen = vote_seen.get(_vote_key(v))
         for r in rel[k]:
             if not isinstance(v["version"], int) or v["version"] < r.version:
                 continue
             detail = {"witness": v["witness"], "sigil": v["sigil"], "gen": v["gen"],
-                      "tid": v["tid"], "time": v["time"], "version": v["version"]}
-            if seen <= r.sweep_started_order:
+                      "tid": v["tid"], "time": v["time"], "version": v["version"],
+                      "release_version": r.version, "vote_seen_order": seen,
+                      "sweep_started_order": r.sweep_started_order, "released_order": r.released_order,
+                      "sweep_started_clock": r.sweep_started_clock, "released_clock": r.released_clock,
+                      "reauthorised_order": r.reauthorised_order, "reauthorised_clock": r.reauthorised_clock,
+                      "max_skew": r.max_skew}
+            if seen is not None and seen <= r.sweep_started_order:
                 # This current-or-later-version vote was already visible before
                 # the wallet began its all-member STATUS sweep. A later version
                 # also proves that the wallet checked a stale charter.
@@ -260,8 +265,7 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
             if (isinstance(v["time"], int) and
                     v["time"] < r.sweep_started_clock - r.max_skew - 1):
                 if uncertain is not None:
-                    uncertain.append({"kind": "S6-prior-vote-observed-outside-sweep", **detail,
-                                      "released_clock": r.released_clock})
+                    uncertain.append({"kind": "S6-prior-vote-observed-outside-sweep", **detail})
                 continue
             if (r.reauthorised_clock is not None and isinstance(v["time"], int) and
                     v["time"] > r.reauthorised_clock + r.max_skew + 1):
@@ -274,9 +278,7 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
                 violations.append({"kind": "S6-vote-after-pledge-release", **detail})
                 break
             if uncertain is not None:
-                uncertain.append({"kind": "S6-vote-order-uncertain", **detail,
-                                  "released_clock": r.released_clock,
-                                  "reauthorised_clock": r.reauthorised_clock})
+                uncertain.append({"kind": "S6-vote-order-uncertain", **detail})
     # S6b: no honest founding member (version 0: it never inherits a binding by ADOPT) votes,
     # by its own clock, after the latest expiry any request for that binding carried, so it
     # never newly bound on an expired authorisation (SPEC §5.1 step 4). One second of slack:
