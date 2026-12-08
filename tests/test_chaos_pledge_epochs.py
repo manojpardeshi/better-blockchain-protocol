@@ -3,12 +3,14 @@
 import unittest
 from collections import Counter
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sigil import model
-from sigil.charter import Registry, charter_hash
+from sigil.charter import Registry
+from sigil.witness import Rejected
 from tests.integration.chaos.invariants import Observer, ReleasedPledge, check
 from tests.integration.chaos.run import ChaosRun
+from tests.integration.chaos.status_trace import ReleaseTraceNetwork
 
 
 class PledgeEpochChecks(unittest.TestCase):
@@ -56,26 +58,42 @@ class PledgeEpochChecks(unittest.TestCase):
         self.assertIsNone(alert["reauthorised_clock"])
         self.assertEqual(uncertain, [])
 
-    def test_release_alert_reports_local_view_without_querying_clients(self):
-        charter = {"version": 1, "witnesses": ["honest"], "successor": {"committee": ["standby"]}}
-        member = SimpleNamespace(pk="honest", cid="home", version=0)
-        standby = SimpleNamespace(pk="old", cid="home", version=0)
-        network = SimpleNamespace(urls={"home": ["endpoint1"]}, _clients={"endpoint1": member},
-                                  committees={"home": ["endpoint2", "endpoint3"]},
-                                  _standbys={"endpoint2": standby})
-        view = ChaosRun._release_view(SimpleNamespace(name="alice", network=network), "home", charter)
+    def test_sweep_evidence_uses_only_consumed_status_replies(self):
+        net = ReleaseTraceNetwork({})
+        reply = {"gen": 0, "tid": None, "votes": [], "other": "unrecorded"}
+        member = SimpleNamespace(pk="alice", version=1, status=Mock(return_value=reply))
+        standby_reply = {"bindings": [[0, "other-transaction"]]}
+        standby = SimpleNamespace(pk="bob", version=1, status=Mock(return_value=standby_reply))
+        original = member.status
+        with patch("sigil.server.RemoteWitness", return_value=member), \
+             patch("sigil.server.RemoteStandby", return_value=standby):
+            self.assertIs(net._client("a"), member)
+            self.assertIs(net._client("a"), member)  # reuse cannot duplicate tracing
+            self.assertIs(net._standby_client("b"), standby)
+            with net.capture_status("coin", (0, "payment", 100)) as sweep:
+                self.assertIs(member.status("other-coin"), reply)
+                self.assertIs(member.status("coin"), reply)
+                self.assertIs(standby.status("coin"), standby_reply)
+                error = Rejected("private diagnostic")
+                original.side_effect = error
+                with self.assertRaises(Rejected) as raised:
+                    member.status("coin")
+                self.assertIs(raised.exception, error)
+            original.side_effect = None
+            self.assertIs(member.status("coin"), reply)
+        self.assertEqual(original.call_count, 4)
+        self.assertEqual(sweep, {"omitted": 0, "replies": [
+            {"role": "member", "client_pk": "alice", "client_version": 1, "record_gen": 0,
+             "has_binding": False, "matching_binding": False, "vote_count": 0, "matching_vote": False},
+            {"role": "standby", "client_pk": "bob", "client_version": 1, "binding_count": 1,
+             "matching_binding": False},
+            {"role": "member", "client_pk": "alice", "client_version": 1, "error": "Rejected"},
+        ]})
         self.add_vote()
         releases = self.release(self.obs.mark())
-        releases[0].release_view = view
-        member.version = 1  # refreshing INFO later cannot change this snapshot
+        releases[0].status_sweep = sweep
         violations, _ = self.check_s6(releases)
-        self.assertEqual(violations[0]["wallet_view_after_sweep"], {
-            "wallet": "alice", "home": "home", "charter_hash": charter_hash(charter),
-            "members": {"expected_count": 1, "missing_from_cache": [], "cached_info": [
-                {"pk": "honest", "constellation": "home", "version": 0, "in_roster": True}]},
-            "standbys": {"expected_count": 1, "missing_from_cache": ["standby"], "cached_info": [
-                {"pk": "old", "constellation": "home", "version": 0, "in_roster": False}, None]},
-        })
+        self.assertEqual(violations[0]["wallet_status_sweep"], sweep)
 
     def test_older_version_vote_before_sweep_is_excluded(self):
         self.add_vote(version=0)
@@ -162,6 +180,8 @@ class PledgeEpochChecks(unittest.TestCase):
         self.assertTrue(wallet.unpledge_if_unbound(sigil))
         self.assertEqual(len(run.released), 1)
         episode = run.released[0]
+        self.assertEqual(episode.status_sweep["wallet"], "alice")
+        self.assertEqual(episode.status_sweep["replies"], [])
         self.assertIsNone(episode.reauthorised_order)
         wallet.authorise(header, body)
         self.assertEqual(wallet.pledged[sigil][:2], (0, tid))

@@ -47,7 +47,7 @@ class ReleasedPledge:
     max_skew: int
     reauthorised_order: int | None = None
     reauthorised_clock: int | None = None
-    release_view: dict | None = None
+    status_sweep: dict | None = None
 
 
 def _vote_key(v: dict) -> tuple:
@@ -257,8 +257,8 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
                       "sweep_started_clock": r.sweep_started_clock, "released_clock": r.released_clock,
                       "reauthorised_order": r.reauthorised_order, "reauthorised_clock": r.reauthorised_clock,
                       "max_skew": r.max_skew}
-            if r.release_view is not None:
-                detail["wallet_view_after_sweep"] = r.release_view
+            if r.status_sweep is not None:
+                detail["wallet_status_sweep"] = r.status_sweep
             if seen is not None and seen <= r.sweep_started_order:
                 # This current-or-later-version vote was already visible before
                 # the wallet began its all-member STATUS sweep. A later version
