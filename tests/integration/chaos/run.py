@@ -45,7 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 
 from sigil import Wallet, locks, model
-from sigil.charter import Registry, faults, quorum
+from sigil.charter import Registry, charter_hash, faults, quorum
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
 from sigil.swap import _pays, propose_swap
 from sigil.validate import InvalidDossier, TrustPolicy, Verifier
@@ -53,6 +53,7 @@ from sigil.wallet import SealFailed, mirror_acks
 from sigil.witness import Conflict, Rejected
 
 from . import invariants
+from .status_trace import ReleaseTraceNetwork
 from .cluster import RUST_BIN, TOKEN, ChaosCluster, build_skew_shim, tmpfs_available
 
 EXPECTED = (SealFailed, ValueError, InvalidDossier, Rejected, RotationIncomplete, RuntimeError)
@@ -276,7 +277,8 @@ class ChaosRun:
                 if w.get("role") != "standby" and i not in self.byz_idx and (cid is None or w["cid"] == cid)]
 
     def _wallet(self, name: str, home: str, honest: bool = True) -> Wallet:
-        net = RemoteNetwork(dict(self.directory), committees=dict(self.committees), timeout=self.cfg.client_timeout)
+        network_type = ReleaseTraceNetwork if honest else RemoteNetwork
+        net = network_type(dict(self.directory), committees=dict(self.committees), timeout=self.cfg.client_timeout)
         w = Wallet(name, net, home, pledge_ttl=self.cfg.pledge_ttl, max_skew=self.cfg.max_skew,
                    deep_threshold=self.cfg.deep_threshold if honest else None)
         self.wallet_locks[name] = threading.Lock()
@@ -298,15 +300,24 @@ class ChaosRun:
                 # sweep nevertheless releases the pledge.
                 began = self.obs.mark()
                 began_clock = int(_w.clock())
-                ok = _real(sigil)
+                with net.capture_status(sigil, pledge) as sweep:
+                    ok = _real(sigil)
                 ended = self.obs.mark()
                 ended_clock = int(_w.clock())
                 if ok and pledge is not None:
                     home = self._home_of(_w, sigil)
                     cur = _w.network.registry.latest(home) if home else None
+                    sweep.update(wallet=name, home=home, charter_hash=charter_hash(cur) if cur else None)
+                    if cur:
+                        expected = {"member": set(cur["witnesses"]),
+                                    "standby": set((cur.get("successor") or {}).get("committee", ()))}
+                        sweep["roster_sizes"] = {role: len(keys) for role, keys in expected.items()}
+                        for reply in sweep["replies"]:
+                            reply["in_release_roster"] = reply["client_pk"] in expected[reply["role"]]
                     self.released.append(invariants.ReleasedPledge(
                         sigil, pledge[0], pledge[1], cur["version"] if cur else 0,
-                        began, ended, began_clock, ended_clock, _w.max_skew))
+                        began, ended, began_clock, ended_clock, _w.max_skew,
+                        status_sweep=sweep))
                     self.faults["pledges-released"] += 1
                     hook = getattr(_w, "_chaos_on_release", None)
                     if hook is not None:
