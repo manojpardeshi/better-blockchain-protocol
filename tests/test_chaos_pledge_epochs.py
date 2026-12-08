@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from sigil import model
-from sigil.charter import Registry
+from sigil.charter import Registry, charter_hash
 from tests.integration.chaos.invariants import Observer, ReleasedPledge, check
 from tests.integration.chaos.run import ChaosRun
 
@@ -55,6 +55,27 @@ class PledgeEpochChecks(unittest.TestCase):
         self.assertIsNone(alert["reauthorised_order"])
         self.assertIsNone(alert["reauthorised_clock"])
         self.assertEqual(uncertain, [])
+
+    def test_release_alert_reports_local_view_without_querying_clients(self):
+        charter = {"version": 1, "witnesses": ["honest"], "successor": {"committee": ["standby"]}}
+        member = SimpleNamespace(pk="honest", cid="home", version=0)
+        standby = SimpleNamespace(pk="old", cid="home", version=0)
+        network = SimpleNamespace(urls={"home": ["endpoint1"]}, _clients={"endpoint1": member},
+                                  committees={"home": ["endpoint2", "endpoint3"]},
+                                  _standbys={"endpoint2": standby})
+        view = ChaosRun._release_view(SimpleNamespace(name="alice", network=network), "home", charter)
+        self.add_vote()
+        releases = self.release(self.obs.mark())
+        releases[0].release_view = view
+        member.version = 1  # refreshing INFO later cannot change this snapshot
+        violations, _ = self.check_s6(releases)
+        self.assertEqual(violations[0]["wallet_view_after_sweep"], {
+            "wallet": "alice", "home": "home", "charter_hash": charter_hash(charter),
+            "members": {"expected_count": 1, "missing_from_cache": [], "cached_info": [
+                {"pk": "honest", "constellation": "home", "version": 0, "in_roster": True}]},
+            "standbys": {"expected_count": 1, "missing_from_cache": ["standby"], "cached_info": [
+                {"pk": "old", "constellation": "home", "version": 0, "in_roster": False}, None]},
+        })
 
     def test_older_version_vote_before_sweep_is_excluded(self):
         self.add_vote(version=0)
