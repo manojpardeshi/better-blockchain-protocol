@@ -872,6 +872,9 @@ class Wallet:
         if int(self.clock()) <= expires + self.max_skew:
             return False  # a request still in flight could bind it
         home = h["parcel"]["home"]
+        charter = self.network.registry.latest(home)
+        if charter is None:
+            return False
         keys, members = self._members(home, reachable=False)
         if not keys or set(members) != keys:
             return False  # some current member is not even listed
@@ -895,8 +898,7 @@ class Wallet:
                     return False
         # A binding the successor committee mirrored is inherited by the members of a
         # successor if the home is taken over (SPEC §5.4/§5.5): it is not dead either.
-        charter = self.network.registry.latest(home)
-        committee = (charter or {}).get("successor")
+        committee = charter.get("successor")
         if committee is not None:
             members = {m.pk: m for m in self.network.committee(home)}
             for pk in committee["committee"]:
@@ -909,6 +911,10 @@ class Wallet:
                     return False  # unreachable: it might hold the binding
                 if [gen, tid] in st["bindings"]:
                     return False
+        # If the local registry advanced while gathering replies, the new charter
+        # needs its own complete STATUS sweep before this pledge may be released.
+        if self.network.registry.latest(home) != charter:
+            return False
         del self.pledged[sigil]
         return True
 

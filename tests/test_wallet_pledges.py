@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from sigil import InvalidDossier, Network, Wallet
 from sigil import locks, model, wallet_store
@@ -53,6 +54,26 @@ class PledgeTests(unittest.TestCase):
         self.advance_to(self.expires() + self.bob.max_skew + 1)
 
     # ----------------------------------------------------------- basics
+
+    def test_release_rechecks_current_charter_after_status_sweep(self):
+        self.pledge()
+        self.past_release()
+        prior = self.net.registry.latest(self.X)
+        successor = dict(prior, version=prior["version"] + 1)
+        active = prior
+        member = self.net.witnesses(self.X)[-1]
+        status = member.status
+
+        def finish_status(sigil):
+            nonlocal active
+            reply = status(sigil)
+            active = successor
+            return reply
+
+        with patch.object(member, "status", side_effect=finish_status), \
+             patch.object(self.net.registry, "latest", side_effect=lambda _cid: active):
+            self.assertFalse(self.bob.unpledge_if_unbound(self.sigil))
+            self.assertIn(self.sigil, self.bob.pledged)
 
     def test_pledge_records_expiry(self):
         req, h, _b, _u = self.pledge()
