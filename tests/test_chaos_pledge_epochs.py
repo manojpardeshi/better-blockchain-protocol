@@ -60,7 +60,7 @@ class PledgeEpochChecks(unittest.TestCase):
 
     def test_sweep_evidence_uses_only_consumed_status_replies(self):
         net = ReleaseTraceNetwork({})
-        reply = {"gen": 0, "tid": None, "votes": [], "other": "unrecorded"}
+        reply = {"gen": 0, "votes": [], "other": "unrecorded"}
         member = SimpleNamespace(pk="alice", version=1, status=Mock(return_value=reply))
         standby_reply = {"bindings": [[0, "other-transaction"]]}
         standby = SimpleNamespace(pk="bob", version=1, status=Mock(return_value=standby_reply))

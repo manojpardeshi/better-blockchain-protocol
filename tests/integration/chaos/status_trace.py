@@ -61,8 +61,8 @@ class ReleaseTraceNetwork(RemoteNetwork):
                 row.update(binding_count=len(reply["bindings"]),
                            matching_binding=[gen, tid] in reply["bindings"])
             else:
-                row.update(record_gen=reply["gen"], has_binding=reply["tid"] is not None,
-                           matching_binding=(reply["gen"], reply["tid"]) == (gen, tid),
+                row.update(record_gen=reply["gen"], has_binding=reply.get("tid") is not None,
+                           matching_binding=(reply["gen"], reply.get("tid")) == (gen, tid),
                            vote_count=len(reply["votes"]), matching_vote=any(
                                (v["gen"], v["tid"]) == (gen, tid) for v in reply["votes"]))
             return reply
