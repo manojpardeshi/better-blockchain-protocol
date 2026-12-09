@@ -39,7 +39,7 @@ import time
 import unittest
 from contextlib import redirect_stdout
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sigil import model
 from sigil.charter import Registry
@@ -217,6 +217,31 @@ class HarnessCheckpointRecovery(unittest.TestCase):
                  patch("tests.integration.chaos.run.RemoteStandby", Standby):
                 self.assertEqual(run._finish_succession(net, "cid", incomplete), 1)
         self.assertEqual(calls, ["succeed", "freeze", "adopt", "enter"])
+
+
+class HarnessPledgeDiagnostics(unittest.TestCase):
+    def test_pending_payment_report_only_observes_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = ChaosRun(Config(seed=1), workdir=directory)
+            run.payee_of["payment"] = "recipient"
+            witness = Mock(pk="member", status=Mock(return_value={"gen": 1, "tid": None, "votes": []}))
+            net = SimpleNamespace(all_witnesses=lambda home: [witness],
+                                  registry=SimpleNamespace(chain=lambda home: [{}, {}]))
+            wallet = SimpleNamespace(network=net, holdings={"r": {"sigil": "coin", "parcel": {"home": "home"}}},
+                                     pending={"payment": {"settling": True, "header": {}, "body": {}}},
+                                     pledged={"coin": (1, "payment", 100)}, kill_switches=set(),
+                                     clock=lambda: 103, max_skew=3, authorise=Mock())
+            with patch("tests.integration.chaos.run.mirror_acks") as mirror:
+                result = run._diagnose(wallet, "coin", 1, "payment")
+            wallet.authorise.assert_not_called()
+            mirror.assert_not_called()
+            witness.spend.assert_not_called()
+            witness.status.assert_called_once_with("coin")
+            self.assertEqual(result["status"], [["member", 1, "", []]])
+            self.assertEqual(result["registry_versions"], 2)
+            self.assertTrue(result["settling"])
+            self.assertEqual(result["now_minus_expiry"], 3)
+            self.assertFalse(result["past_expiry_margin"])  # release needs strictly more than max_skew
 
 
 class HarnessExitStatus(unittest.TestCase):

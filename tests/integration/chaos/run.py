@@ -1239,11 +1239,15 @@ class ChaosRun:
         return {s: p for s, p in w.pledged.items() if s in held}
 
     def _diagnose(self, w: Wallet, s: str, g: int, tid: str) -> dict:
-        """Why a pledge did not settle: what each member says, and what the tid was."""
+        """Describe the wallet and STATUS replies without retrying or renewing the pledge."""
         h = next((h for h in w.holdings.values() if h["sigil"] == s), None)
+        age = int(w.clock()) - w.pledged[s][2]
         out = {"held": h is not None, "pending": tid in w.pending,
                "swap": any(t == tid for *_, t in self.swaps), "payment": tid in self.payee_of,
-               "kill_switch": s in w.kill_switches, "now_minus_expiry": int(time.time()) - w.pledged[s][2]}
+               "kill_switch": s in w.kill_switches, "now_minus_expiry": age,
+               "past_expiry_margin": age > w.max_skew}
+        if tid in w.pending:
+            out["settling"] = bool(w.pending[tid].get("settling"))
         if h is not None:
             sts = []
             for rw in w.network.all_witnesses(h["parcel"]["home"]):
@@ -1254,28 +1258,7 @@ class ChaosRun:
                 except Exception as e:  # noqa: BLE001
                     sts.append([rw.pk[:8], repr(e)[:80]])
             out["status"] = sts
-            if tid in w.pending:
-                try:
-                    p = w.pending[tid]
-                    unlocks = w.authorise(p["header"], p["body"], p.get("extra"))
-                    hp = h["parcel"]
-                    req = {"sigil": s, "header": p["header"], "home": hp["home"], "lock": hp["lock"],
-                           "salt": hp["salt"], "unlock": unlocks.get(s)}
-                    acks = mirror_acks(w.network, req)
-                    if acks:
-                        req["mirror"] = acks
-                    tries = []
-                    for rw in w.network.all_witnesses(hp["home"]):
-                        try:
-                            v = rw.spend(req)
-                            tries.append([rw.pk[:8], "vote", v.get("version")])
-                        except Exception as e:  # noqa: BLE001
-                            tries.append([rw.pk[:8], repr(e)[:120]])
-                    out["spend"] = tries
-                    out["acks"] = len(acks)
-                    out["registry_versions"] = len(w.network.registry.chain(hp["home"]))
-                except Exception as e:  # noqa: BLE001
-                    out["spend"] = repr(e)[:200]
+            out["registry_versions"] = len(w.network.registry.chain(h["parcel"]["home"]))
         return out
 
     def _settle_swaps(self) -> None:
