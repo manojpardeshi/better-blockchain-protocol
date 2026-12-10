@@ -689,21 +689,17 @@ rules before signing — reducing the trust in the agent to the trust in that se
 
 ## 6. Crypto agility and the post-quantum plan (T8)
 
-**Property at stake:** *everything*. Sigil is Ed25519 (votes, unlocks, charters),
-RSA-FDH (stamps) and BLAKE2b (hashes). A cryptographically-relevant quantum computer
-(CRQC) breaks Ed25519 and RSA outright; it does **not** break BLAKE2b's
-collision/preimage resistance beyond a Grover square-root (BLAKE2b-256 → ~128-bit
-preimage, acceptable; a later move to a 384/512 digest is a parameter change, not a
-redesign). So the exposure is **signatures**, and it is total: a CRQC forges votes
-(double-spend without controlling `f`), forges unlocks (**steal** any parcel —
-defeating the "witnesses cannot steal" guarantee, since that guarantee rests on the
-owner's signature being unforgeable), forges charters, and unblinds/forges stamps.
+Sigil v0 uses Ed25519 for owner unlocks, witness votes and charter signatures,
+blind RSA-FDH for optional fee stamps, and BLAKE2b-256 for protocol hashes.
+A sufficiently capable quantum computer could forge Ed25519 signatures,
+undermining both spend authorization and the evidence a recipient checks in a
+dossier. The [safety proofs](VERIFICATION.md) assume unforgeable signatures.
 
-This is **not** a live risk (no CRQC exists), but **harvest-now-decrypt-later** does
-not apply to signatures the way it applies to encryption — a forged signature is
-only useful while a key is still trusted. The danger is a CRQC arriving before keys
-and bonds have rotated out. Plan now; implement when the ecosystem has standardised
-hybrids.
+Breaking RSA would allow counterfeit fee stamps. Stamp blindness is a separate
+property. The issuer already knows its RSA private key, while
+the buyer independently randomizes each issuance request. The ability to sign
+a stamp does not by itself link a redeemed serial to its issuance transcript.
+See the [stamp implementation](../sigil/stamps.py).
 
 ### 6.1 Declaring schemes in charters and locks
 
@@ -719,16 +715,17 @@ Make the scheme explicit and negotiable:
   rarest and highest-value).
 * **Locks** gain scheme-labelled leaves: `{op:"sig", pk, scheme}` and a **hybrid**
   via the *existing* combinators — `all(sig(pk_ed), sig(pk_mldsa))` for
-  "both must sign" (defence-in-depth while one scheme is young) or
-  `any(sig(pk_ed_retiring), sig(pk_mldsa))` during migration. No new lock op is
-  needed for hybrids; only `sig`/`multi` leaves need a `scheme` tag, and verification
-  dispatches on it. This is a strict, backward-compatible extension: a v0 leaf with
-  no `scheme` means `ed25519`.
-* **Stamps** (RSA-FDH) are the awkward one: blind signatures over lattices are less
-  mature. Shorter term, stamps can move to a larger RSA modulus (buys little against
-  a CRQC) or to a **hash-based / VOPRF** stamp; this is a research item, and because a
-  stamp only authorises *attention* (not value), a stamp break is a spam problem, not
-  a theft problem — lower priority than votes and unlocks.
+  "both must sign". An `any` lock that still accepts Ed25519 alone retains that
+  spending path even if the other branch uses a quantum-resistant scheme.
+  A new verifier could interpret an unlabelled v0 key as Ed25519 for historical
+  validation. Today's [Python](../sigil/locks.py) and
+  [Rust](../rust/sigil-witness/src/locks.rs) lock validators require exactly
+  `op` and `pk` on a `sig` leaf. They reject a third `scheme` field. Adopting
+  the proposed wire format therefore requires upgraded validators.
+* **Stamps** need a separately reviewed replacement that preserves both
+  unforgeability and blind issuance. A larger RSA modulus remains vulnerable
+  to a sufficiently capable quantum computer. The security of a VOPRF-based
+  proposal depends on its underlying construction.
 
 ### 6.2 Candidate schemes and cost impact
 
@@ -765,19 +762,17 @@ agility in charters** as a lever.
 
 ### 6.3 Migration path
 
-1. **P2 (now, no code):** freeze the above as a design — `scheme`-tagged keys,
-   `schemes` in charters, hybrid via `all(...)` — and add `scheme` to the SPEC §2
-   signature definition as a reserved, defaulting-to-`ed25519` field so v1 wire is
-   forward-compatible.
-2. **P2:** implement scheme dispatch in `crypto.verify`/`sign` and `locks` behind the
-   tag, with Ed25519 the only registered scheme (no behaviour change, tested by the
-   existing suite). This is the trivial, do-now part; the rest waits.
+1. **P2:** specify how charter and lock encodings identify each scheme, how
+   verifiers handle unknown schemes, and which versions can interoperate.
+2. **P2:** implement dispatch in signers and verifiers, with compatibility tests
+   for v0 encodings in both implementations.
 3. **P3 (when hybrids standardise / a CRQC looms):** register ML-DSA-65; roll
    **charters** to hybrid first (rarest, highest value), then **new parcels'** locks
-   to hybrid, then deprecate Ed25519-only acceptance via trust policy. Old parcels
-   migrate by being **spent into** hybrid-locked outputs (an ordinary payment — no
-   fork, no coordinated flag day, because there is no shared chain; this is where
-   Sigil's "no global structure" actually helps).
+   to hybrid, then deprecate Ed25519-only acceptance via trust policy. Spending an old parcel into a hybrid lock changes who can
+   authorize its next spend. Its dossier still contains Ed25519 signatures
+   from earlier transfers and charters. Before relying on such an output, a
+   migration needs an explicit rule for authenticating that legacy history
+   once Ed25519 is no longer trusted. v0 defines no such rule.
 4. **P3:** PQ or VOPRF stamps; and land recursive proofs (Phase 3) so PQ signatures
    do not explode dossiers.
 
