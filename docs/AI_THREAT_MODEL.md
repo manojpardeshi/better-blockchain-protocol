@@ -691,7 +691,7 @@ rules before signing — reducing the trust in the agent to the trust in that se
 
 Sigil v0 uses Ed25519 for owner unlocks, witness votes and charter signatures,
 blind RSA-FDH for optional fee stamps, and BLAKE2b-256 for protocol hashes.
-A sufficiently capable quantum computer could forge Ed25519 signatures,
+A cryptographically relevant quantum computer (CRQC) could forge Ed25519 signatures,
 undermining both spend authorization and the evidence a recipient checks in a
 dossier. The [safety proofs](VERIFICATION.md) assume unforgeable signatures.
 
@@ -768,8 +768,8 @@ agility in charters** as a lever.
    for v0 encodings in both implementations.
 3. **P3 (when hybrids standardise / a CRQC looms):** register ML-DSA-65; roll
    **charters** to hybrid first (rarest, highest value), then **new parcels'** locks
-   to hybrid, then deprecate Ed25519-only acceptance via trust policy. Spending an old parcel into a hybrid lock changes who can
-   authorize its next spend. Its dossier still contains Ed25519 signatures
+   to hybrid, then deprecate Ed25519-only acceptance via trust policy. Spending an old
+   parcel into a hybrid lock changes who can authorize its next spend. Its dossier still contains Ed25519 signatures
    from earlier transfers and charters. Before relying on such an output, a
    migration needs an explicit rule for authenticating that legacy history
    once Ed25519 is no longer trusted. v0 defines no such rule.
