@@ -15,6 +15,7 @@ import socket
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -163,6 +164,62 @@ class StampedTestnetTests(unittest.TestCase):
 
 
 class TestnetReadinessTests(unittest.TestCase):
+    def test_failed_state_write_reaps_new_child_and_preserves_running_witness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tn = Testnet(directory)
+            tn.create(constellations=1, witnesses=2)
+            state = Path(tn.state_path)
+            try:
+                tn.start(0)
+                tn.wait_ready(0)
+                previous = state.read_bytes()
+                launched = []
+
+                def disk_full(_fd):
+                    launched.append(tn.procs[1])
+                    raise OSError("disk full")
+
+                with mock.patch("os.fsync", side_effect=disk_full):
+                    with self.assertRaisesRegex(OSError, "disk full"):
+                        tn.start(1, detach=True)
+
+                self.assertEqual(state.read_bytes(), previous)
+                self.assertEqual(Testnet(directory).witnesses, tn.witnesses)
+                self.assertIsNone(tn.procs[0].poll())
+                self.assertNotIn(1, tn.procs)
+                child, = launched
+                self.assertIsNotNone(child.returncode)
+            finally:
+                tn.stop_all(signal.SIGKILL)
+
+    def test_persistent_save_failure_during_bulk_start_reaps_all_children(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tn = Testnet(directory)
+            tn.create(constellations=1, witnesses=3)
+            replace = os.replace
+            launched = []
+
+            def fail_third(src, dst):
+                if launched:
+                    raise OSError("cannot publish cleanup")
+                if len(tn.procs) == 3:
+                    launched.extend(tn.procs.values())
+                    raise OSError("cannot publish third witness")
+                replace(src, dst)
+
+            try:
+                with mock.patch("os.replace", side_effect=fail_third):
+                    with self.assertRaisesRegex(OSError, "cannot publish third witness"):
+                        tn.start_all(detach=True)
+                self.assertFalse(tn.procs)
+                self.assertEqual(len(launched), 3)
+                self.assertTrue(all(child.returncode is not None for child in launched))
+                # Cleanup could not be written; the last complete state is readable.
+                self.assertEqual([w["pid"] for w in Testnet(directory).witnesses],
+                                 [launched[0].pid, launched[1].pid, None])
+            finally:
+                tn.stop_all(signal.SIGKILL)
+
     def test_start_all_cleans_up_after_a_later_launch_fails(self):
         with tempfile.TemporaryDirectory(prefix="sigil-testnet-start-") as directory:
             tn = Testnet(directory)

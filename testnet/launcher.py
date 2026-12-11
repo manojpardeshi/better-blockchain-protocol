@@ -22,6 +22,7 @@ import sys
 import time
 import urllib.request
 
+from sigil import wallet_store
 from sigil.charter import MAX_WITNESSES
 from sigil.witnessd import load_key
 
@@ -98,8 +99,7 @@ class Testnet:
         return cids
 
     def _save(self) -> None:
-        with open(self.state_path, "w") as f:
-            json.dump({"witnesses": self.witnesses}, f, indent=1)
+        wallet_store._atomic_write(self.state_path, json.dumps({"witnesses": self.witnesses}, indent=1))
 
     def directory(self) -> dict:
         """The ``{cid: [url, ...]}`` map that ``RemoteNetwork`` takes."""
@@ -126,9 +126,23 @@ class Testnet:
         with open(w["log"], "a") as log:
             p = subprocess.Popen(cmd, env=_env(), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, start_new_session=detach)
+        previous_pid = w["pid"]
         self.procs[i] = p
         w["pid"] = p.pid
-        self._save()
+        try:
+            self._save()
+        except BaseException:
+            self._discard_start(i)
+            w["pid"] = previous_pid
+            raise
+
+    def _discard_start(self, i: int) -> None:
+        """Reap a child launched by this controller without writing state."""
+        p = self.procs[i]
+        p.kill()
+        p.wait()
+        del self.procs[i]
+        self.witnesses[i]["pid"] = None
 
     def start_all(self, *, detach: bool = False, timeout: float = 30) -> None:
         """Start every witness, rolling back this call's starts on failure."""
@@ -141,7 +155,14 @@ class Testnet:
                 self.wait_ready(i, timeout)
         except BaseException:
             for i in reversed(started):
-                self.kill(i, signal.SIGKILL)
+                self._discard_start(i)
+            if started:
+                try:
+                    self._save()
+                except OSError:
+                    # The last complete snapshot can contain stale PIDs. Keep
+                    # the startup error; a reopened controller checks identity.
+                    pass
             raise
 
     def wait_ready(self, i: int, timeout: float = 30) -> None:
