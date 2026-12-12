@@ -32,7 +32,7 @@ from .wallet import Wallet
 KEYS, STATE, DOSSIER = "keys.json", "state.json", "dossier.json"
 
 
-def _atomic_write(path: str, data: str, mode: int = 0o600) -> None:
+def _atomic_write(path: str, data: str, mode: int = 0o600, *, replace: bool = True) -> None:
     d = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(dir=d, prefix=".tmp-")
     try:
@@ -41,7 +41,11 @@ def _atomic_write(path: str, data: str, mode: int = 0o600) -> None:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, path)
+        if replace:
+            os.replace(tmp, path)
+        else:
+            os.link(tmp, path)  # publish the whole file only if the destination is still free
+            os.unlink(tmp)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -54,7 +58,15 @@ def exists(wallet_dir: str) -> bool:
     return os.path.exists(os.path.join(wallet_dir, STATE))
 
 
-def pending_ids(wallet_dir: str) -> list[str]:
+def _transaction_ids(state: dict, field: str) -> list[str]:
+    tids = state.get(field, [])
+    if (not isinstance(tids, list)
+            or any(not isinstance(t, str) or not re.fullmatch(r"[0-9a-f]{64}", t) for t in tids)):
+        raise ValueError(f"invalid {field} transaction IDs in wallet state")
+    return tids
+
+
+def pending_ids(wallet_dir: str, *, handoffs: bool = False) -> list[str]:
     """Read the IDs in the atomic state snapshot, including pre-pending wallets."""
     with open(os.path.join(wallet_dir, STATE)) as f:
         state = json.load(f)
@@ -63,6 +75,8 @@ def pending_ids(wallet_dir: str) -> list[str]:
     pending = state.get("pending", {})
     if not isinstance(pending, dict) or any(not re.fullmatch(r"[0-9a-f]{64}", tid) for tid in pending):
         raise ValueError("invalid pending transaction IDs in wallet state")
+    if handoffs:
+        return sorted(set(_transaction_ids(state, "completed")) & set(_transaction_ids(state, "outgoing_payments")))
     return sorted(pending)
 
 
@@ -89,6 +103,7 @@ def save(wallet: Wallet, wallet_dir: str) -> None:
         "pledged": {s: list(v) for s, v in wallet.pledged.items()},
         "pending": wallet.pending,
         "completed": wallet.completed,
+        "outgoing_payments": sorted(wallet.outgoing_payments & (wallet.pending.keys() | set(wallet.completed))),
         "issued": sorted(wallet.issued),
         "kill_switches": sorted(wallet.kill_switches),
         "legacy_keys": sorted(wallet.legacy_keys),
@@ -132,7 +147,8 @@ def load(wallet_dir: str, network) -> Wallet:
     w.pledged = {s: tuple(v) if len(v) == 3 else (v[0], v[1], 0)
                  for s, v in state["pledged"].items()}
     w.pending = state.get("pending", {})
-    w.completed = state.get("completed", [])
+    w.completed = _transaction_ids(state, "completed")
+    w.outgoing_payments = set(_transaction_ids(state, "outgoing_payments"))
     if "issued" in state:
         w.issued = set(state["issued"])
         w.legacy_keys = set(state.get("legacy_keys", []))

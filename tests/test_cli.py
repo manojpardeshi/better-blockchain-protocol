@@ -217,6 +217,104 @@ class CliTests(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue()), {"pending": [tid]})
         self.assertEqual({p: p.read_bytes() for p in wallet.iterdir()}, snapshot)
 
+    def test_recover_one_original_payment_and_retry_its_handoff(self):
+        for who in ("alice", "bob"):
+            self.run_cli(who, "init", "--home", self.X)
+        address = self.address_file("bob")
+        assets = [self.run_cli("alice", "issue", name, "10")["asset"] for name in ("A", "B", "C")]
+        output = Path(self.path("recovered.json"))
+        state_path = Path(self.path("alice")) / wallet_store.STATE
+
+        # Two separate pending payments and one completed payment awaiting delivery.
+        with mock.patch.object(cli.Wallet, "seal", side_effect=SealFailed("outage", [], [])):
+            self.run_cli("alice", "pay", address, assets[0], "3", "--out", str(output), ok=False)
+            tid, = self.run_cli("alice", "pending")["pending"]
+            self.run_cli("alice", "pay", address, assets[1], "1", "--out", str(output), ok=False)
+        missing_path = self.path("missing/dir/payment.json")
+        self.run_cli("alice", "pay", address, assets[2], "2", "--out", missing_path, ok=False)
+        before = json.loads(state_path.read_text())
+        other_pending, = before["pending"].keys() - {tid}
+        signed = before["pending"][tid]["mine"]
+        other_completed, = before["completed"]
+
+        with mock.patch.object(cli.Wallet, "authorise", side_effect=AssertionError("new authorisation")):
+            # The payment seals but its output cannot be written. Restart with the same ID.
+            error = self.run_cli("alice", "recover-payment", tid, "--out", missing_path, ok=False)
+            self.assertEqual(error["error"], "FileNotFoundError")
+            self.assertEqual(set(self.run_cli("alice", "pending", "--handoffs")["handoffs"]), {tid, other_completed})
+            output.write_text("existing payment")
+            with mock.patch.object(cli.Wallet, "seal", side_effect=AssertionError("already sealed")):
+                self.run_cli("alice", "recover-payment", tid, "--out", str(output), ok=False)
+                self.assertEqual(output.read_text(), "existing payment")
+                output.unlink()
+                result = self.run_cli("alice", "recover-payment", tid, "--out", str(output))
+        self.assertEqual(result["tid"], tid)
+        self.assertEqual(self.run_cli("alice", "pending", "--handoffs"), {"handoffs": [other_completed]})
+        after = json.loads(state_path.read_text())
+        self.assertEqual(after["pending"], {other_pending: before["pending"][other_pending]})
+        for sigil, pledge in before["pledged"].items():
+            if pledge[1] == other_pending:
+                self.assertEqual(after["pledged"][sigil], pledge)
+        delivery = json.loads(output.read_text())
+        self.assertEqual(delivery["refs"], [model.ref(tid, 0)])
+        tx = cli.Dossier.from_json(json.dumps(delivery["dossier"])).transitions[tid]
+        self.assertEqual(tx["unlocks"], signed)
+        self.run_cli("bob", "receive", str(output))
+        self.assertEqual((self.balance("alice", assets[0]), self.balance("bob", assets[0])), (7, 3))
+
+    def test_recovery_rejects_unmarked_aborted_and_stale_payments_before_sealing(self):
+        self.run_cli("alice", "init", "--home", self.X)
+        asset = self.run_cli("alice", "issue", "TEST", "10")["asset"]
+        address = self.address_file("alice")
+        out = self.path("out.json")
+        with mock.patch.object(cli.Wallet, "seal", side_effect=SealFailed("outage", [], [])):
+            self.run_cli("alice", "pay", address, asset, "2", "--out", out, ok=False)
+        path = Path(self.path("alice")) / wallet_store.STATE
+        snapshot = path.read_text()
+        tid, = self.run_cli("alice", "pending")["pending"]
+        with mock.patch.object(cli.Wallet, "seal", side_effect=AssertionError("must refuse locally")):
+            for case in ("legacy wallet", "aborted input", "new pledge", "wrong generation", "missing unlock"):
+                with self.subTest(case=case):
+                    state = json.loads(snapshot)
+                    sigil, = state["pledged"]
+                    if case == "legacy wallet":
+                        del state["outgoing_payments"]
+                    elif case == "aborted input":
+                        state["aborted"][sigil] = {"tid": tid, "gen": state["pledged"][sigil][0]}
+                    elif case == "new pledge":
+                        state["pledged"][sigil][1] = "a" * 64
+                    elif case == "wrong generation":
+                        next(iter(state["holdings"].values()))["gen"] += 1
+                    else:
+                        state["pending"][tid]["mine"].clear()
+                    original = json.dumps(state)
+                    path.write_text(original)
+                    error = self.run_cli("alice", "recover-payment", tid, "--out", out, ok=False)
+                    self.assertEqual(error["error"], "CliError")
+                    self.assertFalse(os.path.exists(out))
+                    self.assertEqual(path.read_text(), original)
+        path.write_text(snapshot)
+        self.run_cli("alice", "recover-payment", tid, "--out", out)
+        self.assertEqual(json.loads(Path(out).read_text())["refs"], [model.ref(tid, 0)])  # self payment
+
+    def test_malformed_handoffs_are_rejected_offline_and_on_recovery(self):
+        self.run_cli("alice", "init", "--home", self.X)
+        path = Path(self.path("alice")) / wallet_store.STATE
+        state = json.loads(path.read_text())
+        tid = "1" * 64
+        with mock.patch.object(cli.Wallet, "seal", side_effect=AssertionError("must refuse locally")):
+            for completed, outgoing in [
+                ([{}], []), (tid, []), (["invalid"], []), ([tid], {}),
+                ([tid], ["invalid"]), ([tid], [False]), ([tid], ["A" * 64]),
+            ]:
+                with self.subTest(completed=completed, outgoing=outgoing):
+                    path.write_text(json.dumps({**state, "completed": completed, "outgoing_payments": outgoing}))
+                    with mock.patch.object(cli, "_network", side_effect=AssertionError("must work offline")):
+                        self.assertEqual(self.run_cli("alice", "pending", "--handoffs", ok=False)["error"],
+                                         "ValueError")
+                    self.assertEqual(self.run_cli("alice", "recover-payment", tid, "--out", self.path("out"),
+                                                  ok=False)["error"], "ValueError")
+
     def test_failed_mint_retries_the_same_durable_transition(self):
         self.run_cli("alice", "init", "--home", self.X)
         asset = self.run_cli("alice", "issue", "GOLD", "10", "--mint-cap", "5")["asset"]
@@ -225,6 +323,8 @@ class CliTests(unittest.TestCase):
         state = wallet_store.load(self.path("alice"), RemoteNetwork({self.X: [s.url for s in self.servers]}))
         (tid, _), = state.pending.items()
         self.assertEqual({v[1] for v in state.pledged.values()}, {tid})
+        self.assertEqual(self.run_cli("alice", "recover-payment", tid, "--out", self.path("mint.json"),
+                                      ok=False)["error"], "CliError")
         self.assertEqual(self.run_cli("alice", "mint", asset, "1", ok=False)["message"],
                          "mint right is currently pledged")
         result = self.run_cli("alice", "mint", asset, "3")
