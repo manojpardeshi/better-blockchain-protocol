@@ -171,6 +171,7 @@ class Wallet:
         self.pledged: dict[str, tuple] = {}   # sigil -> (gen, tid, expires) we authorised; never sign twice
         self.pending: dict[str, dict] = {}    # tid -> {"header", "body", "extra"} authorised, not yet final
         self.completed: list = []             # tids completed by a retry: hand their dossiers to the payees
+        self.outgoing_payments: set[str] = set()  # CLI pay operations awaiting file handoff
         self.issued: set[str] = set()         # sigils of addresses we handed out: the only ones we accept
         # Keys of addresses handed out by a wallet saved before ``issued`` existed: a parcel
         # locked to exactly sig(pk) for one of them is ours (each address had its own key).

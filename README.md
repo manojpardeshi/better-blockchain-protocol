@@ -82,6 +82,14 @@ $S --wallet alice buy-stamps <cid> 10             # for homes whose witnesses re
 
 After a quorum outage, `python3 -m sigil.cli --wallet alice pending` lists the full transaction IDs still pending in the saved wallet. This read-only command works offline and reports the wallet’s local view.
 
+To retry one outgoing CLI payment after witnesses return, use its original ID and a fresh file path. For a payment that already sealed but whose file write failed, find the ID with `python3 -m sigil.cli --wallet alice pending --handoffs`.
+
+```sh
+python3 -m sigil.cli --wallet alice --directory directory.json recover-payment "$tid" --out recovered.json
+```
+
+Run one state-changing command at a time against a wallet directory. Deliver the file to the original payee for `receive`. Recovery submits the saved signatures only while the wallet still holds every input at its pledged generation. If they have expired, witnesses that already bound the inputs may still complete the payment. The command leaves an unsuccessful payment in place. It can identify payments created by `pay` since this recovery command was introduced. Older wallets still load, and their existing settlement and handoff paths remain available.
+
 If a `pay` completes an earlier payment that had been left pending (for example after a witness outage), it writes that payment's file next to `--out` and lists it under `completed` in its output: hand it to the payee.
 
 Payments are handed from holder to holder as files; no server stores them. Receiving the same payment twice is a no-op; a tampered or already-spent payment is rejected. **Back up the wallet directory**: it holds your key seeds and your dossier, and in Sigil the dossier is the money. There is no ledger to recover it from.

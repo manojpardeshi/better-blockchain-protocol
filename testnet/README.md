@@ -62,7 +62,10 @@ python3 -m unittest -v tests.integration.test_operator_cli_smoke
 ```
 
 The drill pays and verifies a dossier before, during and after one witness is
-killed and restarted on its original store. It uses only loopback HTTP and
+killed and restarted on its original store. It then stops two of four sender
+witnesses, retrieves the pending transaction ID offline, restores quorum on the
+same stores and recovers that payment with the CLI. The recipient verifies the
+dossier and credits it once when the file is delivered twice. It uses loopback HTTP and
 temporary files; independent hosts, TLS and operator access controls still
 require the [external-operator checks](../docs/OPERATOR_TESTNET.md).
 

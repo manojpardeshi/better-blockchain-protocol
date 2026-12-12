@@ -11,9 +11,10 @@ Commands (all print JSON on stdout):
     mint ASSET AMOUNT                    spend part of the issuer's mint right
     balance [ASSET]                      balances (of one asset, or all)
     assets                               assets held, with names
-    pending                              list locally saved pending transaction IDs
+    pending [--handoffs]                 list pending IDs or completed CLI payments awaiting handoff
     pay ADDRESS_FILE ASSET AMOUNT --out PAYMENT_FILE
                                          seal a payment; writes the file the payee needs
+    recover-payment TID --out NEW_FILE    retry a saved pay or write its completed handoff
     receive PAYMENT_FILE [--deep]        verify a payment file and take custody (a file
                                          holding a swap we authorised, completed by the
                                          other party, also completes it here)
@@ -34,7 +35,7 @@ import json
 import os
 import sys
 
-from . import model, wallet_store
+from . import locks, model, wallet_store
 from .validate import Dossier, InvalidDossier
 from .wallet import SealFailed, Wallet
 
@@ -143,6 +144,8 @@ def cmd_balance(args):
 
 
 def cmd_pending(args):
+    if args.handoffs:
+        return {"handoffs": wallet_store.pending_ids(args.wallet, handoffs=True)}
     return {"pending": wallet_store.pending_ids(args.wallet)}
 
 
@@ -151,17 +154,20 @@ def cmd_assets(args):
     return [{"asset": a, "name": _asset_name(w, a), "balance": b} for a, b in _balances(w).items()]
 
 
-def _write_payment(path: str, payment: dict) -> None:
+def _write_payment(path: str, payment: dict, *, replace: bool = True) -> None:
     """Write a payment file atomically: a crash leaves the whole file or none."""
-    wallet_store._atomic_write(path, json.dumps(payment, sort_keys=True), 0o600)
+    wallet_store._atomic_write(path, json.dumps(payment, sort_keys=True), 0o600, replace=replace)
 
 
 def _hand_out_completed(w: Wallet, args) -> list:
     """Write a payment file for every transition a retry completed (Wallet.completed)."""
     done = []
     for tid in list(w.completed):
-        refs = [model.ref(tid, i) for i, o in enumerate(w.dossier.transitions[tid]["body"]["outputs"])
-                if model.sigil_of(o) not in w.issued]
+        if tid in w.outgoing_payments:
+            refs = [model.ref(tid, 0)]
+        else:
+            refs = [model.ref(tid, i) for i, o in enumerate(w.dossier.transitions[tid]["body"]["outputs"])
+                    if model.sigil_of(o) not in w.issued]
         path = f"{args.out}.{tid[:16]}.json"
         _write_payment(path, {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": refs})
         done.append({"tid": tid, "out": path})
@@ -189,6 +195,17 @@ def cmd_buy_stamps(args):
     return {"stamps": {pk: len(v) for pk, v in w.stamps.items() if v}}
 
 
+def _deliver_payment(w: Wallet, args, tid: str, *, replace: bool) -> None:
+    payment = {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": [model.ref(tid, 0)]}
+    _write_payment(args.out, payment, replace=replace)
+    w.completed.remove(tid)
+    w.outgoing_payments.remove(tid)
+    # Clear the handoff in durable state before pruning its ancestry from dossier.json.
+    wallet_store.save(w, args.wallet)
+    w.prune()
+    wallet_store.save(w, args.wallet)
+
+
 def cmd_pay(args):
     w = _load(args)
     with open(args.address) as f:
@@ -204,7 +221,8 @@ def cmd_pay(args):
     finally:
         # Selecting may complete an earlier payment that was left pending: hand it out.
         completed = _hand_out_completed(w, args)
-    header, body, _ = w.prepare(refs, outputs)
+    header, body, tid = w.prepare(refs, outputs)
+    w.outgoing_payments.add(tid)  # persist CLI pay provenance with the first pledge
     unlocks = w.authorise(header, body)
     wallet_store.save(w, args.wallet)  # persist the pledge before any witness sees it
     try:
@@ -220,13 +238,46 @@ def cmd_pay(args):
     # losing it: the input is consumed either way.
     w.completed.append(tid)
     wallet_store.save(w, args.wallet)
-    payment = {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": [model.ref(tid, 0)]}
-    _write_payment(args.out, payment)
-    w.completed.remove(tid)
-    w.prune()  # the payment file carries its history now
-    wallet_store.save(w, args.wallet)
+    _deliver_payment(w, args, tid, replace=True)
     return {"tid": tid, "out": args.out, "asset": args.asset, "amount": args.amount,
             "balance": w.balance(args.asset), "completed": completed}
+
+
+def cmd_recover_payment(args):
+    w = _load(args)
+    tid = args.tid
+    if tid not in w.outgoing_payments or (tid not in w.pending and tid not in w.completed):
+        raise CliError("no recoverable CLI payment with this transaction ID")
+    if os.path.lexists(args.out):
+        raise CliError("output already exists; choose a new payment file")
+
+    if tid not in w.completed:
+        p = w.pending[tid]
+        header, body, unlocks = p["header"], p["body"], p.get("mine", {})
+        if (model.transition_id(header) != tid or header["body"] != model.body_hash(body)
+                or len(header["inputs"]) != len(body["inputs"]) or not header["inputs"]):
+            raise CliError("saved payment does not match its transaction ID")
+        for ref, (sigil, gen) in zip(body["inputs"], header["inputs"]):
+            holding = w.holdings.get(model.parcel_id(ref))
+            if (not holding or (holding["sigil"], holding["gen"]) != (sigil, gen)
+                    or w.pledged.get(sigil, ())[:2] != (gen, tid)
+                    or w.aborted.get(sigil, {}).get("tid") == tid):
+                raise CliError("payment no longer has its original holdings and pledges")
+            if not locks.evaluate(holding["parcel"]["lock"], unlocks.get(sigil), sigil, tid, None):
+                raise CliError("payment lacks a valid saved unlock")
+        try:
+            w.seal(header, body, unlocks)
+        except SealFailed:
+            wallet_store.save(w, args.wallet)  # a rejected seal attempt can consume stamps
+            raise
+        w.finalise(header, body, unlocks)
+        w.completed.append(tid)
+        wallet_store.save(w, args.wallet)  # keep the handoff until its file exists
+
+    if tid not in w.dossier.transitions:
+        raise CliError("completed payment is missing from the wallet dossier")
+    _deliver_payment(w, args, tid, replace=False)
+    return {"tid": tid, "out": args.out}
 
 
 def cmd_receive(args):
@@ -289,9 +340,13 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("assets"); s.set_defaults(fn=cmd_assets)
     s = sub.add_parser("pending", help="list locally saved pending transaction IDs")
     s.set_defaults(fn=cmd_pending)
+    s.add_argument("--handoffs", action="store_true", help="list completed CLI payments awaiting file output")
     s = sub.add_parser("pay"); s.set_defaults(fn=cmd_pay)
     s.add_argument("address"); s.add_argument("asset"); s.add_argument("amount", type=int)
     s.add_argument("--out", required=True)
+    s = sub.add_parser("recover-payment", help="retry the saved signatures for one outgoing CLI payment")
+    s.set_defaults(fn=cmd_recover_payment)
+    s.add_argument("tid"); s.add_argument("--out", required=True)
     s = sub.add_parser("receive"); s.set_defaults(fn=cmd_receive)
     s.add_argument("payment"); s.add_argument("--deep", action="store_true")
     s = sub.add_parser("export-dossier"); s.set_defaults(fn=cmd_export_dossier)

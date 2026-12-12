@@ -139,10 +139,10 @@ class World:
         cli._network = lambda _path: self.cnet   # the CLI's wallets talk to this network
         cli.json = _CountingJson(points)         # writing a payment file is a crash point too
 
-        def counted(path, data, mode=0o600, _orig=_ATOMIC_WRITE):   # and every file a save writes
+        def counted(path, data, mode=0o600, **kwargs):   # and every file a save writes
             points.n += 1
             points.hit("before")
-            _orig(path, data, mode)
+            _ATOMIC_WRITE(path, data, mode, **kwargs)
         wallet_store._atomic_write = counted
         self.supply: dict = {}
         self.outbox = os.path.join(tmp, "payments")
