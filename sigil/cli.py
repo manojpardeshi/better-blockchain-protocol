@@ -202,8 +202,8 @@ def _deliver_payment(w: Wallet, args, tid: str, *, replace: bool) -> None:
     w.outgoing_payments.remove(tid)
     # Clear the handoff in durable state before pruning its ancestry from dossier.json.
     wallet_store.save(w, args.wallet)
-    if w.prune():
-        wallet_store.save(w, args.wallet)
+    w.prune()
+    wallet_store.save(w, args.wallet)
 
 
 def cmd_pay(args):
