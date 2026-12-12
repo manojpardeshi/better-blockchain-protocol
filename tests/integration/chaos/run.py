@@ -27,6 +27,10 @@ A run (``ChaosRun``):
 
 ``ChaosRun.result`` holds the statistics: operations by kind and outcome, faults injected,
 violations, liveness failures and anomalies (unexpected exception types inside wallet code).
+At the settlement deadline, each unsettled payment input reports the last eight wallet recovery
+passes (or fewer). Before/after entries describe local state for that input, generation and
+transaction. A null entry means the wallet did not hold that pending payment pledge at the
+sample. Wallet decisions and witness responses during the pass are outside these observations.
 """
 
 import argparse
@@ -40,7 +44,7 @@ import tempfile
 import threading
 import time
 import traceback
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 
@@ -1146,11 +1150,17 @@ class ChaosRun:
 
     def settle(self) -> None:
         deadline = time.monotonic() + self.cfg.liveness_bound
+        # Retain only local observations from the last eight settlement passes per wallet.
+        recent_passes = {name: deque(maxlen=8) for name in self.wallets}
+        passes = 0
         # Undelivered payments first (the parcel is the payee's).
         while time.monotonic() < deadline:
             busy = False
+            passes += 1
             for name, w in self.wallets.items():
+                before = self._pending_payment_inputs(w)
                 self._safe("settle", w.release_expired_pledges)
+                recent_passes[name].append((passes, before, self._pending_payment_inputs(w)))
                 self._deliver_completed(w)
                 if self._live_pledges(w):
                     busy = True
@@ -1170,8 +1180,15 @@ class ChaosRun:
                 # elsewhere (``_pull_kill_switch``) when only some witnesses bound it.
                 swap = any(t == tid for *_, t in self.swaps) or s in w.kill_switches
                 kind = "known:swap-unfinishable" if swap else "pledge-unsettled"
-                self.liveness.append({"kind": kind, "wallet": name, "sigil": s, "gen": g, "tid": tid,
-                                      **self._diagnose(w, s, g, tid)})
+                finding = {"kind": kind, "wallet": name, "sigil": s, "gen": g, "tid": tid,
+                           **self._diagnose(w, s, g, tid)}
+                if not swap and tid in self.payee_of:
+                    key = (s, g, tid)
+                    finding["recovery_passes"] = [
+                        {"pass": number, "before": before.get(key), "after": after.get(key)}
+                        for number, before, after in recent_passes[name]]
+                    finding["earlier_passes_omitted"] = passes - len(recent_passes[name])
+                self.liveness.append(finding)
         for payer, payee, tid, refs in self.undelivered:
             self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid})
         # Every wallet with funds can pay again.
@@ -1237,6 +1254,21 @@ class ChaosRun:
         consumed inputs in ``pledged``; they are inert, since a consumed sigil is never reused.)"""
         held = {h["sigil"] for h in w.holdings.values()}
         return {s: p for s, p in w.pledged.items() if s in held}
+
+    def _pending_payment_inputs(self, w: Wallet) -> dict:
+        """Snapshot held, pledged inputs of pending payments using only local wallet state."""
+        inputs = {}
+        for sigil, (gen, tid, expiry) in self._live_pledges(w).items():
+            if tid not in self.payee_of or tid not in w.pending or sigil in w.kill_switches:
+                continue
+            seal = w.dossier.seals.get(model.seal_key(sigil, tid))
+            now = int(w.clock())
+            inputs[sigil, gen, tid] = {
+                "wallet_time": now, "pledge_expiry": expiry, "past_expiry_margin": now > expiry + w.max_skew,
+                "settling": bool(w.pending[tid].get("settling")),
+                "dossier_has_input_seal": seal is not None and seal["gen"] == gen,
+            }
+        return inputs
 
     def _diagnose(self, w: Wallet, s: str, g: int, tid: str) -> dict:
         """Describe the wallet and STATUS replies without retrying or renewing the pledge."""
