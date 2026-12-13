@@ -44,7 +44,9 @@ class CliError(Exception):
     pass
 
 
-def _network(path: str):
+def _network(path: str | None):
+    if path is None:
+        raise CliError("--directory is required unless this ID is a completed CLI handoff with saved wallet trust")
     from .server import RemoteNetwork
     with open(path) as f:
         d = json.load(f)
@@ -54,10 +56,13 @@ def _network(path: str):
     return RemoteNetwork(d)
 
 
-def _load(args) -> Wallet:
+def _load(args, *, recovery_tid: str | None = None) -> Wallet:
     if not wallet_store.exists(args.wallet):
         raise CliError(f"no wallet at {args.wallet} (run init)")
-    w = wallet_store.load(args.wallet, _network(args.directory))
+    if recovery_tid is None:
+        w = wallet_store.load(args.wallet, _network(args.directory))
+    else:
+        w = wallet_store.load_for_recovery(args.wallet, recovery_tid, lambda: _network(args.directory))
     # Every authorisation is saved before any witness sees it (also on retries).
     w.on_pledge = lambda w: wallet_store.save(w, args.wallet)
     return w
@@ -244,8 +249,8 @@ def cmd_pay(args):
 
 
 def cmd_recover_payment(args):
-    w = _load(args)
     tid = args.tid
+    w = _load(args, recovery_tid=tid)
     if tid not in w.outgoing_payments or (tid not in w.pending and tid not in w.completed):
         raise CliError("no recoverable CLI payment with this transaction ID")
     if os.path.lexists(args.out):
@@ -325,7 +330,7 @@ def cmd_export_dossier(args):
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sigil", description="Sigil command-line wallet")
     p.add_argument("--wallet", required=True, help="wallet directory (BACK IT UP)")
-    p.add_argument("--directory", help="network directory JSON (required except for pending)")
+    p.add_argument("--directory", help="network directory JSON (optional for pending lists and completed payment handoffs)")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("init"); s.set_defaults(fn=cmd_init)
     s.add_argument("--home", required=True); s.add_argument("--name", default="wallet")
@@ -344,7 +349,7 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("pay"); s.set_defaults(fn=cmd_pay)
     s.add_argument("address"); s.add_argument("asset"); s.add_argument("amount", type=int)
     s.add_argument("--out", required=True)
-    s = sub.add_parser("recover-payment", help="retry the saved signatures for one outgoing CLI payment")
+    s = sub.add_parser("recover-payment", help="retry a pending CLI payment or export its completed handoff offline")
     s.set_defaults(fn=cmd_recover_payment)
     s.add_argument("tid"); s.add_argument("--out", required=True)
     s = sub.add_parser("receive"); s.set_defaults(fn=cmd_receive)
@@ -361,7 +366,7 @@ def main(argv=None, out=None) -> int:
     out = out or sys.stdout
     p = parser()
     args = p.parse_args(argv)
-    if args.directory is None and args.cmd != "pending":
+    if args.directory is None and args.cmd not in ("pending", "recover-payment"):
         p.error("--directory is required for this command")
     try:
         result = args.fn(args)

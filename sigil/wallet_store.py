@@ -26,6 +26,7 @@ import tempfile
 from collections import defaultdict
 
 from .crypto import KeyPair
+from .network import Network
 from .validate import Dossier
 from .wallet import Wallet
 
@@ -66,12 +67,17 @@ def _transaction_ids(state: dict, field: str) -> list[str]:
     return tids
 
 
-def pending_ids(wallet_dir: str, *, handoffs: bool = False) -> list[str]:
-    """Read the IDs in the atomic state snapshot, including pre-pending wallets."""
+def _read_state(wallet_dir: str) -> dict:
     with open(os.path.join(wallet_dir, STATE)) as f:
         state = json.load(f)
     if not isinstance(state, dict):
         raise ValueError("invalid wallet state")
+    return state
+
+
+def pending_ids(wallet_dir: str, *, handoffs: bool = False) -> list[str]:
+    """Read the IDs in the atomic state snapshot, including pre-pending wallets."""
+    state = _read_state(wallet_dir)
     pending = state.get("pending", {})
     if not isinstance(pending, dict) or any(not re.fullmatch(r"[0-9a-f]{64}", tid) for tid in pending):
         raise ValueError("invalid pending transaction IDs in wallet state")
@@ -115,9 +121,22 @@ def save(wallet: Wallet, wallet_dir: str) -> None:
     _atomic_write(os.path.join(wallet_dir, STATE), json.dumps(state, sort_keys=True), 0o600)
 
 
+def load_for_recovery(wallet_dir: str, tid: str, connect) -> Wallet:
+    """Load a completed CLI handoff locally; pending recovery needs the directory."""
+    state = _read_state(wallet_dir)
+    if (tid in _transaction_ids(state, "completed") and tid in _transaction_ids(state, "outgoing_payments")
+            and "trusted" in state):
+        # The explicit trust policy survives save/prune. A legacy wallet without it
+        # derives its defaults from the configured directory and must still load that.
+        return _restore(wallet_dir, Network(), state)
+    return _restore(wallet_dir, connect(), state)
+
+
 def load(wallet_dir: str, network) -> Wallet:
-    with open(os.path.join(wallet_dir, STATE)) as f:
-        state = json.load(f)
+    return _restore(wallet_dir, network, _read_state(wallet_dir))
+
+
+def _restore(wallet_dir: str, network, state: dict) -> Wallet:
     with open(os.path.join(wallet_dir, KEYS)) as f:
         seeds = json.load(f)
     with open(os.path.join(wallet_dir, DOSSIER)) as f:
