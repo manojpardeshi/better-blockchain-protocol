@@ -192,15 +192,15 @@ Record the results and the charter/daemon version used:
 
 Use two test wallets in different constellations. Record their balances for
 the test asset and the sender's offline `pending` and `pending --handoffs`
-lists before the drill. Run
-one wallet command at a time. With the sender's constellation below quorum,
+lists before the drill. Run one wallet command at a time. With the sender's
+constellation below quorum,
 attempt one ordinary CLI `pay` to the recipient's address using a fresh output
 path. Record the error and confirm the payment file is absent.
 
 On the sender's host, run `python3 -m sigil.cli --wallet alice pending`
 again. Set `tid` to the full ID added by this attempt. If the payment already
-sealed but its file write failed, compare `pending --handoffs` with its
-initial list. Proceed only if you can identify the original payment. Named
+sealed but its file write failed, set `tid` to the new ID in
+`pending --handoffs`. Proceed only if you can identify the original payment. Named
 recovery supports payments created by CLI versions with `recover-payment`;
 older payments use the [existing settlement and handoff path](../README.md#cli-quickstart).
 
