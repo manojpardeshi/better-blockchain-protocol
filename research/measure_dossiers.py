@@ -4,7 +4,7 @@ Builds realistic histories with the reference ``sigil.Wallet`` (payments,
 merges, atomic swaps) on the in-process network and reports, for the
 dossier a payee receives:
 
-* size: transitions, seals, votes, charters, canonical-JSON bytes, zlib
+* size: transitions, seals, votes, charters, serialized dossier JSON bytes, zlib
   bytes, and an estimate of a compact binary encoding (hex counted as raw
   bytes, small per-field overhead);
 * verification time for a *cold* holder (empty cache: what a first-time
