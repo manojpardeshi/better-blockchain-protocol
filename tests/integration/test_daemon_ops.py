@@ -421,6 +421,17 @@ class DaemonConfigFindings(BadConfigTests):
 
 
 class DockerComposeTests(unittest.TestCase):
+    def smoke_compose(self, docker, project):
+        command = [docker, "compose", "-p", project, "-f", os.path.join(ROOT, "docker-compose.yml"),
+                   "-f", os.path.join(ROOT, "tests", "integration", "compose-smoke.yml")]
+        config = subprocess.run([*command, "config", "--format", "json"], cwd=ROOT, capture_output=True,
+                                text=True, timeout=60)
+        self.assertEqual(config.returncode, 0, config.stderr)
+        services = json.loads(config.stdout)["services"]
+        self.assertEqual({svc["image"] for svc in services.values()}, {f"sigil-witness:{project}"})
+        self.assertIn("/data", services["init"].get("tmpfs", []))
+        return command
+
     def test_compose_file_validates(self):
         docker = shutil.which("docker")
         if docker is None:
@@ -431,6 +442,10 @@ class DockerComposeTests(unittest.TestCase):
                               "--format", "json"], capture_output=True, text=True, cwd=ROOT, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         cfg = json.loads(out.stdout)
+        self.assertIn("/data", cfg["services"]["init"].get("tmpfs", []))
+        self.assertTrue(all(svc["image"] in ("sigil-witness", "sigil-witness:latest")
+                            for svc in cfg["services"].values()))
+        self.smoke_compose(docker, "sigil-smoke-config")
         witnesses = {n: s for n, s in cfg["services"].items() if n.startswith("witness")}
         self.assertEqual(len(witnesses), 4)
         for name, svc in witnesses.items():
@@ -451,10 +466,9 @@ class DockerComposeTests(unittest.TestCase):
             if not port_free(port):
                 self.skipTest(f"host port {port} is already in use")
 
-        # A unique project keeps this test's containers and volumes separate from
-        # any other local constellation. Only this project's volumes are removed.
+        # Scope the image tag to the same unique project as the containers and volumes.
         project = f"sigil-smoke-{os.getpid()}-{os.urandom(3).hex()}"
-        compose = [docker, "compose", "-p", project, "-f", os.path.join(ROOT, "docker-compose.yml")]
+        compose = self.smoke_compose(docker, project)
 
         def run(*args, timeout=180):
             out = subprocess.run([*compose, *args], cwd=ROOT, capture_output=True,
@@ -462,12 +476,7 @@ class DockerComposeTests(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stderr or out.stdout)
             return out.stdout
 
-        def cleanup():
-            out = subprocess.run([*compose, "down", "-v", "--remove-orphans"],
-                                 cwd=ROOT, capture_output=True, text=True, timeout=180)
-            self.assertEqual(out.returncode, 0, out.stderr or out.stdout)
-
-        self.addCleanup(cleanup)
+        self.addCleanup(run, "down", "-v", "--remove-orphans", "--rmi", "all")
 
         def wait_for_witnesses():
             deadline = time.monotonic() + 30

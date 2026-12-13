@@ -278,7 +278,7 @@ def main(argv=None):
             print(f"\nmedian ancestry coverage in second half: {res['economy']['late_median_coverage']:.0%}")
     if "committee" in want:
         res["committee"] = scenario_committee((4, 7) if q else (4, 7, 10, 16, 31), 8 if q else 32)
-        print("\n## constellation size (chain of 32 hops)\n")
+        print(f"\n## constellation size (chain of {res['committee'][0]['hops']} hops)\n")
         print(table(res["committee"], ["n", "quorum", "hops", "votes", "json_bytes", "bytes_per_hop_json",
                                        "bytes_per_hop_bin", "verify_cold_ms"]))
     res["elapsed_s"] = round(time.time() - t0, 1)

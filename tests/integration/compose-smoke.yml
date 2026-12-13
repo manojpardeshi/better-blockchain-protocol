@@ -1,0 +1,10 @@
+# Apply only to the opt-in lifecycle test, whose -p argument is unique per run.
+x-smoke-image: &smoke-image
+  image: "sigil-witness:${COMPOSE_PROJECT_NAME}"
+
+services:
+  init: *smoke-image
+  witness1: *smoke-image
+  witness2: *smoke-image
+  witness3: *smoke-image
+  witness4: *smoke-image
