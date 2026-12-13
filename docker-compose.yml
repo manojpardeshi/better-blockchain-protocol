@@ -39,6 +39,8 @@ services:
     environment:
       N: "4"
       NAME: orion
+    # Init writes to /net. Cover the image's /data VOLUME to avoid an anonymous volume on each recreate.
+    tmpfs: ["/data"]
     volumes:
       - net:/net
 
