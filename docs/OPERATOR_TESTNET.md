@@ -182,7 +182,7 @@ Record the results and the charter/daemon version used:
   Include a failed or timed-out request and its recovery path.
 - Kill one witness during payment, restart it on **the same store**, and
   check that earlier votes and payments still verify. Exercise a partition
-  and observe that payment completion can stop when a quorum is unavailable.
+  and follow the [payment recovery drill](#recover-a-payment-after-quorum-returns).
 - Rehearse rotation with real operators and unique tokens, including registry
   distribution after the new charter is signed. A rotation is not complete
   merely because the old members froze: new members must adopt the evidence.
@@ -192,6 +192,41 @@ Record the results and the charter/daemon version used:
   The reference daemon has no packaged metrics, alerting, service manager,
   backup procedure or TLS termination; the testnet deployment must supply
   and verify these.
+
+### Recover a payment after quorum returns
+
+Use two test wallets in different constellations. Record their balances for
+the test asset and the sender's offline `pending` and `pending --handoffs`
+lists before the drill. Run one wallet command at a time. With the sender's
+constellation below quorum,
+attempt one ordinary CLI `pay` to the recipient's address using a fresh output
+path. Record the error and confirm the payment file is absent.
+
+On the sender's host, run `python3 -m sigil.cli --wallet alice pending`
+again. Set `tid` to the full ID added by this attempt. If the payment already
+sealed but its file write failed, set `tid` to the new ID in
+`pending --handoffs`. Proceed only if you can identify the original payment. Named
+recovery supports payments created by CLI versions with `recover-payment`;
+older payments use the [existing settlement and handoff path](../README.md#cli-quickstart).
+
+Restore quorum using the original witness keys and stores. On the sender's
+host, choose an unused output path and run
+
+```sh
+python3 -m sigil.cli --wallet alice --directory directory.json recover-payment "$tid" --out recovered.json
+```
+
+Check that the returned `tid` matches the recorded ID. Transfer the file to
+the original recipient. On the recipient's host, run the following command
+twice against the same wallet and file, recording each receipt.
+
+```sh
+python3 -m sigil.cli --wallet bob --directory directory.json receive recovered.json --deep
+```
+
+The first receipt must show the expected asset and amount. The second must
+show `"already": true` and `"received": []`. Compare the final balances with
+the recorded balances to confirm one debit and one credit for that amount.
 
 ### Recover a partial rotation
 
