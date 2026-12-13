@@ -424,10 +424,12 @@ class DockerComposeTests(unittest.TestCase):
     def smoke_compose(self, docker, project):
         command = [docker, "compose", "-p", project, "-f", os.path.join(ROOT, "docker-compose.yml"),
                    "-f", os.path.join(ROOT, "tests", "integration", "compose-smoke.yml")]
-        images = subprocess.run([*command, "config", "--images"], cwd=ROOT, capture_output=True,
+        config = subprocess.run([*command, "config", "--format", "json"], cwd=ROOT, capture_output=True,
                                 text=True, timeout=60)
-        self.assertEqual(images.returncode, 0, images.stderr)
-        self.assertEqual(set(images.stdout.splitlines()), {f"sigil-witness:{project}"})
+        self.assertEqual(config.returncode, 0, config.stderr)
+        services = json.loads(config.stdout)["services"]
+        self.assertEqual({svc["image"] for svc in services.values()}, {f"sigil-witness:{project}"})
+        self.assertIn("/data", services["init"].get("tmpfs", []))
         return command
 
     def test_compose_file_validates(self):
@@ -440,6 +442,7 @@ class DockerComposeTests(unittest.TestCase):
                               "--format", "json"], capture_output=True, text=True, cwd=ROOT, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         cfg = json.loads(out.stdout)
+        self.assertIn("/data", cfg["services"]["init"].get("tmpfs", []))
         self.assertTrue(all(svc["image"] in ("sigil-witness", "sigil-witness:latest")
                             for svc in cfg["services"].values()))
         self.smoke_compose(docker, "sigil-smoke-config")
