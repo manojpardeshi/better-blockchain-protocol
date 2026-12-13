@@ -1,5 +1,6 @@
 """Checks the worksheet's arithmetic and scenario input, not protocol safety."""
 
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -20,6 +21,26 @@ def member(name, bond, price="1", gate=True):
 
 
 class EconomicsWorksheetTests(unittest.TestCase):
+    def test_cli_preserves_unquoted_decimal_inputs(self):
+        script = Path(__file__).resolve().parents[1] / "research" / "economics.py"
+        base = {"witnesses": [member("A", "50")], "max_concurrent_loss": "40.000000000000001"}
+        text = json.dumps(base)
+        with tempfile.TemporaryDirectory() as directory:
+            scenario = Path(directory) / "scenario.json"
+            for token in ('"40.000000000000001"', '40.000000000000001', '40000000000000001e-15'):
+                with self.subTest(token=token):
+                    scenario.write_text(text.replace('"40.000000000000001"', token), encoding="utf-8")
+                    result = json.loads(subprocess.check_output([sys.executable, str(script), str(scenario)]))
+                    self.assertEqual(result["max_concurrent_loss"], "40.000000000000001")
+                    self.assertEqual(result["collateral_minus_exposure"], "9.999999999999999")
+            for token in ("1e1000000", "1e1000000000000000000000"):
+                with self.subTest(token=token):
+                    scenario.write_text(text.replace('"40.000000000000001"', token), encoding="utf-8")
+                    result = subprocess.run([sys.executable, str(script), str(scenario)], capture_output=True, text=True)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn("decimal arithmetic range", result.stderr)
+
     def test_cli_rejects_duplicate_json_keys_before_calculating(self):
         scenarios = (
             ('{"max_concurrent_loss":"100","max_concurrent_loss":"1","witnesses":[]}',
