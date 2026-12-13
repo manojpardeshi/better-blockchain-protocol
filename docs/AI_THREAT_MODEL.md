@@ -729,13 +729,15 @@ Make the scheme explicit and negotiable:
 
 ### 6.2 Candidate schemes and cost impact
 
-Using the numbers already in the repo — Ed25519 is **≈ 40–53 µs verify, ≈ 25 µs sign**
-in Rust, pubkey 32 B, signature 64 B ([BENCHMARKS.md](BENCHMARKS.md)); a seal at
-n = 4 is ≈ 3 votes and a dossier is **≈ 2.4 KB JSON / 0.9 KB binary per hop**, of
-which the seal (n votes × 64 B sig + 32 B key) dominates
-([RECURSIVE_PROOFS.md §1](research/RECURSIVE_PROOFS.md)); and the ZK-recursion work
-notes **signatures are 96–98 % of the guest cost** and recommends **signature-scheme
-agility in charters** as a lever.
+Rust Ed25519 verification takes **≈ 40–53 µs** and signing takes **≈ 25 µs**, with a
+32 B public key and 64 B signature. [Benchmarks](BENCHMARKS.md)
+
+In the dossier study, the reference wallet kept all four votes per seal at n = 4
+(quorum 3). The measured dossier size was **≈ 2.4 KB JSON per hop**. The study
+estimated **≈ 0.9 KB per hop** for a compact binary encoding of the whole dossier.
+The ZK-recursion work attributes **96–98 % of the guest cost** to signatures and
+recommends **signature-scheme agility in charters**.
+[Recursive proof study](research/RECURSIVE_PROOFS.md)
 
 | Scheme | Pubkey | Sig | Verify (rel.) | Role |
 |---|---:|---:|---|---|
@@ -746,9 +748,10 @@ agility in charters** as a lever.
 
 **Cost impact, concretely:**
 * **Seals / dossiers blow up.** A vote's signature goes 64 B → ~3.3 KB (ML-DSA) and
-  the key 32 B → ~2 KB. A 3-vote seal goes from ~0.9 KB to **~16 KB** (ML-DSA) or
-  **~24 KB** (SLH-DSA). At the measured ~2.4 KB/hop today, a PQ dossier is roughly
-  **7–10× larger per hop**, and dossier growth is already the #1 open problem
+  the key 32 B → ~2 KB. For a quorum of three votes, the raw keys and signatures
+  alone total **~16 KB** (ML-DSA) or **~24 KB** (SLH-DSA). A per-hop comparison
+  requires encoding the same dossier and vote count under each scheme. Dossier
+  growth is already the #1 open problem
   (whitepaper §10). **This makes the recursive-proof roadmap (Phase 3) not optional
   but a prerequisite for PQ at scale** — a succinct proof hides and compresses the
   now-bulky signatures, which is exactly why that doc flags PQ: "STARK recursion is
