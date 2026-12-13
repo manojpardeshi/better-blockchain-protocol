@@ -30,7 +30,34 @@ PY = [sys.executable, os.path.join(ROOT, "bench", "bench_python.py")]
 REQUIRED_CPUS = {0, 1, 2, 3}
 
 
-def preflight(reps: int, output: str) -> None:
+def cpu_description(cpuinfo: str) -> str:
+    """Read model names or per-processor ARM identifiers from Linux /proc/cpuinfo."""
+    descriptions = []
+    arm_fields = ("CPU implementer", "CPU part", "CPU architecture", "CPU variant", "CPU revision")
+    for record in cpuinfo.split("\n\n"):
+        fields = {}
+        for line in record.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                fields[key.strip()] = value.strip()
+        name = fields.get("model name")
+        if fields.get("CPU implementer") and fields.get("CPU part"):
+            identifiers = (f"{key.removeprefix('CPU ')}={fields[key]}" for key in arm_fields if fields.get(key))
+            description = "ARM " + ", ".join(identifiers)
+        elif name and name != "-":
+            description = name
+        elif "processor" in fields or any(key in fields for key in arm_fields):
+            raise RuntimeError("missing CPU model name or ARM implementer/part in /proc/cpuinfo processor record")
+        else:
+            continue  # System-wide records can contain board details instead of processor fields.
+        if description not in descriptions:
+            descriptions.append(description)
+    if not descriptions:
+        raise RuntimeError("/proc/cpuinfo has no CPU model name or ARM implementer/part")
+    return "; ".join(descriptions)
+
+
+def preflight(reps: int, output: str) -> str:
     """Reject hosts that cannot reproduce the fixed CPU placement in this suite."""
     if reps < 1:
         raise ValueError("--reps must be at least 1")
@@ -38,8 +65,7 @@ def preflight(reps: int, output: str) -> None:
         raise RuntimeError("bench/run_all.py requires Linux (/proc/cpuinfo and taskset CPU affinity)")
     try:
         with open("/proc/cpuinfo", encoding="utf-8") as f:
-            if not any(line.startswith("model name") for line in f):
-                raise RuntimeError("/proc/cpuinfo has no CPU model name")
+            cpu = cpu_description(f.read())
     except OSError as e:
         raise RuntimeError(f"cannot read /proc/cpuinfo: {e}") from e
     taskset = shutil.which("taskset")
@@ -75,6 +101,7 @@ def preflight(reps: int, output: str) -> None:
         os.close(fd)
     finally:
         os.unlink(probe_path)
+    return cpu
 
 
 def write_results(output: str, results: dict) -> None:
@@ -132,13 +159,12 @@ def summary(runs: list, key: str) -> dict:
     return {"median": statistics.median(xs), "min": min(xs), "max": max(xs), "runs": runs}
 
 
-def machine() -> dict:
+def machine(cpu: str) -> dict:
     def cmd(*c):
         try:
             return subprocess.run(c, capture_output=True, text=True).stdout.strip()
         except OSError:
             return None
-    cpu = next((line.split(":", 1)[1].strip() for line in open("/proc/cpuinfo") if line.startswith("model name")), None)
     import cryptography
     import ssl
     return {"cpu": cpu, "cores": os.cpu_count(), "kernel": platform.release(), "python": platform.python_version(),
@@ -168,11 +194,11 @@ def main():
     a = ap.parse_args()
     reps = 1 if a.quick else a.reps
     try:
-        preflight(a.reps, a.out)
+        cpu = preflight(a.reps, a.out)
     except (RuntimeError, ValueError) as e:
         ap.error(str(e))
     q = (lambda full, quick: quick if a.quick else full)
-    res = {"machine": machine(), "fsync": [rust("fsync", "--iters", "500")]}
+    res = {"machine": machine(cpu), "fsync": [rust("fsync", "--iters", "500")]}
 
     print("in-process votes/s ...", flush=True)
     inproc = {k: [] for k in ("rust_memory_1t", "python_memory", "rust_redb_1t", "python_sqlite", "rust_redb_32t", "rust_memory_4t")}

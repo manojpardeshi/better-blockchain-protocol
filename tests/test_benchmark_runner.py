@@ -24,6 +24,30 @@ class BenchmarkRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--reps must be at least 1"):
             run_all.preflight(0, self.output)
 
+    def test_cpu_description_keeps_x86_model_name(self):
+        cpuinfo = "processor: 0\nmodel name\t: Intel(R) Xeon(R) Processor @ 2.10GHz\n"
+        self.assertEqual(run_all.cpu_description(cpuinfo), "Intel(R) Xeon(R) Processor @ 2.10GHz")
+
+    def test_cpu_description_reports_distinct_arm_records(self):
+        first = "CPU implementer: 0x61\nCPU part: 0x000\nCPU architecture: 8\nCPU variant: 0x0\nCPU revision: 0"
+        second = "CPU implementer: 0x61\nCPU part: 0x001"
+        cpuinfo = f"processor: 0\n{first}\n\nprocessor: 1\n{first}\n\nprocessor: 2\n{second}\n\nHardware: board"
+        self.assertEqual(run_all.cpu_description(cpuinfo),
+                         "ARM implementer=0x61, part=0x000, architecture=8, variant=0x0, revision=0; "
+                         "ARM implementer=0x61, part=0x001")
+
+    def test_cpu_description_rejects_incomplete_processor_records(self):
+        for cpuinfo in ("Hardware: board", "model name: ", "CPU implementer: 0x61\n\nCPU part: 0x000",
+                        "processor: 0\nCPU implementer: 0x61\nCPU part: 0x000\n\nprocessor: 1"):
+            with self.subTest(cpuinfo=cpuinfo), self.assertRaisesRegex(RuntimeError, "CPU model name or ARM"):
+                run_all.cpu_description(cpuinfo)
+
+    def test_generic_arm_model_name_does_not_hide_distinct_parts(self):
+        common = "model name: ARMv8 Processor rev 1 (v8l)\nCPU implementer: 0x41"
+        cpuinfo = f"processor: 0\n{common}\nCPU part: 0xd03\n\nprocessor: 1\n{common}\nCPU part: 0xd07"
+        self.assertEqual(run_all.cpu_description(cpuinfo),
+                         "ARM implementer=0x41, part=0xd03; ARM implementer=0x41, part=0xd07")
+
     def test_python_benchmarks_reject_invalid_counts_before_measuring(self):
         for cmd, option, value in (
             ("inproc", "--n", "-1"), ("inproc", "--n", "0"),
