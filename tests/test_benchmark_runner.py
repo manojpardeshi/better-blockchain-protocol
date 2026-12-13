@@ -24,6 +24,19 @@ class BenchmarkRunnerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "--reps must be at least 1"):
             run_all.preflight(0, self.output)
 
+    def test_python_benchmarks_reject_invalid_counts_before_measuring(self):
+        for cmd, option, value in (
+            ("inproc", "--n", "-1"), ("inproc", "--n", "0"),
+            ("latency", "--n", "0"), ("latency", "--witnesses", "-1"),
+            ("seal", "--sizes", "4,0"), ("dossier", "--lengths", "0"),
+            ("dossier", "--lengths", "1,invalid"), ("seal", "--sizes", ""),
+        ):
+            with self.subTest(cmd=cmd, option=option, value=value):
+                result = subprocess.run([*run_all.PY, cmd, option, value], capture_output=True, text=True)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(f"{option}: expected a positive integer", result.stderr)
+
     def test_preflight_rejects_missing_pinned_cpu(self):
         with (mock.patch.object(run_all.sys, "platform", "linux"),
               mock.patch("builtins.open", mock.mock_open(read_data="model name: test CPU\n")),

@@ -80,7 +80,7 @@ def bench_inproc(args):
 
 def bench_seal(args):
     rows = []
-    for n in (int(x) for x in args.sizes.split(",")):
+    for n in args.sizes:
         keys, cid, reg = constellation(n, f"pyseal-{n}")
         q = quorum(n)
         votes = []
@@ -102,7 +102,7 @@ def bench_seal(args):
 def bench_dossier(args):
     """A coin passed back and forth L times: verify the received parcel from scratch."""
     W = Wallet
-    lengths = sorted(int(x) for x in args.lengths.split(","))
+    lengths = sorted(args.lengths)
     net = Network()
     X = net.create_constellation("orion", n=4)
     alice, bob = W("alice", net, X), W("bob", net, X)
@@ -174,20 +174,34 @@ def bench_latency(args):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def positive_int(value):
+    try:
+        n = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("expected a positive integer") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError("expected a positive integer")
+    return n
+
+
+def positive_ints(value):
+    return [positive_int(item) for item in value.split(",")]
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("inproc")
-    p.add_argument("--n", type=int, default=3000)
+    p.add_argument("--n", type=positive_int, default=3000)
     p.add_argument("--store", action="store_true")
     p = sub.add_parser("seal")
-    p.add_argument("--sizes", default="4,7,10,31,100")
+    p.add_argument("--sizes", type=positive_ints, default="4,7,10,31,100")
     p = sub.add_parser("dossier")
-    p.add_argument("--lengths", default="1,10,100,1000")
+    p.add_argument("--lengths", type=positive_ints, default="1,10,100,1000")
     p = sub.add_parser("latency")
     p.add_argument("--kind", choices=["rust", "python"], default="rust")
-    p.add_argument("--n", type=int, default=200)
-    p.add_argument("--witnesses", type=int, default=4)
+    p.add_argument("--n", type=positive_int, default=200)
+    p.add_argument("--witnesses", type=positive_int, default=4)
     args = ap.parse_args()
     fn = {"inproc": bench_inproc, "seal": bench_seal, "dossier": bench_dossier, "latency": bench_latency}[args.cmd]
     print(json.dumps(fn(args)))
