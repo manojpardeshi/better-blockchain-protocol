@@ -41,11 +41,11 @@ def cpu_description(cpuinfo: str) -> str:
             if sep:
                 fields[key.strip()] = value.strip()
         name = fields.get("model name")
-        if name and name != "-":
-            description = name
-        elif fields.get("CPU implementer") and fields.get("CPU part"):
+        if fields.get("CPU implementer") and fields.get("CPU part"):
             identifiers = (f"{key.removeprefix('CPU ')}={fields[key]}" for key in arm_fields if fields.get(key))
             description = "ARM " + ", ".join(identifiers)
+        elif name and name != "-":
+            description = name
         elif "processor" in fields or any(key in fields for key in arm_fields):
             raise RuntimeError("missing CPU model name or ARM implementer/part in /proc/cpuinfo processor record")
         else:

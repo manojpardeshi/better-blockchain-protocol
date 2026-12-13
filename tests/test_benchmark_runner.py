@@ -42,6 +42,12 @@ class BenchmarkRunnerTests(unittest.TestCase):
             with self.subTest(cpuinfo=cpuinfo), self.assertRaisesRegex(RuntimeError, "CPU model name or ARM"):
                 run_all.cpu_description(cpuinfo)
 
+    def test_generic_arm_model_name_does_not_hide_distinct_parts(self):
+        common = "model name: ARMv8 Processor rev 1 (v8l)\nCPU implementer: 0x41"
+        cpuinfo = f"processor: 0\n{common}\nCPU part: 0xd03\n\nprocessor: 1\n{common}\nCPU part: 0xd07"
+        self.assertEqual(run_all.cpu_description(cpuinfo),
+                         "ARM implementer=0x41, part=0xd03; ARM implementer=0x41, part=0xd07")
+
     def test_python_benchmarks_reject_invalid_counts_before_measuring(self):
         for cmd, option, value in (
             ("inproc", "--n", "-1"), ("inproc", "--n", "0"),

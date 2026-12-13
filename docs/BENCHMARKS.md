@@ -45,8 +45,8 @@ python3 bench/interop.py            # wire-compatibility check (not a benchmark)
 
 The full runner requires Linux with readable `/proc/cpuinfo`, `taskset`, both release
 executables (`sigil-witness` and `sigil-bench`), and CPUs 0–3 in the process's allowed
-affinity set. The result records the kernel's CPU model name or, on ARM systems that
-omit it, the reported implementer and part identifiers for each distinct CPU type.
+affinity set. The result records the kernel's CPU model name. When ARM implementer
+and part identifiers are present, it records those for each distinct CPU type.
 Containers and shared hosts often expose a different CPU set; the runner
 now stops before measuring in that case, since its fixed witness and load-generator
 pinning would not reproduce these numbers. It also rejects missing build artifacts and
