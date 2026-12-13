@@ -31,10 +31,11 @@ class CliTests(unittest.TestCase):
     def path(self, name):
         return os.path.join(self.d, name)
 
-    def run_cli(self, who, *argv, ok=True):
+    def run_cli(self, who, *argv, ok=True, offline=False):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stderr(err):
-            code = cli.main(["--wallet", self.path(who), "--directory", self.directory, *argv], out=out)
+            directory = [] if offline else ["--directory", self.directory]
+            code = cli.main(["--wallet", self.path(who), *directory, *argv], out=out)
         self.assertEqual(code == 0, ok, err.getvalue())
         return json.loads(out.getvalue()) if ok else json.loads(err.getvalue())
 
@@ -233,6 +234,9 @@ class CliTests(unittest.TestCase):
         missing_path = self.path("missing/dir/payment.json")
         self.run_cli("alice", "pay", address, assets[2], "2", "--out", missing_path, ok=False)
         before = json.loads(state_path.read_text())
+        error = self.run_cli("alice", "recover-payment", tid, "--out", str(output), ok=False, offline=True)
+        self.assertIn("--directory", error["message"])
+        self.assertEqual(json.loads(state_path.read_text()), before)
         other_pending, = before["pending"].keys() - {tid}
         signed = before["pending"][tid]["mine"]
         other_completed, = before["completed"]
@@ -261,6 +265,65 @@ class CliTests(unittest.TestCase):
         self.assertEqual(tx["unlocks"], signed)
         self.run_cli("bob", "receive", str(output))
         self.assertEqual((self.balance("alice", assets[0]), self.balance("bob", assets[0])), (7, 3))
+
+    def test_completed_handoff_is_local_and_preserves_trust(self):
+        self.run_cli("alice", "init", "--home", self.X)
+        self.run_cli("bob", "init", "--home", self.X)
+        asset = self.run_cli("alice", "issue", "TEST", "10")["asset"]
+        self.run_cli("alice", "pay", self.address_file("bob"), asset, "3",
+                     "--out", self.path("missing/payment.json"), ok=False)
+        tid, = self.run_cli("alice", "pending", "--handoffs", offline=True)["handoffs"]
+        path = Path(self.path("alice")) / wallet_store.STATE
+        state = json.loads(path.read_text())
+        # Emulate previously saved trust choices, including a home outside the current directory.
+        state["trusted"].append("a" * 64)
+        state["convicted"].append("b" * 64)
+        path.write_text(json.dumps(state))
+        snapshot = {p: p.read_bytes() for p in path.parent.iterdir()}
+        out = self.path("recovered.json")
+        with mock.patch.object(cli, "_network", side_effect=AssertionError("completed handoff contacted directory")):
+            error = self.run_cli("alice", "recover-payment", tid, "--out", self.path("missing/recovered.json"),
+                                 ok=False)
+            self.assertEqual(error["error"], "FileNotFoundError")
+            self.assertEqual({p: p.read_bytes() for p in path.parent.iterdir()}, snapshot)
+            self.assertEqual(self.run_cli("alice", "recover-payment", tid, "--out", out, offline=True),
+                             {"tid": tid, "out": out})
+        after = json.loads(path.read_text())
+        self.assertEqual(set(after["trusted"]), set(state["trusted"]))
+        self.assertEqual(after["convicted"], state["convicted"])
+        self.assertEqual(after["completed"], [])
+        self.assertEqual(after["outgoing_payments"], [])
+        self.assertEqual(json.loads(Path(out).read_text())["refs"], [model.ref(tid, 0)])
+        self.assertEqual(self.run_cli("bob", "receive", out)["received"][0]["amount"], 3)
+
+    def test_completed_handoff_without_saved_trust_uses_directory_defaults(self):
+        self.run_cli("alice", "init", "--home", self.X)
+        asset = self.run_cli("alice", "issue", "TEST", "10")["asset"]
+        self.run_cli("alice", "pay", self.address_file("alice"), asset, "3",
+                     "--out", self.path("missing/payment.json"), ok=False)
+        tid, = self.run_cli("alice", "pending", "--handoffs")["handoffs"]
+        path = Path(self.path("alice")) / wallet_store.STATE
+        state = json.loads(path.read_text())
+        out = self.path("recovered.json")
+        path.write_text(json.dumps({**state, "trusted": None}))
+        with mock.patch.object(cli, "_network", side_effect=AssertionError("must refuse locally")):
+            error = self.run_cli("alice", "recover-payment", tid, "--out", out, offline=True, ok=False)
+        self.assertIn("no trust policy", error["message"])
+        self.assertFalse(os.path.exists(out))
+        del state["trusted"]
+        path.write_text(json.dumps(state))
+        snapshot = path.read_bytes()
+        error = self.run_cli("alice", "recover-payment", tid, "--out", out, offline=True, ok=False)
+        self.assertIn("--directory", error["message"])
+        self.assertEqual(path.read_bytes(), snapshot)
+        self.assertFalse(os.path.exists(out))
+        # A configured home is part of legacy trust even with no reachable endpoints there.
+        extra = "a" * 64
+        directory = json.loads(Path(self.directory).read_text())
+        directory["constellations"][extra] = []
+        Path(self.directory).write_text(json.dumps(directory))
+        self.run_cli("alice", "recover-payment", tid, "--out", out)
+        self.assertEqual(set(json.loads(path.read_text())["trusted"]), {self.X, extra})
 
     def test_recovery_rejects_unmarked_aborted_and_stale_payments_before_sealing(self):
         self.run_cli("alice", "init", "--home", self.X)

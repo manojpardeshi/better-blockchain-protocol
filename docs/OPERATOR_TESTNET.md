@@ -209,14 +209,16 @@ sealed but its file write failed, set `tid` to the new ID in
 recovery supports payments created by CLI versions with `recover-payment`;
 older payments use the [existing settlement and handoff path](../README.md#cli-quickstart).
 
-Restore quorum using the original witness keys and stores. On the sender's
-host, choose an unused output path and run
+For a pending payment, restore quorum using the original witness keys and
+stores. On the sender's host, choose an unused output path and run
 
 ```sh
 python3 -m sigil.cli --wallet alice --directory directory.json recover-payment "$tid" --out recovered.json
 ```
 
-Check that the returned `tid` matches the recorded ID. Transfer the file to
+For a completed ID from `pending --handoffs`, omit `--directory directory.json`
+to export the sealed payment offline. Check that the returned `tid` matches
+the recorded ID. Transfer the file to
 the original recipient. On the recipient's host, run the following command
 twice against the same wallet and file, recording each receipt.
 
