@@ -5,11 +5,11 @@ the v0 wire protocol of [WIRE.md](WIRE.md) and is byte-compatible with the Pytho
 This page shows what it costs to run a witness and to verify what witnesses produce, and how
 those numbers were measured.
 
-**Headline (median of 3 runs; one machine; localhost):**
+**Headline results on one machine using localhost**
 
 | | Python reference | Rust | Ratio |
 |---|---:|---:|---:|
-| Votes/s per core, in-process, CPU only (no store) | 2 792 | 9 911 | 3.5× |
+| Votes/s per core, in-process, CPU only (no store) | 2 792 | 9 911 | 3.6× |
 | Votes/s, in-process, 4 threads, CPU only | (GIL: 1 core) | 24 419 | 8.7× |
 | Votes/s, in-process, durable, 1 request at a time | 1 013 | 1 114 | 1.1× (fsync-bound) |
 | Votes/s, in-process, durable, 32 concurrent requests | (serial) | 6 454 | 6.4× (group commit) |
@@ -18,11 +18,10 @@ those numbers were measured.
 | Payment latency, Python wallet with 4 witnesses, p50 | 19.2 ms | 14.5 ms | 1.3× |
 | Seal verification, n = 31 (q = 21) | 2.58 ms | 0.65 ms (batch) | 4.0× |
 
-Paying with a Python wallet barely gets faster with Rust witnesses, because the wallet is
-the bottleneck: it contacts the witnesses one after another, verifies every vote, and the
-recipient verifies the whole dossier. A Rust witness is mostly an operator win. It gives
-3.5× more votes per core and, with group commit, about 5× more durable votes per disk flush
-under concurrent load.
+Ratios use the unrounded measurements. On one core, the Rust witness processed 3.6× as
+many votes per second in memory and 4.8× as many durable votes per second over HTTP with
+16 clients. The Python wallet's median payment time fell from 19.2 ms to 14.5 ms. It
+contacts witnesses sequentially, verifies each vote, and the recipient verifies the dossier.
 
 ## Machine
 
@@ -107,8 +106,12 @@ python3 bench/bench_python.py inproc [--store] | seal | dossier --lengths 1,10,1
       verification;
     * bob's full receive: dossier verification, plus `status` at all 4 witnesses.
   * "Seal only" times just the witness round trips.
-* **Repetition.** Every configuration ran 3 times, with Rust and Python interleaved. The
-  tables give the median; the range is in `results.json`.
+* **Repetition.** The in-process and HTTP throughput figures are medians of three runs
+  per configuration. Each headline payment latency is the median of the three runs'
+  p50 values. The runner invokes the seal benchmark once per implementation. Each
+  reported seal time is the mean per verification within a timed loop. The dossier
+  benchmark also runs once, averaging cold verification time at each history length
+  and timing one additional hop for the warm measurement.
 * **Holder-side verification (Python only).**
   * One coin is passed back and forth L times between two wallets. Each hop has 1 input and
     1 output, so the parcel's ancestry has L + 1 transitions and L seals.

@@ -102,8 +102,8 @@ SIGIL_COMPOSE_SMOKE=1 python3 -m unittest -v tests.integration.test_daemon_ops.D
 The smoke test builds four witnesses, issues and pays over their host HTTP ports,
 kills and restarts one witness, then brings the project down and back up with its
 original keys and stores. It uses ports 7001–7004 and skips the lifecycle test
-if any of them are already occupied. Its own containers and volumes are removed
-after the run.
+if any of them are already occupied. The test builds under a tag unique to its
+Compose project and removes that tag, its containers and its volumes after the run.
 
 A one-shot `init` service (`testnet/docker-init.sh`) writes the keys, the genesis charter and the directory files into a shared `net` volume. If setup stops before writing `cid`, a rerun reuses existing keys and restores any missing public file, but stops on a mismatched key pair. Each witness keeps its store in its own volume (`data1` to `data4`). `directory.internal.json` lists the URLs for clients inside the compose network.
 
