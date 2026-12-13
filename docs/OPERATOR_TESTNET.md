@@ -173,8 +173,13 @@ Record the results and the charter/daemon version used:
   validates its certificate and a request to an admin path without its token
   is refused.
 - Make payments between independent wallet processes and between at least
-  two constellations. Verify the received dossier from a separately operated
-  client. Include a failed or timed-out request and its recovery path.
+  two constellations. On a separately operated client, verify each referenced
+  parcel from the public payment file and the independently agreed registry:
+  `python3 -m testnet.verify_payment --registry registry.json payment.json`.
+  Compare the reported output references, assets, amounts and homes with the
+  expected payment. This offline receipt covers the supplied histories. Use the
+  recipient wallet's `receive --deep` flow to confirm live state and take custody.
+  Include a failed or timed-out request and its recovery path.
 - Kill one witness during payment, restart it on **the same store**, and
   check that earlier votes and payments still verify. Exercise a partition
   and observe that payment completion can stop when a quorum is unavailable.
