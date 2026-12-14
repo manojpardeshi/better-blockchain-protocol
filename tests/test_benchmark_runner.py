@@ -1,12 +1,17 @@
 """Failure paths for the reproducible benchmark runner."""
 
+import io
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 from bench import run_all
+
+
+SLEEPING_CHILD = [sys.executable, "-c", "import time; time.sleep(60)"]
 
 
 class BenchmarkRunnerTests(unittest.TestCase):
@@ -141,6 +146,43 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 run_all.main()
         with open(self.output) as f:
             self.assertEqual(f.read(), "old result")
+
+    def test_http_server_reaps_witness_on_readiness_failure(self):
+        startup_error = TimeoutError("test readiness timeout")
+        started = []
+
+        def fail_readiness(cluster, i):
+            process = cluster.procs[i]
+            self.addCleanup(cluster.stop_all)
+            self.assertIsNone(process.poll())
+            started.append((cluster.dir, process))
+            with open(cluster.witnesses[i]["log"], "wb") as log:
+                log.write(b"dropped prefix" + b" " * 4096 + b"startup detail")
+            raise startup_error
+
+        with (mock.patch.object(run_all.Cluster, "command", return_value=SLEEPING_CHILD),
+              mock.patch.object(run_all.Cluster, "wait_ready", autospec=True, side_effect=fail_readiness),
+              mock.patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+              self.assertRaises(TimeoutError) as raised):
+            with run_all.http_server("python", [], "0"):
+                self.fail("unready witness entered the benchmark")
+        self.assertIs(raised.exception, startup_error)
+        (directory, process), = started
+        self.assertIsNotNone(process.returncode)
+        self.assertFalse(os.path.exists(directory))
+        self.assertIn("startup detail", stderr.getvalue())
+        self.assertNotIn("dropped prefix", stderr.getvalue())
+
+    def test_http_server_keeps_witness_until_measurement_finishes(self):
+        with (mock.patch.object(run_all.Cluster, "command", return_value=SLEEPING_CHILD),
+              mock.patch.object(run_all.Cluster, "wait_ready"),
+              run_all.http_server("python", [], "0") as cluster):
+            self.addCleanup(cluster.stop_all)
+            process = cluster.procs[0]
+            self.assertIsNone(process.poll())
+            self.assertTrue(os.path.isdir(cluster.dir))
+        self.assertIsNotNone(process.returncode)
+        self.assertFalse(os.path.exists(cluster.dir))
 
     def test_http_run_rejects_partial_success(self):
         result = {"bench": "http_spend", "n": 4, "ok": 3, "errors": 1, "votes_per_s": 100}
