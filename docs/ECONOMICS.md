@@ -45,6 +45,11 @@ Rate limits and network controls remain necessary.
 
 ## Scenario file
 
+The worksheet uses 28 significant digits of decimal precision. If an intermediate
+sum or difference would lose a nonzero digit, the command reports a calculation
+error and produces no worksheet. This preserves small deficits in the decisions
+operators make from a completed report.
+
 List the witnesses of one charter version only. All amounts must use the
 **same unit and valuation date**. `assumed_collectible_bond`
 is an intentionally conservative amount: use zero when a bond is absent, expired,
