@@ -21,6 +21,8 @@ import subprocess
 import sys
 import time
 import urllib.request
+from collections.abc import Collection
+from contextlib import ExitStack
 
 from sigil import wallet_store
 from sigil.charter import MAX_WITNESSES
@@ -30,10 +32,15 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAMES = ["orion", "lyra", "vega", "draco", "cygnus", "hydra", "pyxis", "lupus"]
 
 
-def free_port(host: str = "127.0.0.1") -> int:
-    with socket.socket() as s:
-        s.bind((host, 0))
-        return s.getsockname()[1]
+def free_port(host: str = "127.0.0.1", *, exclude: Collection[int] = ()) -> int:
+    with ExitStack() as sockets:
+        while True:
+            s = sockets.enter_context(socket.socket())
+            s.bind((host, 0))
+            port = s.getsockname()[1]
+            if port not in exclude:
+                return port
+            # Keep this duplicate bound during the retry so the OS must choose another port.
 
 
 def _env() -> dict:
@@ -76,6 +83,7 @@ class Testnet:
         for d in ("keys", "data", "logs"):
             os.makedirs(self.path(d), exist_ok=True)
         registry, cids = self.path("registry.json"), []
+        ports: set[int] = set()
         for c in range(constellations):
             name = NAMES[c] if c < len(NAMES) else f"c{c}"
             keys = [self.path("keys", f"{name}-{i}.json") for i in range(witnesses)]
@@ -85,10 +93,12 @@ class Testnet:
                             "--keys", *(os.path.splitext(k)[0] + ".pub" for k in keys))
             cids.append(cid)
             for i, k in enumerate(keys):
+                port = free_port(self.host, exclude=ports)
+                ports.add(port)
                 self.witnesses.append({
                     "name": f"{name}-{i}", "cid": cid, "key": k, "stamps": stamps,
                     "store": self.path("data", f"{name}-{i}.db"), "log": self.path("logs", f"{name}-{i}.log"),
-                    "port": free_port(self.host), "pid": None,
+                    "port": port, "pid": None,
                 })
         directory = {"constellations": {}}
         for w in self.witnesses:
