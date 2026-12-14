@@ -81,6 +81,26 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_cli("linked", "init", "--home", self.X, ok=False)["error"], "CliError")
         self.assertEqual(os.listdir(target), [])
 
+    def test_balances_and_asset_names_read_saved_wallet_offline(self):
+        self.run_cli("alice", "init", "--home", self.X)
+        asset = self.run_cli("alice", "issue", "Pilot", "9")["asset"]
+        wallet = Path(self.path("alice"))
+        state_path = wallet / wallet_store.STATE
+        for legacy in (False, True):
+            if legacy:
+                state = json.loads(state_path.read_bytes())
+                del state["trusted"]  # old wallets inferred trust from their directory
+                state_path.write_text(json.dumps(state))
+            snapshot = {p: p.read_bytes() for p in wallet.iterdir()}
+            with self.subTest(legacy=legacy), mock.patch.object(
+                cli, "_network", side_effect=AssertionError("read-only commands must stay offline")
+            ), mock.patch.object(wallet_store, "save", side_effect=AssertionError("unexpected wallet write")):
+                self.assertEqual(self.run_cli("alice", "balance", asset, offline=True), {asset: 9})
+                self.assertEqual(self.run_cli("alice", "balance"), {asset: 9})
+                self.assertEqual(self.run_cli("alice", "assets", offline=True),
+                                 [{"asset": asset, "name": "Pilot", "balance": 9}])
+                self.assertEqual({p: p.read_bytes() for p in wallet.iterdir()}, snapshot)
+
     def test_alice_bob_carol(self):
         for who in ("alice", "bob", "carol"):
             self.run_cli(who, "init", "--home", self.X, "--name", who)
