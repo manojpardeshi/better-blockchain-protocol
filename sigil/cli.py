@@ -9,8 +9,8 @@ Commands (all print JSON on stdout):
     issue NAME SUPPLY [--home CID] [--mint-cap N]
                                          create an asset and optional predeclared mint right
     mint ASSET AMOUNT                    spend part of the issuer's mint right
-    balance [ASSET]                      balances (of one asset, or all)
-    assets                               assets held, with names
+    balance [ASSET]                      saved balances (of one asset, or all; offline)
+    assets                               saved assets held, with names (offline)
     pending [--handoffs]                 list pending IDs or completed CLI payments awaiting handoff
     pay ADDRESS_FILE ASSET AMOUNT --out PAYMENT_FILE
                                          seal a payment; writes the file the payee needs
@@ -36,6 +36,7 @@ import os
 import sys
 
 from . import locks, model, wallet_store
+from .network import Network
 from .validate import Dossier, InvalidDossier
 from .wallet import SealFailed, Wallet
 
@@ -56,9 +57,11 @@ def _network(path: str | None):
     return RemoteNetwork(d)
 
 
-def _load(args, *, recovery_tid: str | None = None) -> Wallet:
+def _load(args, *, recovery_tid: str | None = None, local: bool = False) -> Wallet:
     if not wallet_store.exists(args.wallet):
         raise CliError(f"no wallet at {args.wallet} (run init)")
+    if local:
+        return wallet_store.load(args.wallet, Network())
     if recovery_tid is None:
         w = wallet_store.load(args.wallet, _network(args.directory))
     else:
@@ -142,7 +145,7 @@ def cmd_mint(args):
 
 
 def cmd_balance(args):
-    w = _load(args)
+    w = _load(args, local=True)
     if args.asset:
         return {args.asset: w.balance(args.asset)}
     return _balances(w)
@@ -155,7 +158,7 @@ def cmd_pending(args):
 
 
 def cmd_assets(args):
-    w = _load(args)
+    w = _load(args, local=True)
     return [{"asset": a, "name": _asset_name(w, a), "balance": b} for a, b in _balances(w).items()]
 
 
@@ -330,7 +333,7 @@ def cmd_export_dossier(args):
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sigil", description="Sigil command-line wallet")
     p.add_argument("--wallet", required=True, help="wallet directory (BACK IT UP)")
-    p.add_argument("--directory", help="network directory JSON (optional for pending lists and completed payment handoffs)")
+    p.add_argument("--directory", help="network directory JSON (optional for balance, assets, pending, and completed payment handoffs)")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("init"); s.set_defaults(fn=cmd_init)
     s.add_argument("--home", required=True); s.add_argument("--name", default="wallet")
@@ -366,7 +369,7 @@ def main(argv=None, out=None) -> int:
     out = out or sys.stdout
     p = parser()
     args = p.parse_args(argv)
-    if args.directory is None and args.cmd not in ("pending", "recover-payment"):
+    if args.directory is None and args.cmd not in ("balance", "assets", "pending", "recover-payment"):
         p.error("--directory is required for this command")
     try:
         result = args.fn(args)
