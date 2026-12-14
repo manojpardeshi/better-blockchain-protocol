@@ -45,10 +45,10 @@ Rate limits and network controls remain necessary.
 
 ## Scenario file
 
-The worksheet uses 28 significant digits of decimal precision. If an intermediate
-sum or difference would lose a nonzero digit, the command reports a calculation
-error and produces no worksheet. This preserves small deficits in the decisions
-operators make from a completed report.
+The worksheet calculates exact sums and differences. It starts with 28
+significant digits and retries with up to 4,096 digits when rounding would
+discard a nonzero digit. If the calculation still exceeds its precision or
+decimal exponent range, the command reports an error and produces no worksheet.
 
 List the witnesses of one charter version only. All amounts must use the
 **same unit and valuation date**. `assumed_collectible_bond`

@@ -42,23 +42,24 @@ class EconomicsWorksheetTests(unittest.TestCase):
                     self.assertEqual(result.stdout, "")
                     self.assertIn("decimal arithmetic range", result.stderr)
 
-    def test_cli_refuses_to_round_away_a_deficit(self):
+    def test_cli_preserves_small_deficits_and_rejects_impractical_precision(self):
         script = Path(__file__).resolve().parents[1] / "research" / "economics.py"
-        # 1 + 1e-28 rounds to 1 at precision 28, hiding a true stamp loss.
-        witness = member("A", "1")
+        witness = member("A", "0." + "9" * 29)
         witness.update(variable_sale_cost="1", variable_spend_cost="1e-28", allocated_fixed_cost_per_stamp="0")
-        stamp = {"witnesses": [witness], "max_concurrent_loss": "1"}
-        # Rounding this bond up to 1 would also hide a collateral shortfall.
-        bond = {"witnesses": [member("A", "0." + "9" * 29)], "max_concurrent_loss": "1"}
+        scenario = {"witnesses": [witness], "max_concurrent_loss": "1"}
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "scenario.json"
-            for scenario in (stamp, bond):
-                with self.subTest(scenario=scenario):
-                    path.write_text(json.dumps(scenario), encoding="utf-8")
-                    cmd = subprocess.run([sys.executable, str(script), str(path)], capture_output=True, text=True)
-                    self.assertEqual(cmd.returncode, 2)
-                    self.assertEqual(cmd.stdout, "")
-                    self.assertIn("arithmetic range or precision", cmd.stderr)
+            path.write_text(json.dumps(scenario), encoding="utf-8")
+            report = json.loads(subprocess.check_output([sys.executable, str(script), str(path)]))
+            self.assertEqual(Decimal(report["collateral_minus_exposure"]), Decimal("-1e-29"))
+            self.assertEqual(Decimal(report["stamp_rows"][0]["effective_margin_per_redeemed_stamp"]), Decimal("-1e-28"))
+
+            witness["variable_spend_cost"] = "1e-999999"
+            path.write_text(json.dumps(scenario), encoding="utf-8")
+            cmd = subprocess.run([sys.executable, str(script), str(path)], capture_output=True, text=True)
+            self.assertEqual(cmd.returncode, 2)
+            self.assertEqual(cmd.stdout, "")
+            self.assertIn("arithmetic range or precision", cmd.stderr)
 
     def test_exact_margin_is_independent_of_callers_precision(self):
         witness = member("A", "1")

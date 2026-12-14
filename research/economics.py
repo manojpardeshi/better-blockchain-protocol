@@ -33,11 +33,20 @@ def amount(value, name):
     return result
 
 
+MAX_WORKSHEET_PRECISION = 4096
+
+
 def evaluate(scenario):
     # Rounding an intermediate cost or bond sum can hide a deficit in the final margin.
     with localcontext(Context(prec=28)) as context:
         context.traps[Inexact] = True
-        return _evaluate(scenario)
+        try:
+            return _evaluate(scenario)
+        except Inexact:
+            # Preserve the usual output formatting for scenarios that fit on the first pass.
+            # Bound work for inputs like 1 + 1e-999999 instead of expanding all the zeroes.
+            context.prec = MAX_WORKSHEET_PRECISION
+            return _evaluate(scenario)
 
 
 def _evaluate(scenario):
