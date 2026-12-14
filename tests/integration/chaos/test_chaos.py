@@ -227,7 +227,7 @@ class HarnessPledgeDiagnostics(unittest.TestCase):
             witness = Mock(pk="member", status=Mock(return_value={"gen": 1, "tid": None, "votes": []}))
             net = SimpleNamespace(all_witnesses=lambda home: [witness],
                                   registry=SimpleNamespace(chain=lambda home: [{}, {}]))
-            wallet = SimpleNamespace(network=net, holdings={"r": {"sigil": "coin", "parcel": {"home": "home"}}},
+            wallet = SimpleNamespace(name="alice", network=net, holdings={"r": {"sigil": "coin", "parcel": {"home": "home"}}},
                                      pending={"payment": {"settling": True, "header": {}, "body": {}}},
                                      pledged={"coin": (1, "payment", 100)}, kill_switches=set(),
                                      clock=lambda: 103, max_skew=3, authorise=Mock())
@@ -239,6 +239,7 @@ class HarnessPledgeDiagnostics(unittest.TestCase):
             witness.status.assert_called_once_with("coin")
             self.assertEqual(result["status"], [["member", 1, "", []]])
             self.assertEqual(result["registry_versions"], 2)
+            self.assertEqual(result["recovery_seals"]["attempts"], [])
             self.assertTrue(result["settling"])
             self.assertEqual(result["now_minus_expiry"], 3)
             self.assertFalse(result["past_expiry_margin"])  # release needs strictly more than max_skew
