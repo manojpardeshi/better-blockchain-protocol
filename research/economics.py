@@ -7,7 +7,7 @@ The quorum-intersection calculation applies only within one charter membership/v
 """
 
 import argparse
-from decimal import Decimal, DecimalException, InvalidOperation
+from decimal import Context, Decimal, DecimalException, Inexact, InvalidOperation, localcontext
 import json
 
 
@@ -33,7 +33,23 @@ def amount(value, name):
     return result
 
 
+MAX_WORKSHEET_PRECISION = 4096
+
+
 def evaluate(scenario):
+    # Rounding an intermediate cost or bond sum can hide a deficit in the final margin.
+    with localcontext(Context(prec=28)) as context:
+        context.traps[Inexact] = True
+        try:
+            return _evaluate(scenario)
+        except Inexact:
+            # Preserve the usual output formatting for scenarios that fit on the first pass.
+            # Bound work for inputs like 1 + 1e-999999 instead of expanding all the zeroes.
+            context.prec = MAX_WORKSHEET_PRECISION
+            return _evaluate(scenario)
+
+
+def _evaluate(scenario):
     if not isinstance(scenario, dict):
         raise ValueError("scenario must be an object")
     members = scenario.get("witnesses")
@@ -108,7 +124,7 @@ def main():
             scenario = json.load(file, parse_float=Decimal, object_pairs_hook=reject_duplicate_keys)
         print(json.dumps(evaluate(scenario), indent=2))
     except DecimalException:
-        parser.error("scenario exceeds the worksheet's decimal arithmetic range")
+        parser.error("scenario exceeds the worksheet's decimal arithmetic range or precision")
     except (KeyError, ValueError) as exc:
         parser.error(str(exc))
 

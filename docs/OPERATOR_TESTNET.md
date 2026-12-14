@@ -214,9 +214,11 @@ Record the results and the charter/daemon version used:
 
 ### Recover a payment after quorum returns
 
-Use two test wallets in different constellations. Record their balances for
-the test asset and the sender's offline `pending` and `pending --handoffs`
-lists before the drill. Run one wallet command at a time. With the sender's
+Use two test wallets in different constellations. Before the drill, record each
+wallet's saved holdings with `python3 -m sigil.cli --wallet alice balance "$asset"`
+and the same command for Bob. The `balance` and `assets` commands read the saved
+wallet offline. A balance can include funds pledged to a pending payment.
+Record the sender's offline `pending` and `pending --handoffs` lists too. Run one wallet command at a time. With the sender's
 constellation below quorum,
 attempt one ordinary CLI `pay` to the recipient's address using a fresh output
 path. Record the error and confirm the payment file is absent.

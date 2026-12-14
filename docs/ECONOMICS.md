@@ -45,6 +45,11 @@ Rate limits and network controls remain necessary.
 
 ## Scenario file
 
+The worksheet calculates exact sums and differences. It starts with 28
+significant digits and retries with up to 4,096 digits when rounding would
+discard a nonzero digit. If the calculation still exceeds its precision or
+decimal exponent range, the command reports an error and produces no worksheet.
+
 List the witnesses of one charter version only. All amounts must use the
 **same unit and valuation date**. `assumed_collectible_bond`
 is an intentionally conservative amount: use zero when a bond is absent, expired,

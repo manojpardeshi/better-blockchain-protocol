@@ -1,5 +1,6 @@
 """Checks the worksheet's arithmetic and scenario input, not protocol safety."""
 
+from decimal import Decimal, localcontext
 import json
 from pathlib import Path
 import subprocess
@@ -40,6 +41,34 @@ class EconomicsWorksheetTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 2)
                     self.assertEqual(result.stdout, "")
                     self.assertIn("decimal arithmetic range", result.stderr)
+
+    def test_cli_preserves_small_deficits_and_rejects_impractical_precision(self):
+        script = Path(__file__).resolve().parents[1] / "research" / "economics.py"
+        witness = member("A", "0." + "9" * 29)
+        witness.update(variable_sale_cost="1", variable_spend_cost="1e-28", allocated_fixed_cost_per_stamp="0")
+        scenario = {"witnesses": [witness], "max_concurrent_loss": "1"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "scenario.json"
+            path.write_text(json.dumps(scenario), encoding="utf-8")
+            report = json.loads(subprocess.check_output([sys.executable, str(script), str(path)]))
+            self.assertEqual(Decimal(report["collateral_minus_exposure"]), Decimal("-1e-29"))
+            self.assertEqual(Decimal(report["stamp_rows"][0]["effective_margin_per_redeemed_stamp"]), Decimal("-1e-28"))
+
+            witness["variable_spend_cost"] = "1e-999999"
+            path.write_text(json.dumps(scenario), encoding="utf-8")
+            cmd = subprocess.run([sys.executable, str(script), str(path)], capture_output=True, text=True)
+            self.assertEqual(cmd.returncode, 2)
+            self.assertEqual(cmd.stdout, "")
+            self.assertIn("arithmetic range or precision", cmd.stderr)
+
+    def test_exact_margin_is_independent_of_callers_precision(self):
+        witness = member("A", "1")
+        witness.update(variable_sale_cost="1", variable_spend_cost="1e-27", allocated_fixed_cost_per_stamp="0")
+        with localcontext() as caller:
+            caller.prec = 2
+            row = evaluate({"witnesses": [witness], "max_concurrent_loss": "1"})["stamp_rows"][0]
+            self.assertEqual(Decimal(row["effective_margin_per_redeemed_stamp"]), Decimal("-1e-27"))
+            self.assertEqual(caller.prec, 2)
 
     def test_cli_rejects_duplicate_json_keys_before_calculating(self):
         scenarios = (
