@@ -59,6 +59,7 @@ class Observer:
         self.lock = threading.Lock()
         self.votes: dict[tuple, dict] = {}          # vote key -> vote (verified)
         self.vote_seen: dict[tuple, int] = {}        # first observation in the event order
+        self.successor_publications: dict[tuple, dict] = {}  # (cid, version) -> first operator gossip start
         self.order = 0
         self.headers: dict[str, dict] = {}          # tid -> header (from SPEND / MIRROR requests)
         self.expires: dict[tuple, int] = {}         # (sigil, tid) -> latest unlock.expires requested
@@ -113,6 +114,14 @@ class Observer:
         with self.lock:
             self.order += 1
             return self.order
+
+    def record_successor_publication(self, cid: str, version: int, body_hash: str) -> None:
+        """Mark the first operator publication attempt for this verified registry tip."""
+        with self.lock:
+            key = (cid, version)
+            if key not in self.successor_publications:
+                self.order += 1
+                self.successor_publications[key] = {"gossip_started_order": self.order, "charter_hash": body_hash}
 
     def add_header(self, header) -> None:
         try:
@@ -180,6 +189,11 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
     Event orders are marked under the Observer lock; a later authorisation of
     the *same* tid ends the unpledged interval. ``uncertain`` receives matches
     whose signing order cannot be proved within the clock-skew margin.
+    For S6, ``operator_vote_version_publication`` gives the first time the
+    operator started distributing the signed registry tip for the vote's
+    constellation and version. A null means the harness saw no such attempt
+    (including genesis). Individual witnesses or wallets can learn a charter
+    at a different time. The marker is diagnostic only.
     ``final_status``: ``{proxy name: {sigil: status}}`` read at the end.
     """
     violations = []
@@ -208,6 +222,7 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
     with obs.lock:
         votes = list(obs.votes.values())
         vote_seen = dict(obs.vote_seen)
+        publications = dict(obs.successor_publications)
     by: dict[tuple, set] = defaultdict(set)
     for v in votes:
         if v["witness"] in honest:
@@ -252,6 +267,8 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
                 continue
             detail = {"witness": v["witness"], "sigil": v["sigil"], "gen": v["gen"],
                       "tid": v["tid"], "time": v["time"], "version": v["version"],
+                      "vote_constellation": v["constellation"],
+                      "operator_vote_version_publication": publications.get((v["constellation"], v["version"])),
                       "release_version": r.version, "vote_seen_order": seen,
                       "sweep_started_order": r.sweep_started_order, "released_order": r.released_order,
                       "sweep_started_clock": r.sweep_started_clock, "released_clock": r.released_clock,
