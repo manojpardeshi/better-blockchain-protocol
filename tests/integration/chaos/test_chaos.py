@@ -244,6 +244,57 @@ class HarnessPledgeDiagnostics(unittest.TestCase):
             self.assertEqual(result["now_minus_expiry"], 3)
             self.assertFalse(result["past_expiry_margin"])  # release needs strictly more than max_skew
 
+    def test_deadline_keeps_only_recent_local_payment_samples(self):
+        with tempfile.TemporaryDirectory() as directory:
+            run = ChaosRun(Config(seed=1, skew="none", liveness_bound=10), workdir=directory)
+            run.payee_of["payment"] = ("alice", "bob", [])
+            run.swaps = [("alice", "bob", {}, {}, "swap")]
+            now = 0
+            net = SimpleNamespace(all_witnesses=Mock(return_value=[]),
+                                  registry=SimpleNamespace(chain=lambda home: []))
+            wallet = SimpleNamespace(
+                name="alice", network=net, clock=lambda: now, max_skew=1, completed=[], kill_switches=set(),
+                holdings={s: {"sigil": s, "parcel": {"home": "home"}} for s in ("coin", "other")},
+                pledged={"coin": (0, "payment", 5), "other": (0, "swap", 5)},
+                pending={"payment": {}, "swap": {}}, dossier=SimpleNamespace(seals={}))
+            run.wallets = {"alice": wallet}
+
+            def release():
+                if now == 5:
+                    wallet.pledged["coin"] = (1, "payment", 5)
+                    wallet.pending["payment"]["settling"] = True
+                    wallet.dossier.seals[model.seal_key("coin", "payment")] = {"gen": 0}
+                if now == 6:
+                    wallet.dossier.seals[model.seal_key("coin", "payment")] = {"gen": 1}
+
+            def advance(seconds):
+                nonlocal now
+                now += seconds
+
+            wallet.release_expired_pledges = Mock(side_effect=release)
+            with patch.object(run, "_holding_asset", return_value={}), \
+                 patch.object(run, "_settle_swaps"), \
+                 patch("tests.integration.chaos.run.time.monotonic", side_effect=lambda: now), \
+                 patch("tests.integration.chaos.run.time.sleep", side_effect=advance):
+                run.settle()
+            payment, swap = run.liveness
+            self.assertEqual(payment["kind"], "pledge-unsettled")
+            self.assertEqual(payment["earlier_passes_omitted"], 2)
+            samples = payment["recovery_passes"]
+            self.assertEqual([row["pass"] for row in samples], list(range(3, 11)))
+            self.assertIsNone(samples[0]["after"])  # only the prior generation existed
+            self.assertIsNone(samples[3]["before"])
+            self.assertEqual(samples[3]["after"], {
+                "wallet_time": 5, "pledge_expiry": 5, "past_expiry_margin": False,
+                "settling": True, "dossier_has_input_seal": False})
+            self.assertFalse(samples[4]["before"]["dossier_has_input_seal"])
+            self.assertTrue(samples[4]["after"]["dossier_has_input_seal"])
+            self.assertFalse(samples[4]["after"]["past_expiry_margin"])  # exactly expiry + max_skew
+            self.assertTrue(samples[5]["before"]["past_expiry_margin"])
+            self.assertNotIn("recovery_passes", swap)
+            self.assertEqual(wallet.release_expired_pledges.call_count, 10)
+            self.assertEqual(net.all_witnesses.call_count, 2)  # existing deadline STATUS sweeps only
+
 
 class HarnessExitStatus(unittest.TestCase):
     def test_long_run_fails_on_new_liveness_findings(self):
