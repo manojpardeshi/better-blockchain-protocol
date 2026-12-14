@@ -16,20 +16,8 @@ import tempfile
 from urllib.parse import urlsplit
 
 from sigil.charter import Registry
+from sigil.encoding import load_unique_json
 from sigil.server import RemoteStandby, RemoteWitness
-
-
-def _unique_json(data: bytes):
-    """Reject ambiguous operator inputs, including duplicate keys in nested objects."""
-    def unique_pairs(pairs):
-        obj = {}
-        for key, value in pairs:
-            if key in obj:
-                raise ValueError(f"duplicate JSON key: {key}")
-            obj[key] = value
-        return obj
-
-    return json.loads(data, object_pairs_hook=unique_pairs)
 
 
 def _url_error(url, allow_http: bool) -> str | None:
@@ -201,7 +189,7 @@ def _read_inputs_with_hashes(registry_path: str, directory_path: str):
             with open(path, "rb") as stream:
                 data = stream.read()
             hashes[index] = hashlib.sha256(data).hexdigest()
-            contents.append(_unique_json(data))
+            contents.append(load_unique_json(data))
         except (OSError, ValueError, TypeError) as exc:
             contents.append(None)
             if first_error is None:
@@ -233,7 +221,7 @@ def main(argv=None) -> int:
             contents = []
             for path in (args.registry, args.directory):
                 with open(path, "rb") as stream:
-                    contents.append(_unique_json(stream.read()))
+                    contents.append(load_unique_json(stream.read()))
         registry = Registry()
         for cid, chain in contents[0].items():
             registry.add_chain(cid, chain)

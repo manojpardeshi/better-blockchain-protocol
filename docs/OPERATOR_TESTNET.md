@@ -192,8 +192,9 @@ Record the results and the charter/daemon version used:
   is refused.
 - Make payments between independent wallet processes and between at least
   two constellations. On a separately operated client, verify each referenced
-  parcel from the public payment file and the independently agreed registry:
-  `python3 -m testnet.verify_payment --registry registry.json payment.json`.
+  parcel from the public payment file and the independently agreed registry.
+  Install the pilot build’s wheel on that client and run
+  `python3 -m sigil.verify_payment --registry registry.json payment.json`.
   Compare the reported output references, assets, amounts and homes with the
   expected payment. This offline receipt covers the supplied histories. Use the
   recipient wallet's `receive --deep` flow to confirm live state and take custody.

@@ -12,6 +12,19 @@ import json
 DOMAIN = b"sigil/v0/"
 
 
+def load_unique_json(data: bytes):
+    """Reject ambiguous operator inputs, including duplicate keys in nested objects."""
+    def unique_pairs(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"duplicate JSON key: {key}")
+            obj[key] = value
+        return obj
+
+    return json.loads(data, object_pairs_hook=unique_pairs)
+
+
 def canonical(obj) -> bytes:
     """Deterministic byte encoding of a JSON-native object."""
     return json.dumps(
