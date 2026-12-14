@@ -138,9 +138,9 @@ class PledgeEpochChecks(unittest.TestCase):
         violations, uncertain = self.check_s6(self.release(release, start_clock=100, end_clock=102))
         self.assertEqual(violations, [])
         self.assertEqual([x["kind"] for x in uncertain], ["S6-vote-order-uncertain"])
-        self.assertIsNone(uncertain[0]["operator_vote_version_publication"])
+        self.assertIsNone(uncertain[0]["operator_registry_broadcast"])
 
-    def test_operator_gossip_start_is_ordered_against_the_release_sweep(self):
+    def test_post_install_registry_broadcast_is_ordered_against_the_release_sweep(self):
         run = object.__new__(ChaosRun)
         run.obs = self.obs
         run.c = Mock(registry="registry.json", witnesses=["member"], retired=set())
@@ -152,10 +152,10 @@ class PledgeEpochChecks(unittest.TestCase):
         chains = {"home": [{"body": tip}], "other": [{"body": {"version": 2}}]}
         release = self.release(self.obs.mark())
         self.assertEqual(self.obs.mark(), release[0].released_order)
-        publications_at_send = []
+        broadcasts_at_send = []
 
         def observe_send(_payload):
-            publications_at_send.append(dict(self.obs.successor_publications))
+            broadcasts_at_send.append(dict(self.obs.registry_broadcasts))
 
         with patch("builtins.open", mock_open(read_data=json.dumps(chains))), \
              patch("tests.integration.chaos.run.RemoteWitness") as member:
@@ -165,13 +165,13 @@ class PledgeEpochChecks(unittest.TestCase):
             run._publish("home", [], [])
         marker = {"gossip_started_order": release[0].released_order + 1, "charter_hash": charter_hash(tip)}
         expected = {("home", 1): marker}
-        self.assertEqual(publications_at_send, [{}, expected, expected])
+        self.assertEqual(broadcasts_at_send, [{}, expected, expected])
         self.add_vote(time=100)
         violations, uncertain = self.check_s6(release)
         self.assertEqual(violations, [])
         event, = uncertain
         self.assertEqual(event["vote_constellation"], "home")
-        self.assertEqual(event["operator_vote_version_publication"], marker)
+        self.assertEqual(event["operator_registry_broadcast"], marker)
         self.assertGreater(event["vote_seen_order"], marker["gossip_started_order"])
 
     def test_reauthorised_binding_is_not_called_resurrection(self):

@@ -640,9 +640,9 @@ class ChaosRun:
             chains = json.load(f)
         if publishing_cid is not None:
             tip = chains[publishing_cid][-1]["body"]
-            # Order the operator's distribution attempt, before contacting any process.
-            # Signing, witness adoption and individual wallet refreshes have separate timing.
-            self.obs.record_successor_publication(publishing_cid, tip["version"], charter_hash(tip))
+            # Mark the post-install registry broadcast before its first send.
+            # Installation can already have sent the signed tip to successor witnesses.
+            self.obs.record_registry_broadcast(publishing_cid, tip["version"], charter_hash(tip))
         for i in range(len(self.c.witnesses)):
             if i in self.c.retired or not self.c.alive(i):
                 continue
