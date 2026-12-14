@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager, suppress
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import RUST_BIN, ROOT, Cluster  # noqa: E402
@@ -173,17 +174,24 @@ def machine(cpu: str) -> dict:
             "date": time.strftime("%Y-%m-%d %H:%M:%S %Z")}
 
 
+@contextmanager
 def http_server(kind: str, extra: list, pin: str):
-    tmp = tempfile.mkdtemp(prefix="sigil-httpbench-")
-    c = Cluster(tmp, wrap=["taskset", "-c", pin])
-    c.create("bench", [kind], extra_args={kind: extra})
-    c.start_all()
-    return c, tmp
-
-
-def stop(c, tmp):
-    c.stop_all(signal.SIGTERM)
-    shutil.rmtree(tmp, ignore_errors=True)
+    with tempfile.TemporaryDirectory(prefix="sigil-httpbench-") as tmp, ExitStack() as cleanup:
+        c = Cluster(tmp, wrap=["taskset", "-c", pin])
+        cleanup.callback(c.stop_all, signal.SIGTERM)
+        c.create("bench", [kind], extra_args={kind: extra})
+        try:
+            c.start_all()
+        except Exception:
+            # The readiness error may point to a log in the soon-to-be-removed directory.
+            with suppress(OSError), open(c.witnesses[0]["log"], "rb") as log:
+                size = log.seek(0, os.SEEK_END)
+                log.seek(max(0, size - 4096))
+                tail = log.read(4096).decode("utf-8", errors="replace").strip()
+                if tail:
+                    print(f"{kind} benchmark witness log tail:\n{tail}", file=sys.stderr)
+            raise
+        yield c
 
 
 def main():
@@ -223,8 +231,7 @@ def main():
     ]
     for _ in range(reps):
         for name, kind, extra, loads in configs:
-            c, tmp = http_server(kind, extra, "0")
-            try:
+            with http_server(kind, extra, "0") as c:
                 for lname, conc, newc in loads:
                     n = q("20000", "2000") if kind == "rust" else q("3000", "500")
                     if lname == "c1":
@@ -233,8 +240,6 @@ def main():
                     if newc:
                         args.append("--new-conn")
                     http.setdefault(f"{name}_{lname}", []).append(rust(*args, pin="1-3"))
-            finally:
-                stop(c, tmp)
     res["http"] = {k: summary(v, "votes_per_s") for k, v in http.items()}
 
     print("payment latency (Python wallet, 4 witnesses over HTTP) ...", flush=True)
