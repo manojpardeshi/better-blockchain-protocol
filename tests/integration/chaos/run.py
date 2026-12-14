@@ -42,6 +42,7 @@ import time
 import traceback
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 
 from sigil import Wallet, locks, model
@@ -53,6 +54,7 @@ from sigil.wallet import SealFailed, mirror_acks
 from sigil.witness import Conflict, Rejected
 
 from . import invariants
+from .payment_recovery import RecoverySealTrace
 from .status_trace import ReleaseTraceNetwork
 from .cluster import RUST_BIN, TOKEN, ChaosCluster, build_skew_shim, tmpfs_available
 
@@ -147,6 +149,7 @@ class ChaosRun:
         # pending transition alive.
         self.released: list[invariants.ReleasedPledge] = []
         self.payee_of: dict = {}          # tid -> (payer, payee, [ref])
+        self.recovery_seals = RecoverySealTrace()
         self.undelivered: list = []       # (payer, payee, tid, refs)
         self.swaps: list = []             # (a, b, header, body, tid)
         self.wallet_locks: dict = {}
@@ -1145,6 +1148,14 @@ class ChaosRun:
         self.log("healed")
 
     def settle(self) -> None:
+        with ExitStack() as observers:
+            for wallet in self.wallets.values():
+                if hasattr(wallet, "seal"):
+                    observers.enter_context(self.recovery_seals.observe_wallet(wallet, self.payee_of))
+            deadline = self._settle_pledges()
+        self._check_final_payments(deadline)
+
+    def _settle_pledges(self) -> float:
         deadline = time.monotonic() + self.cfg.liveness_bound
         # Undelivered payments first (the parcel is the payee's).
         while time.monotonic() < deadline:
@@ -1174,6 +1185,9 @@ class ChaosRun:
                                       **self._diagnose(w, s, g, tid)})
         for payer, payee, tid, refs in self.undelivered:
             self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid})
+        return deadline
+
+    def _check_final_payments(self, deadline: float) -> None:
         # Every wallet with funds can pay again.
         names = list(self.wallets)
         for k, name in enumerate(names):
@@ -1246,6 +1260,8 @@ class ChaosRun:
                "swap": any(t == tid for *_, t in self.swaps), "payment": tid in self.payee_of,
                "kill_switch": s in w.kill_switches, "now_minus_expiry": age,
                "past_expiry_margin": age > w.max_skew}
+        if out["payment"] and not out["swap"] and not out["kill_switch"]:
+            out["recovery_seals"] = self.recovery_seals.report(w.name, tid)
         if tid in w.pending:
             out["settling"] = bool(w.pending[tid].get("settling"))
         if h is not None:
