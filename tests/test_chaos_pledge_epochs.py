@@ -1,12 +1,14 @@
 """The chaos observer must distinguish a released pledge from a later same-tid pledge."""
 
+import json
+import threading
 import unittest
 from collections import Counter
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 
 from sigil import model
-from sigil.charter import Registry
+from sigil.charter import Registry, charter_hash
 from sigil.witness import Rejected
 from tests.integration.chaos.invariants import Observer, ReleasedPledge, check
 from tests.integration.chaos.run import ChaosRun
@@ -136,6 +138,41 @@ class PledgeEpochChecks(unittest.TestCase):
         violations, uncertain = self.check_s6(self.release(release, start_clock=100, end_clock=102))
         self.assertEqual(violations, [])
         self.assertEqual([x["kind"] for x in uncertain], ["S6-vote-order-uncertain"])
+        self.assertIsNone(uncertain[0]["operator_registry_broadcast"])
+
+    def test_post_install_registry_broadcast_is_ordered_against_the_release_sweep(self):
+        run = object.__new__(ChaosRun)
+        run.obs = self.obs
+        run.c = Mock(registry="registry.json", witnesses=["member"], retired=set())
+        run.dir_lock = threading.Lock()
+        run.directory, run.committees, run.wallets = {}, {}, {}
+        run.wallet_locks = {"mallory": threading.Lock()}
+        run.mallory = SimpleNamespace(network=ReleaseTraceNetwork({}))
+        tip = {"version": 1}
+        chains = {"home": [{"body": tip}], "other": [{"body": {"version": 2}}]}
+        release = self.release(self.obs.mark())
+        self.assertEqual(self.obs.mark(), release[0].released_order)
+        broadcasts_at_send = []
+
+        def observe_send(_payload):
+            broadcasts_at_send.append(dict(self.obs.registry_broadcasts))
+
+        with patch("builtins.open", mock_open(read_data=json.dumps(chains))), \
+             patch("tests.integration.chaos.run.RemoteWitness") as member:
+            member.return_value.gossip.side_effect = observe_send
+            run._gossip_registry()  # ordinary end-of-run gossip also reads this file
+            run._publish("home", [], [])
+            run._publish("home", [], [])
+        marker = {"gossip_started_order": release[0].released_order + 1, "charter_hash": charter_hash(tip)}
+        expected = {("home", 1): marker}
+        self.assertEqual(broadcasts_at_send, [{}, expected, expected])
+        self.add_vote(time=100)
+        violations, uncertain = self.check_s6(release)
+        self.assertEqual(violations, [])
+        event, = uncertain
+        self.assertEqual(event["vote_constellation"], "home")
+        self.assertEqual(event["operator_registry_broadcast"], marker)
+        self.assertGreater(event["vote_seen_order"], marker["gossip_started_order"])
 
     def test_reauthorised_binding_is_not_called_resurrection(self):
         run = object.__new__(ChaosRun)
