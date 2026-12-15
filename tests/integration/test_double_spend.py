@@ -7,7 +7,6 @@ the first vote, the second spend never seals, and holders reject it.
 import json
 import shutil
 import threading
-import unittest
 
 from sigil import model, wallet_store
 from sigil.proofs import verify_vote

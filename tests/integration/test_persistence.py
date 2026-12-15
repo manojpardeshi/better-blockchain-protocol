@@ -10,7 +10,6 @@ import json
 import os
 import signal
 import stat
-import unittest
 
 from sigil import model, wallet_store
 from tests.integration.harness import MIXED, IntegrationCase, wait_until

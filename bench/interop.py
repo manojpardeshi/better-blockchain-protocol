@@ -42,7 +42,6 @@ from common import RUST_BIN, Cluster, manual_spend  # noqa: E402
 from sigil import Wallet, locks, model  # noqa: E402
 from sigil.server import RemoteNetwork, RemoteWitness  # noqa: E402
 from sigil.swap import atomic_swap, propose_swap  # noqa: E402
-from sigil.validate import InvalidDossier  # noqa: E402
 from sigil.wallet import SealFailed, mirror_acks, request_seal  # noqa: E402
 from sigil.witness import Conflict, Rejected  # noqa: E402
 
@@ -89,7 +88,7 @@ class Interop:
         usd = alice.issue("USD", 1_000)
         alice.pay(bob, usd, 300)                                  # sealed by Rust witnesses of X
         assert (alice.balance(usd), bob.balance(usd)) == (700, 300)
-        tid = bob.pay(carol, usd, 120)                            # sealed by Rust witnesses of Y
+        bob.pay(carol, usd, 120)                            # sealed by Rust witnesses of Y
         assert carol.balance(usd) == 120
         tid2 = carol.pay(alice, usd, 20)                          # sealed by mixed Rust+Python Z
         seal = next(s for s in alice.dossier.seals.values() if s["tid"] == tid2)
