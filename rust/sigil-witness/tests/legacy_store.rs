@@ -148,7 +148,14 @@ fn redeemed_legacy_store_cannot_initialize_new_stamp_key() {
     assert!(genesis.status.success(), "{}", String::from_utf8_lossy(&genesis.stderr));
     let cid = String::from_utf8(genesis.stdout).unwrap().trim().to_string();
     let store = dir.join("witness.redb");
-    write_raw(&store, &[("stamp".into(), "already-redeemed".into(), Json::Bool(true).canonical())]);
+    // A store a previous version wrote: joined (an uninitialised store is refused before the stamp checks
+    // are reached), with a redeemed stamp and no pinned key.
+    let pk = std::fs::read_to_string(dir.join("witness.pub")).unwrap().trim().to_string();
+    write_raw(&store, &[
+        ("pk".into(), String::new(), Json::str(&pk).canonical()),
+        ("member".into(), String::new(), Json::Arr(vec![Json::str(&cid), Json::Int(0)]).canonical()),
+        ("stamp".into(), "already-redeemed".into(), Json::Bool(true).canonical()),
+    ]);
     let token = dir.join("stamp.token");
     std::fs::write(&token, "desk-token\n").unwrap(); // stamps are sold only through a desk: a token is required
     let run = std::process::Command::new(binary)
