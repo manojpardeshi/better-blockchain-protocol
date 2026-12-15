@@ -1238,13 +1238,13 @@ class RemoteNetwork:
         As ``Network.rotate``: every reachable current member freezes for the
         next charter and signs it, and every new member adopts the union of the
         evidence handed over by the members that signed. New members must be
-        running and not yet joined (``witnessd run --adopt``). ``admin_token``
+        running and not yet joined (store created with ``init-store --adopt``). ``admin_token``
         is one token for every witness, or a dict ``{url: token}``.
 
         If the current version has a successor committee, its standby members get
         the members' signatures as the request and must sign too (SPEC §5.5); their
         mirror logs join the evidence. ``committee_urls`` (standby members started
-        with ``witnessd standby --wait``) and ``dead_man`` give the new version a
+        with a store from ``init-store --standby --wait``) and ``dead_man`` give the new version a
         committee, which enters standby with the same evidence.
 
         With ``compact`` (SPEC §5.7) and SETTLED replies from every distinct

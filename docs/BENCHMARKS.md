@@ -216,7 +216,8 @@ remaining serial work is cloning the record under the lock, plus allocator and l
 * If a batch fails, every signature is checked again individually. One bad vote therefore
   costs a full single pass on top of the batch.
 * The witness uses batching for death proofs (RELEASE) and for equivocation proofs inside
-  `equivocation` locks. `--no-batch-verify` turns it off.
+  `equivocation` locks when started with `--batch-verify`. It is off by default, so the
+  Rust witness accepts exactly the signatures the Python reference accepts.
 
 ### Holder-side dossier verification (Python reference), by history length
 
@@ -418,7 +419,8 @@ abstain, which the protocol tolerates.
     own key, so it attests the same fact. Accepting it does not affect safety (Lemma 2 counts
     Byzantine votes as votes), but such an edge-case proof could be accepted by Rust and
     refused by Python.
-  * `--no-batch-verify` gives exact parity.
+  * Single verification, the default, gives exact parity; `--batch-verify` opts into the
+    faster path and this exception.
 * **Concurrency.**
   * Calls are served concurrently.
   * Signature checks run outside the state lock.

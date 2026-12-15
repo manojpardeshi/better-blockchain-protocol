@@ -240,8 +240,13 @@ enum Cmd {
         /// Serve the operator calls only on this second listener (0: any free port); the main listener refuses them.
         #[arg(long, value_name = "P", requires = "admin_token")]
         admin_port: Option<u16>,
-        /// Verify each signature on its own instead of Ed25519 batch verification.
+        /// Use Ed25519 batch verification for seals and proofs (faster). Off by default: batch
+        /// verification accepts a few malformed signatures that single verification, and so the
+        /// Python reference, rejects (docs/BENCHMARKS.md).
         #[arg(long)]
+        batch_verify: bool,
+        /// Deprecated no-op: single verification is the default.
+        #[arg(long, hide = true)]
         no_batch_verify: bool,
         /// Async worker threads (default: one per CPU).
         #[arg(long)]
@@ -374,6 +379,7 @@ fn main() {
             insecure_http,
             admin_host,
             admin_port,
+            batch_verify,
             no_batch_verify,
             threads,
             unsafe_memory_store,
@@ -395,7 +401,7 @@ fn main() {
             rate_limit,
             rate_burst,
             net: Transport { tls_cert, tls_key, insecure_http, admin_host, admin_port },
-            batch: !no_batch_verify,
+            batch: batch_verify && !no_batch_verify,
             threads,
             memory: unsafe_memory_store,
             bonds,

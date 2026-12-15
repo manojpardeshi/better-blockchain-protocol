@@ -78,7 +78,7 @@ fn ed25519_edge_cases() {
     // The documented exception (docs/BENCHMARKS.md, "Batch verification"): dalek's batch equation
     // is cofactored, so a signature whose R or key carries a torsion component that single
     // verification refuses can pass the batch. Exactly these vectors, unchanged by the move from
-    // ed25519-dalek 2 to 3; `--no-batch-verify` gives exact parity. Any other difference, or one
+    // ed25519-dalek 2 to 3; single verification, the default, gives exact parity. Any other difference, or one
     // of these starting to agree, fails the test so that it is looked at.
     let batch_accepts_what_python_refuses = [
         "small-order key (torsion #0 non-canonical y+p), R=key S=0",

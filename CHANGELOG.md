@@ -23,6 +23,9 @@ All notable changes to this project are documented in this file. The format is b
   applies the policy limits to bond files.
 
 ### Changed
+- The Rust witness and standby verify each signature on its own by default, so they accept
+  exactly the signatures the Python reference accepts. `--batch-verify` opts into Ed25519
+  batch verification; `--no-batch-verify` is accepted and does nothing.
 - **A witness or standby never starts from a store it did not initialise (both daemons).** `run` and
   `standby` refuse a missing, empty, deleted or foreign store (another key, constellation or role)
   before opening a listener; a witness that restarted with no memory of its votes could equivocate.

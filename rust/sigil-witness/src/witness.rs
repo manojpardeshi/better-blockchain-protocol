@@ -342,7 +342,7 @@ impl Witness {
             store_format,
             store,
             clock,
-            batch_verify: true,
+            batch_verify: false,
             keep,
         })
     }

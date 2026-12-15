@@ -246,7 +246,7 @@ impl Standby {
             state: Mutex::new(st),
             store,
             clock,
-            batch_verify: true,
+            batch_verify: false,
             keep,
             probe_tls: RwLock::new(None),
         };
