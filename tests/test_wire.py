@@ -5,13 +5,13 @@ import tempfile
 import unittest
 import urllib.request
 
-from sigil import InvalidDossier, KeyPair, Network, SealFailed, Wallet
+from sigil import KeyPair, Network, SealFailed, Wallet
 from sigil import model
 from sigil.charter import charter_body, constellation_id
 from sigil.server import RemoteNetwork, RemoteWitness, StandbyServer, WitnessServer
 from sigil.store import WitnessStore
+from sigil.witness import Conflict, Witness
 from tests.swapwarn import atomic_swap_quiet as atomic_swap
-from sigil.witness import Conflict, Rejected, Witness
 from tests.test_security import manual_spend
 
 

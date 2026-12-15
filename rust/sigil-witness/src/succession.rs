@@ -135,7 +135,7 @@ fn bindings(mirror: &HashMap<String, Vec<Json>>, batch: bool) -> HashSet<(String
 pub(crate) fn well_formed_body(b: &Json) -> bool {
     let Some(m) = b.as_obj() else { return false };
     const KEYS: [&str; 4] = ["name", "version", "witnesses", "prev"];
-    if !KEYS.iter().all(|k| m.contains_key(*k)) {
+    if !KEYS.iter().all(|k| m.contains_key(k)) {
         return false;
     }
     for (k, v) in m {
@@ -171,8 +171,11 @@ pub struct Standby {
     pub store: Arc<Store>,
     clock: Clock,
     /// Use Ed25519 batch verification for death proofs and gossip.
-    pub batch_verify: bool,    /// The constellations the registry file names: only their chains are persisted.
+    pub batch_verify: bool,
+    /// The constellations the registry file names: only their chains are persisted.
     keep: HashSet<String>,
+    /// TLS settings for probing `https://` members; `None`: the system trust roots.
+    probe_tls: RwLock<Option<crate::client::TlsConfig>>,
 }
 
 impl Standby {
@@ -245,6 +248,7 @@ impl Standby {
             clock,
             batch_verify: true,
             keep,
+            probe_tls: RwLock::new(None),
         };
         if fresh && !wait {
             let reg = s.registry();
@@ -595,10 +599,20 @@ impl Standby {
         Self::snapshot_locked(&self.state.lock().expect("state lock"))
     }
 
+    /// Trust only the CA bundle in `path` (PEM) when probing `https://` members, in place of the
+    /// system roots (`--ca-file`). The chain and host name are verified either way.
+    pub fn set_probe_ca_file(&self, path: &str) -> Result<(), String> {
+        let config = crate::client::tls_config(Some(path))?;
+        *self.probe_tls.write().expect("probe tls lock") = Some(config);
+        Ok(())
+    }
+
     /// Challenge each member at `urls` for a heartbeat (outside any lock); count valid answers.
     /// Members are asked at once and each answer is recorded as it arrives, so a member that
     /// stalls its reply (up to the client deadline) never delays hearing the others.
     pub fn probe(&self, urls: &[String]) -> usize {
+        let tls = self.probe_tls.read().expect("probe tls lock").clone();
+        let tls = tls.as_ref();
         let mut seen = std::collections::BTreeSet::new();
         let urls: Vec<&String> = urls.iter().filter(|u| seen.insert(u.as_str())).collect();
         std::thread::scope(|scope| {
@@ -608,7 +622,7 @@ impl Standby {
                     scope.spawn(move || {
                         let challenge = hex::encode(rand::random::<[u8; 16]>());
                         let body = obj([("challenge", Json::str(&challenge))]);
-                        match crate::client::post(url, "heartbeat", &body, std::time::Duration::from_secs(5)) {
+                        match crate::client::post_with(url, "heartbeat", &body, std::time::Duration::from_secs(5), tls) {
                             Ok(hb) => self.observe(&hb, &challenge) as usize,
                             Err(_) => 0,
                         }

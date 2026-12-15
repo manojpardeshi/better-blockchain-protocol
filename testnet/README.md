@@ -69,6 +69,23 @@ dossier and credits it once when the file is delivered twice. It uses loopback H
 temporary files; independent hosts, TLS and operator access controls still
 require the [external-operator checks](../docs/OPERATOR_TESTNET.md).
 
+To record the repo-verifiable parts of release gates A1 and A4 as JSON (payment,
+SIGKILL and same-store restart, lost quorum and recovery, wallet backup, restore
+and pay, and the lost-store check), run:
+
+```bash
+python -m testnet.drills --out drills.json          # add --two for two constellations
+```
+
+It uses loopback HTTP and temporary directories and never overwrites an existing
+record; see the [runbook](../docs/OPERATOR_TESTNET.md#local-drill-script-gates-a1-and-a4-repo-verifiable-parts).
+Once a local witness has served, `testnet.up` restarts it with
+`--require-existing-store`, so a deleted store is refused rather than silently
+replaced by an empty one.
+
+For a real deployment, `python -m testnet.preflight --require-tls` also checks
+HTTPS, certificate verification and refusal of unauthenticated operator calls.
+
 ## The witness daemon
 
 `testnet` is a thin wrapper around `sigil.witnessd`, which you can also run by hand:

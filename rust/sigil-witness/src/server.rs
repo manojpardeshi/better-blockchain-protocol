@@ -32,6 +32,12 @@
 //! a configured token they are refused. Their bodies may be up to [`MAX_ADMIN_BODY`], read
 //! only after the token was checked.
 //!
+//! Transport security (docs/WIRE.md "Transport security"): [`load_tls`] reads a PEM certificate
+//! chain and key into a rustls acceptor (TLS 1.2 minimum) that [`serve_tls`] handshakes every
+//! connection with, under the idle timeout and the connection caps; [`require_secure_exposure`]
+//! refuses plain HTTP on a non-loopback address; [`gate_operator_calls`] splits the operator
+//! calls onto a second, admin listener.
+//!
 //! Admission control (docs/WIRE.md, [`crate::ratelimit`]): [`router_with_limits`] answers a
 //! client over its token bucket with HTTP 429 `rejected` before the call runs, and [`serve`]
 //! caps open connections and closes those that wait on their client too long.
@@ -52,6 +58,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+pub use tokio_rustls::TlsAcceptor;
 
 use crate::json::{obj, parse, parse_with_depth, Json, MAX_DEPTH};
 use crate::ratelimit::{client_key, ConnectionLimiter, RateLimiter, IDLE_TIMEOUT, MAX_CONNECTIONS};
@@ -122,6 +129,36 @@ pub fn router_with_limits(w: Arc<Witness>, admin_token: Option<String>, limiter:
         .fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) })
         .with_state(App { w, admin_token: admin_token.map(Arc::from) });
     limited(r, limiter, &ADMIN_METHODS)
+}
+
+/// Which listener a router serves, when the operator calls have a listener of their own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Listener {
+    /// The main listener: the operator calls are refused (`403 rejected`), token or not.
+    Public,
+    /// The admin listener: only the operator calls and `GET /v0/info` are served.
+    Admin,
+}
+
+/// `r` restricted to what `listener` serves, given the operator calls `admin` (docs/WIRE.md
+/// "Transport security"). Applied outermost, so a refused call is answered before its token or
+/// body is read and without being charged to a rate limit.
+pub fn gate_operator_calls(r: Router, listener: Listener, admin: &'static [&'static str]) -> Router {
+    r.layer(middleware::from_fn_with_state((listener, admin), gate))
+}
+
+async fn gate(State((listener, admin)): State<(Listener, &'static [&'static str])>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let operator = req.method() == axum::http::Method::POST && admin.contains(&path.strip_prefix("/v0/").unwrap_or(path));
+    match listener {
+        Listener::Public if operator => {
+            error(StatusCode::FORBIDDEN, "rejected", "operator calls are served on the admin listener only", None)
+        }
+        Listener::Admin if !operator && !(req.method() == axum::http::Method::GET && path == "/v0/info") => {
+            error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None)
+        }
+        _ => next.run(req).await,
+    }
 }
 
 /// `r` with every call but the operator calls `admin` charged to its client's token bucket.
@@ -430,12 +467,84 @@ where
     serve_with(listener, app, ConnectionLimiter::new(MAX_CONNECTIONS, per_client), IDLE_TIMEOUT, shutdown).await
 }
 
+/// [`serve`] over TLS when `tls` is given: each accepted connection must finish its handshake
+/// within [`IDLE_TIMEOUT`] (it holds a connection slot meanwhile), and is then served exactly
+/// as a plain one.
+pub async fn serve_tls<F>(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    per_client: Option<usize>,
+    tls: Option<TlsAcceptor>,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_inner(listener, app, ConnectionLimiter::new(MAX_CONNECTIONS, per_client), IDLE_TIMEOUT, tls, shutdown).await
+}
+
+/// A rustls acceptor for the PEM certificate chain in `cert` and the private key in `key`
+/// (PKCS#8, PKCS#1 or SEC1): TLS 1.2 at the least, no client certificates, HTTP/1.1 only.
+pub fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    let certs = CertificateDer::pem_file_iter(cert)
+        .map_err(|e| format!("{cert}: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("{cert}: {e}"))?;
+    if certs.is_empty() {
+        return Err(format!("{cert}: no PEM certificate found"));
+    }
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{key}: {e}"))?;
+    #[allow(deprecated)] // the ring provider's own default list; the PQ-capable defaults need aws-lc
+    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+    let mut config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13, &tokio_rustls::rustls::version::TLS12])
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("{cert}: {e}"))?;
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Refuse a non-loopback listener without TLS unless `insecure_http` (docs/WIRE.md "Transport
+/// security"). `listeners` are `(flag, host)` pairs.
+pub fn require_secure_exposure(listeners: &[(&str, &str)], tls: bool, insecure_http: bool) -> Result<(), String> {
+    if tls || insecure_http {
+        return Ok(());
+    }
+    for (flag, host) in listeners {
+        if !crate::ratelimit::is_loopback(host) {
+            return Err(format!(
+                "{flag} {host} is not a loopback address and TLS is not configured: refusing to serve plain HTTP \
+                 (give --tls-cert and --tls-key, or --insecure-http if TLS terminates in front of this daemon)"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// [`serve`] with explicit connection caps and idle timeout (for tests).
 pub async fn serve_with<F>(
     listener: tokio::net::TcpListener,
     app: Router,
     conns: Arc<ConnectionLimiter>,
     idle: Duration,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_inner(listener, app, conns, idle, None, shutdown).await
+}
+
+async fn serve_inner<F>(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    conns: Arc<ConnectionLimiter>,
+    idle: Duration,
+    tls: Option<TlsAcceptor>,
     shutdown: F,
 ) -> io::Result<()>
 where
@@ -465,24 +574,18 @@ where
         };
         let _ = stream.set_nodelay(true);
         let app = app.clone();
-        let mut stop = stop_rx.clone();
+        let stop = stop_rx.clone();
+        let tls = tls.clone();
         tasks.spawn(async move {
             let _slot = slot;
-            let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
-                req.extensions_mut().insert(ConnectInfo(addr));
-                let mut app = app.clone();
-                async move { tower_service::Service::call(&mut app, req.map(Body::new)).await }
-            });
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(idle);
-            let io = hyper_util::rt::TokioIo::new(WriteTimeout::new(stream, idle));
-            let conn = builder.serve_connection(io, svc);
-            tokio::pin!(conn);
-            tokio::select! {
-                _ = conn.as_mut() => {}
-                _ = stop.changed() => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
+            match tls {
+                None => serve_connection(stream, addr, app, idle, stop).await,
+                Some(acceptor) => {
+                    // The handshake is the client's first words: it gets no more patience than a
+                    // request's headers, and a failed one (a plain-HTTP client, a stall) just ends.
+                    if let Ok(Ok(stream)) = tokio::time::timeout(idle, acceptor.accept(stream)).await {
+                        serve_connection(stream, addr, app, idle, stop).await
+                    }
                 }
             }
         });
@@ -491,6 +594,35 @@ where
     let _ = stop_tx.send(true);
     while tasks.join_next().await.is_some() {}
     Ok(())
+}
+
+/// One connection's HTTP exchanges (plain or TLS), until the client leaves or `stop` fires.
+async fn serve_connection<S>(
+    stream: S,
+    addr: SocketAddr,
+    app: Router,
+    idle: Duration,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+        req.extensions_mut().insert(ConnectInfo(addr));
+        let mut app = app.clone();
+        async move { tower_service::Service::call(&mut app, req.map(Body::new)).await }
+    });
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(idle);
+    let io = hyper_util::rt::TokioIo::new(WriteTimeout::new(stream, idle));
+    let conn = builder.serve_connection(io, svc);
+    tokio::pin!(conn);
+    tokio::select! {
+        _ = conn.as_mut() => {}
+        _ = stop.changed() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+    }
 }
 
 /// A stream whose writes fail once the peer has accepted nothing for `timeout` (a client that

@@ -126,7 +126,7 @@ fn freeze_and_adopt_survive_restarts() {
     assert_eq!(n.status(&Json::str(&sa)).0, Err(Error::Rejected("witness not active".into())));
     close(n);
     // Without --adopt a fresh store refuses to start on a rotated constellation.
-    let (store, loaded) = Store::open(&dir.path("fresh.redb")).unwrap();
+    let (store, loaded) = Store::open(dir.path("fresh.redb")).unwrap();
     assert!(Witness::open(KeyPair::from_py_seed(b"n1"), reg1.clone(), &w.cid, store, loaded, system_clock()).is_err());
 
     let n = open(&p, "n0", &reg1, &w.cid, true);

@@ -51,7 +51,7 @@ fn oversized_spend_is_rejected_and_stores_nothing() {
     };
     let (mut lo, mut hi) = (0usize, MAX_AUTH_BYTES);
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         if fits(mid) {
             lo = mid
         } else {

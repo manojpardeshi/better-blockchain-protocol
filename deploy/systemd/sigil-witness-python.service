@@ -1,0 +1,86 @@
+# One operator's one Sigil witness (Python reference daemon) under systemd. See deploy/README.md.
+#
+#   install -m 0644 sigil-witness-python.service /etc/systemd/system/
+#   (also install sigil-witness.sysusers and witness.env.example, create the credential files)
+#   systemctl daemon-reload && systemctl enable --now sigil-witness-python
+#
+# The unit ALWAYS passes --require-existing-store: the store is created once by hand (README, "First
+# start") and a restart that cannot find it must fail, not quietly start a new empty one.
+# Secrets (witness key, admin token, TLS key) are credentials: systemd copies them into a private,
+# read-only directory (%d) for the service only; they are not in the environment or on a command line.
+
+[Unit]
+Description=Sigil witness (Python reference)
+After=network-online.target
+Wants=network-online.target
+# A crash loop is an incident: stop retrying after five starts in five minutes.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+ConditionPathExists=/etc/sigil-witness/registry.json
+# Refuse to start (rather than create) when the store is gone: a lost store is an incident.
+AssertPathExists=/var/lib/sigil-witness/witness.db
+
+[Service]
+Type=exec
+User=sigil-witness
+Group=sigil-witness
+EnvironmentFile=/etc/sigil-witness/witness.env
+# Credentials come from files only root can read; the unit sees them under %d.
+LoadCredential=witness-key.json:/etc/sigil-witness/credentials/witness-key.json
+LoadCredential=admin-token:/etc/sigil-witness/credentials/admin-token
+LoadCredential=tls.key:/etc/sigil-witness/credentials/tls.key
+LoadCredential=tls.crt:/etc/sigil-witness/credentials/tls.crt
+# Public listener: TLS. Operator calls (freeze, adopt, settled) only on the admin listener, loopback.
+ExecStart=/opt/sigil/venv/bin/python -m sigil.witnessd run \
+    --key %d/witness-key.json \
+    --registry /etc/sigil-witness/registry.json \
+    --constellation ${SIGIL_CONSTELLATION} \
+    --store /var/lib/sigil-witness/witness.db \
+    --require-existing-store \
+    --host ${SIGIL_HOST} --port ${SIGIL_PORT} \
+    --tls-cert %d/tls.crt --tls-key %d/tls.key \
+    --admin-host 127.0.0.1 --admin-port ${SIGIL_ADMIN_PORT} \
+    --admin-token %d/admin-token
+Restart=on-failure
+RestartSec=5s
+# SIGTERM lets the daemon finish the commit in flight; every vote is durable before it is sent anyway.
+KillSignal=SIGTERM
+TimeoutStopSec=30s
+LimitNOFILE=65536
+
+# State: /var/lib/sigil-witness, owned by the service user, private.
+StateDirectory=sigil-witness
+StateDirectoryMode=0700
+UMask=0077
+
+# Sandbox. The daemon needs the network, its state directory and nothing else. (The Python install,
+# /opt/sigil/venv, is read-only to it: ProtectSystem=strict.)
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+# AF_UNIX: name resolution through nscd or systemd-resolved (NSS) uses local sockets.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# MemoryDenyWriteExecute is left off: CPython with cffi (the cryptography package) maps executable memory.
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

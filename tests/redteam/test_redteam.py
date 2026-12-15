@@ -5,12 +5,9 @@ conservation fuzz, resource sanity, and mutation checks that prove the harness
 catches seeded bugs. Longer runs are driven by ``python -m tests.redteam.runner``
 with the env knobs documented there.
 
-Five currently-failing findings (BUG-1, 3, 4, 5, 6) are recorded as
-``expectedFailure`` tests, each with a precise docstring (scenario / impact /
-suggested fix); BUG-2 was fixed upstream and is a plain regression test. They do
-not weaken any existing test; ``unittest discover`` stays green because an
-expected failure counts as a pass. When a fix lands, the test reports an
-"unexpected success": remove its marker so it becomes a regression test.
+The findings (BUG-1 to BUG-6) were first recorded as ``expectedFailure`` tests with a
+precise docstring (scenario / impact / suggested fix). All are fixed and are now plain
+regression tests.
 """
 
 import os
@@ -147,8 +144,8 @@ class Resources(unittest.TestCase):
 
 
 # ---------------------------------------------------------------- findings
-# Real defects the harness surfaced. Per the task: DO NOT FIX in sigil/; record
-# each as an expectedFailure asserting the property that *should* hold.
+# Real defects the harness surfaced. All are now fixed; each class is a regression
+# test asserting the property that should hold.
 
 
 class LockKeyCap(unittest.TestCase):

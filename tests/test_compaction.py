@@ -18,7 +18,7 @@ from sigil.encoding import canonical
 from sigil.network import plan_checkpoint
 from sigil.store import WitnessStore
 from sigil.succession import Standby
-from sigil.witness import CHECKPOINTED, CONTESTED, SETTLED, Conflict, Rejected, Witness
+from sigil.witness import CHECKPOINTED, SETTLED, Conflict, Rejected, Witness
 
 
 class Base(unittest.TestCase):
@@ -208,6 +208,7 @@ class SettleTests(Base):
         w0 = net.members[X][0]
         path = os.path.join(d, "w.db")
         w = Witness(w0.kp, net.registry, net.clock, store=WitnessStore(path))
+        self.addCleanup(w.store.close)
         w.join(X, 0)
         net.members[X] = [w]
         a, b = Wallet("a", net, X), Wallet("b", net, X)
@@ -216,12 +217,15 @@ class SettleTests(Base):
         s = b.dossier.transitions[tid]["header"]["inputs"][0][0]
         self.assertEqual(w.records[s].settled, SETTLED)
         again = Witness(w0.kp, net.registry, net.clock, store=WitnessStore(path))
+        self.addCleanup(again.store.close)
         self.assertEqual(asdict(again.records[s]), asdict(w.records[s]))
         # A record written before `settled` existed loads as unsettled.
         rec = asdict(w.records[s])
         del rec["settled"]
         again.store.append([("record", "old", rec)])
-        self.assertEqual(Witness(w0.kp, net.registry, net.clock, store=WitnessStore(path)).records["old"].settled, 0)
+        third = Witness(w0.kp, net.registry, net.clock, store=WitnessStore(path))
+        self.addCleanup(third.store.close)
+        self.assertEqual(third.records["old"].settled, 0)
         del kp
 
 
@@ -544,8 +548,10 @@ class SuccessionCheckpointTests(Base):
         net.rotate(X, [KeyPair.generate() for _ in range(4)], successor={"keys": [kp], "dead_man": 100})
         snaps = []  # the members' snapshots are not needed: the sigil is checkpointed
         m = Standby(kp, net.registry, net.clock, store=StandbyStore(path))
+        self.addCleanup(m.store.close)
         m.enter(X, 1, snaps, [[s, 0, tid]])
         again = Standby(kp, net.registry, net.clock, store=StandbyStore(path))
+        self.addCleanup(again.store.close)
         self.assertEqual(again.checkpoint, [[s, 0, tid]])
 
 

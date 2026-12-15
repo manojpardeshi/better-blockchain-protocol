@@ -377,7 +377,7 @@ class HandoverAdversary(unittest.TestCase):
         self.assertEqual(rcar, pcar)
         self.assertEqual(pcar[a], [snap[a][0], rel])
         # Evidence from a version of lyra the member does not know yet is kept too (structurally checked).
-        b1 = charter_body("lyra", 1, [k.pk for k in lkeys], charter_hash(chain[0]["body"]))
+        charter_body("lyra", 1, [k.pk for k in lkeys], charter_hash(chain[0]["body"]))
         votes1 = []
         for k in lkeys[:3]:
             v = {"constellation": ly["cid"], "version": 1, "witness": k.pk, "sigil": q, "gen": 0, "tid": tq,

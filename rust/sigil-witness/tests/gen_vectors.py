@@ -23,7 +23,7 @@ from sigil import locks, model
 from sigil.charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, checkpoint_hash, constellation_id, sign_charter,
                            successor_clause)
 from sigil.gossip import GossipStore
-from sigil.crypto import KeyPair, verify
+from sigil.crypto import KeyPair
 from sigil.encoding import canonical, digest
 from sigil.locks import evaluate, well_formed
 from sigil.proofs import proves_dead, verify_equivocation, verify_seal
@@ -278,7 +278,7 @@ def witness_script():
             out = {"error": "conflict", "vote": e.vote}
         except Rejected as e:
             out = {"error": "rejected", "message": str(e)}
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
+        except (ValueError, KeyError, TypeError, AttributeError):
             out = {"error": "bad_request"}
         steps.append({"op": op, "now": now, "args": list(args), "expect": out})
         return out
@@ -578,7 +578,7 @@ def rotation_script():
                                             {"kind": "vote", "vote": stranger},
                                             {"kind": "vote", "vote": vote(new[0], "other", sA, 0, "7" * 64)},
                                             {"kind": "vote"}, {"kind": "mystery"}]}]
-    n1 = sc.add("n1", Witness(new[0], reg1, lambda: clock[0]), 810, "v1", adopt=True)
+    sc.add("n1", Witness(new[0], reg1, lambda: clock[0]), 810, "v1", adopt=True)
     sc.run("n1", "spend", 1700000300, req(TA, sA, pA))          # not adopted yet: inactive
     sc.run("n1", "adopt", 1700000301, X, 0, snaps)              # not a member of version 0
     sc.run("n1", "adopt", 1700000302, X, 1, snaps + junk)

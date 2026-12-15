@@ -42,7 +42,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sigil import model
-from sigil.charter import Registry
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
 from sigil.wallet import SealFailed, request_seal
 from sigil.witness import Rejected

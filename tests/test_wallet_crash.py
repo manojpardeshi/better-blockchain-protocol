@@ -35,7 +35,7 @@ import unittest
 from collections import Counter, defaultdict
 
 from sigil import cli, model, wallet_store
-from sigil.charter import faults, quorum
+from sigil.charter import quorum
 from sigil.locks import keys_in
 from sigil.network import Network
 from sigil.swap import propose_swap
@@ -608,7 +608,7 @@ class Regressions(unittest.TestCase):
         X = net.create_constellation("orion", 4, successor={"keys": K, "dead_man": 600})
         Y = self.net.registry.chain(self.Y)
         a_w = Wallet("a", net, X)
-        x = a_w.issue("X", 10)
+        a_w.issue("X", 10)
         ah = next(iter(a_w.holdings.values()))
         q_w = Wallet("q", self.net, self.Y)
         q_w.issue("Q", 1)

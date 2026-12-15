@@ -29,3 +29,11 @@ num-integer.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 tower-service.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-native-certs.workspace = true
+
+[dev-dependencies]
+# A throwaway CA and server certificate for tests/tls.rs.
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }

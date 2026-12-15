@@ -106,7 +106,7 @@ pub fn votes_of_seal(seal: &Json) -> Option<Vec<Json>> {
     let mut out = Vec::with_capacity(entries.len());
     for e in entries {
         let e = e.as_obj()?;
-        if e.len() != 3 || !["witness", "time", "sig"].iter().all(|k| e.contains_key(*k)) {
+        if e.len() != 3 || !["witness", "time", "sig"].iter().all(|k| e.contains_key(k)) {
             return None;
         }
         let mut v = common.clone();
@@ -210,7 +210,7 @@ fn unverifiable_inner(header: &Json, tid: &str, proof: &Json, registry: &Registr
     let wanted = Json::Arr(vec![Json::str(target), Json::Int(gen)]);
     let p = proof.get("parcel")?;
     let home = p.get("home")?;
-    if !header.get("inputs")?.as_arr()?.iter().any(|x| *x == wanted)
+    if !header.get("inputs")?.as_arr()?.contains(&wanted)
         || sigil_of(home, p.get("lock")?, p.get("salt")?) != target
     {
         return Some(false);
@@ -260,7 +260,7 @@ fn proves_dead_inner(header: &Json, tid: &str, proof: &Json, registry: &Registry
     let target = proof.get("sigil")?.as_str()?;
     let gen = proof.get("gen")?.as_int()?;
     let wanted = Json::Arr(vec![Json::str(target), Json::Int(gen)]);
-    if !header.get("inputs")?.as_arr()?.iter().any(|x| *x == wanted) {
+    if !header.get("inputs")?.as_arr()?.contains(&wanted) {
         return Some(false);
     }
     let p = proof.get("parcel")?;

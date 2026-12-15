@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from sigil import locks, model  # noqa: E402
+from sigil import locks  # noqa: E402
 from sigil.locks import keys_in  # noqa: E402
 
 RUST_BIN = os.environ.get("SIGIL_WITNESS_BIN", os.path.join(ROOT, "rust", "target", "release", "sigil-witness"))
@@ -203,6 +203,8 @@ class Cluster:
         common = ["standby" if w.get("role") == "standby" else "run", "--key", w["key"], "--registry", self.registry,
                   "--constellation", w["cid"], "--store", w["store"], "--host", w.get("listen", self.host),
                   "--port", str(w["port"])]
+        if w.get("listen", self.host) not in ("127.0.0.1", "::1", "localhost"):
+            common.append("--insecure-http")  # a non-loopback test bind: plain HTTP must be asked for
         if w["kind"] == "rust":
             return [*self.wrap, RUST_BIN, *common, *w["args"]]
         return [*self.wrap, sys.executable, "-m", "sigil.witnessd", *common, *w["args"]]

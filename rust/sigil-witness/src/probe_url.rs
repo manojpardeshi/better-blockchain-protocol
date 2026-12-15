@@ -2,16 +2,17 @@
 
 use axum::http::Uri;
 
-/// The built-in heartbeat client accepts only root HTTP origins with explicit ports.
+/// The built-in heartbeat client accepts only root `http://` or `https://` origins with explicit
+/// ports. (An `https://` member's certificate is verified when it is probed, not here.)
 /// Validate syntax without resolving DNS, so a temporarily unavailable name does not
 /// prevent a standby member from starting.
 pub fn validate_probe_url(url: &str) -> Result<(), String> {
     let invalid = || {
-        format!("{url:?}: expected http://host:port (or http://[ipv6]:port), with no path or query")
+        format!("{url:?}: expected http(s)://host:port (or http(s)://[ipv6]:port), with no path or query")
     };
-    if !url.starts_with("http://") {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!(
-            "{url:?}: standby heartbeat probes support only http:// URLs"
+            "{url:?}: standby heartbeat probes support only http:// and https:// URLs"
         ));
     }
     if url.contains('#') {
@@ -47,6 +48,8 @@ mod tests {
     #[test]
     fn accepts_root_http_origins() {
         for url in [
+            "https://example.test:7000",
+            "https://[::1]:7443/",
             "http://example.test:7000",
             "http://127.0.0.1:7000/",
             "http://[::1]:7000",
@@ -58,7 +61,11 @@ mod tests {
     #[test]
     fn rejects_targets_the_heartbeat_client_cannot_use() {
         for url in [
-            "https://example.test:7000",
+            "HTTPS://example.test:7000",
+            "ftp://example.test:7000",
+            "https://user:pw@example.test:7000",
+            "https://example.test",
+            "https://example.test:7000/v0",
             "HTTP://example.test:7000",
             "example.test:7000",
             "http://example.test",

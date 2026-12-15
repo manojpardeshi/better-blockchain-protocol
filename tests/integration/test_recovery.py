@@ -5,7 +5,6 @@ alice's wallet is restarted from its directory, finds the death proof, has every
 witness of her home (Rust and Python) release her input, and spends it again.
 """
 
-import unittest
 
 from sigil import model, wallet_store
 from sigil.wallet import SealFailed, Wallet, find_death_proof, request_seal

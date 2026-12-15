@@ -18,7 +18,8 @@
 # 127.0.0.1 only and every host client reaches a container from the bridge's one
 # address, so this local testnet disables it with --rate-limit 0. Merely
 # removing that flag and publishing the ports does not make this deployment
-# suitable for an open network.
+# suitable for an open network. The local containers speak plain HTTP on 0.0.0.0, which the
+# daemon refuses unless --insecure-http is given (docs/WIRE.md "Transport security").
 
 x-witness: &witness
   build: .
@@ -46,25 +47,25 @@ services:
 
   witness1:
     <<: *witness
-    command: ["exec python -m sigil.witnessd run --key /net/keys/w1.json --registry /net/registry.json --constellation $$(cat /net/cid) --store /data/witness.db --host 0.0.0.0 --port 7000 --rate-limit 0"]
+    command: ["exec python -m sigil.witnessd run --key /net/keys/w1.json --registry /net/registry.json --constellation $$(cat /net/cid) --store /data/witness.db --host 0.0.0.0 --port 7000 --rate-limit 0 --insecure-http"]
     ports: ["127.0.0.1:7001:7000"]
     volumes: ["net:/net:ro", "data1:/data"]
 
   witness2:
     <<: *witness
-    command: ["exec python -m sigil.witnessd run --key /net/keys/w2.json --registry /net/registry.json --constellation $$(cat /net/cid) --store /data/witness.db --host 0.0.0.0 --port 7000 --rate-limit 0"]
+    command: ["exec python -m sigil.witnessd run --key /net/keys/w2.json --registry /net/registry.json --constellation $$(cat /net/cid) --store /data/witness.db --host 0.0.0.0 --port 7000 --rate-limit 0 --insecure-http"]
     ports: ["127.0.0.1:7002:7000"]
     volumes: ["net:/net:ro", "data2:/data"]
 
   witness3:
     <<: *witness
-    command: ["exec python -m sigil.witnessd run --key /net/keys/w3.json --registry /net/registry.json --constellation $$(cat /net/cid) --store /data/witness.db --host 0.0.0.0 --port 7000 --rate-limit 0"]
+    command: ["exec python -m sigil.witnessd run --key /net/keys/w3.json --registry /net/registry.json --constellation $$(cat /net/cid) --store /data/witness.db --host 0.0.0.0 --port 7000 --rate-limit 0 --insecure-http"]
     ports: ["127.0.0.1:7003:7000"]
     volumes: ["net:/net:ro", "data3:/data"]
 
   witness4:
     <<: *witness
-    command: ["exec python -m sigil.witnessd run --key /net/keys/w4.json --registry /net/registry.json --constellation $$(cat /net/cid) --store /data/witness.db --host 0.0.0.0 --port 7000 --rate-limit 0"]
+    command: ["exec python -m sigil.witnessd run --key /net/keys/w4.json --registry /net/registry.json --constellation $$(cat /net/cid) --store /data/witness.db --host 0.0.0.0 --port 7000 --rate-limit 0 --insecure-http"]
     ports: ["127.0.0.1:7004:7000"]
     volumes: ["net:/net:ro", "data4:/data"]
 

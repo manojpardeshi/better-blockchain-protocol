@@ -5,7 +5,6 @@ travel between holders only as exported files.
 """
 
 import json
-import unittest
 
 from tests.integration.harness import MIXED, IntegrationCase, RemoteWitness
 

@@ -82,7 +82,7 @@ impl RateLimiter {
     }
 
     pub fn with_max_clients(rate: f64, burst: u32, max_clients: usize) -> Result<RateLimiter, String> {
-        if !(rate > 0.0) || burst < 1 {
+        if rate.is_nan() || rate <= 0.0 || burst < 1 {
             return Err("rate must be positive and burst at least 1".into());
         }
         Ok(RateLimiter { rate, burst: burst as f64, max_clients, start: Instant::now(), inner: Mutex::default() })

@@ -325,7 +325,7 @@ class BadConfigTests(unittest.TestCase):
             "empty admin token": (dict(extra=("--admin-token", f["empty_token"])), "empty admin token"),
             "missing admin token": (dict(extra=("--admin-token", os.path.join(d, "nope.token"))), "nope.token"),
             "port in use": (dict(port=self.listener.getsockname()[1]), "in use"),
-            "unresolvable host": (dict(extra=("--host", "999.1.1.1")), ""),
+            "unresolvable host": (dict(extra=("--host", "999.1.1.1", "--insecure-http")), ""),
             "zero burst": (dict(extra=("--rate-limit", "5", "--rate-burst", "0")), "burst"),
             "store directory missing": (dict(store=os.path.join(d, "nodir", "x.store")), ""),
             "garbage store": (dict(store=f["garbage"]), ""),
@@ -383,7 +383,7 @@ class DaemonConfigFindings(BadConfigTests):
             ext = "redb" if kind == "rust" else "db"
             store = os.path.join(self.d, f"rate-{kind}-{os.urandom(3).hex()}.{ext}")
             dmn = Daemon(kind, self.c["keys"][0], self.c["registry"], self.c["cid"], store, store + ".log",
-                         host="0.0.0.0", args=[f"--rate-limit={value}"])
+                         host="0.0.0.0", args=[f"--rate-limit={value}", "--insecure-http"])
             try:
                 dmn.start()
             except (RuntimeError, TimeoutError):

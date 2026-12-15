@@ -1,0 +1,35 @@
+# The Rust witness (sigil-witness), wire-compatible with the Python daemon. See deploy/README.md.
+#
+#   docker build -f Dockerfile.rust -t sigil-witness-rust .
+#
+# Build stage: the pinned dependency set (--locked) compiled in release mode. The runtime image
+# keeps only the binary, CA certificates (for system trust when a standby probes https:// members)
+# and curl (for the healthcheck); it runs as an unprivileged user with its state in /data.
+FROM rust:1-bookworm AS build
+WORKDIR /src
+COPY rust/ rust/
+RUN cargo build --release --locked --manifest-path rust/Cargo.toml -p sigil-witness \
+ && strip rust/target/release/sigil-witness
+
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin --uid 10001 sigil \
+ && mkdir -p /data /config \
+ && chown sigil:sigil /data \
+ && chmod 0700 /data
+COPY --from=build /src/rust/target/release/sigil-witness /usr/local/bin/sigil-witness
+USER sigil:sigil
+# Witness state lives here (--store /data/witness.redb); mount a volume so it survives the container.
+# The store is a safety record: never recreate it empty (see docs/OPERATOR_TESTNET.md "Lost store").
+VOLUME ["/data"]
+EXPOSE 7000
+# GET /v0/info on a listener this container can reach without TLS verification trouble: by default the
+# plain main listener. A TLS deployment overrides SIGIL_HEALTH_URL (or the whole healthcheck, as
+# deploy/compose/docker-compose.witness.yml does, to check the certificate clients will see).
+ENV SIGIL_HEALTH_URL=http://127.0.0.1:7000/v0/info
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+  CMD curl --fail --silent --show-error --max-time 4 --output /dev/null "$SIGIL_HEALTH_URL" || exit 1
+ENTRYPOINT ["/usr/local/bin/sigil-witness"]
+CMD ["--help"]
