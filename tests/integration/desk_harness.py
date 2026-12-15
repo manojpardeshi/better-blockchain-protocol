@@ -13,8 +13,9 @@ import subprocess
 import sys
 import urllib.request
 
+from sigil import wallet_store
 from tests.integration.compat_harness import free_port, write_token
-from tests.integration.harness import ROOT, _env, poll
+from tests.integration.harness import MIXED, ROOT, IntegrationCase, _env, poll
 
 
 class DeskFleet:
@@ -112,3 +113,55 @@ class DeskFleet:
     def log(self, i: int) -> str:
         with open(self.desks[i]["log"], errors="replace") as f:
             return f.read()
+
+
+class DeskCase(IntegrationCase):
+    """A home constellation H, a stamp-requiring S with one desk per witness, and a CLI wallet ``alice`` at H."""
+
+    PRICE = 5
+
+
+    def build(self, *, starter_count: int = 3, extra_env: dict | None = None, kinds: list | None = None):
+        c = self.c
+        self.H, hidx = c.constellation("home", ["python"] * 4)
+        home_dir = self.write_directory({self.H: c.urls(hidx)}, path=self.file("home-directory.json"))
+        self.write_directory({self.H: c.urls(hidx)})
+        self.cli("alice", "init", "--home", self.H, "--name", "alice")
+        self.usd = self.cli("alice", "issue", "USD", "1000")["asset"]
+        self.S, self.sidx = c.constellation("stamped", kinds or MIXED, extra={"rust": ["--stamps"], "python": ["--stamps"]},
+                                            start=False)
+        self.write_directory({self.H: c.urls(hidx), self.S: c.urls(self.sidx)})
+        self.fleet = DeskFleet(self, self.S, self.sidx, self.H, home_dir, self.usd, self.PRICE,
+                               run_directory=self.directory_file,
+                               starter_count=starter_count, extra_env=extra_env)
+        self.fleet.setup()
+
+    def move_to_stamped(self, who: str, amount: int) -> None:
+        """Pay ``who`` an address at S (stamps are needed only to spend what lives at S)."""
+        self.cli(who, "trust", self.S)
+        addr = self.cli(who, "address", "--home", self.S)
+        path = self.file(f"addr-{who}-s.json")
+        with open(path, "w") as f:
+            json.dump(addr, f)
+        out = self.file(f"self-{who}.json")
+        self.cli(who, "pay", path, self.usd, amount, "--out", out)
+        self.cli(who, "receive", out)
+
+    def desk_wallets(self) -> dict:
+        with open(self.fleet.passphrase_file) as f:
+            pw = f.read().strip()
+        return {name: wallet_store.load(d["wallet"], self.net(), pw) for name, d in
+                ((d["name"], d) for d in self.fleet.desks.values())}
+
+    def cli_desk_balance(self, d) -> int:
+        import subprocess
+        import sys
+        from tests.integration.harness import ROOT, _env
+        with open(self.fleet.passphrase_file) as f:
+            pw = f.read().strip()
+        code = ("import sys;from sigil import wallet_store;from sigil.network import Network;"
+                "w=wallet_store.load(sys.argv[1],Network(),sys.argv[2]);print(w.balance(sys.argv[3]))")
+        r = subprocess.run([sys.executable, "-c", code, d["wallet"], pw, self.usd], cwd=ROOT, env=_env(),
+                           capture_output=True, text=True)
+        return int(r.stdout.strip())
+
