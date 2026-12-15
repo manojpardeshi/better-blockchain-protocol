@@ -68,10 +68,8 @@ def _network(path: str | None):
     from .server import RemoteNetwork
     with open(path) as f:
         d = json.load(f)
-    if "constellations" in d:
-        # {"constellations": {cid: [url]}, "committees": {cid: [url]}} (docs/WIRE.md "Files")
-        return RemoteNetwork(d["constellations"], committees=d.get("committees"))
-    return RemoteNetwork(d)
+    # Both directory formats, plus the optional "ca" and "admin" entries (docs/WIRE.md "Files").
+    return RemoteNetwork.from_directory(d, base=os.path.dirname(os.path.abspath(path)))
 
 
 def _read_secret_file(path: str) -> str:
