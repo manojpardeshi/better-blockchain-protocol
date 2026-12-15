@@ -588,3 +588,42 @@ Files: `tests/test_bonds.py` (BA, BP, BU, BE), `tests/test_bonds_cli.py` (BC),
 5. **(Clock at the bond home.)** A claim and an unbond are ordered by the bond
    home's quorum alone; `after(T)` rests on its witnesses' clocks. A holder's
    `min_unbond` margin is the only protection against clock skew there.
+
+## 11. Implementation notes (where the code differs from the text above)
+
+Implemented as `sigil/bonds.py` (B1), `Wallet.confirm_unspent` / `Wallet.authorise(expires=)` /
+`Wallet.note_votes` (B2-B4), `sigil/cli.py` `gossip`, `bonds`, `claim-bond`, `exposure` (B5, B8),
+`sigil/auditor.py` (B6), `GET /v0/bonds` in both daemons and `witnessd bonds-sign` (B7),
+`sigil/exposure.py` (B8), the docs (B9), `tests/integration/test_bond_claim.py` (B10) and
+`tests/bond_world.py` (B11). Differences, each deliberate:
+
+* **Charter-checked proofs.** `proofs.verify_equivocation(proof, registry=None)`: with a registry
+  both votes must name charters that list the witness. `TrustPolicy.convict` and
+  `GossipStore.add_proof` use it; a lock still checks only the signatures (it cannot know a
+  charter, and the Rust witness must agree). The wallet keeps a proof only for a constellation
+  it *trusts* (a dossier can teach a registry any genesis chain).
+* **Beneficiary.** The auditors publish `{home, lock}` and the claimer picks a fresh salt per
+  claim (a fixed salt would give every claim the same sigil). The claimer share is
+  `floor(amount * claimer_bps / 10000)`; the beneficiary gets the rest.
+* **Auditor bond checks** run `verify_bond` with no horizon (a late claim is still a claim),
+  `min_auditors = min_k = 1` and no deep confirmation by default (policy knobs of `Auditor`);
+  the auditor's trusted set is its configured directory unless the policy file lists others.
+* **`claim-bond` does not refuse a proof about an unknown constellation itself**; the auditors
+  judge (so an operator-made proof fails with the auditors' reasons). It does refuse a proof that
+  accuses another witness than the bond's, a spent bond and fewer than `k` signatures, all before
+  anything is signed or spent.
+* **`gossip --scan N`** (not in the text above): the wallet asks the witnesses for STATUS of the
+  input sigils of the last `N` transitions it holds. Without it nothing in a single CLI command
+  would show a wallet the second vote.
+* **`seq` memory** is `bond_seqs` in `state.json`, so `cli bonds` takes the wallet lock and needs
+  the passphrase like any state-changing command. The vote index itself is not persisted
+  (only proofs); a CLI process sees the votes of its own command.
+* **Exposure.** `exposure --wallet-cap CID:ASSET=AMOUNT` (ASSET may be `*`) sets the wallet cap;
+  `--max-home-exposure CID=AMOUNT` is an explicit cap in the report's unit. A home whose cover is
+  0 and that has no explicit cap is `unbacked`; an asset without a price makes the status
+  `unpriced` rather than `ok`. The converted cover takes the cheapest `2q - n` *witnesses* after
+  conversion, not per asset.
+* **Rust.** The Rust daemon implements `GET /v0/bonds` and `--bonds` only (it does not parse the
+  document); `tests/test_bonds_wire.py::RustBondsTests` checks the bytes against the Python daemon.
+* **End to end.** The witnesses of X and Y are the in-process witnesses behind the Python
+  `WitnessServer` on loopback (X's equivocator must be a test double); no subprocess daemons.

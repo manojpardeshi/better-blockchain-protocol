@@ -211,8 +211,14 @@ probe does not by itself close the production cost or paid stamp release gates.
    conflicting seal before detection, halt and recovery. Include simultaneous
    payments across all homes that rely on the same bond and asset conversion at
    a stress valuation; document the horizon and independently enforce the limit.
-   The repository currently has no
-   automatic exposure meter or charter field publishing bonds.
+   `cli bonds CID` verifies the bonds a constellation's witnesses publish
+   (`GET /v0/bonds`, a signed side document, not a charter field) and prints the
+   cover `B(C)`, the sum of the cheapest `2q - n` verified bond values per asset;
+   `cli exposure` compares what a wallet holds at each home with half of that
+   cover and can write a worksheet scenario holding the *verified* bond values
+   (`--emit-scenario`; `max_concurrent_loss` stays your assumption). Witnesses
+   cannot see value, so this is an estimate by whoever holds the parcels (and an
+   optional wallet cap, `--wallet-cap`), not network enforcement.
 5. **Audit collectibility.** Verify each bond's home, asset, lock, expiry,
    auditors and claim path. Haircut the amount for asset price moves, costs and
    uncertainty; use zero where the claim cannot be demonstrated. Check that

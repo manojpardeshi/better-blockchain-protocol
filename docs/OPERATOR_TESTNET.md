@@ -371,3 +371,31 @@ adoption is complete.
 Keep this testnet at no real value while the independent operation, incident
 response, economics and external audit items in the [roadmap](ROADMAP.md#phase-5-public-testnet-and-audit-12)
 remain open.
+
+## Witness bonds: post, publish, roll over, claim drill
+
+The design is [design/BONDS.md](design/BONDS.md). A bond backs **one witness key**, lives in a
+**different constellation** with no operator in common, and covers equivocation only.
+
+1. **Post.** The operator spends bond-asset parcels at the bond home into
+   `locks.bond(operator_pk, T, witness_pk, auditors, k)` with at least 3 independent auditors,
+   `k >= 2` and `T` at least 90 days ahead (`min_unbond`). The witness should not leave its
+   constellation before `T`.
+2. **Publish.** `python -m sigil.witnessd bonds-sign --key witness.json --constellation CID --bond TID:I --dossier d.json --out bonds.json`
+   (each run raises `seq`), then start the daemon with `--bonds bonds.json` (Python or Rust). The
+   file is re-read on every request: replace it to add or roll over a bond, no restart.
+3. **Verify as a holder.** `cli --wallet W --directory D bonds CID` per witness: `ok`, `value`,
+   `unspent` (a live STATUS quorum), the unbond time and the constellation's cover. A bond homed
+   at the witness's own constellation, an untrusted home, a short horizon, fewer than 3 auditors
+   or an unreachable home counts as 0.
+4. **Roll over** before `T - min_unbond`: post the new bond, republish with both entries, then spend the old
+   bond after `T` (one transition into the new bond).
+5. **Claim drill (gate B2).** On a testnet with a witness you control as the "equivocator": run
+   three auditors (`python -m sigil.auditor run --key K --directory D --policy P --db auditor.db`;
+   the policy names the beneficiary address, `claimer_bps` and `"require_real_conflict": true`),
+   make that witness sign two transitions for one sigil, have a payer run `cli gossip --scan 20`
+   after receiving, then from an unrelated wallet
+   `cli claim-bond --bond bond.json --gossip --auditor URL --auditor URL --out receipt.json`.
+   Record the receipt, that `cli bonds` then reports the bond spent with value 0, and that a
+   second claim fails with `bond already spent`. Also record that one auditor alone cannot sign
+   and that a proof on an invented constellation is refused by every auditor.

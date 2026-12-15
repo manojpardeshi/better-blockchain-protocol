@@ -78,7 +78,13 @@ $S --wallet bob   balance; $S --wallet bob assets; $S --wallet bob export-dossie
 $S --wallet bob   trust <other-cid>               # accept parcels homed there too (by default a wallet
                                                    # trusts only its home and the directory's constellations)
 $S --wallet alice buy-stamps <cid> 10             # for homes whose witnesses require stamps
+$S --wallet bob   bonds <cid>                     # verify the bonds a constellation's witnesses publish; bond cover
+$S --wallet bob   gossip [--scan 20]              # exchange charters and equivocation proofs; --scan looks for conflicting votes
+$S --wallet dave  claim-bond --bond bond.json --gossip --auditor URL --auditor URL --out receipt.json
+$S --wallet bob   exposure [--values prices.json] # exposure per home against verified bond cover (an estimate)
 ```
+
+Witness bonds ([docs/design/BONDS.md](docs/design/BONDS.md)): a witness publishes a signed list of its bonds at `GET /v0/bonds` (`witnessd bonds-sign`, `--bonds FILE`), a holder verifies them with `bonds`, wallets collect equivocation proofs from the votes they see, and `claim-bond` spends a bond with a proof and the signatures of `k` independent auditors (`python -m sigil.auditor`). A bond covers equivocation only, not halts or censorship.
 
 After a quorum outage, `python3 -m sigil.cli --wallet alice pending` lists the full transaction IDs still pending in the saved wallet. This read-only command works offline and reports the wallet’s local view.
 
@@ -126,6 +132,7 @@ Payments are handed from holder to holder as files; no server stores them. Recei
 | `sigil/stamps.py` | Blind RSA stamps for paying witnesses |
 | `sigil/network.py` | In-process simulated network with fault injection |
 | `sigil/server.py`, `sigil/witnessd.py` | Wire protocol v0 (JSON over HTTP, including operator-only rotation and succession calls) and the witness and standby daemons |
+| `sigil/bonds.py`, `sigil/auditor.py`, `sigil/exposure.py` | Witness bonds: signed bonds document, bond verification and cover; the auditor service that countersigns a claim; the local exposure estimate and wallet cap ([design/BONDS.md](docs/design/BONDS.md)) |
 | `sigil/ratelimit.py` | Admission control: per-client rate limit (on by default off loopback), connection caps |
 | `rust/sigil-witness` | The Rust witness: wire-compatible drop-in for the Python daemon (spend, release, status, rotation, succession with standby members, stamps, gossip storage) |
 | `tests/` | Payments, security, recovery, rotation, succession, durability, deep confirmation, fuzzing, adversarial model checking |

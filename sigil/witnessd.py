@@ -353,7 +353,7 @@ def run(args) -> None:
     w = build_witness(args.key, args.registry, args.constellation, args.store, args.stamps, args.adopt,
                       args.init_stamps, args.require_existing_store)
     server = WitnessServer(w, args.host, args.port, admin_token=token, rate_limit=args.rate_limit,
-                           rate_burst=args.rate_burst, **_transport(args))
+                           rate_burst=args.rate_burst, bonds_file=args.bonds, **_transport(args))
     stop = _install_stop_handler()
     server.start()
     if w.cid is None:
@@ -368,6 +368,29 @@ def run(args) -> None:
     with server._lock:  # wait for an in-flight call to finish its write
         w.store.close()
     print("stopped", flush=True)
+
+
+def bonds_sign(args) -> dict:
+    """``bonds-sign``: write the signed bonds document; its ``seq`` is one more than the file's."""
+    import time
+
+    from .bonds import build_document
+    from .validate import Dossier
+    kp = load_key(args.key)
+    with open(args.dossier) as f:
+        raw = json.load(f)
+    dossier = Dossier.from_json(json.dumps(raw["dossier"] if "dossier" in raw else raw))
+    refs = []
+    for b in args.bond:
+        tid, _, i = b.partition(":")
+        refs.append({"tx": tid, "i": int(i)})
+    seq = 1
+    if os.path.exists(args.out):
+        with open(args.out) as f:
+            seq = int(json.load(f)["manifest"]["seq"]) + 1
+    doc = build_document(kp, args.constellation, dossier, refs, seq=seq, issued=int(time.time()))
+    _write_json(args.out, doc)
+    return {"witness": kp.pk, "seq": seq, "bonds": len(refs), "out": args.out}
 
 
 # --------------------------------------------------------------------- cli
@@ -455,7 +478,16 @@ def main(argv=None) -> None:
                         "non-loopback host, none on loopback)")
     r.add_argument("--rate-burst", type=int, metavar="B", default=DEFAULT_BURST,
                    help=f"requests a client may burst above the rate (default {DEFAULT_BURST})")
+    r.add_argument("--bonds", metavar="FILE",
+                   help="signed bonds document served at GET /v0/bonds (re-read on every request; see bonds-sign)")
     _add_transport(r)
+
+    bs = sub.add_parser("bonds-sign", help="sign the bonds document a witness serves (docs/design/BONDS.md 3)")
+    bs.add_argument("--key", required=True)
+    bs.add_argument("--constellation", required=True, help="the constellation this witness serves")
+    bs.add_argument("--bond", action="append", required=True, metavar="TID:I", help="a bond parcel (repeatable)")
+    bs.add_argument("--dossier", required=True, metavar="FILE", help="a dossier (or claim-bond bond file) holding their history")
+    bs.add_argument("--out", required=True, help="bonds document (its seq is raised if it already exists)")
 
     args = p.parse_args(argv)
     if args.cmd == "run" and args.init_stamps and not args.stamps:
@@ -477,6 +509,11 @@ def main(argv=None) -> None:
         reg[cid] = chain
         _write_json(args.out, reg)
         print(cid)
+    elif args.cmd == "bonds-sign":
+        try:
+            print(json.dumps(bonds_sign(args)))
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            raise SystemExit(f"sigil.witnessd: {type(e).__name__}: {e}") from None
     else:
         try:
             standby(args) if args.cmd == "standby" else run(args)

@@ -28,6 +28,7 @@ A wallet trusts by default only its home and the constellations its directory na
 | POST | `/v0/sell_stamp` | `{blinded: hex}` | blind signature (hex) |
 | POST | `/v0/heartbeat` | `{challenge}`: a string of 1 to 128 characters (SPEC §5.5) | `{constellation, version, witness, challenge, sig}`; only an active, unfrozen witness answers |
 | POST | `/v0/settle` | `{settlement}`: a settlement certificate `{header, inputs: [{parcel: {home, lock, salt}, seal}]}` (SPEC §3.12, §5.7), at most 512 KiB encoded, every seal from its home's current version | `{settled: [sigil, …]}`: the inputs living here that the witness held bound to exactly the certificate's binding, now settled (rate limited like every public call) |
+| GET | `/v0/bonds` | — | the witness's signed bonds document (below), or `null` if it publishes none |
 | POST | `/v0/freeze` (admin) | `{charter, checkpoint?}`: the next charter's body (SPEC §5.4) and, if it carries `checkpoint`, its checkpoint set `[[sigil, gen, tid], …]` (§5.7) | `{sig, snapshot}`; the snapshot leaves out the sigils of the checkpoint set |
 | POST | `/v0/adopt` (admin) | `{constellation, version, snapshots: [snapshot, …], checkpoint?}` (SPEC §5.4; `checkpoint` is required when the charter carries one) | `{constellation, version}` |
 | POST | `/v0/settled` (admin) | `{}` | `{settled: [[sigil, gen, tid], …], checkpointed: [[sigil, gen, tid], …]}`, sorted by sigil (SPEC §5.7) |
@@ -129,7 +130,7 @@ Charter rotations (SPEC §3.7) and equivocation proofs (SPEC §3.8) are public f
 
 **Admission.** Every item is verified before it is stored. Items that fail are dropped silently, and the counts in the reply show what was accepted.
 * A chain is accepted only if `Registry.add_chain` accepts it, which means it verifies from the cid and extends the known chain. A chain whose bodies match the known chain but whose signature subsets differ is treated as the same chain, not as a fork. A chain that diverges is never adopted. If both branches verify, the divergence is stored as fork evidence, one item per constellation.
-* A proof is accepted only if `verify_equivocation` holds and the accused key belongs to a charter version the receiver knows (`a.constellation`, `a.version`). The receiver keeps one proof per witness key.
+* A proof is accepted only if `verify_equivocation(proof, registry)` holds: the accused key belongs to the charter versions the receiver knows (`a.constellation`/`a.version` and `b`'s). The receiver keeps one proof per witness key.
 * A fork is accepted only if both branches verify against the shared prefix. The receiver keeps one fork per constellation, and at most 10 000 forks in all (anyone can fork a constellation whose keys they minted).
 
 On a witness, gossip uses the witness's own charter registry, so a verified rotation is served from `/v0/charters` straight away. Gossip state is not persisted, because it can be learned again from peers.
@@ -139,7 +140,7 @@ On a witness, gossip uses the witness's own charter registry, so a verified rota
 2. Admit what was pulled, in this order: charters, then forks, then proofs. That way a proof against a member of a rotation learned in the same round is not dropped.
 3. Push to each witness the longer chains, proofs and forks it lacks, in batches within the caps.
 
-A wallet builds its store as `GossipStore(network.registry)`, so newly learned charters reach its `TrustPolicy`. It then calls `store.apply(wallet.policy)` to convict every proven equivocator, and from then on that witness's votes no longer count toward seals. `equivocations_in(votes)` extracts proofs from any votes the wallet sees, such as STATUS replies or death proofs.
+A wallet builds its store as `GossipStore(network.registry)`, so newly learned charters reach its `TrustPolicy`. It then calls `store.apply(wallet.policy)` to convict every proven equivocator, and from then on that witness's votes no longer count toward seals. `equivocations_in(votes)` extracts proofs from any votes the wallet sees, such as STATUS replies or death proofs. The reference wallet does so itself (`Wallet.note_votes`): the votes of every STATUS reply, of the seals it receives and of the seals and conflicts of its own spends go into a bounded index (100 000 votes), the first proof per witness is kept in `state.json` (`proofs`) and convicts the witness. `cli gossip [--scan N]` runs a round for a wallet; `--scan` first asks the witnesses about the input sigils of the last N transitions the wallet holds, so a witness that showed one vote to a payer and another to someone else is caught. Detection needs someone to see both votes: an equivocator whose victims never compare notes is not caught.
 
 **Caps.** A message holds at most 64 charter chains, 1024 versions per chain, 64 proofs and 16 forks, within the 1 MiB body limit. A message over any cap is refused as a whole with `bad_request`. A charter names at most 128 witnesses and encodes to at most 64 KiB (SPEC §3.7); a chain holding a larger one does not verify, so it is dropped like any invalid item. A store accepts at most 10 000 new constellations, while extensions of known constellations are always accepted. A client reads at most 16 MiB from one witness per pull. If a witness holds more chains than that, the client asks for the chains of the constellations it is configured with one by one (`GET /v0/charters/<cid>`).
 
@@ -149,6 +150,28 @@ A wallet builds its store as `GossipStore(network.registry)`, so newly learned c
 * *Withholding.* A witness can refuse to serve or forward what it knows. A fact reaches a participant as long as one honest path exists to that participant. Clients pull from every witness, and any single honest relay is enough.
 * *Forks.* The first branch seen is kept, so different participants may hold different branches of a forked constellation. Fork evidence then spreads to all of them. A fork proves that the quorum of the forked-from version is compromised, and `fork_signers(fork)` names the keys that signed both branches. Holders should stop trusting that constellation. This is a policy decision, and gossip does not make it automatically. Signing two charters is not a §3.8 vote equivocation, so it does not unlock an `equivocation(witness)` bond.
 * *Staleness.* Until a participant learns a rotation, it counts votes against the older charter. Seals made under older versions stay valid (SPEC §9 covers long-range forgery and deep confirmation), so delayed gossip affects liveness, not safety.
+
+## Bonds
+
+A witness may publish the witness bonds that back it (docs/design/BONDS.md). The document is *discovery*, never evidence: a holder re-derives every fact from the bond parcel (its lock names the witness, its history proves it exists, a STATUS quorum proves it is unspent), so a wrong or missing document costs convenience, not safety.
+
+`GET /v0/bonds` replies `{"ok": doc}`, or `{"ok": null}` when there is no document. Both daemons serve the file named by `--bonds FILE` **byte for byte** (surrounding ASCII whitespace trimmed) inside `{"ok":` ... `}`, re-reading it on every request, so a bond can be added or rolled over with no restart; a file that is missing, larger than 4 MiB, or not a JSON object is served as `null`. The witness does not parse or trust the document. A client reads at most 4 MiB + 1 KiB.
+
+```json
+{"manifest": {"witness": "<pk>", "constellation": "<cid the witness serves>", "seq": 7, "issued": 1780000000,
+              "bonds": [{"home": "<cid>", "ref": {"tx": "<tid>", "i": 0}, "asset": "<id>", "amount": 50000, "unbond_time": 1795000000}]},
+ "sig": "<Ed25519 by the witness key over the manifest, tag 'bonds'>",
+ "dossier": {"transitions": {}, "seals": {}, "charters": {}}}
+```
+
+* `sig` is `KeyPair.sign("bonds", manifest)`. It shows that the witness's own key stands behind the listing; it says nothing about whether a bond is good. At most 16 entries; `asset`, `amount` and `unbond_time` are hints (verification uses the parcel).
+* `dossier` carries the history of every listed `ref` (`Dossier.ancestry`).
+* `seq` rises with every edit. A client remembers the highest `seq` it has seen per witness (wallet `state.json`, `bond_seqs`) and refuses a lower one.
+* `witnessd bonds-sign --key KEY --constellation CID --bond TID:I [--bond ...] --dossier FILE --out bonds.json` writes the document (its `seq` is one more than the file's, if it exists).
+
+**Auditors** (`python -m sigil.auditor run`, not a witness) serve `GET /v0/audit/info` -> `{pk, payout: {beneficiary: {home, lock}, claimer_bps}}` and `POST /v0/audit/sign` with `{bond: {ref, dossier}, proof, header, body, expires}` -> `{sig}`, the auditor's signature over `unlock_message(bond sigil, tid, expires)`. It signs only a claim that spends exactly the bond, pays `floor(amount * claimer_bps / 10000)` to the claimer and the rest to the beneficiary's `{home, lock}` (a fresh salt per claim), expires within the next hour, accuses the bond's witness with a proof about a charter it knows (`verify_equivocation(proof, registry)`), and is the first transition it ever signed for that bond (kept durably).
+
+**Proofs and charters.** `verify_equivocation(proof)` checks two valid conflicting votes and nothing else, because a lock cannot know any charter. With a registry (`verify_equivocation(proof, registry)`) both votes must also name a `(constellation, version)` charter that lists the accused witness. `TrustPolicy.convict`, `GossipStore.add_proof`, `Wallet.add_proof` and the auditor pass one, so an operator cannot convict, or have an auditor pay for, a witness on a constellation it invented.
 
 ## Files
 
