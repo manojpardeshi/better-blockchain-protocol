@@ -4,6 +4,8 @@ Priority: **prove it first**. Every phase ends with something testable, and the 
 
 Status legend: ⬜ not started · 🟨 in progress · ✅ done
 
+v1 scope and the designs for the open Phase 4 stamp and bond items: [V1_SCOPE.md](V1_SCOPE.md), [design/PAID_STAMPS.md](design/PAID_STAMPS.md), [design/BONDS.md](design/BONDS.md) (designs only, not implemented).
+
 ## Phase 0: Harden v0
 | | Item | Why |
 |---|---|---|
