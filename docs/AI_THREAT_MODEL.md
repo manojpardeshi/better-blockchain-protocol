@@ -24,7 +24,8 @@ The honest conclusion first:
 > phishing operators, finding the one implementation bug, and racing timing
 > windows. The residual risk is almost entirely here.
 
-This review found **six defects**, summarised in [§3](#3-findings). After the
+The original review found **six defects** and a later resource pass a seventh (BUG-7);
+all seven are listed in [§3](#3-findings) and all are **fixed** on `main`. After the
 review, BUG-1 (critical: a counterfeit through the holder's verifier cache),
 BUG-3 and BUG-4 were fixed, along with the `sig`/`multi` CPU amplification
 (`MAX_KEYS`); their tests are now regression tests in
@@ -32,7 +33,7 @@ BUG-3 and BUG-4 were fixed, along with the `sig`/`multi` CPU amplification
 parallel and is now a regression test. Three more attack hypotheses tested here
 (dossier merge poisoning, the default trust policy accepting a payer's rogue home,
 and shared-control locks accepted as payment) were also fixed by that wallet work.
-Per the task, nothing in `sigil/` was changed here.
+The original review itself changed nothing in `sigil/`; the fixes came afterwards.
 
 A later pass closed the denial-of-service gaps of [§2.6](#26-resource-exhaustion-t5)
 in both witnesses: admission control by default on open listeners, bounds on what
@@ -92,6 +93,10 @@ column is the rank.
 | 8 (T7) | **Deanonymisation from dossiers** | privacy | nothing today (ancestry is in the clear) | **High** for privacy, no loss of funds | **P2/P3** |
 | 9 (T4) | **Griefing via lying STATUS / partitions** | liveness | honest STATUS, honest majority | **Low–Medium** (BUG-2 fixed; induced owner equivocation remains) | **P2** |
 | 10 (T8) | **Quantum / cryptanalysis** | everything | unbroken Ed25519 / RSA-2048 | **Low now, catastrophic later** | **P2 plan, P3 implementation** |
+
+Every `BUG-n` named in the table above is fixed on `main` and has a regression test
+([§3](#3-findings)). The residual-risk column describes what remains after those fixes,
+not open exploits.
 
 ---
 

@@ -52,7 +52,7 @@ This is a substantial research implementation, not a production payment network.
 - Python model checking, fuzzing, conformance, red-team, chaos, and real-process integration tests
 - Rust/Python interoperability and golden-vector tests
 
-Local verification completed successfully on 2026-11-14: `python3 -m unittest discover -v` ran **249 tests** successfully in about 106 seconds. It emitted one non-fatal SQLite resource warning from a test that leaves a store connection open; this is a test cleanup issue, not a demonstrated protocol failure.
+The Python suite (`python3 -m unittest discover`) currently runs **461 tests**, all passing; the count grows as tests are added, so run the command for the current figure. A few tests used to leave sockets or store connections open and emitted resource warnings; those in the tests are fixed, and the remaining ones come from the HTTP client in `sigil/server.py` (a response object that is not closed). They are test and client cleanup issues, not demonstrated protocol failures.
 
 ## Main risks and open work
 
