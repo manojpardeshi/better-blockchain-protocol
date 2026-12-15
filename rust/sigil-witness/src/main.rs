@@ -215,7 +215,7 @@ enum Cmd {
 fn load_desk_config(path: &str) -> Result<Json, String> {
     let bad = || {
         format!(
-            "{path}: a desk config is {{url, pk, asset, amount, max_batch}}: an http(s) url, string pk and asset, \
+            "{path}: a desk config is {{url, pk, asset, amount, max_batch}}: an http(s) url, a 64-hex-digit pk, a string asset, \
              positive integer amount, max_batch in 1..1024"
         )
     };
@@ -229,7 +229,7 @@ fn load_desk_config(path: &str) -> Result<Json, String> {
     };
     let ok = m.len() == 5
         && text_of("url").is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
-        && text_of("pk").is_some()
+        && text_of("pk").is_some_and(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
         && text_of("asset").is_some()
         && int_of("amount").is_some_and(|a| a > 0)
         && int_of("max_batch").is_some_and(|b| (1..=1024).contains(&b));

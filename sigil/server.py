@@ -601,14 +601,14 @@ def _stamp_key(pub) -> dict | None:
 
 def _desk_advert(d) -> dict | None:
     """The stamp desk a witness advertises in ``/v0/info``, or None if it is not a well-formed
-    advertisement (``url`` an http(s) URL, ``pk`` and ``asset`` strings, ``amount`` a positive int,
+    advertisement (``url`` an http(s) URL, ``pk`` 64 lowercase hex characters, ``asset`` a string, ``amount`` a positive int,
     ``max_batch`` an int in 1..1024). A malformed one counts as no desk, never as an error."""
     if not isinstance(d, dict):
         return None
     url, pk, asset = d.get("url"), d.get("pk"), d.get("asset")
     amount, batch = d.get("amount"), d.get("max_batch")
-    if not (isinstance(url, str) and url.startswith(("http://", "https://")) and isinstance(pk, str) and pk
-            and isinstance(asset, str) and asset and _is_int(amount) and amount > 0
+    if not (isinstance(url, str) and url.startswith(("http://", "https://")) and isinstance(pk, str)
+            and len(pk) == 64 and all(c in "0123456789abcdef" for c in pk) and isinstance(asset, str) and asset and _is_int(amount) and amount > 0
             and _is_int(batch) and 1 <= batch <= 1024):
         return None
     return {"url": url.rstrip("/"), "pk": pk, "asset": asset, "amount": amount, "max_batch": batch}
