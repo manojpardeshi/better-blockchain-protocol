@@ -6,16 +6,20 @@ import hashlib
 import io
 import json
 import signal
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
+from sigil import Network
 from sigil.charter import (Registry, charter_body, charter_hash, checkpoint_hash,
                            constellation_id, sign_charter, successor_clause)
 from sigil.crypto import KeyPair
 from sigil.witnessd import load_registry
+from sigil.server import WitnessServer
 from testnet.launcher import Testnet
+from tests.tls_pki import Pki
 from testnet.preflight import check, main
 
 
@@ -314,3 +318,103 @@ class TestnetPreflightTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestnetPreflightRequireTlsTests(unittest.TestCase):
+    """``--require-tls``: https endpoints with verifying certificates that refuse operator calls."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="sigil-preflight-tls-")
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.pki = Pki(self.dir, "good")
+        self.cert, self.key = self.pki.issue()
+        self.sim = Network()
+        self.cid = self.sim.create_constellation("tlsnet", n=1)
+        self.witness = self.sim.all_witnesses(self.cid)[0]
+
+    def serve(self, **kw):
+        server = WitnessServer(self.witness, **kw).start()
+        self.addCleanup(server.stop)
+        return server
+
+    def directory(self, url, **extra):
+        return {"constellations": {self.cid: [url]}, **extra}
+
+    def check(self, url, **kw):
+        return check(self.directory(url), self.sim.registry, timeout=2, require_tls=True, **kw)
+
+    def test_verified_https_with_refused_operator_calls_passes(self):
+        for kw in ({"admin_token": "tok"}, {"admin_token": "tok", "admin_port": 0}, {}):
+            with self.subTest(kw=kw):
+                server = self.serve(tls_cert=self.cert, tls_key=self.key, **kw)
+                self.assertEqual(self.check(server.url, cafile=self.pki.ca_file), [])
+
+    def test_plain_http_is_a_failure(self):
+        server = self.serve(admin_token="tok")
+        errors = self.check(server.url)  # no --allow-http: already refused as a public URL
+        self.assertTrue(any("must use HTTPS" in e for e in errors), errors)
+        errors = self.check(server.url, allow_http=True)  # as a library call that allows http
+        self.assertTrue(any("TLS required" in e for e in errors), errors)
+
+    def test_untrusted_certificate_is_a_failure(self):
+        server = self.serve(tls_cert=self.cert, tls_key=self.key, admin_token="tok")
+        other = Pki(self.dir, "other")
+        for cafile in (None, other.ca_file):  # system trust does not know the test CA either
+            errors = self.check(server.url, cafile=cafile)
+            self.assertTrue(any("certificate does not verify" in e for e in errors), errors)
+
+    def test_certificate_for_another_host_is_a_failure(self):
+        cert, key = self.pki.issue("elsewhere", dns=("elsewhere.example",), ips=("10.1.2.3",))
+        server = self.serve(tls_cert=cert, tls_key=key, admin_token="tok")
+        errors = self.check(server.url, cafile=self.pki.ca_file)
+        self.assertTrue(any("certificate does not verify" in e for e in errors), errors)
+
+    def test_accepted_operator_call_is_a_failure(self):
+        server = self.serve(tls_cert=self.cert, tls_key=self.key, admin_token="tok")
+        server.check_admin = lambda header: None  # a misconfigured server: no authentication
+        errors = self.check(server.url, cafile=self.pki.ca_file)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("unauthenticated operator call", errors[0])
+        self.assertIn("HTTP 200", errors[0])
+
+    def test_without_the_flag_nothing_is_required(self):
+        server = self.serve(admin_token="tok")
+        self.assertEqual(check(self.directory(server.url), self.sim.registry, timeout=2, allow_http=True), [])
+
+    def test_main_reads_the_directory_ca_and_reports_codes(self):
+        server = self.serve(tls_cert=self.cert, tls_key=self.key, admin_token="tok")
+        registry_path = os.path.join(self.dir, "registry.json")
+        directory_path = os.path.join(self.dir, "directory.json")
+        report = os.path.join(self.dir, "report.json")
+        with open(registry_path, "w") as f:
+            json.dump({cid: self.sim.registry.chain(cid) for cid in self.sim.registry.ids()}, f)
+        args = ["--registry", registry_path, "--directory", directory_path, "--require-tls",
+                "--timeout", "2", "--report-json", report]
+        with open(directory_path, "w") as f:
+            json.dump(self.directory(server.url, ca="missing-ca.pem"), f)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(main(args), 1, out.getvalue())
+        self.assertIn("no such file", out.getvalue())
+        with open(directory_path, "w") as f:  # a relative path is relative to the directory file
+            json.dump(self.directory(server.url, ca=os.path.basename(self.pki.ca_file)), f)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(args), 0)
+        with open(directory_path, "w") as f:
+            json.dump(self.directory(server.url, ca=self.pki.ca_pem), f)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(main(args), 0, out.getvalue())
+        with open(report) as f:
+            self.assertEqual(json.load(f)["errors"], [])
+        with open(directory_path, "w") as f:
+            json.dump(self.directory(server.url), f)  # no "ca": system trust rejects the test CA
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(args), 1)
+        with open(report) as f:
+            self.assertIn("certificate_not_verified", json.load(f)["errors"])
+
+    def test_require_tls_contradicts_allow_http(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main(["--registry", "r.json", "--directory", "d.json", "--require-tls", "--allow-http"])
