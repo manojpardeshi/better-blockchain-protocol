@@ -25,7 +25,10 @@ def post(url: str, path: str, body: dict, token: str | None = None, raw: bytes |
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
     try:
-        c.request("POST", path, body=raw if raw is not None else json.dumps(body).encode(), headers=headers)
+        try:
+            c.request("POST", path, body=raw if raw is not None else json.dumps(body).encode(), headers=headers)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the server refused an oversized body and closed before we finished sending it
         r = c.getresponse()
         return r.status, json.loads(r.read())
     finally:
@@ -91,7 +94,7 @@ class GateTests(unittest.TestCase):
         return post(srv.url, "/v0/sell_stamp", {"blinded": "2"}, token)[0]
 
     def test_sell_stamp_body_is_capped_at_one_mebibyte(self):
-        status, out = post(self.srv.url, "/v0/sell_stamp", {}, STAMP, raw=b'{"blinded": "' + b"1" * (2 << 20) + b'"}')
+        status, out = post(self.srv.url, "/v0/sell_stamp", {}, STAMP, raw=b'{"blinded": "' + b"1" * (1 << 20) + b'"}')
         self.assertEqual((status, out["error"]), (400, "bad_request"))
 
     def test_spend_with_a_stamp_from_the_operator_path_redeems_once(self):
