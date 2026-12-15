@@ -382,7 +382,8 @@ class Desk:
         return _dossier_of(payment.get("dossier")), refs
 
     def _within_limits(self, dossier: Dossier) -> bool:
-        """The V1_SCOPE 5.1 limits that need no verification to check."""
+        """The limits that need no verification to check. The seal cap (64 per new transition, in total)
+        is the desk's own: the validator bounds neither a transition's inputs nor its seals."""
         held = self.wallet.dossier.transitions
         return (sum(1 for t in dossier.transitions if t not in held) <= self.max_transitions
                 and len(dossier.seals) <= 64 * self.max_transitions

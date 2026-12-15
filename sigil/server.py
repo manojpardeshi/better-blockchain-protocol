@@ -54,6 +54,7 @@ FEATURES = ["checkpoint"]
 # can also freeze or adopt.
 ADMIN_METHODS = ("freeze", "adopt", "settled", "sell_stamp")
 SCOPED_METHODS = ("sell_stamp",)
+MAX_BONDS_FILE = 4 << 20  # GET /v0/bonds: the largest bonds document served or read (docs/design/BONDS.md 3.2)
 
 
 # --------------------------------------------------------------------- TLS
@@ -168,16 +169,18 @@ class WitnessServer:
     """
 
     admin_methods = ADMIN_METHODS
+    serves_bonds = True
 
     def __init__(self, witness: Witness, host: str = "127.0.0.1", port: int = 0, *,
                  admin_token: str | None = None, rate_limit: float | None = None,
                  rate_burst: int = DEFAULT_BURST, tls_cert: str | None = None, tls_key: str | None = None,
-                 admin_host: str = "127.0.0.1", admin_port: int | None = None,
+                 admin_host: str = "127.0.0.1", admin_port: int | None = None, bonds_file: str | None = None,
                  stamp_token: str | None = None, desk: dict | None = None):
         if (tls_cert is None) != (tls_key is None):
             raise ValueError("tls_cert and tls_key go together")
         if admin_port is not None and admin_token is None:
             raise ValueError("an admin listener needs an admin token")
+        self.bonds_file = bonds_file  # the signed bonds document served at GET /v0/bonds (re-read per request)
         self.witness = witness
         self.admin_token = admin_token
         self.stamp_token = stamp_token
@@ -245,6 +248,8 @@ class WitnessServer:
                     # One constellation's chain ([] if unknown): what a client needs, however
                     # many other chains gossip has handed this witness. One path segment.
                     return self._reply(200, {"ok": server.witness.registry.chain(urllib.parse.unquote(cid))})
+                if path == "/v0/bonds" and server.serves_bonds:
+                    return self._reply_bytes(200, server.bonds_reply())
                 if path == "/v0/proofs":
                     with server._lock:
                         snap = {"proofs": list(server.gossip.proofs.values()),
@@ -292,7 +297,9 @@ class WitnessServer:
                     self._reply(500, {"error": "internal", "message": "internal error", "vote": None})
 
             def _reply(self, code, obj, headers=None):
-                data = json.dumps(obj).encode()
+                self._reply_bytes(code, json.dumps(obj).encode(), headers)
+
+            def _reply_bytes(self, code, data, headers=None):
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
@@ -334,6 +341,20 @@ class WitnessServer:
         return {"pk": w.pk, "constellation": w.cid, "version": w.version, "frozen": w.frozen,
                 "stamps": _pub_out(w.stamps.public) if w.stamps is not None else None, "features": FEATURES,
                 "desk": self.desk}
+
+    def bonds_reply(self) -> bytes:
+        """The body of ``GET /v0/bonds``: ``{"ok": <the bonds file>}``, byte for byte as the file
+        holds it (surrounding whitespace trimmed), or ``{"ok": null}`` if there is no usable file
+        (none set, missing, over ``MAX_BONDS_FILE``, or not JSON). The witness neither parses nor
+        trusts the document: whoever reads it verifies it (docs/design/BONDS.md 3.2)."""
+        try:
+            with open(self.bonds_file, "rb") as f:
+                raw = f.read(MAX_BONDS_FILE + 1).strip(b" \t\n\r\x0c")
+            if len(raw) <= MAX_BONDS_FILE and isinstance(json.loads(raw), dict):
+                return b'{"ok":' + raw + b"}"
+        except (OSError, TypeError, ValueError, RecursionError):
+            pass
+        return b'{"ok":null}'
 
     def check_admin(self, header, method: str = "") -> None:
         """Refuse an operator call unless it carries a token that authorises ``method``.
@@ -440,6 +461,7 @@ class StandbyServer(WitnessServer):
     """
 
     admin_methods = STANDBY_ADMIN_METHODS
+    serves_bonds = False  # a standby member publishes no bonds document (as the Rust standby router)
 
     def __init__(self, standby, host: str = "127.0.0.1", port: int = 0, *, admin_token: str | None = None,
                  members: list | None = None, probe_every: float | None = None,
@@ -965,6 +987,15 @@ class RemoteWitness:
 
     # Gossip (docs/WIRE.md "Gossip"). Nothing pulled is trusted: the caller
     # admits it through a ``GossipStore``, which verifies every item.
+
+    def bonds(self) -> dict | None:
+        """The witness's signed bonds document, or None if it publishes none. Nothing in it is
+        trusted: ``bonds.verify_manifest`` checks it (docs/design/BONDS.md 3)."""
+        doc = self._get("bonds", MAX_BONDS_FILE + 1024)
+        if doc is not None and not (isinstance(doc, dict) and isinstance(doc.get("manifest"), dict)
+                                    and isinstance(doc.get("sig"), str)):
+            raise self._malformed("bonds")
+        return doc
 
     def proofs(self) -> dict:
         """The ``{proofs, forks}`` the witness holds (each item verified by the caller)."""

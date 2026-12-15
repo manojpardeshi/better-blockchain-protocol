@@ -5,20 +5,30 @@
 Only GET /v0/info and GET /v0/charters/<cid> are sent, plus (for a member that advertises stamps) one
 tokenless POST /v0/sell_stamp, which must be refused. This is a configuration
 and reachability check, not a safety proof or a replacement for operator drills.
+
+With ``--require-tls`` (release gate A2, docs/RELEASE_GATES.md) the check also
+fails when a public endpoint is not ``https://``, when its certificate does not
+verify (system trust, or the directory's top-level ``"ca"``: a path relative to
+the directory file, or PEM text), and when an unauthenticated operator call on
+the public endpoint is not refused (one harmless POST per endpoint, see
+``_operator_call_refused``).
 """
 
 import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
+import http.client
 import math
 import os
+import socket
+import ssl
 import tempfile
 from urllib.parse import urlsplit
 
 from sigil.charter import Registry
 from sigil.encoding import load_unique_json
-from sigil.server import RemoteStandby, RemoteWitness, Unreachable
+from sigil.server import RemoteStandby, RemoteWitness, Unreachable, tls_client_context
 from sigil.witness import Rejected
 
 
@@ -39,9 +49,62 @@ def _url_error(url, allow_http: bool) -> str | None:
     return None
 
 
+def _tls_problem(url: str, cafile: str | None, timeout: float) -> str | None:
+    """Why a TLS handshake with ``url`` fails verification (chain or host name), else ``None``.
+
+    A connection failure is not reported here: the info read reports an unreachable endpoint.
+    """
+    parsed = urlsplit(url)
+    try:
+        raw = socket.create_connection((parsed.hostname, parsed.port or 443), timeout)
+    except OSError:
+        return None
+    try:
+        with tls_client_context(cafile).wrap_socket(raw, server_hostname=parsed.hostname):
+            return None
+    except ssl.SSLCertVerificationError as exc:
+        return f"certificate does not verify: {exc.verify_message or exc}"
+    except (ssl.SSLError, OSError) as exc:
+        return f"TLS handshake failed: {getattr(exc, 'reason', None) or exc}"
+    finally:
+        raw.close()
+
+
+# The unauthenticated operator probe. ``settled`` is an operator call on both daemons
+# (ADMIN_METHODS and STANDBY_ADMIN_METHODS) whose only effect is to *read* the settled-record
+# list (``Witness.settled_records``), so even a misconfigured server that accepted it without
+# authentication would change no state; ``freeze``, ``adopt``, ``standby``, ``succeed`` and
+# ``probe`` would all mutate. It is sent with no ``Authorization`` header and an empty object:
+# the daemons check the operator token (or refuse on a deployment with a separate admin
+# listener) before reading the body, so a correct deployment answers 403 either way.
+_OPERATOR_PROBE_PATH = "/v0/settled"
+
+
+def _operator_call_refused(url: str, cafile: str | None, timeout: float) -> str | None:
+    """``None`` if an unauthenticated operator call on the public ``url`` is refused (HTTP 401
+    or 403), else what was seen instead. An unreachable endpoint is reported by the info read."""
+    parsed = urlsplit(url)
+    if parsed.scheme == "https":
+        conn = http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=timeout,
+                                           context=tls_client_context(cafile))
+    else:
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout)
+    try:
+        conn.request("POST", _OPERATOR_PROBE_PATH, body=b"{}", headers={"Content-Type": "application/json"})
+        status = conn.getresponse().status  # redirects are not followed
+    except (OSError, http.client.HTTPException):
+        return None
+    finally:
+        conn.close()
+    if status in (401, 403):
+        return None
+    return f"HTTP {status}"
+
+
 def check(directory: dict, registry: Registry, *, timeout: float = 3.0,
-          allow_http: bool = False) -> list[str]:
-    """Return every configuration or endpoint mismatch; never send an admin call."""
+          allow_http: bool = False, require_tls: bool = False, cafile: str | None = None) -> list[str]:
+    """Return every configuration or endpoint mismatch; only the harmless, unauthenticated
+    operator probe of ``require_tls`` (see ``_operator_call_refused``) is ever a POST."""
     errors = []
     if not isinstance(directory, dict) or not isinstance(directory.get("constellations"), dict):
         return ["directory must contain a constellations object"]
@@ -94,8 +157,21 @@ def check(directory: dict, registry: Registry, *, timeout: float = 3.0,
                     errors.append(f"{cid} {role} {url}: URL reused in directory")
                     continue
                 used_endpoints.add(endpoint)
+                if require_tls:
+                    if parsed.scheme != "https":
+                        errors.append(f"{cid} {role} {url}: TLS required: public endpoint is not https")
+                        continue
+                    problem = _tls_problem(url, cafile, timeout)
+                    if problem:
+                        errors.append(f"{cid} {role} {url}: {problem}")
+                        continue
+                    rejected = _operator_call_refused(url, cafile, timeout)
+                    if rejected:
+                        errors.append(f"{cid} {role} {url}: unauthenticated operator call on the public "
+                                      f"endpoint was not refused ({rejected})")
                 try:
-                    client = (RemoteStandby if role == "standby" else RemoteWitness)(url, timeout=timeout)
+                    tls = {} if cafile is None else {"cafile": cafile}
+                    client = (RemoteStandby if role == "standby" else RemoteWitness)(url, timeout=timeout, **tls)
                     info = client._info()
                     chain = client.chain(cid)
                 except Exception as exc:
@@ -138,6 +214,10 @@ _ERROR_CODES = (
     ("directory must contain", "invalid_directory"),
     ("directory committees must be", "invalid_committees"),
     ("directory has no constellations", "empty_directory"),
+    ("TLS required: public endpoint", "tls_required"),
+    ("certificate does not verify", "certificate_not_verified"),
+    ("TLS handshake failed", "tls_handshake_failed"),
+    ("unauthenticated operator call", "public_operator_call_not_refused"),
     ("committee has no constellation entry", "orphan_committee"),
     ("invalid constellation ID", "invalid_constellation_id"),
     ("missing verified registry chain", "missing_registry_chain"),
@@ -192,6 +272,21 @@ def _write_report(path: str, *, registry_hash: str | None, directory_hash: str |
             os.unlink(temp_path)
 
 
+def _directory_ca(directory, directory_path: str) -> str | None:
+    """The directory's ``"ca"`` (PEM text, or a path relative to the directory file), else ``None``."""
+    ca = directory.get("ca") if isinstance(directory, dict) else None
+    if ca is None:
+        return None
+    if not isinstance(ca, str) or not ca:
+        raise ValueError('directory "ca" must be a path or PEM text')
+    if "-----BEGIN" in ca:
+        return ca
+    path = ca if os.path.isabs(ca) else os.path.join(os.path.dirname(os.path.abspath(directory_path)), ca)
+    if not os.path.isfile(path):
+        raise ValueError(f'directory "ca": no such file: {path}')
+    return path
+
+
 def _read_inputs_with_hashes(registry_path: str, directory_path: str):
     """Parse the same bytes whose hashes are recorded in the evidence report."""
     hashes = [None, None]
@@ -216,10 +311,15 @@ def main(argv=None) -> int:
     parser.add_argument("--directory", required=True, help="published network directory JSON")
     parser.add_argument("--timeout", type=float, default=3.0, help="per socket timeout in seconds")
     parser.add_argument("--allow-http", action="store_true", help="allow HTTP for a local or protected testnet")
+    parser.add_argument("--require-tls", action="store_true",
+                        help="also fail unless every public endpoint is https with a verifying certificate "
+                             "(system trust or the directory's \"ca\") and refuses an unauthenticated operator call")
     parser.add_argument("--report-json", metavar="PATH", help="write a redacted JSON evidence report")
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be a positive finite number")
+    if args.require_tls and args.allow_http:
+        parser.error("--require-tls contradicts --allow-http")
     if args.report_json and os.path.exists(args.report_json):
         if any(os.path.samefile(args.report_json, path)
                for path in (args.registry, args.directory) if os.path.exists(path)):
@@ -239,6 +339,7 @@ def main(argv=None) -> int:
         for cid, chain in contents[0].items():
             registry.add_chain(cid, chain)
         directory = contents[1]
+        cafile = _directory_ca(directory, args.directory)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
         print(f"preflight: invalid input: {exc}")
         if args.report_json:
@@ -248,7 +349,8 @@ def main(argv=None) -> int:
             except OSError as report_exc:
                 print(f"preflight: report write failed: {report_exc}")
         return 1
-    errors = check(directory, registry, timeout=args.timeout, allow_http=args.allow_http)
+    errors = check(directory, registry, timeout=args.timeout, allow_http=args.allow_http,
+                   require_tls=args.require_tls, cafile=cafile)
     for error in errors:
         print(f"FAIL {error}")
     if args.report_json:

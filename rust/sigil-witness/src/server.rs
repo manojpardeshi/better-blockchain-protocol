@@ -10,6 +10,7 @@
 //! | POST   | `/v0/status`    | `{sigil}`           | `{gen, tid, votes}`    |
 //! | POST   | `/v0/sell_stamp`| `{blinded: hex}` (admin or stamp token) | blind signature (hex)  |
 //! | GET    | `/v0/proofs`    | —                   | `{proofs, forks}`      |
+//! | GET    | `/v0/bonds`     | —                   | the signed bonds document, or `null` (docs/design/BONDS.md) |
 //! | POST   | `/v0/gossip`    | `{charters?, proofs?, forks?}` | `{charters, proofs, forks}` (counts accepted) |
 //! | POST   | `/v0/freeze`    | `{charter}` (admin) | `{sig, snapshot}`      |
 //! | POST   | `/v0/adopt`     | `{constellation, version, snapshots}` (admin) | `{constellation, version}` |
@@ -43,6 +44,9 @@
 //! Admission control (docs/WIRE.md, [`crate::ratelimit`]): [`router_with_limits`] answers a
 //! client over its token bucket with HTTP 429 `rejected` before the call runs, and [`serve`]
 //! caps open connections and closes those that wait on their client too long.
+
+// A handler's error is the HTTP response it answers with, so the large `Err` is by design.
+#![allow(clippy::result_large_err)]
 
 use std::future::Future;
 use std::io;
@@ -109,6 +113,38 @@ struct App {
     w: Arc<Witness>,
     admin_token: Option<Arc<str>>,
     stamp_token: Option<Arc<str>>,
+    /// The signed bonds document served at `GET /v0/bonds`, re-read on every request.
+    bonds: Option<Arc<str>>,
+}
+
+/// The largest bonds document served (docs/design/BONDS.md 3.2).
+pub const MAX_BONDS_FILE: usize = 4 << 20;
+
+/// The body of `GET /v0/bonds`: `{"ok":` + the file's bytes (surrounding whitespace trimmed) + `}`
+/// if it is a JSON object within [`MAX_BONDS_FILE`], else `{"ok":null}`. The witness neither
+/// interprets nor trusts the document: whoever reads it verifies it. The Python daemon
+/// returns the same bytes for the same file.
+pub fn bonds_body(path: Option<&str>) -> Vec<u8> {
+    use std::io::Read;
+    const NONE: &[u8] = b"{\"ok\":null}";
+    let Some(path) = path else { return NONE.to_vec() };
+    let mut raw = Vec::new();
+    let read = std::fs::File::open(path).and_then(|f| f.take(MAX_BONDS_FILE as u64 + 1).read_to_end(&mut raw));
+    if read.is_err() {
+        return NONE.to_vec();
+    }
+    // The Python daemon strips the same five bytes.
+    let ws = |c: &u8| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
+    let start = raw.iter().position(|c| !ws(c)).unwrap_or(raw.len());
+    let end = raw.iter().rposition(|c| !ws(c)).map_or(start, |i| i + 1);
+    let doc = &raw[start..end];
+    if doc.len() > MAX_BONDS_FILE || !matches!(parse_with_depth(doc, 64), Ok(Json::Obj(_))) {
+        return NONE.to_vec();
+    }
+    let mut out = b"{\"ok\":".to_vec();
+    out.extend_from_slice(doc);
+    out.push(b'}');
+    out
 }
 
 /// The router without rotation calls (no admin token).
@@ -125,24 +161,31 @@ pub fn router_with_admin(w: Arc<Witness>, admin_token: Option<String>) -> Router
 /// bucket in `limiter` (the client is the peer address [`serve`] records; without one, all
 /// requests share one bucket).
 pub fn router_with_limits(w: Arc<Witness>, admin_token: Option<String>, limiter: Option<Arc<RateLimiter>>) -> Router {
-    router_with_tokens(w, admin_token, None, limiter)
+    router_with_bonds(w, admin_token, None, limiter, None)
 }
 
 /// [`router_with_limits`], with a scoped `stamp_token` that authorises `/v0/sell_stamp` alone.
-pub fn router_with_tokens(
+pub fn router_with_tokens(w: Arc<Witness>, admin_token: Option<String>, stamp_token: Option<String>, limiter: Option<Arc<RateLimiter>>) -> Router {
+    router_with_bonds(w, admin_token, stamp_token, limiter, None)
+}
+
+/// [`router_with_tokens`], serving the signed bonds document in `bonds` (a file) at `GET /v0/bonds`.
+pub fn router_with_bonds(
     w: Arc<Witness>,
     admin_token: Option<String>,
     stamp_token: Option<String>,
     limiter: Option<Arc<RateLimiter>>,
+    bonds: Option<String>,
 ) -> Router {
     let r = Router::new()
         .route("/v0/info", get(info))
         .route("/v0/charters", get(charters))
         .route("/v0/charters/:cid", get(charter_chain))
         .route("/v0/proofs", get(proofs))
+        .route("/v0/bonds", get(bonds_doc))
         .route("/v0/:method", post(call).fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) }))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) })
-        .with_state(App { w, admin_token: admin_token.map(Arc::from), stamp_token: stamp_token.map(Arc::from) });
+        .with_state(App { w, admin_token: admin_token.map(Arc::from), stamp_token: stamp_token.map(Arc::from), bonds: bonds.map(Arc::from) });
     limited(r, limiter, &ADMIN_METHODS)
 }
 
@@ -214,6 +257,12 @@ async fn charters(State(app): State<App>) -> Response {
 /// chains gossip has handed this witness.
 async fn charter_chain(State(app): State<App>, Path(cid): Path<String>) -> Response {
     reply(StatusCode::OK, &obj([("ok", Json::Arr(app.w.registry().raw_chain(&cid).to_vec()))]))
+}
+
+async fn bonds_doc(State(app): State<App>) -> Response {
+    let path = app.bonds.clone();
+    let body = tokio::task::spawn_blocking(move || bonds_body(path.as_deref())).await.unwrap_or_else(|_| bonds_body(None));
+    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body).into_response()
 }
 
 async fn proofs(State(app): State<App>) -> Response {

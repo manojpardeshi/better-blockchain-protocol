@@ -322,7 +322,11 @@ async fn standby_over_http() {
     assert_eq!((c, r.get("ok").and_then(|o| o.get("answered"))), (200, Some(&Json::Int(0))), "an unreachable member does not count");
     let (c, _) = http(addr, "POST", "/v0/probe", Some("Bearer t"), r#"{"urls":"x"}"#).await;
     assert_eq!(c, 400);
-    for url in ["https://127.0.0.1:9", "http://127.0.0.1", "http://127.0.0.1:9/v0"] {
+    // https:// members are accepted (their certificate is verified when probed; this one is
+    // unreachable, so it does not answer).
+    let (c, r) = http(addr, "POST", "/v0/probe", Some("Bearer t"), r#"{"urls":["https://127.0.0.1:9"]}"#).await;
+    assert_eq!((c, r.get("ok").and_then(|o| o.get("answered"))), (200, Some(&Json::Int(0))));
+    for url in ["ftp://127.0.0.1:9", "https://user@127.0.0.1:9", "https://127.0.0.1", "http://127.0.0.1", "http://127.0.0.1:9/v0"] {
         let body = format!(r#"{{"urls":["{url}"]}}"#);
         let (c, r) = http(addr, "POST", "/v0/probe", Some("Bearer t"), &body).await;
         assert_eq!((c, r.get("error").and_then(Json::as_str)), (400, Some("bad_request")), "{url}");

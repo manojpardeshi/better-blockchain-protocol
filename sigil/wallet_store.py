@@ -296,6 +296,10 @@ def save(wallet: Wallet, wallet_dir: str) -> None:
         "stamps": {pk: list(v) for pk, v in wallet.stamps.items() if v},
         "stamp_orders": wallet.stamp_orders,
         "confirmed": sorted(list(c) for c in wallet._confirmed),
+        # Equivocation proofs found (docs/design/BONDS.md 5.1) and the local exposure cap (6).
+        "proofs": wallet.proofs,
+        "max_exposure": wallet.max_exposure,
+        "bond_seqs": wallet.bond_seqs,
     }
     _atomic_write(os.path.join(wallet_dir, STATE), json.dumps(state, sort_keys=True), 0o600)
 
@@ -392,4 +396,7 @@ def _restore(wallet_dir: str, network, state: dict, passphrase: str | None = Non
         raise ValueError("invalid stamp_orders in wallet state")
     w.stamp_orders = orders
     w._confirmed = {tuple(c) for c in state["confirmed"]}
+    w.proofs = dict(state.get("proofs", {}))
+    w.max_exposure = {h: dict(a) for h, a in state.get("max_exposure", {}).items()}
+    w.bond_seqs = dict(state.get("bond_seqs", {}))
     return w

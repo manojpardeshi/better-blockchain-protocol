@@ -127,7 +127,9 @@ class TrustPolicy:
         self.epoch += 1
 
     def convict(self, proof: dict) -> bool:
-        if not verify_equivocation(proof):
+        # Only a proof about a charter we know that lists the witness: a key holder can sign
+        # two votes for a constellation it invented.
+        if not verify_equivocation(proof, self.registry):
             return False
         self.convicted.add(proof["a"]["witness"])
         self.epoch += 1

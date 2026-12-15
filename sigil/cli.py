@@ -196,6 +196,7 @@ def cmd_issue(args):
         raise CliError("supply must be positive")
     if args.mint_cap < 0:
         raise CliError("mint cap must be nonnegative")
+    _check_exposure_cap(w, args.home or w.home, None, args.supply + args.mint_cap)
     asset = w.issue(args.name, args.supply, args.home, mint_cap=args.mint_cap)
     wallet_store.save(w, args.wallet)
     return {"asset": asset, "name": args.name, "supply": args.supply, "mint_cap": args.mint_cap}
@@ -205,6 +206,7 @@ def cmd_mint(args):
     w = _load(args)
     if args.amount <= 0:
         raise CliError("amount must be positive")
+    _check_exposure_cap(w, w.home, args.asset, args.amount)
     try:
         tid = w.mint(args.asset, args.amount)
     finally:
@@ -516,8 +518,256 @@ def cmd_restore(args):
             "encrypted_keys": wallet_store.keys_encrypted(args.wallet), "warning": RESTORE_WARNING}
 
 
+# ---------------------------------------------------------------------------------------------
+# Witness bonds (docs/design/BONDS.md): gossip, bonds, claim-bond.
+
+def _gossip(w: Wallet, scan: int = 0) -> dict:
+    """One gossip round for the wallet: its proofs go out, what peers hold comes in (BONDS.md 5.1)."""
+    from .gossip import GossipStore, gossip_round
+    before = set(w.proofs)
+    scanned = w.scan_votes(scan) if scan else 0
+    store = GossipStore(w.network.registry)
+    for p in w.proofs.values():
+        store.add_proof(p)
+    rounds = gossip_round(w.network, store)
+    store.apply(w.policy)
+    for p in store.proofs.values():
+        w.add_proof(p)
+    return {"learned": rounds["learned"], "pushed": rounds["pushed"], "peers": rounds["peers"],
+            "scanned": scanned, "new_proofs": sorted(set(w.proofs) - before), "accused": sorted(w.proofs)}
+
+
+def cmd_gossip(args):
+    w = _load(args)
+    out = _gossip(w, args.scan)
+    wallet_store.save(w, args.wallet)
+    if args.out:
+        _write_payment(args.out, {"proofs": list(w.proofs.values())})
+        out["out"] = args.out
+    return out
+
+
+def _clock(w: Wallet, args) -> int:
+    return int(args.now) if getattr(args, "now", None) is not None else int(w.clock())
+
+
+def cmd_bonds(args):
+    from . import bonds
+    w = _load(args)
+    shared = []
+    if args.shared_operators:
+        with open(args.shared_operators) as f:
+            shared = [tuple(p) for p in json.load(f)]
+    docs = {}
+    try:
+        rep = bonds.constellation_bonds(w, args.cid, now=_clock(w, args), min_unbond=args.min_unbond_days * 86400,
+                                        min_seq=w.bond_seqs, shared_operators=shared, deep=not args.no_deep,
+                                        docs=docs)
+    except bonds.BondError as e:
+        raise CliError(str(e)) from e
+    for pk, seq in rep.pop("seqs").items():
+        w.bond_seqs[pk] = max(seq, w.bond_seqs.get(pk, 0))
+    wallet_store.save(w, args.wallet)
+    if args.export_dir:
+        os.makedirs(args.export_dir, mode=0o700, exist_ok=True)
+        for item in rep["witnesses"]:
+            for i, b in enumerate(item["bonds"]):
+                if b["ok"]:
+                    d = bonds.manifest_dossier(docs[item["witness"]]).ancestry([b["ref"]["tx"]])
+                    _write_payment(os.path.join(args.export_dir, f"{item['witness'][:12]}-{i}.json"),
+                                   bonds.bond_entry_file(b["ref"], d))
+    return rep
+
+
+def _load_entry(path: str) -> tuple[dict, Dossier]:
+    try:
+        with open(path) as f:
+            obj = json.load(f)
+        ref = obj["ref"]
+        return ref, Dossier.from_json(json.dumps(obj["dossier"]))
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        raise CliError(f"malformed bond file: {e}") from e
+
+
+def cmd_claim_bond(args):
+    import secrets
+
+    from . import bonds
+    from .auditor import RemoteAuditor, payout
+    from .charter import faults, quorum
+    from .crypto import verify
+    from .proofs import verify_equivocation
+    from .witness import Rejected
+    w = _load(args)
+    ref, dossier = _load_entry(args.bond)
+    # 1. the bond is a bond, and a real one history-wise.
+    parcel = w.watch(dossier, ref)
+    info = bonds.parse_bond_lock(parcel["lock"])
+    if info is None:
+        raise CliError("that parcel is not a witness bond")
+    accused = info["witness"]
+    # 2. a proof against the bond's witness.
+    if args.proof:
+        try:
+            with open(args.proof) as f:
+                proof = json.load(f)
+        except (OSError, ValueError) as e:
+            raise CliError(f"malformed proof file: {e}") from e
+        if isinstance(proof, dict) and "proofs" in proof:  # a `gossip --out` file
+            found = [p for p in proof["proofs"] if isinstance(p, dict) and isinstance(p.get("a"), dict)
+                     and p["a"].get("witness") == accused]
+            proof = found[0] if found else None
+    else:
+        out = _gossip(w, args.scan) if args.gossip else None
+        if out is not None:
+            wallet_store.save(w, args.wallet)
+        proof = w.proofs.get(accused)
+    if proof is None:
+        raise CliError("no equivocation proof against the bond's witness (try --gossip)")
+    if not verify_equivocation(proof):
+        raise CliError("not a valid equivocation proof")
+    if proof["a"]["witness"] != accused:
+        raise CliError("the proof accuses a different witness than the bond's")
+    # 3. the bond must still be there.
+    answered, bound, keys = w.confirm_unspent(parcel)
+    if not keys:
+        raise CliError("the bond's home has no known charter")
+    if len(bound) > faults(len(keys)):
+        raise CliError("bond already spent")
+    if len(answered) < quorum(len(keys)):
+        raise CliError("too few of the bond home's witnesses answered to confirm it is unspent")
+    # 4. the auditors, and what they will let a claim pay.
+    auditors, infos = [], []
+    for url in args.auditor:
+        try:
+            a = RemoteAuditor(url)
+        except Rejected:
+            continue
+        if a.pk in info["auditors"] and all(a.pk != b.pk for b in auditors):
+            auditors.append(a)
+    if not auditors:
+        raise CliError("no reachable auditor of this bond")
+    infos = {(json.dumps(a.beneficiary, sort_keys=True), a.claimer_bps) for a in auditors}
+    if len(infos) != 1:
+        raise CliError("the auditors disagree on the payout")
+    ben, bps = auditors[0].beneficiary, auditors[0].claimer_bps
+    claimer_amt, rest = payout(parcel["amount"], bps)
+    outputs = []
+    if claimer_amt:
+        if args.payout:
+            with open(args.payout) as f:
+                addr = json.load(f)
+            if not isinstance(addr, dict) or not {"home", "lock", "salt"} <= set(addr):
+                raise CliError("payout file must hold {home, lock, salt}")
+        else:
+            addr = w.address(w.home or parcel["home"])
+        outputs.append(model.parcel(addr["home"], parcel["asset"], claimer_amt, addr["lock"], addr["salt"]))
+    outputs.append(model.parcel(ben["home"], parcel["asset"], rest, ben["lock"], secrets.token_hex(16)))
+    header, body, tid = w.prepare([ref], outputs, memo="bond claim")
+    sigil = model.sigil_of(parcel)
+    expires = int(w.clock()) + w.pledge_ttl  # the auditors' signatures bind this exact value
+    wallet_store.save(w, args.wallet)  # the claimer address key is stored before anything is signed
+    # 5. k auditor signatures over this exact transition.
+    req = {"bond": {"ref": ref, "dossier": json.loads(w.dossier.ancestry([ref["tx"]]).to_json())},
+           "proof": proof, "header": header, "body": body, "expires": expires}
+    sigs, refusals = {}, {}
+    for a in auditors:
+        if len(sigs) >= info["k"]:
+            break
+        try:
+            sig = a.sign(req)
+        except Rejected as e:
+            refusals[a.pk] = str(e)
+            continue
+        if verify(a.pk, "unlock", model.unlock_message(sigil, tid, expires), sig):
+            sigs[a.pk] = sig
+        else:
+            refusals[a.pk] = "invalid signature"
+    if len(sigs) < info["k"]:
+        raise CliError(f"only {len(sigs)} of the {info['k']} auditor signatures needed; nothing was spent "
+                       f"({json.dumps(refusals, sort_keys=True)})")
+    # 6. spend the bond. The pledge is saved before any witness sees it (on_pledge).
+    claim = {"equivocations": [proof], "expires": expires, "sigs": sigs}
+    w.outgoing_payments.add(tid)
+    unlocks = w.authorise(header, body, {sigil: claim}, expires=expires)
+    try:
+        w.seal(header, body, unlocks)
+    except SealFailed:
+        for s, _g in header["inputs"]:
+            w.unpledge_if_unbound(s)
+        wallet_store.save(w, args.wallet)
+        raise
+    w.finalise(header, body, unlocks)
+    w.outgoing_payments.discard(tid)
+    wallet_store.save(w, args.wallet)
+    # 7. the receipt, and a payment file for the beneficiary's output (the CLI cannot deliver it).
+    bi = len(outputs) - 1
+    bfile = f"{args.out}.beneficiary.json"
+    _write_payment(bfile, {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": [model.ref(tid, bi)]})
+    receipt = {"tid": tid, "bond": ref, "accused": accused, "auditors": sorted(sigs),
+               "claimer": {"ref": model.ref(tid, 0), "amount": claimer_amt} if claimer_amt else None,
+               "beneficiary": {"ref": model.ref(tid, bi), "amount": rest, "payment": bfile}}
+    _write_payment(args.out, receipt)
+    return receipt
+
+
+def _check_exposure_cap(w: Wallet, home: str, asset: str | None, amount: int) -> None:
+    """Issuer side of the exposure cap (BONDS.md 6): refuse to put more supply at a home than the
+    wallet's cap allows (``asset`` None: a new asset, only a ``*`` cap applies)."""
+    from .exposure import cap_for, held_at
+    cap = cap_for(w, home, asset or "*")
+    if cap is not None and (held_at(w, home, asset) if asset else 0) + amount > cap:
+        raise CliError(f"would exceed the exposure cap at {home[:12]}")
+
+
+def cmd_exposure(args):
+    from . import bonds, exposure
+    w = _load(args)
+    for spec in args.wallet_cap:
+        try:
+            home, asset, n = exposure.parse_cap(spec)
+        except ValueError as e:
+            raise CliError(str(e)) from e
+        w.max_exposure.setdefault(home, {})[asset] = n
+    for home in args.clear_cap:
+        w.max_exposure.pop(home, None)
+    values = None
+    if args.values:
+        with open(args.values) as f:
+            values = json.load(f)
+        if not isinstance(values, dict):
+            raise CliError("values file must map asset ids to prices")
+    caps = {}
+    for spec in args.max_home_exposure:
+        home, _, amount = spec.partition("=")
+        try:
+            caps[home] = int(amount)
+        except ValueError as e:
+            raise CliError(f"--max-home-exposure must be CID=AMOUNT, not {spec!r}") from e
+    homes = sorted(set(exposure.held_by_home(w)) | set(caps) | set(args.cid))
+    reports = {}
+    for home in homes:
+        try:
+            reports[home] = bonds.constellation_bonds(w, home, now=_clock(w, args), min_unbond=args.min_unbond_days * 86400,
+                                                      min_seq=w.bond_seqs, deep=not args.no_deep)
+        except bonds.BondError:
+            continue  # no known charter: the home stays unbacked
+        for pk, seq in reports[home]["seqs"].items():
+            w.bond_seqs[pk] = max(seq, w.bond_seqs.get(pk, 0))
+    wallet_store.save(w, args.wallet)
+    out = {"homes": exposure.exposure_report(w, reports, values, caps), "wallet_caps": w.max_exposure}
+    if args.emit_scenario:
+        if len(reports) != 1:
+            raise CliError("--emit-scenario needs exactly one home (give --cid)")
+        scenario = exposure.economics_scenario(next(iter(reports.values())), values,
+                                               max_concurrent_loss=args.max_concurrent_loss)
+        _write_payment(args.emit_scenario, scenario)
+        out["scenario"] = args.emit_scenario
+    return out
+
+
 STATE_CHANGING = {"address", "issue", "mint", "pay", "recover-payment", "receive", "trust", "buy-stamps",
-                  "encrypt-keys", "change-passphrase", "backup"}
+                  "encrypt-keys", "change-passphrase", "backup", "gossip", "bonds", "claim-bond", "exposure"}
 
 
 def parser() -> argparse.ArgumentParser:
@@ -569,6 +819,41 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--out", required=True); s.add_argument("--allow-plaintext-keys", action="store_true")
     s = sub.add_parser("restore", help="unpack a backup into a new wallet directory (--wallet)")
     s.set_defaults(fn=cmd_restore); s.add_argument("archive")
+    # Witness bonds (docs/design/BONDS.md).
+    s = sub.add_parser("gossip", help="exchange charters and equivocation proofs with the witnesses")
+    s.set_defaults(fn=cmd_gossip)
+    s.add_argument("--scan", type=int, default=0, metavar="N",
+                   help="first ask the witnesses about the sigils of the last N transitions we hold, for conflicting votes")
+    s.add_argument("--out", help="write the proofs we hold to this file")
+    s = sub.add_parser("bonds", help="verify the bonds a constellation's witnesses publish; print its bond cover")
+    s.set_defaults(fn=cmd_bonds); s.add_argument("cid")
+    s.add_argument("--min-unbond-days", type=int, default=90)
+    s.add_argument("--shared-operators", metavar="FILE", help="JSON list of [cid, cid] pairs known to share operators")
+    s.add_argument("--export-dir", metavar="DIR", help="write each verified bond as a file claim-bond reads")
+    s.add_argument("--no-deep", action="store_true", help="skip deep confirmation of the bonds' history")
+    s.add_argument("--now", type=int, help=argparse.SUPPRESS)
+    s = sub.add_parser("claim-bond", help="spend a witness's bond with an equivocation proof and the auditors' signatures")
+    s.set_defaults(fn=cmd_claim_bond)
+    s.add_argument("--bond", required=True, metavar="FILE"); s.add_argument("--out", required=True, metavar="RECEIPT")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--proof", metavar="FILE"); g.add_argument("--gossip", action="store_true")
+    s.add_argument("--scan", type=int, default=0, metavar="N", help="with --gossip: ask about the last N transitions first")
+    s.add_argument("--auditor", action="append", required=True, metavar="URL")
+    s.add_argument("--payout", metavar="ADDRESS_FILE", help="where the claimer's share goes (default: a fresh address)")
+    s = sub.add_parser("exposure", help="estimate exposure to each home against its verified bond cover (an estimate, not enforcement)")
+    s.set_defaults(fn=cmd_exposure)
+    s.add_argument("--cid", action="append", default=[], help="also report this constellation (repeatable)")
+    s.add_argument("--values", metavar="FILE", help="JSON {asset: price} in one unit (default: every asset is worth 1)")
+    s.add_argument("--max-home-exposure", action="append", default=[], metavar="CID=AMOUNT",
+                   help="an explicit cap in the values' unit for this report (default: half the verified bond cover)")
+    s.add_argument("--wallet-cap", action="append", default=[], metavar="CID:ASSET=AMOUNT",
+                   help="set the wallet's own cap: `receive` and `issue` refuse beyond it (ASSET may be *)")
+    s.add_argument("--clear-cap", action="append", default=[], metavar="CID", help="remove the wallet's caps at this home")
+    s.add_argument("--emit-scenario", metavar="FILE", help="write a research/economics.py scenario with the verified bonds")
+    s.add_argument("--max-concurrent-loss", type=int, default=0, help="with --emit-scenario: the operator's assumption")
+    s.add_argument("--min-unbond-days", type=int, default=90)
+    s.add_argument("--no-deep", action="store_true")
+    s.add_argument("--now", type=int, help=argparse.SUPPRESS)
     return p
 
 

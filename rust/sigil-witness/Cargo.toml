@@ -32,6 +32,7 @@ tower-service.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
+rustls-native-certs.workspace = true
 
 [dev-dependencies]
 # A throwaway CA and server certificate for tests/tls.rs.

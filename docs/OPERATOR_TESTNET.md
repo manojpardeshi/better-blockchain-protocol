@@ -6,7 +6,9 @@ template or a claim that the protocol is ready for public funds. Start with the
 [local multi-process testnet](../testnet/README.md) to learn the commands.
 The repository's [Docker Compose file](../docker-compose.yml) is a local fixture:
 one volume holds *all* witness keys, and its witnesses disable rate limiting.
-Do not publish those containers on an open network.
+Do not publish those containers on an open network. For one operator's one
+witness (TLS, admin listener, supervised restarts) start from the
+[deployment templates](../deploy/README.md) instead.
 
 ## Before inviting outside operators
 
@@ -17,17 +19,27 @@ Do not publish those containers on an open network.
    before distributing its constellation ID and registry. A second
    constellation should have independent operators too; several witnesses
    controlled by one person are not independent fault domains.
-2. **Plan the network boundary.** `sigil.witnessd` serves HTTP, including
-   operator calls. Bind it to loopback or a private interface, and put an
-   authenticated, TLS protected transport in front of it before giving clients
-   an outside URL. Keep the path from that transport to the daemon private.
-   Publish `https://` URLs for Python wallets and `RemoteNetwork` in the
-   client directory only after testing them from another host. Do not send an
-   admin bearer token across plain HTTP.
-   Restrict access to `/v0/freeze`, `/v0/adopt`, `/v0/settled`,
-   `/v0/standby`, `/v0/succeed` and `/v0/probe` at the network boundary as
-   well as with each daemon's own `--admin-token FILE`. These operator calls
-   are exempt from its request rate limit; some can freeze or fence a member.
+2. **Plan the network boundary.** Both daemons terminate TLS themselves
+   (`--tls-cert FILE --tls-key FILE`, PEM; see
+   [transport security](WIRE.md#transport-security)) and refuse to listen on a
+   non-loopback address without it, unless `--insecure-http` says TLS ends in
+   front of them (a reverse proxy or mesh you operate; never use the flag to
+   silence the refusal). Publish `https://` URLs in the client directory only
+   after testing them from another host: clients always verify the certificate
+   chain and host name, against the system trust roots or, for a constellation
+   with its own CA, the directory's top-level `"ca"` (a path relative to the
+   directory file, or PEM text). There is no option to skip verification.
+   Do not send an admin bearer token across plain HTTP.
+   Keep the operator calls (`/v0/freeze`, `/v0/adopt`, `/v0/settled`,
+   `/v0/standby`, `/v0/succeed`, `/v0/probe`) off the public listener: start
+   the daemon with `--admin-host 127.0.0.1 --admin-port P` (plus
+   `--admin-token FILE`) and it serves them only there; the public listener
+   answers them `403` even with a valid token. Reach that listener through an
+   SSH tunnel or a private network, or name it in the directory's `"admin"`
+   map so the Python client sends operator calls there. Without an admin
+   listener the calls share the public port and are protected only by the
+   bearer token (and your network boundary); they are exempt from the request
+   rate limit and some can freeze or fence a member.
 3. **Isolate state.** Put each private key, admin token and durable store in
    storage readable only by its operator process. Keep the store on persistent
    storage; a vote is written before it is returned. Protect the registry and
@@ -45,7 +57,15 @@ Do not publish those containers on an open network.
    "Stamp desk"). Back up each desk's wallet directory and `desk.db` with the
    witness store: the wallet holds the payments received.
 5. **Agree on recovery before startup.** Back up private keys, wallet data
-   and registry material securely. A witness store is a safety record, not
+   and registry material securely. Wallet keys are encrypted at rest when a
+   passphrase is given at `init` (`--passphrase-file FILE`,
+   `$SIGIL_WALLET_PASSPHRASE`, or a prompt; `--no-encrypt` is for tests).
+   `sigil.cli --wallet DIR backup --out FILE` archives a wallet (refusing
+   plaintext keys unless told otherwise) and `--wallet NEWDIR restore FILE`
+   unpacks it into a new directory. A restore is a snapshot: pledges, parcels
+   and addresses made after the backup are unknown to it, so restore only to
+   recover from loss and never run the old and the restored wallet together.
+   Store the passphrase apart from the archive. A witness store is a safety record, not
    replaceable cache. **Never start a witness with its old key and a missing or
    stale store**: it could sign a conflicting vote. If the store is lost,
    quarantine that key and arrange a rotation while the remaining current
@@ -101,9 +121,16 @@ ID, and runs only their own key and store:
 ```sh
 python -m sigil.witnessd run --key /private/w1.json \
   --registry registry.json --constellation "$CID" \
-  --store /persistent/w1.db --host 127.0.0.1 --port 7000 \
+  --store /persistent/w1.db --host 0.0.0.0 --port 7000 \
+  --tls-cert /private/w1.crt --tls-key /private/w1.tls.key \
+  --admin-host 127.0.0.1 --admin-port 7900 \
   --admin-token /private/w1-admin-token
 ```
+
+(`sigil-witness run` takes the same flags.) Loopback-only deployments behind
+your own TLS front end use `--host 127.0.0.1` instead of the TLS flags.
+[`deploy/`](../deploy/README.md) has hardened systemd units and a compose file
+for exactly this layout, with the token and TLS key as credential files.
 
 The command above is for a **one-time bootstrap** of a new witness store. Run it
 outside the process supervisor and verify that the witness joined the agreed
@@ -157,32 +184,54 @@ serves the exact agreed chain. If any charter in the chain uses a checkpoint,
 it also requires every current witness and standby member to advertise the
 `checkpoint` feature. It exits nonzero and reports each mismatch.
 For a local testnet or protected private HTTP transport, pass `--allow-http`.
-The check only reads `/v0/info` and `/v0/charters/<cid>`; it does not test
-admin access controls, TLS termination policy, payment liveness, or independent
-operator control. Run the acceptance drills below as well.
+Without `--require-tls` the check only reads `/v0/info` and
+`/v0/charters/<cid>`; it does not test admin access controls, TLS termination
+policy, payment liveness, or independent operator control. Run the acceptance
+drills below as well.
+
+### Preflight with `--require-tls` (gate A2)
+
+```sh
+python -m testnet.preflight --registry registry.json --directory directory.json \
+  --require-tls --report-json preflight-report.json
+```
+
+In addition to the checks above, every public endpoint must be `https://`
+(`--allow-http` contradicts the flag), its certificate chain and host name must
+verify (system trust, or the directory's `"ca"`), and an **unauthenticated
+operator call on the public endpoint must be refused** (HTTP 401 or 403). The
+last check is the one POST preflight sends: `POST /v0/settled` with `{}` and no
+`Authorization` header. `settled` is an operator call on both daemons that only
+reads, so even a misconfigured server that accepted it would change nothing. A
+correct deployment answers 403, with an admin listener ("served on the admin
+listener only") or without one ("bad admin token" / no token configured). Run it from a host outside the
+operator's network, against the exact directory clients will use. The report
+codes are `tls_required`, `certificate_not_verified`, `tls_handshake_failed`
+and `public_operator_call_not_refused`. It cannot see that the admin listener
+itself is unreachable from outside; test that port with a plain connection
+attempt.
 
 Equivalent root URLs (a trailing slash, host case, or an explicit default
 port) count as one endpoint; give each member a distinct daemon address.
 
 ### Rust standby heartbeat endpoints
 
-The Rust `sigil-witness standby` heartbeat client currently accepts only
-`http://` URLs. This applies to `--members URL ...` with `--probe-every S`
-and to URLs passed to its admin `/v0/probe` call. Those member URLs must be
-**private HTTP endpoints carried over an operator-controlled protected network
-or tunnel**, with the witness listener inaccessible from the public Internet.
-Keep the public wallet directory on HTTPS; it describes different endpoints
-for a different client. Supplying the directory's HTTPS URLs to a Rust standby
-will make its heartbeat probes fail, potentially causing a false dead-man
-observation. Do not substitute publicly reachable plain HTTP URLs.
+The Rust `sigil-witness standby` heartbeat client probes `http://` and
+`https://` members (`--members URL ...` with `--probe-every S`, and the URLs
+of its admin `/v0/probe` call). For `https://` the certificate chain and host
+name are always verified, against the system trust roots, or against the CA
+bundle passed with `--ca-file FILE` (which replaces them, as in the Python
+standby). A member whose certificate does not verify counts as not answering,
+exactly like an unreachable one, which can contribute to a dead-man
+observation: give the standby the same CA the wallets use, and check that
+`/v0/probe` without `urls` reports `answered` equal to the member count.
+Plain `http://` is for private networks or loopback only.
+Each URL must be a root origin with an explicit port.
 
-`RemoteNetwork.probe` sends the directory's member URLs to `/v0/probe`.
-Therefore it cannot be used as a liveness check for a Rust standby in this
-split-endpoint setup. For an operator check, call that standby's admin
-`/v0/probe` without `urls`; it uses the private `--members` list and returns
-`answered`. The Python standby uses
-`urllib.request` and can probe HTTPS URLs. This limitation remains until the
-Rust heartbeat client supports TLS.
+`RemoteNetwork.probe` sends the directory's member URLs to `/v0/probe`. If the
+standby's private `--members` addresses differ from the directory's, call that
+standby's admin `/v0/probe` without `urls` instead; it uses the `--members`
+list and returns `answered`.
 
 ## Testnet acceptance drills
 
@@ -192,7 +241,7 @@ Record the results and the charter/daemon version used:
   `/v0/charters`. Confirm the advertised public key, constellation ID and
   charter version match the agreed registry. Confirm the published transport
   validates its certificate and a request to an admin path without its token
-  is refused.
+  is refused (`python -m testnet.preflight --require-tls` does both; see above).
 - Make payments between independent wallet processes and between at least
   two constellations. On a separately operated client, verify each referenced
   parcel from the public payment file and the independently agreed registry.
@@ -211,9 +260,47 @@ Record the results and the charter/daemon version used:
   Practice the partial-rotation recovery below.
   If using succession, test standby mirrors, probes and handover separately.
 - Confirm operator processes can be monitored for health and disk exhaustion.
-  The reference daemon has no packaged metrics, alerting, service manager,
-  backup procedure or TLS termination; the testnet deployment must supply
-  and verify these.
+  The reference daemon has no packaged metrics or alerting; the testnet
+  deployment must supply and verify these. [`deploy/`](../deploy/README.md)
+  has supervision and TLS templates, which are not a substitute for drilling
+  your own.
+- Run the local drill script (below) on the pilot commit and keep its JSON.
+
+### Local drill script (gates A1 and A4, repo-verifiable parts)
+
+```sh
+python -m testnet.drills --out drills.json          # one constellation of 4 witnesses (about 15 s)
+python -m testnet.drills --out drills.json --two    # two constellations; the first payment crosses them
+```
+
+It starts a local multi-process testnet (loopback HTTP, separate
+`sigil.witnessd` and `sigil.cli` processes, wallets with encrypted keys) and
+records as JSON, per drill, a pass/fail, the observations and any findings:
+payment and repeated receipt; SIGKILL and same-store restart (the restarted
+witness remembers its vote, payments continue meanwhile); lost quorum (two of
+four witnesses down: the payment stops, writes no file, stays pending, and is
+recovered once quorum returns on the same stores, credited once); wallet
+backup, restore into a new directory, a payment from the restored wallet,
+refused plaintext backups and the wallet lock; and the lost-store check
+(below). It exits 0 only if every drill passed and never overwrites an existing
+record. It runs on loopback without TLS, with no independent operators, host
+or disk failures, rotation or succession, so it evidences the build, not an
+operator's deployment.
+
+### Lost store
+
+A witness key started against a missing or empty store is a safety failure: it
+has forgotten its votes. **Nothing in the daemons detects this on its own.**
+Without `--require-existing-store`, `sigil.witnessd run` and
+`sigil-witness run` open a new store and, unless the constellation has
+rotated past version 0, join version 0 again and serve, with no memory of what
+they voted (the drill demonstrates this: the restarted witness answers
+`status` for a sigil it had bound without its vote). `--require-existing-store`
+is the guard, and it only works if every restart passes it: put it in the
+supervisor's command after the bootstrap start (the `deploy/` units do), and
+treat a refusal as an incident. The local launcher (`testnet.up`) does this
+itself once a witness has served. Recovery is the one in the runbook above:
+quarantine the key and rotate while a quorum of current members remains.
 
 ### Recover a payment after quorum returns
 
@@ -221,7 +308,12 @@ Use two test wallets in different constellations. Before the drill, record each
 wallet's saved holdings with `python3 -m sigil.cli --wallet alice balance "$asset"`
 and the same command for Bob. The `balance` and `assets` commands read the saved
 wallet offline. A balance can include funds pledged to a pending payment.
-Record the sender's offline `pending` and `pending --handoffs` lists too. Run one wallet command at a time. With the sender's
+Record the sender's offline `pending` and `pending --handoffs` lists too.
+Wallet commands that change state (`pay`, `receive`, `address`, `recover-payment`
+and the like) hold an exclusive lock on the wallet directory: a second one
+started meanwhile fails with `WalletBusy` (or waits, with `--lock-timeout S`),
+so separate processes can no longer corrupt a wallet, and each wallet can be
+driven from its own process in parallel. With the sender's
 constellation below quorum,
 attempt one ordinary CLI `pay` to the recipient's address using a fresh output
 path. Record the error and confirm the payment file is absent.
@@ -282,3 +374,31 @@ adoption is complete.
 Keep this testnet at no real value while the independent operation, incident
 response, economics and external audit items in the [roadmap](ROADMAP.md#phase-5-public-testnet-and-audit-12)
 remain open.
+
+## Witness bonds: post, publish, roll over, claim drill
+
+The design is [design/BONDS.md](design/BONDS.md). A bond backs **one witness key**, lives in a
+**different constellation** with no operator in common, and covers equivocation only.
+
+1. **Post.** The operator spends bond-asset parcels at the bond home into
+   `locks.bond(operator_pk, T, witness_pk, auditors, k)` with at least 3 independent auditors,
+   `k >= 2` and `T` at least 90 days ahead (`min_unbond`). The witness should not leave its
+   constellation before `T`.
+2. **Publish.** `python -m sigil.witnessd bonds-sign --key witness.json --constellation CID --bond TID:I --dossier d.json --out bonds.json`
+   (each run raises `seq`), then start the daemon with `--bonds bonds.json` (Python or Rust). The
+   file is re-read on every request: replace it to add or roll over a bond, no restart.
+3. **Verify as a holder.** `cli --wallet W --directory D bonds CID` per witness: `ok`, `value`,
+   `unspent` (a live STATUS quorum), the unbond time and the constellation's cover. A bond homed
+   at the witness's own constellation, an untrusted home, a short horizon, fewer than 3 auditors
+   or an unreachable home counts as 0.
+4. **Roll over** before `T - min_unbond`: post the new bond, republish with both entries, then spend the old
+   bond after `T` (one transition into the new bond).
+5. **Claim drill (gate B2).** On a testnet with a witness you control as the "equivocator": run
+   three auditors (`python -m sigil.auditor run --key K --directory D --policy P --db auditor.db`;
+   the policy names the beneficiary address, `claimer_bps` and `"require_real_conflict": true`),
+   make that witness sign two transitions for one sigil, have a payer run `cli gossip --scan 20`
+   after receiving, then from an unrelated wallet
+   `cli claim-bond --bond bond.json --gossip --auditor URL --auditor URL --out receipt.json`.
+   Record the receipt, that `cli bonds` then reports the bond spent with value 0, and that a
+   second claim fails with `bond already spent`. Also record that one auditor alone cannot sign
+   and that a proof on an invented constellation is refused by every auditor.

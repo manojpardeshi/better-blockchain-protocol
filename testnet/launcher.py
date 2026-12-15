@@ -8,6 +8,8 @@ Layout of a testnet directory::
     registry.json                charter registry (docs/WIRE.md)
     directory.json               network directory (docs/WIRE.md)
     testnet.json                 launcher state: one entry per witness, with port and pid
+                                 (``started`` once it has served: restarts then pass
+                                 ``--require-existing-store``)
 
 ``Testnet`` is used by ``python -m testnet.up`` / ``testnet.down`` and by
 ``tests/test_testnet.py`` (which also kills and restarts witnesses).
@@ -146,6 +148,11 @@ class Testnet:
             # Stamps are sold only through a desk (docs/design/PAID_STAMPS.md): the witness gets the scoped
             # token a desk would hold, and ``stamp_token()`` hands the same one to tests and operators.
             cmd += ["--stamps", "--stamp-token", self.stamp_token_file()]
+        if w.get("started"):
+            # Quarantine a lost store: once this witness has served, a restart must find the store it
+            # served from. Without the flag a missing or emptied store silently rejoins version 0
+            # with no memory of its votes (docs/OPERATOR_TESTNET.md "Lost store").
+            cmd.append("--require-existing-store")
         if self.host not in ("127.0.0.1", "::1", "localhost"):
             cmd.append("--insecure-http")  # a non-loopback testnet is plain HTTP by explicit choice
         with open(w["log"], "a") as log:
@@ -216,6 +223,9 @@ class Testnet:
                 info = reply.get("ok") if isinstance(reply, dict) else None
                 if isinstance(info, dict):
                     if info.get("pk") == expected_pk and info.get("constellation") == w["cid"]:
+                        if not w.get("started"):
+                            w["started"] = True  # from now on a restart must find its store
+                            self._save()
                         return
                     raise RuntimeError(f"{w['name']} at {self.url(i)} has an unexpected identity: "
                                        f"expected pk={expected_pk!r}, constellation={w['cid']!r}; "
