@@ -12,6 +12,7 @@ keeps the whole file well under 20s).
 import copy
 import os
 import random
+import time
 import unittest
 from collections import Counter
 
@@ -21,8 +22,8 @@ from sigil.charter import Registry
 from sigil.locks import evaluate, well_formed
 from sigil.model import MINT_PREFIX, base_asset
 from sigil.proofs import proves_dead, verify_equivocation, verify_seal
-from sigil.swap import atomic_swap
-from sigil.validate import Dossier, TrustPolicy, Verifier
+from tests.swapwarn import atomic_swap_quiet as atomic_swap
+from sigil.validate import Dossier, Limits, TrustPolicy, Verifier
 
 ITERS = int(os.environ.get("SIGIL_FUZZ_ITERS", "4000"))
 
@@ -289,6 +290,51 @@ def cycle_dossier() -> dict:
     return {"transitions": {"A": tx("B"), "B": tx("A"), "C": tx("C")}, "seals": {}, "charters": {}}
 
 
+def inflate(rng, raw):
+    """Make a dossier hostile by size: the shapes the validator limits exist for."""
+    T, S = raw["transitions"], raw["seals"]
+    tid = rng.choice(list(T))
+    tx = T[tid]
+    op = rng.randrange(8)
+    if op == 0:  # many inputs, in body and header alike
+        n = rng.choice([2, 9, 300])
+        tx["body"]["inputs"] = tx["body"]["inputs"] * n
+        tx["header"]["inputs"] = tx["header"]["inputs"] * n
+    elif op == 1:  # many outputs
+        tx["body"]["outputs"] = tx["body"]["outputs"] * rng.choice([2, 9, 300])
+    elif op == 2 and S:  # a stuffed seal
+        seal = S[rng.choice(list(S))]
+        seal["votes"] = seal["votes"] * rng.choice([2, 20, 1000])
+    elif op == 3:  # junk transitions nobody references, and a self-referencing chain
+        for i in range(rng.choice([5, 50, 500])):
+            t, x = _junk_tx(i, rng)
+            T[t] = x
+    elif op == 4:  # a long chain of junk hanging off the target
+        prev = tid
+        for i in range(rng.choice([10, 100])):
+            t, x = _junk_tx(i, rng, parent=prev)
+            T[t] = x
+            prev = t
+        tx["body"]["inputs"].append({"tx": prev, "i": 0})
+    elif op == 5:  # many charter chains, long chains
+        cid = rng.choice(list(raw["charters"]) or ["x"])
+        raw["charters"][cid] = raw["charters"].get(cid, []) * rng.choice([2, 40])
+        for i in range(rng.choice([1, 70])):
+            raw["charters"][f"{i:064x}"] = raw["charters"].get(cid, [])
+    elif op == 6:  # many seals
+        for i in range(rng.choice([10, 1000])):
+            S[f"junk{i}"] = copy.deepcopy(rng.choice(list(S.values()))) if S else {}
+    else:  # deep nesting somewhere reachable
+        tx["body"]["memo"] = deep_nest(rng.choice([100, 20_000]))
+
+
+def _junk_tx(i, rng, parent=None):
+    refs = [model.ref(parent, 0)] if parent else []
+    b = model.body(refs, [model.parcel("c", "a", 1, locks.never(), f"j{i}{rng.random()}")], memo=str(i))
+    return model.transition_id(model.header([[f"s{i}", 0]] * len(refs), b)), {
+        "header": model.header([[f"s{i}", 0]] * len(refs), b), "body": b, "unlocks": {}}
+
+
 # ------------------------------------------------------------ oracle
 
 def independent_conservation_ok(d: Dossier, tids) -> bool:
@@ -366,6 +412,37 @@ class FuzzValidator(unittest.TestCase):
                 if not self.check(raw, ref, d, r):
                     rejected += 1
         self.assertGreater(rejected, ITERS // 2)
+
+    def test_oversized_hostile_dossiers(self):
+        """Inflated dossiers, with limits barely above the honest fixtures, only ever raise InvalidDossier."""
+        _, cases = world()
+        raws = [to_raw(d) for d, _ in cases]
+        tight = Limits(max_transitions=12, max_depth=12, max_inputs=8, max_outputs=8, max_votes_per_seal=8,
+                       max_signature_checks=200, max_charter_chains=4, max_charter_versions=4)
+        rng = random.Random(0xB16)
+        refused = 0
+        for it in range(max(50, ITERS // 8)):
+            ci = rng.randrange(len(cases))
+            d, r = cases[ci]
+            raw = copy.deepcopy(raws[ci])
+            for _ in range(rng.randrange(1, 3)):
+                try:
+                    inflate(rng, raw)
+                except (KeyError, TypeError, IndexError, AttributeError, ValueError, RecursionError):
+                    pass
+            with self.subTest(it=it):
+                v = Verifier(TrustPolicy(Registry(), limits=tight))
+                t0 = time.monotonic()
+                try:
+                    p = v.verify_parcel(from_raw(raw), r)
+                except InvalidDossier:
+                    refused += 1
+                except Exception as e:  # pragma: no cover - this is the bug report
+                    self.fail(f"leaked {type(e).__name__}: {e!r}")
+                else:
+                    self.assertEqual(p, d.output(r))  # accepted only if the inflation was irrelevant
+                self.assertLess(time.monotonic() - t0, 5)
+        self.assertGreater(refused, 0)
 
     def test_cycles_terminate(self):
         raw = cycle_dossier()

@@ -38,7 +38,8 @@ from sigil import cli, model, wallet_store
 from sigil.charter import faults, quorum
 from sigil.locks import keys_in
 from sigil.network import Network
-from sigil.swap import atomic_swap, propose_swap
+from sigil.swap import propose_swap
+from tests.swapwarn import atomic_swap_quiet as atomic_swap
 from sigil.validate import InvalidDossier, TrustPolicy, Verifier
 from sigil.wallet import SealFailed, Wallet
 from sigil.witness import Rejected
