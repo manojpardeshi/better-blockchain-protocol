@@ -43,6 +43,9 @@ const STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("state");
 /// One durable fact: `(kind, key, value)`.
 pub type Entry = (String, String, Json);
 
+/// One submitted write: its sequence number and entries.
+type Batch = (u64, Vec<Entry>);
+
 /// What a store held at startup.
 #[derive(Debug, Default)]
 pub struct Loaded {
@@ -118,7 +121,7 @@ struct Shared {
 }
 
 pub struct Store {
-    tx: Mutex<Option<mpsc::Sender<(u64, Vec<Entry>)>>>,
+    tx: Mutex<Option<mpsc::Sender<Batch>>>,
     submitted: Mutex<u64>,
     shared: Arc<Shared>,
     writer: Mutex<Option<thread::JoinHandle<()>>>,
@@ -135,7 +138,7 @@ impl Store {
             cond: Condvar::new(),
             watch: tokio::sync::watch::channel(0).0,
         });
-        let (tx, rx) = mpsc::channel::<(u64, Vec<Entry>)>();
+        let (tx, rx) = mpsc::channel::<Batch>();
         let sh = shared.clone();
         let writer = thread::Builder::new()
             .name("sigil-store".into())
@@ -247,7 +250,7 @@ impl Drop for Store {
     }
 }
 
-fn writer_loop(db: Database, rx: mpsc::Receiver<(u64, Vec<Entry>)>, shared: Arc<Shared>) {
+fn writer_loop(db: Database, rx: mpsc::Receiver<Batch>, shared: Arc<Shared>) {
     while let Ok(first) = rx.recv() {
         let mut batch = vec![first];
         while let Ok(more) = rx.try_recv() {
@@ -274,7 +277,9 @@ fn writer_loop(db: Database, rx: mpsc::Receiver<(u64, Vec<Entry>)>, shared: Arc<
     shared.cond.notify_all();
 }
 
-fn commit(db: &Database, batch: &[(u64, Vec<Entry>)]) -> Result<(), redb::Error> {
+// `redb::Error` is large, but a failed commit aborts the process: this path is never hot.
+#[allow(clippy::result_large_err)]
+fn commit(db: &Database, batch: &[Batch]) -> Result<(), redb::Error> {
     let mut txn = db.begin_write()?;
     txn.set_durability(Durability::Immediate);
     {
@@ -336,7 +341,7 @@ fn load(db: &Database) -> Result<Loaded, String> {
             // Format 2 may hold settled or checkpointed records; 3 pins the stamp key.
             // A later format is refused so an older binary cannot erase a safety boundary.
             "format" => {
-                if value.as_int().is_none_or(|f| !(0..=3).contains(&f)) {
+                if !value.as_int().is_some_and(|f| (0..=3).contains(&f)) {
                     return Err(format!("store format {} is newer than this version reads", value.canonical_string()));
                 }
                 out.format = value.as_int().unwrap();
