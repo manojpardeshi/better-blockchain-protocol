@@ -309,6 +309,7 @@ class Desk:
                 "stamp_key": {"n": _hex(w.stamps.public["n"]), "e": _hex(w.stamps.public["e"])},
                 "price": {"asset": self.asset, "amount": self.price}, "payment_home": self.payment_home,
                 "max_batch": self.max_batch, "quote_ttl": self.quote_ttl,
+                "trusted": sorted(self.wallet.policy.trusted),
                 "starter": {"count": self.starter_count, "window": self.starter_window} if self.starter_count else None}
 
     def _plock(self, purchase_id: str) -> threading.Lock:

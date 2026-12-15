@@ -74,6 +74,11 @@ def build_desk(args) -> tuple[Desk, str]:
         raise SystemExit("sigil.deskd: the wallet is encrypted: give --passphrase-file (or SIGIL_WALLET_PASSPHRASE)")
     wallet = wallet_store.load(args.wallet, cli._network(args.directory), pw)
     wallet.on_pledge = lambda w: wallet_store.save(w, args.wallet)
+    for cid in args.trust:
+        if cid not in wallet.network.registry:
+            raise SystemExit(f"sigil.deskd: --trust {cid[:12]}: not in the directory (or its charter could not be verified)")
+        wallet.trust(cid)
+    wallet_store.save(wallet, args.wallet)
     asset, amount = args.price
     witness = RemoteWitness(args.witness, admin_token=_read_token(args.witness_token), cafile=args.ca_file,
                             admin_url=args.witness_admin_url)
@@ -142,6 +147,9 @@ def main(argv=None) -> None:
     r.add_argument("--witness-token", required=True, metavar="FILE", help="its scoped --stamp-token")
     r.add_argument("--witness-admin-url", metavar="URL", help="its --admin-port listener, if it has one")
     r.add_argument("--payment-home", metavar="CID", help="home of the quote addresses (default: the wallet's home)")
+    r.add_argument("--trust", action="append", default=[], metavar="CID",
+                   help="also accept payments made of coins of this constellation (repeatable); a desk must "
+                        "trust the constellations its buyers pay from, e.g. its witness's own")
     r.add_argument("--quote-ttl", type=int, default=900)
     r.add_argument("--starter-count", type=int, default=3, help="free stamps per client per window (0: none)")
     r.add_argument("--starter-window", type=int, default=86_400)

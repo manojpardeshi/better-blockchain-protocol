@@ -75,6 +75,7 @@ class Buyer:
                  exact: bool = False, timeout: float = 10.0):
         self.w, self.save = wallet, save
         self.max_price, self.change_home, self.exact, self.timeout = max_price, change_home, exact, timeout
+        self.trusted: dict[str, set] = {}   # witness pk -> constellations its desk trusts
         self.spent: dict[str, int] = {}
         self.orders: list[dict] = []
         self.errors: list[dict] = []
@@ -96,6 +97,8 @@ class Buyer:
               and info.get("stamp_key") == {"n": format(key["n"], "x"), "e": format(key["e"], "x")})
         if not ok:
             raise Unreachable(f"{client.url}: the desk's description does not match its witness's advertisement")
+        trusted = info.get("trusted")
+        self.trusted[witness.pk] = set(trusted) if isinstance(trusted, list) else set()
         return info
 
     def _new_order(self, witness, count: int, starter: bool) -> dict:
@@ -176,6 +179,11 @@ class Buyer:
         w.release_expired_pledges()
         refs, outputs = w.payment_outputs_many(q["asset"], [(q["address"], q["amount"])], refs=refs,
                                                change_home=self.change_home)
+        for r in refs:
+            home = w.dossier.output(r)["home"]
+            if home not in self.trusted.get(witness.pk, ()) and home != q["address"]["home"]:
+                raise ValueError(f"the desk does not trust {home[:12]}, where the coin you would pay with lives; "
+                                 "nothing was paid (the desk operator can add it with --trust)")
         header, body, tid = w.prepare(refs, outputs)
         order["payment_tid"], order["ref"] = tid, model.ref(tid, 0)
         w.outgoing_payments.add(tid)
@@ -295,7 +303,8 @@ def buy_stamps(wallet, save, cid: str, count: int, *, max_price: int | None = No
         served = bought_here = 0
         # Orders an earlier run left unfinished come first; they count toward ``count``.
         for order in [o for o in list(wallet.stamp_orders.values())
-                      if o.get("witness") == witness.pk and o.get("state") != "done" and "serials" in o]:
+                      if o.get("witness") == witness.pk and o.get("state") != "done" and "serials" in o
+                      and (not starter or o["starter"])]:
             if order["starter"] and order["quote"] is None and order["state"] == "created":
                 b._drop(order)  # a lost starter reply cannot be told from a refusal: its allowance is gone
                 continue
