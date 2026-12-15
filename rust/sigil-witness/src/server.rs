@@ -221,10 +221,22 @@ async fn gate(State((listener, admin)): State<(Listener, &'static [&'static str]
 
 /// `r` with every call but the operator calls `admin` charged to its client's token bucket.
 fn limited(r: Router, limiter: Option<Arc<RateLimiter>>, admin: &'static [&'static str]) -> Router {
+    let r = r.layer(middleware::from_fn(plain_method_path));
     match limiter {
         Some(l) => r.layer(middleware::from_fn_with_state((l, admin), admit)),
         None => r,
     }
+}
+
+/// A call's method is the path segment as written. The router would decode `/v0/%73ettled` to
+/// `settled` for the handler while the listener gate and the rate limiter, which read the raw path,
+/// saw an unknown method: an operator call walked past the admin-listener gate. The Python daemon
+/// never decodes the method, so a percent-encoded method is an unknown path here too.
+async fn plain_method_path(req: Request, next: Next) -> Response {
+    if req.method() == axum::http::Method::POST && req.uri().path().contains('%') {
+        return error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None);
+    }
+    next.run(req).await
 }
 
 /// Charge the client one token; answer 429 `rejected` (with `Retry-After`) if it has none left.
