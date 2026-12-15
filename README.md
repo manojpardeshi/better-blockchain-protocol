@@ -125,6 +125,8 @@ Payments are handed from holder to holder as files; no server stores them. Recei
 
 ## Status
 
+Scope and designs for a real-value v1 (a draft, not a readiness claim): [docs/V1_SCOPE.md](docs/V1_SCOPE.md), with implementation designs for [paid stamps](docs/design/PAID_STAMPS.md) and [witness bonds](docs/design/BONDS.md). The [release-gate register](docs/RELEASE_GATES.md) lists the evidence still required.
+
 This is a **research prototype**: a complete reference implementation of the v0 draft, with an in-process network simulation.
 A witness daemon listening on a non-loopback address limits each client to 20 requests per second (bursts of 100; `--rate-limit 0` disables it) and bounds what one request can make it store ([WIRE.md "Admission control"](docs/WIRE.md#admission-control), [AI_THREAT_MODEL §2.6](docs/AI_THREAT_MODEL.md#26-resource-exhaustion-t5)). It hasn't been audited. Its JSON-over-HTTP transport is suitable for local testing, but no public, independently operated testnet has been run yet. The [operator testnet runbook](docs/OPERATOR_TESTNET.md) records the deployment and recovery checks needed before outside operators join. The whitepaper's [limits and open problems](docs/WHITEPAPER.md#10-limits-and-open-problems) section lists what is still unsolved: dossier growth for payees that hold none of a coin's history (recursive proofs; payers already leave out what the payee holds, and witness records shrink to bare checkpoint entries at each rotation: [COMPACTION.md](docs/COMPACTION.md)), shared-state applications, the limits of constellation succession, and verification of the code itself (the protocol's safety theorem is machine-checked for unbounded sizes, also under rotation and succession: [VERIFICATION.md](docs/VERIFICATION.md)).
 

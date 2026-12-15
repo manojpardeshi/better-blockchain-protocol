@@ -1,0 +1,590 @@
+# Design: witness bonds (publication, verification, claiming)
+
+Status: design for implementation. Verified against commit `0c43c44`. Companion
+to [V1_SCOPE.md](../V1_SCOPE.md) and [PAID_STAMPS.md](PAID_STAMPS.md).
+
+Goal: a holder can find a witness's bond, check that it exists, is unspent and
+is collectible, and a third party can collect it from an equivocation proof,
+end to end with a CLI. The design is honest about what a bond cannot do
+(section 7).
+
+## 1. What exists today (verified)
+
+**The lock.** `locks.bond(operator_pk, unbond_time, witness_pk, auditors, k)`
+builds
+
+```
+any( all( sig(operator_pk), after(unbond_time) ),
+     all( equivocation(witness_pk), multi(k, auditors) ) )
+```
+
+and refuses a bond without `1 <= k <= len(auditors)` or with the operator among
+the auditors. `locks.evaluate` satisfies the `equivocation` node when the unlock's
+`equivocations` list holds a proof `p` with `p["a"]["witness"] == witness_pk` and
+`proofs.verify_equivocation(p)` (two valid votes by one witness, equal
+`witness`, `constellation`, `sigil` and `gen`, different `tid`); at most
+`MAX_EQUIVOCATIONS = 64` proofs per unlock. The `multi` node counts valid unlock
+signatures, each over `model.unlock_message(sigil, tid, expires)`, so every
+auditor signs **one specific transition** (and therefore its outputs).
+`after` is evaluated with the witness's clock when sealing; a holder
+re-checking a sealed transition passes `now=None` and treats time conditions as
+satisfied.
+
+**What proves it works.** One unit test, in process:
+`tests/test_security.py::SecurityTests::test_equivocation_slashes_a_bond`
+(a bond at constellation X is claimed with a proof built from the byzantine
+witness's two votes plus two of three auditor signatures, years before the
+operator could unbond). Nothing exercises it over HTTP or from the CLI.
+
+**What does not exist (checked by search):**
+
+* Nothing links a bond parcel to a charter or to a witness. `charter.charter_body`
+  has `name, version, witnesses, prev` and optional `successor` and `checkpoint`
+  (`charter.py`, `charter.rs::Charter::from_body`); there is no bond field, and
+  no document, endpoint or file lists bonds. The only link is the witness key
+  inside the lock itself.
+* No code builds a claim. The test above hand-assembles the unlock.
+* No production path creates equivocation proofs: `gossip.equivocations_in` is
+  called only from tests; `Wallet` never calls it; `cli.py` has no gossip
+  command (`gossip_round` appears only in tests). `Wallet.receive`, `_status`
+  and `request_seal` see votes but discard them; `SealFailed` carries votes and
+  honest witnesses' conflict votes, which are **not** a proof against the
+  equivocating witness (they are the honest witness's votes).
+* `GossipStore` is in memory in both daemons (WIRE.md "Gossip": "not
+  persisted"); a restarted witness forgets every proof it was given.
+* `TrustPolicy.convict` exists and is persisted in `state.json` (`convicted`),
+  but only tests feed it.
+* `Wallet.watch` verifies a parcel's history and tracks it; it does **not**
+  check that the parcel is unspent.
+* `docs/ECONOMICS.md` already says: "The repository currently has no
+  automatic exposure meter or charter field publishing bonds."
+* SPEC §9 recommends, non-normatively, bond homes in another constellation and
+  the auditor-signed lock; `docs/WIRE.md` notes that fork signatures do not
+  unlock an `equivocation(witness)` bond (two charters are not a §3.8 equivocation).
+
+**Two properties that shape the design**
+
+1. *Any holder of a witness key can mint a valid proof.* `verify_equivocation`
+   does not check that the votes' `constellation` and `version` name a real
+   charter containing the witness, or that the sigil exists. The witness's
+   operator can sign two votes for an invented `(constellation, sigil, gen)`.
+   That is why the lock needs auditors, and why auditors must check the proof
+   against real charters (section 5).
+2. *A corrupt quorum of the bond's own home can unbond early.* Time locks are
+   enforced by the sealing witnesses; a quorum that is Byzantine can seal the
+   operator's unbond before `after(T)`, and holders treat sealed transitions'
+   time conditions as satisfied. Hence the bond must live elsewhere
+   (section 2).
+
+## 2. Design overview
+
+| Piece | Choice |
+|---|---|
+| Bond parcel | One bond per witness key: `locks.bond(op, T, w, auditors, k)`. Sharing one bond between several witnesses is not possible (the lock names one `witness`). |
+| Home of the bond | A constellation **different from** the one the witness serves, with **no operator in common** with it. Recommended in SPEC §9; made a verification rule here (section 4). |
+| Unbonding | Only by the operator after `T`. A rollover is one transition that spends the old bond into a new one at or after `T`. |
+| Publication | A signed **side document** (the bond manifest) served at `GET /v0/bonds` by the witness, **not** a charter field (section 3). |
+| Verification | `sigil/bonds.py`: parse the lock strictly, verify history, check unspent by STATUS quorum, check the home and the unbond horizon (section 4). |
+| Claim | `cli claim-bond`, an auditor service (`sigil/auditor.py`) and `Wallet` proof collection (section 5). |
+| Exposure | A local estimator and wallet caps; **not** network enforcement (section 6). |
+
+Why a different home, in one sentence: the thing a bond is for is a corrupt
+quorum of the witness's constellation, and that same quorum could block the
+claim by refusing to seal it, seal a competing spend of the bond (a
+double-spend of the bond itself), or seal an early unbond.
+
+Why unbonding is a timelock and not a withdrawal request: there is no party to
+approve a request, and a holder must be able to look at a bond and know until
+when it backs the witness. `T` is that date.
+
+Policy for `T` (proposal, not protocol): `T - now >= min_unbond` where
+`min_unbond` = the longest period for which a holder will keep relying on seals
+of this witness without re-confirming (deep confirmation horizon) plus the time
+to detect and gossip equivocation. Proposed default **90 days**, and the witness
+should not leave its constellation before `T` of its bond has passed. The
+protocol has no "witness term" (SPEC §9 speaks of it without defining one); this
+is a policy value.
+
+## 3. Publication: signed side document, not a charter field
+
+### 3.1 Options
+
+* **A. A `bonds` field in the charter body.** Rejected.
+  * Changes the bytes that are hashed into `charter_hash` and, for a genesis
+    charter, `constellation_id` (`charter.charter_hash`, `constellation_id`
+    hash the canonical body). Existing constellations are unaffected only if the
+    field is optional and absent, but any constellation that wants bonds gets a
+    new id (genesis) or needs a rotation signed by a quorum (later versions)
+    **just to change a bond**.
+  * Bonds change on a different clock than membership: top-ups, rollovers at
+    `T`, replacements after a claim. Forcing a rotation for each one is
+    disproportionate, and a stale charter entry would say a bond exists after
+    it was spent.
+  * Parsers: Python `verify_chain` and `charter_body` and Rust
+    `Charter::from_body` ignore unknown body keys, so an old verifier would
+    silently ignore the field, but golden vectors (`rust/sigil-witness/tests/vectors.json`,
+    generated by `gen_vectors.py`) and `MAX_CHARTER_BYTES = 64 KiB` (128 members
+    with a parcel reference each is a few tens of KiB) would have to be re-derived
+    and re-checked, for a field that no safety rule consumes.
+* **B. A signed side document: chosen.**
+  * No change to any charter id, charter hash, golden vector or on-disk format.
+  * It can be updated at any time, and carries a sequence number.
+  * Nothing safety-critical depends on it: a holder re-derives every fact from
+    the bond parcel itself (its lock names the witness; its history proves it
+    exists; STATUS proves it is unspent). The manifest is **discovery**, so
+    a wrong or missing manifest costs convenience, never safety.
+
+### 3.2 Format
+
+Served as the whole reply body of `GET /v0/bonds` (envelope `{"ok": doc}`; `ok`
+is `null` when the witness publishes none):
+
+```json
+{
+  "manifest": {
+    "witness": "<witness pk>",
+    "constellation": "<cid the witness serves>",
+    "seq": 7,
+    "issued": 1780000000,
+    "bonds": [
+      {"home": "<cid of the bond's home>", "ref": {"tx": "<tid>", "i": 0},
+       "asset": "<asset id>", "amount": 50000, "unbond_time": 1795000000}
+    ]
+  },
+  "sig": "<Ed25519 by the witness key over domain 'bonds' of manifest>",
+  "dossier": {"transitions": {}, "seals": {}, "charters": {}}
+}
+```
+
+* `sig` is `KeyPair.sign("bonds", manifest)`; verified with `crypto.verify`.
+  It proves the witness's own key stands behind the listing (so a third party
+  cannot list junk under its name); it does not prove the bond is good.
+* `asset`, `amount` and `unbond_time` are hints. Verification uses the parcel.
+* `dossier` carries the history of every listed `ref` (as in a payment file:
+  `Dossier.ancestry`). Max document size 4 MiB; larger documents are refused by
+  clients (V1_SCOPE 5.1 limits apply to the dossier inside).
+* `seq` rises with every edit; a client keeps the highest `seq` it has seen per
+  witness, and refuses to go back (it may remember it in `state.json`).
+* Operators write the file with `witnessd bonds-sign --key KEY --constellation
+  CID --bond REF --dossier FILE --out bonds.json` and start the daemon with
+  `--bonds FILE`; the daemon **re-reads the file on each request** (size-capped),
+  so updating a bond needs no restart. The witness does not parse or trust it.
+
+Served by both daemons. Rust: a `GET /v0/bonds` route in `server.rs` that reads
+the file and returns it inside `{"ok": ...}`; `main.rs` flag `--bonds FILE`.
+Rate limiting: like other GETs.
+
+## 4. Verifying a bond
+
+`sigil/bonds.py` (new):
+
+```python
+parse_bond_lock(lock) -> dict | None
+    # exact shape of locks.bond; returns {"operator","unbond_time","witness","auditors","k"} or None
+
+verify_manifest(doc, witness_pk, registry) -> dict   # signature, seq, constellation, entries well formed
+
+verify_bond(wallet, entry, dossier, *, witness_pk, serving_cid, now, min_unbond,
+            min_auditors=3, min_k=2, deep=True) -> BondReport
+```
+
+`BondReport` fields: `ok: bool`, `reasons: list[str]`, `amount`, `asset`,
+`home`, `unbond_time`, `auditors`, `k`, `unspent: True|False|None` (`None` =
+could not be confirmed), `value: int` (0 unless `ok`).
+
+`verify_bond` performs, in this order, and fails closed (reason recorded, value
+0):
+
+1. `Verifier.verify_parcel(dossier, ref)` under the wallet's policy: valid
+   history from genesis, seals by quorums of **trusted** constellations. The
+   bond's home must be in the holder's `TrustPolicy.trusted` (otherwise
+   `bond home not trusted`).
+2. `parse_bond_lock(parcel["lock"])` is not `None`, and its `witness` equals
+   `witness_pk`. Any other lock (including a bare `equivocation`, or a lock
+   with extra branches that could let the operator spend earlier) is rejected.
+3. `operator not in auditors`, `len(auditors) >= min_auditors`, `k >= min_k`
+   (proposal: 3 and 2, so no single auditor can slash and one outage does not
+   stop a claim), auditors distinct.
+4. **Home independence.** `parcel["home"] != serving_cid`. Operator independence
+   of the two constellations cannot be checked by code; the report carries
+   `independent: None` and the holder's policy file may list constellation
+   pairs known to share operators (`--shared-operators FILE`), which fail.
+5. **Unbond horizon.** `unbond_time - now >= min_unbond`.
+6. **Unspent.** `Wallet.confirm_unspent(parcel)` (new; the check that
+   `Wallet.receive` performs inline, extracted): ask every distinct member key of
+   the home's current charter for STATUS of the sigil; require that at least
+   `quorum(n)` answered and that at most `faults(n)` report it bound. Else
+   `unspent=False` (more than f bound) or `None` (too few answered).
+7. **Deep confirmation** (default on): `Wallet.deep_confirm(dossier, [tid])`
+   for the bond's ancestry, because a bond is exactly the kind of value that
+   a retired-key forgery targets and the reference wallet otherwise only
+   deep-confirms above `deep_threshold` or after a succession.
+8. `value = amount` only if every check passed.
+
+`cli bonds CID [--directory ...] [--min-unbond-days 90]` fetches
+`GET /v0/bonds` from every witness of `CID`, runs `verify_manifest` and
+`verify_bond` for each, and prints, per witness: `{witness, bond: report}` and
+for the constellation: `n`, `f`, `q`, `needed = 2q - n`, `B(C)` (sum of the
+`needed` smallest `value`s, per asset; assets are not converted), and the list
+of witnesses with no verified bond.
+
+"Is it still unspent?" is always a live STATUS quorum answer, never something
+the manifest says. A holder re-runs `bonds` before accepting value and
+periodically afterwards (bond statuses can change; a claim or unbond spends it).
+
+## 5. Claiming a bond
+
+### 5.1 Where proofs come from
+
+An equivocation proof is two valid votes by one witness for different
+transitions at the same `(constellation, sigil, gen)`. Someone has to hold both.
+The equivocator will not hand them out. They meet only when two parties
+compare: for example a payee holds a dossier whose seal contains the vote for
+`tid1`, and the victim of the double spend holds a seal or vote for `tid2`.
+
+Changes:
+
+* **Wallet vote index.** `Wallet.note_votes(votes)` keeps a bounded
+  index (`witness, constellation, sigil, gen -> vote`, at most 100,000 entries,
+  oldest dropped first) and calls `gossip.equivocations_in`. It is called from:
+  `request_seal` (votes of every reply and `Conflict.vote`s), `Wallet._status`
+  (the `votes` list of each STATUS), `Wallet.receive` and `Verifier` entry points
+  that read seals (`model.votes_of_seal` of every seal in a received dossier),
+  and `deep_confirm`.
+* **Found proofs** go to `Wallet.proofs: dict[witness_pk, proof]` (first proof per
+  witness), are fed to `policy.convict` (the existing path; this immediately
+  stops counting that witness's votes), and are saved in `state.json` under
+  `"proofs"` (default `{}` for older wallets).
+* **`cli gossip [--out proofs.json]`**: runs `gossip.gossip_round(network, store)`
+  with `GossipStore(network.registry)`, applies `store.apply(wallet.policy)`,
+  merges `store.proofs` into `Wallet.proofs`, saves, and prints the counts and
+  the accused witnesses. This makes the existing gossip code reachable from the
+  command line, which it is not today.
+* Witnesses do **not** persist proofs in v1 (rejected: a `proof` store kind;
+  the Rust store refuses unknown kinds, so it needs a format bump and both
+  implementations, for state that can be relearned from wallets).
+
+**Honest limitation:** detection needs someone to see both votes. An
+equivocator that serves different victims who never compare notes is not
+caught. The reference wallet makes comparison happen only through gossip and the
+dossiers it receives. A third-party **watcher** (a wallet running `gossip` and
+`receive`-ing dossiers it is given, or an auditor that ingests dossiers) widens
+the net; there is no protocol guarantee of detection.
+
+### 5.2 The auditor service
+
+Because a valid proof can be self-made by the witness's operator
+(section 1, property 1) and an unlock signature binds one exact transition, the
+`k` auditors do the judging. `sigil/auditor.py` (new) is a small HTTP daemon
+(`python -m sigil.auditor run --key FILE --registry FILE --policy FILE ...`),
+same envelope and rate limiter as the witness server.
+
+`GET /v0/audit/info` -> `{"pk": ..., "payout": {"beneficiary": <address>,
+"claimer_bps": 1000}}`.
+
+`POST /v0/audit/sign` with
+`{"bond": {"ref": {...}, "dossier": {...}}, "proof": {a, b}, "header": {...}, "body": {...}, "expires": T}`
+-> `{"ok": {"sig": "<hex>"}}`, where `sig = KeyPair.sign("unlock",
+model.unlock_message(sigil, tid, expires))`.
+
+The auditor signs only if all hold:
+
+1. `verify_equivocation(proof)`; `proof["a"]["witness"]` equals the witness named by
+   the bond's lock (`parse_bond_lock`); this auditor's key is in the lock's
+   `auditors`.
+2. **The proof is about a real constellation.** The auditor's registry knows a
+   charter `(a.constellation, a.version)` that lists the witness. (Defeats
+   operator-made proofs on invented constellations.) Optionally, if
+   `policy.require_real_conflict`, it checks at least `f+1` current members of
+   that constellation report a binding for `a.sigil` at `a.gen` to one of the
+   two tids (an independent witness of the same sigil), to catch
+   self-signed votes over a sigil nobody used.
+3. The bond verifies as in section 4 and is **unspent now**.
+4. `body` has exactly one input (the bond ref), `header` commits to it
+   (`model.header`, `model.transition_id`), and the outputs are exactly the
+   policy's payout: `[claimer parcel of amount - floor(amount*claimer_bps/10000), beneficiary parcel of the rest]`
+   in the bond's asset (the claimer's own address comes from `body`; the
+   auditor checks the beneficiary output and the amounts).
+5. `expires` is within `[now, now + 3600]`.
+6. It has not signed a **different** `tid` for this bond sigil before
+   (persisted in the auditor's SQLite store `auditor.db`: `bond_sigil -> tid`,
+   written before the signature is returned).
+
+Why the claimer gets only a bounty and the rest goes to a beneficiary: SPEC §9
+and `locks.bond`'s docstring say the lock cannot say where outputs go; the
+auditors decide whether a claim pays a bounty, the victims or a burn. In v1
+the **default** beneficiary is the auditors' compensation pool (a published
+address). Victims are not identified on-protocol (a proof names a sigil and two
+tids, not the payer's victims), so automatic compensation is out of scope.
+
+### 5.3 `claim-bond`
+
+```
+claim-bond --bond FILE [--proof FILE | --gossip] --auditor URL [--auditor URL ...]
+           [--payout ADDRESS_FILE] --out RECEIPT
+```
+
+`--bond FILE` is one entry of a bonds document (`{"ref", "dossier"}`, as served
+by `GET /v0/bonds` or produced by `cli bonds --export`).
+
+1. `Wallet.watch(dossier, ref)`; `bonds.parse_bond_lock` must match and its
+   `witness` must equal the accused witness.
+2. Proof: from `--proof FILE`, else from `Wallet.proofs` after a gossip round
+   (`--gossip` runs `cli gossip` first). Must verify (`verify_equivocation`).
+3. `Wallet.confirm_unspent(bond parcel)` must say unspent; else abort with
+   `bond already spent` (it may have been claimed, or unbonded after `T`).
+4. Ask `GET /v0/audit/info` of each auditor URL; they must agree on
+   `payout`. Build the outputs per that payout: claimer output to `--payout`
+   or a fresh `Wallet.address()`, beneficiary output as published.
+5. `Wallet.prepare([ref], outputs)` -> `header, body, tid`. Choose
+   `expires = clock + pledge_ttl` once and **pass it to authorise** (change:
+   `Wallet.authorise(..., expires=None)`; today `authorise` computes its own
+   `expires`, and a claim's auditor signatures are valid only for exactly the
+   `expires` they signed, so a one-second drift would invalidate them).
+6. `POST /v0/audit/sign` to each auditor until `k` signatures are collected.
+7. `claim = {"equivocations": [proof], "expires": expires, "sigs": {auditor: sig}}`;
+   `Wallet.authorise(header, body, {sigil: claim}, expires=expires)`
+   (the wallet saves its pledge before any witness sees it, via `on_pledge`),
+   `Wallet.seal`, `Wallet.finalise`. The bond's home witnesses re-evaluate the
+   lock (`Witness.spend` -> `locks.evaluate`). The witnesses check only
+   `verify_equivocation` on the proof, which is why the auditors' checks 1-2
+   matter.
+8. Write the receipt: `tid`, refs of the two outputs, and a payment file for
+   the beneficiary output (the CLI cannot deliver it).
+
+**Race with unbonding.** If the claim is sealed before the operator's unbond
+spend, the claim wins; after `T` the operator may unbond first. Hence the
+holder rule `T - now >= min_unbond` (section 4) and the auditor's
+`unspent now` check.
+
+## 6. The exposure monitor and its limitation
+
+**Limitation, stated first.** A witness sees `{sigil, header, home, lock, salt,
+unlock}`; the body (outputs, assets, amounts) is hidden behind the header's
+hash (`model.header`). A witness therefore cannot count value, and nothing in the
+protocol can enforce "at most X of value at constellation C". Value at a home
+is known only to parties who hold the parcels' histories: holders, and
+issuers for their own assets. So:
+
+* **Enforceable:** (a) a wallet refuses to receive or hold more than its own cap
+  at a home; (b) an issuer chooses homes at issue and mint and publishes its
+  cap; (c) a payee refuses a home without enough verified bonds.
+* **Estimable, not enforceable:** total value at a home across all holders.
+  An issuer knows total supply per asset (the genesis `supply` plus mints, a
+  hard upper bound for that asset anywhere), and the homes it chose; it does
+  not know where holders later re-homed value. Holders know only what they hold.
+* **Not knowable by anyone:** the sum over all assets and all holders at C.
+  The `max_concurrent_loss` figure that `research/economics.py` asks for is
+  therefore an **assumption** supplied by an operator or holder, not a
+  measurement.
+
+Components (all local, no network enforcement):
+
+* `sigil/exposure.py`: `exposure_report(wallet, bond_reports, values, caps)`
+  returns per home: `held` (sum of this wallet's parcels' amounts there, per
+  asset), `value` (converted with the holder-supplied `values.json` price per
+  asset, stress valuation), `bond_cover` (`B(C)` from section 4, in the same unit),
+  `cap` (`0.5 * bond_cover` by default, or an explicit `--max-home-exposure`),
+  and status `ok | over | unbacked` (`unbacked` when no verified bond: cap 0).
+  `exposure_report` can emit a `research/economics.py` scenario JSON
+  (`--emit-scenario`) with `bond_id` = the bond's parcel id and
+  `assumed_collectible_bond` = verified `value`, so the worksheet's check
+  uses the verified figures; `max_concurrent_loss` stays an operator input.
+* `cli exposure [--values FILE] [--max-home-exposure CID=AMOUNT]...`.
+* **Wallet cap.** `Wallet.max_exposure: dict[cid, dict[asset, int]]`
+  (persisted); `Wallet.receive` raises
+  `InvalidDossier("would exceed the exposure cap at <cid>")` before taking
+  custody when `held + amount` would exceed it. Issuer tooling (`cli issue`,
+  `mint`) refuses a home whose cap would be exceeded by the asset's supply.
+
+Honest consequence for the release gate B2 ("enforceable exposure", RELEASE_GATES):
+the repository can supply the wallet-side and issuer-side enforcement and the
+estimator; whether a deployment's *total* exposure is bounded depends on its
+holders and issuers running the policy. It is not a network guarantee.
+
+## 7. What a bond does not give
+
+* **Equivocation only.** The lock releases on `verify_equivocation`: two signed
+  votes for different transitions at one `(constellation, sigil, gen)`.
+* **Not liveness.** A witness (or a quorum) that stops voting, answers slowly or
+  refuses to join seals produces no proof. Bonds do not deter or compensate
+  halts, partitions, or a lost store.
+* **Not censorship.** Refusing to vote for particular users is abstention, which
+  the protocol treats as safe and which leaves no evidence.
+* **Not charter forks.** Signing two successor charters is not a §3.8 vote
+  equivocation and does not unlock the bond (WIRE.md "Forks"). A forked
+  constellation is a policy decision for holders (distrust it).
+* **Not key compromise by itself.** A thief of a witness key who signs two
+  conflicting votes does produce a proof, but the thief gets paid nothing: the
+  bond goes through auditors; the operator loses the bond.
+* **Not victim compensation.** Proofs do not identify victims; v1 pays a
+  bounty to the claimer and the rest to a beneficiary chosen by the auditors.
+* **Not a guarantee of independence.** `k` colluding auditors, or auditors
+  controlled by the operator, can claim the bond early or refuse to sign;
+  `parse_bond_lock` cannot see who controls a key. Independence is a fact about
+  the world that holders must judge.
+* **Not enough alone.** Slashing makes cheating costly only if the bond exceeds
+  the profit from a double-spend at that moment (ECONOMICS.md "Limits"), and
+  only for exposure that the cheapest `2q - n` bonds cover. A double-spend by
+  fewer than `2q - n` witnesses is impossible; by more, the bonds of the
+  colluding set are what is at stake.
+* **Not retroactive.** A bond posted after an incident covers nothing earlier;
+  a bond whose `T` has passed covers nothing later.
+* **Per key.** A rotated-in witness key needs its own bond.
+
+## 8. Implementation tasks
+
+"T" lists the tests of section 9.
+
+* **B1. `sigil/bonds.py`**: `parse_bond_lock`, `verify_manifest`, `verify_bond`,
+  `BondReport`, `bond_cover(reports, n)` (the sum of the `2q - n` smallest
+  verified values per asset). T: BA1-BA9.
+* **B2. `Wallet.confirm_unspent(parcel)`**: extract the STATUS-quorum block of
+  `Wallet.receive` (`sigil/wallet.py`, from `keys, members = self._members(...)`
+  to the `bound > faults` check) into a method returning
+  `(answered, bound, keys)`; `receive` calls it. No behaviour change. T: existing
+  `tests/test_payments.py`, `tests/test_deep_confirmation.py` stay green; new
+  BA6, BA7.
+* **B3. `Wallet.authorise(..., expires=None)`** (`sigil/wallet.py`): use the
+  given expiry instead of `clock + pledge_ttl`; re-authorising keeps the
+  rule "never shortens a pledge". T: BC4.
+* **B4. Proof collection**: `Wallet.note_votes`, `Wallet.proofs`, calls from
+  `request_seal`, `_status`, `receive` (seals), `deep_confirm`; persist
+  `proofs` in `sigil/wallet_store.py`; convict via `policy.convict`.
+  T: BP1-BP5.
+* **B5. `cli gossip`** and `cli bonds`, `cli claim-bond`, `cli exposure`
+  (`sigil/cli.py`); `--directory` required as for other network commands.
+  T: BC1-BC6, BE1-BE3.
+* **B6. `sigil/auditor.py`** (+ `__main__` runner): info and sign endpoints,
+  `auditor.db`, policy file. T: BU1-BU9.
+* **B7. Publication**: `GET /v0/bonds` and `--bonds FILE` in
+  `sigil/server.py` + `sigil/witnessd.py` and in Rust `src/server.rs` +
+  `src/main.rs`; `witnessd bonds-sign` helper; `RemoteWitness.bonds()`. The
+  Rust daemon returns the same bytes for the same file. T: BW1-BW4.
+* **B8. `sigil/exposure.py`** and the wallet cap (`Wallet.max_exposure`,
+  `Wallet.receive` check, persisted in `wallet_store`), issuer-side check in
+  `cmd_issue`/`cmd_mint`. T: BE1-BE5.
+* **B9. Docs**: WIRE.md (`/v0/bonds`, auditor endpoints, wallet gossip),
+  SPEC §9 (verification rule for bond homes), ECONOMICS.md (bond sizing uses
+  `cli bonds` output), OPERATOR_TESTNET.md (bond runbook: post bond, publish,
+  rollover, claim drill), README CLI list. V1_SCOPE.md is already consistent.
+* **B10. End-to-end test** (below, BE-E2E) and the operator **claim drill** in
+  OPERATOR_TESTNET.md for gate B2 ("claim rehearsal").
+* **B11. Test support**: the daemons are honest, so the end-to-end test uses the
+  in-process `Network` with `tests/adversary.Equivocator` as the equivocating
+  witness of X, and real HTTP daemons for the bond home Y and the auditors.
+
+## 9. Acceptance tests
+
+Files: `tests/test_bonds.py` (BA, BP, BU, BE), `tests/test_bonds_cli.py` (BC),
+`tests/test_bonds_wire.py` (BW), `tests/integration/test_bond_claim.py` (E2E).
+
+**Verification (BA)**
+* BA1 `test_parse_bond_lock_accepts_only_the_exact_shape`: the output of
+  `locks.bond` parses; a bare `equivocation`, an extra `any` branch, `k=0`, an
+  operator among auditors, reordered branches all return `None`.
+* BA2 `test_verify_bond_ok`: a funded bond at a different home reports `ok`,
+  `value == amount`, `unspent is True`.
+* BA3 `test_bond_at_the_witnesss_own_constellation_is_rejected`.
+* BA4 `test_untrusted_bond_home_is_rejected`.
+* BA5 `test_short_unbond_horizon_is_rejected`: `T - now < min_unbond`.
+* BA6 `test_spent_bond_is_not_counted`: after a claim or an operator unbond the
+  report is `unspent False`, `value 0`.
+* BA7 `test_unreachable_home_fails_closed`: fewer than `quorum` STATUS answers
+  -> `unspent None`, `value 0`.
+* BA8 `test_forged_history_is_rejected`: a bond dossier with an invalid seal.
+* BA9 `test_bond_cover_uses_the_cheapest_2q_minus_n`: n=4 with bonds
+  50, 40, 30, 0 -> cover 30 (the two smallest are 0 and 30; the unbonded one
+  counts as 0); n=7 uses three.
+
+**Proof collection (BP)**
+* BP1 `test_equivocation_by_two_clients_is_detected`: two wallets get conflicting
+  votes from one byzantine witness; after `cli gossip`, both have the proof.
+* BP2 `test_conflict_votes_of_honest_witnesses_are_not_a_proof`.
+* BP3 `test_proof_is_persisted_and_convicts`: reload the wallet; the proof is
+  there; the witness's votes no longer count (`verify_seal` with `convicted`).
+* BP4 `test_vote_index_is_bounded`.
+* BP5 `test_cli_gossip_pulls_and_pushes`: proofs reach a witness that lacked them
+  (`/v0/proofs` of a daemon) and a restart forgets them (documents the
+  non-persistence).
+
+**Auditor (BU)**
+* BU1 `test_signs_a_valid_claim_with_policy_outputs`.
+* BU2 `test_refuses_a_proof_on_an_invented_constellation`: the operator signs two
+  votes for a fake sigil in a fake constellation.
+* BU3 `test_refuses_a_proof_against_another_witness`.
+* BU4 `test_refuses_wrong_outputs` (claimer takes everything).
+* BU5 `test_refuses_a_spent_bond`.
+* BU6 `test_refuses_a_second_transition_for_the_same_bond`, including after
+  restart (persisted).
+* BU7 `test_expiry_window`.
+* BU8 `test_refuses_when_its_key_is_not_an_auditor_of_the_bond`.
+* BU9 `test_real_conflict_check` (with `require_real_conflict`).
+
+**Wire and publication (BW)**
+* BW1 `test_bonds_endpoint_serves_the_file_and_rereads_it`: edit the file, the
+  next GET differs; no restart.
+* BW2 `test_manifest_signature_and_seq_rollback`: bad signature or a lower `seq`
+  rejected by `verify_manifest`.
+* BW3 `test_python_and_rust_serve_identical_bytes` (opt-in, Rust).
+* BW4 `test_missing_file_serves_null`.
+
+**CLI (BC, BE)**
+* BC1 `test_cli_bonds_reports_per_witness_and_cover`.
+* BC2 `test_cli_claim_bond_happy_path` (in-process daemons).
+* BC3 `test_cli_claim_bond_without_k_auditors_fails_cleanly`.
+* BC4 `test_claim_expiry_matches_auditor_signatures_across_a_clock_tick`:
+  the clock advances one second between preparing and authorising; the claim
+  still verifies (guards B3).
+* BC5 `test_cli_claim_bond_refuses_a_proof_for_another_witness`.
+* BC6 `test_claim_pledge_is_saved_before_sealing_and_recoverable`
+  (kill between authorise and seal; `recover-payment`-style retry).
+* BE1 `test_exposure_report_unbacked_without_bonds`.
+* BE2 `test_exposure_report_cap_is_half_the_cover`.
+* BE3 `test_exposure_emits_a_scenario_that_economics_py_accepts`.
+* BE4 `test_wallet_refuses_receive_over_cap_and_takes_nothing`.
+* BE5 `test_issue_refuses_home_over_cap`.
+
+**End to end (BE-E2E, `tests/integration/test_bond_claim.py`)**
+`test_equivocating_witness_bond_is_collected_by_a_third_party`:
+1. Constellation X has n = 4 with one `Equivocator`; constellation Y is the
+   bond home (HTTP witnesses). An operator issues the bond asset at Y and spends
+   it into `locks.bond(op, T, byz.pk, [a1, a2, a3], 2)`; it signs a manifest and
+   serves it at `/v0/bonds`.
+2. A holder's `cli bonds X` verifies the bond (`ok`, `value = amount`).
+3. Alice double-spends one coin at X (to Bob and to Carol); the byzantine witness
+   votes both. Bob and Carol are separate wallets; after `cli gossip` the proof
+   is known to a watcher wallet "Dave" (a third party with no stake).
+4. Two of three auditor daemons (HTTP) run with policy `claimer_bps = 1000`.
+   Dave runs `claim-bond --gossip --auditor ... --auditor ...`.
+5. Assert: the claim transition is sealed at Y; Dave holds 10% and the
+   beneficiary output holds 90% of the bond; `cli bonds X` now reports the bond
+   as spent with `value 0`; a second `claim-bond` fails with `bond already spent`;
+   the operator's unbond path (`sig(op)` after `T`) fails because the sigil is
+   consumed; the byzantine witness appears in every participant's
+   `policy.convicted`.
+6. Negative variants in the same file: (a) a proof made by the operator on an
+   invented constellation is refused by every auditor; (b) only one auditor
+   online -> `claim-bond` fails with fewer than `k` signatures and spends
+   nothing; (c) the operator unbonds after `T` before any claim -> a later claim
+   fails (`bond already spent`).
+
+## 10. Open questions
+
+1. **(Charter vs side document.)** Recommendation is the side document
+   (section 3). It means a bond is discoverable but not authenticated by the
+   constellation itself; a hostile witness could simply publish no manifest.
+   Holders therefore require bonds (policy), not just accept them when found.
+2. **(Auditors.)** Who the auditors are, how they are chosen and paid, and how
+   their independence is judged is not a code question. The design provides the
+   service and the checks; RELEASE_GATES B2 asks for evidence of independent
+   auditors who will sign a rehearsed claim.
+3. **(Multi-witness bonds.)** `locks.bond` names one witness. A pooled bond
+   would need a different lock (an `any` over several `equivocation` branches)
+   and a rule for how the pool is counted in `B(C)`; not in v1.
+4. **(Term definition.)** `min_unbond` is a policy number (90 days proposed) in
+   place of SPEC §9's undefined "witness term plus the deep-confirmation
+   horizon". The SPEC text should be updated to say so (task B9).
+5. **(Clock at the bond home.)** A claim and an unbond are ordered by the bond
+   home's quorum alone; `after(T)` rests on its witnesses' clocks. A holder's
+   `min_unbond` margin is the only protection against clock skew there.
