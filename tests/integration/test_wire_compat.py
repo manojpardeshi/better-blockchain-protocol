@@ -188,7 +188,9 @@ class WireCompatTests(unittest.TestCase):
         shutil.copy(os.path.join(d, "stamped-python.db.stamps.json"), os.path.join(d, "stamped-rust.redb.stamps.json"))
         cls.mint_pub = mint.public
         cls.plain = twin("plain", c["keys"][0])
-        cls.stamped = twin("stamped", c["keys"][1], ["--stamps"])
+        # The scoped stamp token (the desk's) authorises sell_stamp and nothing else.
+        cls.stamp_token, stamp_token_file = write_token(os.path.join(d, "keys"))
+        cls.stamped = twin("stamped", c["keys"][1], ["--stamps", "--stamp-token", stamp_token_file])
         cls.limited = twin("limited", c["keys"][2], ["--rate-limit", "1", "--rate-burst", "3"])
         # A constellation with a successor committee, for the standby calls (no probing).
         s = cls.s = new_constellation(d, "heir", 4, committee=4, dead_man=1)
@@ -260,14 +262,16 @@ class WireCompatTests(unittest.TestCase):
             r.send(f"{role} GET a POST path", t, role, "/v0/status", method="GET")
         # --- generic cases of every POST endpoint
         for path, fields in (("/v0/spend", ["request"]), ("/v0/release", ["sigil", "proof"]),
-                             ("/v0/status", ["sigil"]), ("/v0/sell_stamp", ["blinded"]),
+                             ("/v0/status", ["sigil"]),
                              ("/v0/heartbeat", ["challenge"]), ("/v0/gossip", ["charters", "proofs", "forks"]),
                              ("/v0/settle", ["settlement"])):
             r.generic(P, W, path, fields)
-        r.generic(ST, W, "/v0/sell_stamp", ["blinded"])
         for path, fields in (("/v0/freeze", ["charter"]), ("/v0/adopt", ["constellation", "version", "snapshots"]),
                              ("/v0/settled", [])):
             r.generic(P, W, path, fields, self.token, admin=True)
+        # sell_stamp is an operator call: the generic cases, on a witness with stamps and without.
+        r.generic(P, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
+        r.generic(ST, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
         for path, fields in (("/v0/mirror", ["request"]), ("/v0/note_release", ["sigil", "entry"]),
                              ("/v0/status", ["sigil"]), ("/v0/gossip", ["charters", "proofs", "forks"])):
             r.generic(SB, S, path, fields)
@@ -362,18 +366,29 @@ class WireCompatTests(unittest.TestCase):
                          ("é", "non-ascii")):
             r.send(f"heartbeat {name}", P, W, "/v0/heartbeat", {"challenge": ch})
         # --- STAMPS
-        r.send("sell_stamp unstamped", P, W, "/v0/sell_stamp", {"blinded": "abcd"})
+        r.send("sell_stamp unstamped", P, W, "/v0/sell_stamp", {"blinded": "abcd"}, headers=tok)
+        # No token, a wrong one and the scoped one: 403 before the body is read, except the scoped token
+        # which signs; and the scoped token opens no other operator call.
+        stok = {"Authorization": f"Bearer {self.stamp_token}"}
+        r.send("sell_stamp no token", ST, W, "/v0/sell_stamp", {"blinded": "abcd"}, expect=403)
+        r.send("sell_stamp wrong token", ST, W, "/v0/sell_stamp", {"blinded": "abcd"},
+               headers={"Authorization": "Bearer nope"}, expect=403)
+        r.send("sell_stamp stamp token", ST, W, "/v0/sell_stamp", {"blinded": "abcd"}, headers=stok, expect=200)
+        r.send("sell_stamp huge body", ST, W, "/v0/sell_stamp", raw=b'{"pad": "' + b"x" * (2 * MIB) + b'"}',
+               headers=tok, expect=400)
+        for path in ("/v0/freeze", "/v0/adopt", "/v0/settled"):
+            r.send(f"stamp token on {path}", ST, W, path, {}, headers=stok, expect=403)
         for b, name in (("abcd", "valid"), ("0", "zero"), (format(self.mint_pub["n"] + 1, "x"), "over n"),
                         ("zz", "not hex"), ("-1", "negative"), ("0x10", "0x prefix"),
                         ("+10", "plus sign"), (" 10", "whitespace"), ("1_0", "underscore")):
-            r.send(f"sell_stamp {name}", ST, W, "/v0/sell_stamp", {"blinded": b})
+            r.send(f"sell_stamp {name}", ST, W, "/v0/sell_stamp", {"blinded": b}, headers=tok)
         p1, s1 = self.parcel("03" * 16)
         r.send("stamped spend without stamp", ST, W, "/v0/spend", {"request": self.req(self.hdr([(s1, 0)], "6"), s1, p1)})
         r.send("stamped spend junk stamp", ST, W, "/v0/spend",
                {"request": dict(self.req(self.hdr([(s1, 0)], "6"), s1, p1), stamp={"serial": "00", "sig": "01"})})
         from sigil.stamps import buy_stamp
         st = buy_stamp(self.mint_pub, lambda blinded: int(http(ST[1].url, "/v0/sell_stamp",
-                                                               {"blinded": format(blinded, "x")})[1]["ok"], 16))
+                                                               {"blinded": format(blinded, "x")}, headers=tok)[1]["ok"], 16))
         stamped_req = dict(self.req(self.hdr([(s1, 0)], "6"), s1, p1), stamp=st)
         r.send("stamped spend valid", ST, W, "/v0/spend", {"request": stamped_req}, expect=200)
         r.send("stamped spend stamp reused", ST, W, "/v0/spend", {"request": stamped_req}, expect=403)

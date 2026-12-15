@@ -49,7 +49,11 @@ MAX_RESPONSE = 16 << 20   # largest gossip snapshot a client reads from one witn
 # checkpoints (SPEC §5.7); a driver puts a checkpoint in a charter only if every member that
 # must adopt or stand by for it announces this, since an older version would ignore the set.
 FEATURES = ["checkpoint"]
-ADMIN_METHODS = ("freeze", "adopt", "settled")
+# ``sell_stamp`` is an operator call too (docs/WIRE.md "Stamps are sold through a desk"): it is
+# the only one a scoped ``stamp_token`` authorises, so the stamp desk never holds a token that
+# can also freeze or adopt.
+ADMIN_METHODS = ("freeze", "adopt", "settled", "sell_stamp")
+SCOPED_METHODS = ("sell_stamp",)
 
 
 # --------------------------------------------------------------------- TLS
@@ -145,8 +149,10 @@ class _HTTPServer(ThreadingHTTPServer):
 class WitnessServer:
     """Serves one ``Witness`` over HTTP. Calls are serialised per witness.
 
-    ``admin_token`` enables the rotation calls (``freeze``, ``adopt``) for
-    requests carrying ``Authorization: Bearer <admin_token>``.
+    ``admin_token`` enables the operator calls (``freeze``, ``adopt``, ``settled``,
+    ``sell_stamp``) for requests carrying ``Authorization: Bearer <admin_token>``.
+    ``stamp_token`` authorises ``sell_stamp`` alone (the stamp desk's token, PAID_STAMPS.md); it
+    never opens ``freeze`` or ``adopt``. ``desk`` is the advertisement ``/v0/info`` carries.
 
     ``rate_limit`` is the admission control of docs/WIRE.md: requests per
     second per client (``sigil.ratelimit``), with bursts of ``rate_burst``.
@@ -166,13 +172,16 @@ class WitnessServer:
     def __init__(self, witness: Witness, host: str = "127.0.0.1", port: int = 0, *,
                  admin_token: str | None = None, rate_limit: float | None = None,
                  rate_burst: int = DEFAULT_BURST, tls_cert: str | None = None, tls_key: str | None = None,
-                 admin_host: str = "127.0.0.1", admin_port: int | None = None):
+                 admin_host: str = "127.0.0.1", admin_port: int | None = None,
+                 stamp_token: str | None = None, desk: dict | None = None):
         if (tls_cert is None) != (tls_key is None):
             raise ValueError("tls_cert and tls_key go together")
         if admin_port is not None and admin_token is None:
             raise ValueError("an admin listener needs an admin token")
         self.witness = witness
         self.admin_token = admin_token
+        self.stamp_token = stamp_token
+        self.desk = desk
         tls = tls_server_context(tls_cert, tls_key) if tls_cert is not None else None
         if rate_limit is None:
             rate_limit = 0 if is_loopback(host) else DEFAULT_RATE
@@ -255,9 +264,11 @@ class WitnessServer:
                         return self._reply(404, {"error": "bad_request", "message": "unknown path",
                                                  "vote": None})
                     if admin:  # before reading the (large) body
-                        server.check_admin(self.headers.get("Authorization"))
+                        server.check_admin(self.headers.get("Authorization"), method)
+                    # sell_stamp carries one number: even authorised, it is never read at admin size.
+                    big = admin and method not in SCOPED_METHODS
                     n = int(self.headers.get("Content-Length", "0"))
-                    if not 0 <= n <= (MAX_ADMIN_BODY if admin else MAX_BODY):
+                    if not 0 <= n <= (MAX_ADMIN_BODY if big else MAX_BODY):
                         raise ValueError("body too large")
                     try:
                         body = json.loads(self.rfile.read(n) or b"{}")
@@ -267,7 +278,7 @@ class WitnessServer:
                         raise ValueError("body must be an object")
                     # Only what the Rust witness can represent too (WIRE.md "Portable JSON"):
                     # neither kind ever stores what the other could not read in a handover.
-                    if not portable(body, ADMIN_DEPTH if admin else MAX_DEPTH):
+                    if not portable(body, ADMIN_DEPTH if big else MAX_DEPTH):
                         raise ValueError("invalid JSON: not portable (WIRE.md)")
                     result = server.dispatch(method, body)
                     self._reply(200, {"ok": result})
@@ -321,14 +332,25 @@ class WitnessServer:
     def info(self) -> dict:
         w = self.witness
         return {"pk": w.pk, "constellation": w.cid, "version": w.version, "frozen": w.frozen,
-                "stamps": _pub_out(w.stamps.public) if w.stamps is not None else None, "features": FEATURES}
+                "stamps": _pub_out(w.stamps.public) if w.stamps is not None else None, "features": FEATURES,
+                "desk": self.desk}
 
-    def check_admin(self, header) -> None:
-        """Refuse a rotation call unless it carries this server's admin token."""
-        if self.admin_token is None:
-            raise Rejected("rotation calls are disabled on this witness (no admin token)")
-        want = f"Bearer {self.admin_token}".encode()
-        if not isinstance(header, str) or not hmac.compare_digest(header.encode(), want):
+    def check_admin(self, header, method: str = "") -> None:
+        """Refuse an operator call unless it carries a token that authorises ``method``.
+
+        The admin token authorises every operator call; the stamp token only ``sell_stamp``.
+        """
+        tokens = [self.admin_token]
+        if method in SCOPED_METHODS:
+            tokens.append(self.stamp_token)
+        tokens = [t for t in tokens if t is not None]
+        if not tokens:
+            raise Rejected("admin calls are disabled on this witness (no admin token)")
+        got = header.encode() if isinstance(header, str) else b""
+        ok = False
+        for t in tokens:  # every token is compared, whatever the first said
+            ok |= hmac.compare_digest(got, f"Bearer {t}".encode())
+        if not ok:
             raise Rejected("bad admin token")
 
     def dispatch(self, method: str, body: dict):
@@ -351,8 +373,6 @@ class WitnessServer:
                 return w.settle(body["settlement"])
             if method == "heartbeat":
                 return w.heartbeat(body["challenge"])
-            if method == "sell_stamp":
-                return format(w.sell_stamp(parse_hex(body["blinded"])), "x")
             if method == "gossip":
                 out = self.gossip.merge(body)
                 w.remember_charters()  # a restart must not forget a version learned here
@@ -360,8 +380,10 @@ class WitnessServer:
         raise ValueError(f"unknown method {method!r}")
 
     def _admin(self, method: str, body: dict):
-        """Rotation calls (the caller holds the lock and has checked the admin token)."""
+        """Operator calls (the caller holds the lock and has checked the token)."""
         w = self.witness
+        if method == "sell_stamp":
+            return format(w.sell_stamp(parse_hex(body["blinded"])), "x")
         if method == "freeze":
             sig, snapshot = w.freeze(body["charter"], body.get("checkpoint"))
             return {"sig": sig, "snapshot": snapshot}
@@ -577,6 +599,21 @@ def _stamp_key(pub) -> dict | None:
     return {"n": n, "e": e}
 
 
+def _desk_advert(d) -> dict | None:
+    """The stamp desk a witness advertises in ``/v0/info``, or None if it is not a well-formed
+    advertisement (``url`` an http(s) URL, ``pk`` and ``asset`` strings, ``amount`` a positive int,
+    ``max_batch`` an int in 1..1024). A malformed one counts as no desk, never as an error."""
+    if not isinstance(d, dict):
+        return None
+    url, pk, asset = d.get("url"), d.get("pk"), d.get("asset")
+    amount, batch = d.get("amount"), d.get("max_batch")
+    if not (isinstance(url, str) and url.startswith(("http://", "https://")) and isinstance(pk, str) and pk
+            and isinstance(asset, str) and asset and _is_int(amount) and amount > 0
+            and _is_int(batch) and 1 <= batch <= 1024):
+        return None
+    return {"url": url.rstrip("/"), "pk": pk, "asset": asset, "amount": amount, "max_batch": batch}
+
+
 # Limits on what a client reads from one witness (docs/WIRE.md "Nothing a witness sends is
 # trusted"). An ordinary reply (a vote, a STATUS: at most one vote per generation it holds, so a
 # few KiB) is read up to MAX_REPLY; charter chains and gossip pulls up to MAX_RESPONSE; the
@@ -676,6 +713,7 @@ class RemoteWitness:
             if key is None:
                 raise self._malformed("info")
             self.stamps = _RemoteStamps(key)
+        self.desk = _desk_advert(info.get("desk"))  # the stamp desk it advertises (None: none)
         self.features = info.get("features") if isinstance(info.get("features"), list) else []
 
     def __repr__(self):
@@ -975,6 +1013,7 @@ class RemoteStandby(RemoteWitness):
         info = self._info()
         self.pk, self.cid, self.version = info["pk"], info.get("constellation"), info.get("version")
         self.stamps = None
+        self.desk = None
         self.features = info.get("features") if isinstance(info.get("features"), list) else []
 
     def __repr__(self):

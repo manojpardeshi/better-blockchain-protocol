@@ -254,7 +254,7 @@ async fn rotation_calls_need_the_admin_token() {
     let addr = serve(o.clone(), Some("s3cret")).await;
     let body = obj([("charter", w.next.clone())]).canonical_string();
     let (c, r) = http(open_addr, "POST", "/v0/freeze", Some("Bearer s3cret"), &body).await;
-    assert_eq!((c, r.get("message").and_then(Json::as_str)), (403, Some("rotation calls are disabled on this witness (no admin token)")));
+    assert_eq!((c, r.get("message").and_then(Json::as_str)), (403, Some("admin calls are disabled on this witness (no admin token)")));
     for bad in [None, Some("Bearer s3cre"), Some("Bearer s3cret2"), Some("s3cret"), Some("bearer s3cret")] {
         let (c, r) = http(addr, "POST", "/v0/freeze", bad, &body).await;
         assert_eq!((c, r.get("message").and_then(Json::as_str)), (403, Some("bad admin token")), "{bad:?}");

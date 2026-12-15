@@ -188,6 +188,9 @@ class Wallet:
         # wallet here so a crash can never forget a pledge (wallet_store.save).
         self.on_pledge = on_pledge
         self.stamps: dict[str, list] = defaultdict(list)
+        # purchase_id -> order of a stamp purchase from a desk (sigil/stampdesk_client.py): the
+        # serials and blinding factors without which a paid-for signature cannot be unblinded.
+        self.stamp_orders: dict[str, dict] = {}
 
     def __repr__(self):
         return f"Wallet({self.name})"
@@ -581,6 +584,30 @@ class Wallet:
         if total > amount:
             c = self.address()
             outputs.append(model.parcel(c["home"], asset, total - amount, c["lock"], c["salt"]))
+        return refs, outputs
+
+    def payment_outputs_many(self, asset: str, pays: list, *, refs: list | None = None,
+                             change_home: str | None = None) -> tuple[list, list]:
+        """Inputs and outputs of one transition paying several addresses: ``pays`` is a list of
+        ``(address, amount)``. The payments are outputs ``0..len(pays)-1`` in order, followed by at
+        most one change output (at ``change_home``, default our home). ``refs`` names the inputs to
+        use instead of selecting them (they must cover the total)."""
+        if not pays or any(type(a) is not int or a <= 0 for _addr, a in pays):
+            raise ValueError("payment amounts must be positive integers")
+        total = sum(a for _addr, a in pays)
+        if refs is None:
+            refs, held = self.select(asset, total)
+        else:
+            parcels = [self.dossier.output(r) for r in refs]
+            if any(p["asset"] != asset for p in parcels):
+                raise ValueError("inputs must all be of the paid asset")
+            held = sum(p["amount"] for p in parcels)
+            if held < total:
+                raise ValueError(f"{self.name}: insufficient funds")
+        outputs = [model.parcel(addr["home"], asset, a, addr["lock"], addr["salt"]) for addr, a in pays]
+        if held > total:
+            c = self.address(change_home)
+            outputs.append(model.parcel(c["home"], asset, held - total, c["lock"], c["salt"]))
         return refs, outputs
 
     def pay(self, to: "Wallet", asset: str, amount: int, home: str | None = None) -> str:

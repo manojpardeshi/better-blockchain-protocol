@@ -219,6 +219,8 @@ pub struct Witness {
     gossip: Mutex<GossipStore>,
     state: Mutex<State>,
     stamps: Option<StampKey>,
+    /// The stamp desk `/v0/info` advertises (`witnessd run --desk-config`).
+    desk: Option<Json>,
     redeemed: Mutex<HashSet<String>>,
     store_format: i128,
     pub store: Arc<Store>,
@@ -335,6 +337,7 @@ impl Witness {
             gossip: Mutex::new(GossipStore::default()),
             state: Mutex::new(State { records, member, frozen: loaded.frozen, frozen_for: loaded.frozen_for }),
             stamps: None,
+            desk: None,
             redeemed: Mutex::new(loaded.stamps),
             store_format,
             store,
@@ -348,6 +351,12 @@ impl Witness {
     pub fn with_stamps(mut self, key: StampKey) -> Witness {
         self.stamps = Some(key);
         self.store_format = 3;
+        self
+    }
+
+    /// Advertise a stamp desk in `/v0/info` (`witnessd run --desk-config`).
+    pub fn with_desk(mut self, desk: Json) -> Witness {
+        self.desk = Some(desk);
         self
     }
 
@@ -1127,6 +1136,7 @@ impl Witness {
             ("frozen", Json::Bool(st.frozen)),
             ("stamps", self.stamps.as_ref().map(StampKey::public_json).unwrap_or(Json::Null)),
             ("features", Json::Arr(vec![Json::str("checkpoint")])),
+            ("desk", self.desk.clone().unwrap_or(Json::Null)),
         ])
     }
 

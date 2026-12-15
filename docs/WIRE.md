@@ -19,13 +19,13 @@ A wallet trusts by default only its home and the constellations its directory na
 
 | Method | Path | Body | `ok` result |
 |---|---|---|---|
-| GET | `/v0/info` | — | `{pk, constellation, version, frozen, stamps: {n, e} \| null, features}`; `features` lists protocol features the daemon understands (`"checkpoint"`, SPEC §5.7); a daemon from before compaction has no such key |
+| GET | `/v0/info` | — | `{pk, constellation, version, frozen, stamps: {n, e} \| null, features, desk}`; `features` lists protocol features the daemon understands (`"checkpoint"`, SPEC §5.7); a daemon from before compaction has no such key; `desk` is the stamp desk the witness advertises ("Stamp desk" below), or `null`; a daemon from before the desk has no such key and counts as having none |
 | GET | `/v0/charters` | — | `{cid: [charter, …]}`: every charter chain the witness knows |
 | GET | `/v0/charters/<cid>` | — | `[charter, …]`: the chain of constellation `cid`, `[]` if unknown. Clients ask for the chains they are configured with this way, since gossip admits any valid genesis chain, so `/v0/charters` can grow past what a client reads |
 | POST | `/v0/spend` | `{request}` (SPEC §5.1; `request.mirror` carries the mirror acks a version with a successor committee needs, §5.5) | vote |
 | POST | `/v0/release` | `{sigil, proof}` (SPEC §5.2) | new generation (int) |
 | POST | `/v0/status` | `{sigil}` (SPEC §5.3) | `{gen, tid, votes}`; `rejected` ("witness not active") from a witness that has not joined a charter version (awaiting ADOPT), whose "unbound" would otherwise read as a member's answer |
-| POST | `/v0/sell_stamp` | `{blinded: hex}` | blind signature (hex) |
+| POST | `/v0/sell_stamp` (admin) | `{blinded: hex}` | blind signature (hex); an operator call, authorised by the admin token or by the scoped stamp token ("Stamps are sold through a desk") |
 | POST | `/v0/heartbeat` | `{challenge}`: a string of 1 to 128 characters (SPEC §5.5) | `{constellation, version, witness, challenge, sig}`; only an active, unfrozen witness answers |
 | POST | `/v0/settle` | `{settlement}`: a settlement certificate `{header, inputs: [{parcel: {home, lock, salt}, seal}]}` (SPEC §3.12, §5.7), at most 512 KiB encoded, every seal from its home's current version | `{settled: [sigil, …]}`: the inputs living here that the witness held bound to exactly the certificate's binding, now settled (rate limited like every public call) |
 | POST | `/v0/freeze` (admin) | `{charter, checkpoint?}`: the next charter's body (SPEC §5.4) and, if it carries `checkpoint`, its checkpoint set `[[sigil, gen, tid], …]` (§5.7) | `{sig, snapshot}`; the snapshot leaves out the sigils of the checkpoint set |

@@ -24,6 +24,7 @@ from sigil.gossip import GossipStore, gossip_round
 from sigil.server import (RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete, StandbyServer,
                           Unreachable, WitnessServer)
 from sigil.witness import Rejected, Witness
+from tests.stamp_tools import operator_buy_stamps
 
 TOKEN = "t0ken"
 DEAD = 3600
@@ -589,7 +590,7 @@ class OneJunkWitness(unittest.TestCase):
 
     def test_stamps_from_a_junk_seller(self):
         Y = self.sim.create_constellation("lyra", stamps=True)
-        servers = [WitnessServer(w).start() for w in self.sim.all_witnesses(Y)]
+        servers = [WitnessServer(w, stamp_token=TOKEN).start() for w in self.sim.all_witnesses(Y)]
         self.addCleanup(lambda: [s.stop() for s in servers])
         proxy = JunkProxy(servers[0].url)
         self.addCleanup(proxy.stop)
@@ -600,7 +601,7 @@ class OneJunkWitness(unittest.TestCase):
             with self.subTest(kind):
                 alice = Wallet("alice", net, Y)
                 proxy.junk = {"sell_stamp": reply}
-                alice.buy_stamps(Y, 2)   # before: one bad seller raised and stopped the loop
+                operator_buy_stamps(alice, Y, 2, TOKEN)   # before: one bad seller raised and stopped the loop
                 self.assertEqual({pk: len(alice.stamps[pk]) for pk in honest}, dict.fromkeys(honest, 2))
                 self.assertEqual(alice.stamps[self.sim.all_witnesses(Y)[0].pk], [])
 
