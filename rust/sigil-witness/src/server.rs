@@ -42,6 +42,9 @@
 //! client over its token bucket with HTTP 429 `rejected` before the call runs, and [`serve`]
 //! caps open connections and closes those that wait on their client too long.
 
+// A handler's error is the HTTP response it answers with, so the large `Err` is by design.
+#![allow(clippy::result_large_err)]
+
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;

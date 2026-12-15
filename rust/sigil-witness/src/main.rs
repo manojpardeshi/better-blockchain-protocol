@@ -20,7 +20,8 @@
 //! without TLS is refused unless `--insecure-http` says TLS terminates in front of the daemon.
 //! `--admin-port` opens a second listener, at `--admin-host` (default 127.0.0.1), that serves the
 //! operator calls only; the main listener then refuses them even with a valid token (it needs
-//! `--admin-token`). The standby's heartbeat prober (`--members`) speaks plain `http://` only.
+//! `--admin-token`). The standby's heartbeat prober (`--members`) speaks `http://` and `https://`, verifying
+//! certificates against the system roots or `--ca-file`.
 //!
 //! `standby` serves a member of a successor committee (SPEC §5.5): it mirrors bindings, probes
 //! the version's members (`--members`, every `--probe-every` seconds) and signs a successor when
@@ -107,9 +108,12 @@ enum Cmd {
         /// On a fresh store, wait for /v0/standby into a later charter version.
         #[arg(long)]
         wait: bool,
-        /// Member HTTP origins to probe for heartbeats (http://host:port; private network only).
+        /// Member origins to probe for heartbeats (http://host:port or https://host:port).
         #[arg(long, num_args = 0..)]
         members: Vec<String>,
+        /// CA bundle (PEM) for probing https:// members; replaces the system trust roots.
+        #[arg(long, value_name = "FILE")]
+        ca_file: Option<String>,
         /// Probe the members every this many seconds.
         #[arg(long)]
         probe_every: Option<f64>,
@@ -235,6 +239,7 @@ fn main() {
             admin_token,
             wait,
             members,
+            ca_file,
             probe_every,
             rate_limit,
             rate_burst,
@@ -254,6 +259,7 @@ fn main() {
             admin_token,
             wait,
             members,
+            ca_file,
             probe_every,
             rate_limit,
             rate_burst,
@@ -598,6 +604,7 @@ struct StandbyArgs {
     admin_token: Option<String>,
     wait: bool,
     members: Vec<String>,
+    ca_file: Option<String>,
     probe_every: Option<f64>,
     rate_limit: Option<f64>,
     rate_burst: u32,
@@ -622,6 +629,9 @@ fn standby(a: StandbyArgs) -> Result<(), String> {
         return Err(format!("{}: --require-existing-store needs a store with a joined standby identity", a.store));
     }
     let m = Arc::new(Standby::open(kp, reg, cid, store.clone(), loaded, system_clock(), a.wait)?);
+    if let Some(ca) = &a.ca_file {
+        m.set_probe_ca_file(ca)?;
+    }
     let rate = a.rate_limit.unwrap_or(if ratelimit::is_loopback(host) { 0.0 } else { ratelimit::DEFAULT_RATE });
     let limiter = if rate > 0.0 { Some(Arc::new(ratelimit::RateLimiter::new(rate, a.rate_burst)?)) } else { None };
     let per_client = limiter.is_some().then_some(ratelimit::MAX_CLIENT_CONNECTIONS);

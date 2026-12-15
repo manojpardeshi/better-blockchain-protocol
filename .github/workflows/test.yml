@@ -33,13 +33,9 @@ jobs:
             ~/.cargo/git
             rust/target
           key: cargo-lint-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
-      # Not blocking yet: clippy currently reports pre-existing findings (large Err
-      # variants, MSRV-incompatible APIs, auto-deref, type complexity). Make it
-      # blocking by removing continue-on-error once they are cleaned up.
       # `cargo fmt --check` is deliberately absent: the tree is not rustfmt-formatted
       # and a mass reformat is out of scope.
       - name: clippy
-        continue-on-error: true
         run: cargo clippy --locked --manifest-path rust/Cargo.toml -- -D warnings
 
   audit:
