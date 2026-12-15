@@ -483,6 +483,15 @@ not infer that it works.
 * **A chaos run, a full integration run and the formal run on the candidate
   commit** have to be produced by the release coordinator; the figures in
   VERIFICATION §4c are from earlier commits.
+* **An open liveness observation under disk exhaustion.** A local 56-minute
+  chaos run (`--seeds 1-10 --minutes 60`, 47 seeds, 667 kills) on the branch
+  recorded no safety violation, but seed 1 often ends with `final-payment-failed`:
+  in the five-witness constellation the two members whose stores are on the
+  harness's full-disk tmpfs hold no vote for the last payments, which stay one
+  vote short of quorum. The same seed fails the same way on the base commit
+  (two of four runs), so it predates this work. Whether a witness needs a
+  restart to recover after its disk is freed, or the harness frees it too late,
+  has not been established.
 * **No outside operator has run a witness**, no independent client has verified
   a payment, and no real asset exists. Every drill so far is local and on
   loopback or a test PKI.

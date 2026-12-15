@@ -183,7 +183,7 @@ def load_registry(path: str) -> Registry:
 
 
 def load_mint(path: str, bits: int = 2048, *, create: bool = True) -> StampMint:
-    """The stamp-signing key, created on first use and kept across restarts.
+    """The stamp-signing key, created by ``init-store --stamps`` and kept across restarts.
 
     ``create=False`` requires the existing file. A new key after a restart
     would invalidate every stamp sold before it.

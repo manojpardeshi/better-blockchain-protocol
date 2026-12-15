@@ -48,7 +48,7 @@
 //! even with SIGKILL, and restarted on the same store.
 //!
 //! `--stamps` requires a stamp with every SPEND and sells them; the stamp key lives in
-//! `<store>.stamps.json` (the reference's file and format), created on first use. The store
+//! `<store>.stamps.json` (the reference's file and format). The store
 //! pins its public key; losing the file after activation refuses startup. `init-store --stamps`
 //! creates and pins it; on an existing store, creating a stamp key for the first time requires
 //! `run --init-stamps`. `init-store` joins charter version 0; a new member of a later version is
