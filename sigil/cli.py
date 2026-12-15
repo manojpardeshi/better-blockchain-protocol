@@ -73,8 +73,11 @@ def _network(path: str | None):
 
 
 def _read_secret_file(path: str) -> str:
-    with open(path, encoding="utf-8") as f:
-        return f.read().removesuffix("\n").removesuffix("\r")
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().removesuffix("\n").removesuffix("\r")
+    except UnicodeDecodeError:  # its message names the offending byte and where it is: part of the secret
+        raise CliError(f"{path} is not valid UTF-8") from None
 
 
 def _can_prompt() -> bool:
@@ -473,17 +476,26 @@ def cmd_backup(args):
     return out
 
 
+MAX_ARCHIVE_BYTES = 1 << 30   # a restored wallet is read into memory: no member, nor all of them, may claim more
+
+
 def _read_archive(path: str) -> dict:
     """Parse and verify a backup; returns {name: bytes}. Rejects anything unexpected."""
     try:
         with tarfile.open(path, mode="r:") as tar:
             members = tar.getmembers()
             data = {}
+            claimed = 0
             for m in members:
                 name = m.name
                 if (not m.isfile() or name != os.path.basename(name) or name in ("", ".", "..")
                         or "\\" in name or name in data or _skip(name)):
                     raise CliError(f"unsafe or unexpected archive entry: {name!r}")
+                # A sparse member a few hundred bytes long expands to whatever its header says, and a
+                # header can claim any size: judge the claim before reading anything (WAL-1).
+                claimed += m.size
+                if m.issparse() or m.size > MAX_ARCHIVE_BYTES or claimed > MAX_ARCHIVE_BYTES:
+                    raise CliError(f"unsafe or unexpected archive entry: {name!r} (sparse or too large)")
                 data[name] = tar.extractfile(m).read()
     except (tarfile.TarError, EOFError) as e:
         raise CliError(f"not a valid backup archive: {e}") from e
@@ -584,13 +596,16 @@ def cmd_bonds(args):
     return rep
 
 
-def _load_entry(path: str) -> tuple[dict, Dossier]:
+def _load_entry(path: str, limits=None) -> tuple[dict, Dossier]:
+    """A bond file: its dossier came from a witness's published document, so it is a stranger's (DOS-1)."""
     try:
+        if limits is not None:
+            limits.check_size_of(os.path.getsize(path))
         with open(path) as f:
             obj = json.load(f)
         ref = obj["ref"]
-        return ref, Dossier.from_json(json.dumps(obj["dossier"]))
-    except (OSError, ValueError, KeyError, TypeError) as e:
+        return ref, Dossier.from_json(json.dumps(obj["dossier"]), limits)
+    except (OSError, ValueError, KeyError, TypeError, InvalidDossier) as e:
         raise CliError(f"malformed bond file: {e}") from e
 
 
@@ -604,7 +619,7 @@ def cmd_claim_bond(args):
     from .proofs import verify_equivocation
     from .witness import Rejected
     w = _load(args)
-    ref, dossier = _load_entry(args.bond)
+    ref, dossier = _load_entry(args.bond, w.policy.limits)
     # 1. the bond is a bond, and a real one history-wise.
     parcel = w.watch(dossier, ref)
     info = bonds.parse_bond_lock(parcel["lock"])

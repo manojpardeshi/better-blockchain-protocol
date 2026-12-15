@@ -29,7 +29,7 @@ import time
 from . import model, wallet_store
 from .crypto import KeyPair, verify
 from .encoding import MAX_DEPTH, digest, portable
-from .gossip import MAX_CHAIN, MAX_CHARTERS
+from .gossip import MAX_CHAIN
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
                         ConnectionLimiter, RateLimiter, client_key, is_loopback)
 from .server import _HTTPServer, tls_server_context
@@ -41,8 +41,9 @@ SCHEMA = 1
 QUOTE_TAG = "desk-quote"             # domain of the desk's signature on a quote
 MAX_PURCHASE_BODY = 16 << 20         # a payment file: V1_SCOPE 5.1's dossier size cap
 MAX_BODY = 64 << 10                  # every other request
+MAX_PURCHASE_BYTES_IN_FLIGHT = 64 << 20  # purchase bodies being read and parsed at once, in all (DESK-6)
 MAX_REFS = 256                       # outputs of one payment transition a purchase may list
-MAX_TRANSITIONS = 2_000              # transitions the desk does not already hold (V1_SCOPE 5.1)
+MAX_TRANSITIONS = 2_000              # transitions the desk does not already hold (V1_SCOPE 5.1); never above the validator's
 MAX_OPEN_PER_CLIENT = 8
 MAX_OPEN_TOTAL = 10_000
 UNPAID_RETENTION = 24 * 3600         # an expired, unpaid quote row is kept this long
@@ -182,6 +183,10 @@ class DeskStore:
             if cur.rowcount != 1:
                 raise RuntimeError(f"purchase {purchase_id[:12]} is not in state {frm}")
 
+    def stale_unpaid(self, now: int) -> list[dict]:
+        """Quoted rows that expired more than ``UNPAID_RETENTION`` ago: nothing can be bought with them."""
+        return self._rows("SELECT * FROM purchases WHERE state = 'quoted' AND expires < ?", (now - UNPAID_RETENTION,))
+
     def prune(self, now: int, retention: int, starter_window: int) -> int:
         with self._lock:
             a = self.db.execute("DELETE FROM purchases WHERE state = 'quoted' AND expires < ?",
@@ -268,6 +273,7 @@ class Desk:
         self.clock = clock or (lambda: int(time.time()))
         self._save = save or (lambda: wallet_store.save(self.wallet, self.wallet_dir))
         self._wallet_lock = threading.RLock()
+        self._quote_lock = threading.Lock()   # the open-quote caps are checked and the quote inserted under it
         self._plocks = [threading.Lock() for _ in range(64)]
         self._pruned = 0.0
         if not self.wallet.policy.trusts(payment_home):
@@ -318,7 +324,33 @@ class Desk:
     def _prune(self, now: int) -> None:
         if time.monotonic() - self._pruned >= PRUNE_EVERY:
             self._pruned = time.monotonic()
+            self._forget_stale_quotes(now)
             self.store.prune(now, self.retention, self.starter_window)
+
+    def _forget_stale_quotes(self, now: int) -> None:
+        """Drop the key and the issued sigil of every unpaid quote about to be deleted (DESK-4).
+
+        Otherwise each quote, paid or not, leaves a key in the desk wallet for good, and a flood of
+        unauthenticated quotes grows ``keys.json`` and ``state.json`` (rewritten whole on every save)
+        without bound. The wallet is saved *before* the rows go: a crash in between leaves rows whose
+        keys are already gone, which is harmless (they are expired and are pruned next time).
+        """
+        stale = self.store.stale_unpaid(now)
+        if not stale:
+            return
+        with self._wallet_lock:
+            held = {h["sigil"] for h in self.wallet.holdings.values()}
+            for row in stale:
+                if row["sigil"] in held:
+                    continue
+                self.wallet.issued.discard(row["sigil"])
+                try:
+                    pk = json.loads(row["address"])["lock"]["pk"]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                self.wallet.keys.pop(pk, None)
+                self.wallet.seeds.pop(pk, None)
+            self._save()
 
     # ------------------------------------------------------------- quote
 
@@ -343,17 +375,18 @@ class Desk:
                 if row["count"] != count:
                     raise Conflicted("purchase_id is already quoted for a different count")
                 return self._quote_of(row)
-            if (self.store.open_quotes(now, client) >= self.max_open_per_client
-                    or self.store.open_quotes(now) >= self.max_open_total):
-                raise Refused("too many open quotes")
-            with self._wallet_lock:
-                address = self.wallet.address(self.payment_home)
-                self._save()  # the key and the issued sigil are durable before the address leaves (Q1)
-            _crash("after_quote_address")
-            self.store.insert({"purchase_id": purchase_id, "client": client, "count": count, "asset": self.asset,
-                               "amount": count * self.price, "address": json.dumps(address, sort_keys=True),
-                               "sigil": model.sigil_of(address), "expires": now + self.quote_ttl, "created": now,
-                               "updated": now, "state": "quoted"})
+            with self._quote_lock:  # DESK-1: the caps and the insert are one step, or racing quotes all pass
+                if (self.store.open_quotes(now, client) >= self.max_open_per_client
+                        or self.store.open_quotes(now) >= self.max_open_total):
+                    raise Refused("too many open quotes")
+                with self._wallet_lock:
+                    address = self.wallet.address(self.payment_home)
+                    self._save()  # the key and the issued sigil are durable before the address leaves (Q1)
+                _crash("after_quote_address")
+                self.store.insert({"purchase_id": purchase_id, "client": client, "count": count, "asset": self.asset,
+                                   "amount": count * self.price, "address": json.dumps(address, sort_keys=True),
+                                   "sigil": model.sigil_of(address), "expires": now + self.quote_ttl, "created": now,
+                                   "updated": now, "state": "quoted"})
             _crash("after_quote_insert")
             return self._quote_of(self.store.get(purchase_id))
 
@@ -382,13 +415,31 @@ class Desk:
         return _dossier_of(payment.get("dossier")), refs
 
     def _within_limits(self, dossier: Dossier) -> bool:
-        """The limits that need no verification to check. The seal cap (64 per new transition, in total)
-        is the desk's own: the validator bounds neither a transition's inputs nor its seals."""
+        """The validator's own limits (the wallet policy's ``Limits``), applied before any verification (DESK-5).
+
+        These need no signature work: how many transitions are new to the desk, how many charter chains
+        and versions, how many inputs and outputs each transition lists, how many votes a seal carries,
+        and no more seals than there are inputs to seal. ``max_transitions`` of the desk can only tighten
+        the validator's bound.
+        """
+        lim = self.wallet.policy.limits
         held = self.wallet.dossier.transitions
-        return (sum(1 for t in dossier.transitions if t not in held) <= self.max_transitions
-                and len(dossier.seals) <= 64 * self.max_transitions
-                and len(dossier.charters) <= MAX_CHARTERS
-                and all(isinstance(c, list) and len(c) <= MAX_CHAIN for c in dossier.charters.values()))
+        try:
+            fresh = sum(1 for t in dossier.transitions if t not in held)
+            if (fresh > min(self.max_transitions, lim.max_transitions) or len(dossier.charters) > lim.max_charter_chains
+                    or not all(isinstance(c, list) and len(c) <= min(MAX_CHAIN, lim.max_charter_versions)
+                               for c in dossier.charters.values())):
+                return False
+            inputs = 0
+            for tx in dossier.transitions.values():
+                body = tx["body"]
+                if len(body["inputs"]) > lim.max_inputs or len(body["outputs"]) > lim.max_outputs:
+                    return False
+                inputs += len(body["inputs"])
+            return len(dossier.seals) <= inputs and all(
+                len(seal["votes"]) <= lim.max_votes_per_seal for seal in dossier.seals.values())
+        except (KeyError, TypeError, AttributeError):
+            return False
 
     def _signatures(self, blinded_hex: list[str]) -> list[str]:
         pub = self.witness.stamps.public
@@ -468,6 +519,12 @@ class Desk:
         ref = mine[0]
         if not self._within_limits(dossier):
             raise Refused("payment too large")
+        # DESK-3: a charter chain is learned by the desk's registry for good, so take only the chains of
+        # constellations the desk trusts. History made of coins of any other constellation is refused
+        # anyway (``untrusted constellation``), whatever charters it carries.
+        trusted = self.wallet.policy.trusted
+        if trusted is not None:
+            dossier.charters = {c: ch for c, ch in dossier.charters.items() if c in trusted}
         address = json.loads(row["address"])
         with self._wallet_lock:
             try:  # verification without taking custody
@@ -522,6 +579,29 @@ class Desk:
 
 # ------------------------------------------------------------------ server
 
+class _ByteBudget:
+    """How many bytes of purchase bodies the server holds in memory at once (DESK-6).
+
+    A purchase body is read whole and parsed, and it arrives before the desk knows whether the
+    purchase exists: an anonymous client declaring 16 MiB on each of its connections would otherwise
+    hold gigabytes. A request that does not fit is answered 503 ``retryable`` before its body is read.
+    """
+
+    def __init__(self, total: int):
+        self.total, self.used, self._lock = total, 0, threading.Lock()
+
+    def take(self, n: int) -> bool:
+        with self._lock:
+            if self.used + n > self.total:
+                return False
+            self.used += n
+            return True
+
+    def give(self, n: int) -> None:
+        with self._lock:
+            self.used -= n
+
+
 class DeskServer:
     """Serves one ``Desk`` over HTTP (docs/WIRE.md "Stamp desk"), with the witness server's admission control.
 
@@ -530,11 +610,13 @@ class DeskServer:
     """
 
     def __init__(self, desk: Desk, host: str = "127.0.0.1", port: int = 0, *, rate_limit: float | None = None,
-                 rate_burst: int = DEFAULT_BURST, tls_cert: str | None = None, tls_key: str | None = None):
+                 rate_burst: int = DEFAULT_BURST, tls_cert: str | None = None, tls_key: str | None = None,
+                 max_body_bytes_in_flight: int = MAX_PURCHASE_BYTES_IN_FLIGHT):
         from http.server import BaseHTTPRequestHandler
         if (tls_cert is None) != (tls_key is None):
             raise ValueError("tls_cert and tls_key go together")
         self.desk = desk
+        self.budget = _ByteBudget(max_body_bytes_in_flight)
         tls = tls_server_context(tls_cert, tls_key) if tls_cert is not None else None
         if rate_limit is None:
             rate_limit = 0 if is_loopback(host) else DEFAULT_RATE
@@ -589,6 +671,7 @@ class DeskServer:
             def do_POST(self):
                 if not self._admitted(True):
                     return
+                held = 0
                 try:
                     method = self.path.removeprefix("/v0/desk/")
                     if not self.path.startswith("/v0/desk/") or method not in ("quote", "purchase", "starter"):
@@ -599,6 +682,11 @@ class DeskServer:
                         n = -1
                     if not 0 <= n <= (MAX_PURCHASE_BODY if method == "purchase" else MAX_BODY):
                         raise BadRequest("body too large")
+                    if method == "purchase":  # held until the request is answered: the parsed dossier is bigger than its bytes
+                        if not server.budget.take(n):
+                            self.close_connection = True
+                            raise Unavailable("the desk is busy reading other payments: retry", retry_after=1)
+                        held = n
                     try:
                         body = json.loads(self.rfile.read(n) or b"{}")
                     except (ValueError, RecursionError):
@@ -619,6 +707,8 @@ class DeskServer:
                     self._reply(e.status, e.body())
                 except Exception:  # noqa: BLE001 - never drop a connection without an answer
                     self._reply(500, {"error": "internal", "message": "internal error", "vote": None})
+                finally:
+                    server.budget.give(held)
 
             def _reply(self, code, obj, headers=None):
                 data = json.dumps(obj).encode()

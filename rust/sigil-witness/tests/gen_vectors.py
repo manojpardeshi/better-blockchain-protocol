@@ -82,6 +82,162 @@ def key_cases() -> list:
     return out
 
 
+# ------------------------------------------------- Ed25519 edge-case verification
+
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, -1, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _add(a, b):
+    (x1, y1), (x2, y2) = a, b
+    t = _D * x1 * x2 * y1 * y2 % _P
+    return ((x1 * y2 + x2 * y1) * pow(1 + t, -1, _P) % _P, (y1 * y2 + x1 * x2) * pow(1 - t, -1, _P) % _P)
+
+
+def _mul(k, a):
+    r = (0, 1)
+    while k:
+        if k & 1:
+            r = _add(r, a)
+        a = _add(a, a)
+        k >>= 1
+    return r
+
+
+def _xrecover(y, sign):
+    """The point with this y (possibly >= p) and x parity ``sign``, or None."""
+    y %= _P
+    x2 = (y * y - 1) * pow(_D * y * y + 1, -1, _P) % _P
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * _I % _P
+    if (x * x - x2) % _P:
+        return None
+    if x == 0 and sign:
+        return None
+    return (x, y) if x & 1 == sign else (_P - x, y)
+
+
+def _enc(pt):
+    x, y = pt
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+_B = _xrecover(4 * pow(5, -1, _P) % _P, 0)
+
+
+def _torsion():
+    """The eight torsion points as multiples of one point of order 8 (index 0 is the identity)."""
+    for y in range(2, 5000):
+        pt = _xrecover(y, 0)
+        if pt is None:
+            continue
+        q = _mul(_L, pt)               # lands in the torsion subgroup
+        if _mul(4, q) != (0, 1):       # of order 8
+            return [_mul(k, q) for k in range(8)]
+    raise AssertionError("no point of order 8")
+
+
+def ed25519_edge_cases() -> list:
+    """Raw Ed25519 verdicts of the reference (OpenSSL) on edge-case inputs: non-canonical S,
+    small-order and mixed-order points, non-canonical encodings and wrong lengths."""
+    import hashlib
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+
+    def H(*a):
+        return int.from_bytes(hashlib.sha512(b"".join(a)).digest(), "little")
+
+    def py(pk, msg, sig):
+        try:
+            Ed25519PublicKey.from_public_bytes(pk).verify(sig, msg)
+            return True
+        except (InvalidSignature, ValueError):
+            return False
+
+    out = []
+
+    def add(name, pk, msg, sig):
+        out.append({"name": name, "pk": pk.hex(), "msg": msg.hex(), "sig": sig.hex(), "python": py(pk, msg, sig)})
+
+    seed = hashlib.sha512(b"sigil-edge-seed").digest()
+    a = int.from_bytes(seed[:32], "little") & ((1 << 254) - 8) | (1 << 254)
+    prefix = seed[32:]
+    A = _mul(a, _B)
+    pkb = _enc(A)
+
+    def sig_for(msg, key_bytes, a_scalar, noise=b"", torsion=None):
+        r = H(prefix, msg, noise) % _L
+        R = _mul(r, _B)
+        if torsion is not None:
+            R = _add(R, torsion)
+        Rb = _enc(R)
+        k = H(Rb, key_bytes, msg)
+        return Rb + ((r + (k % _L) * a_scalar) % _L).to_bytes(32, "little"), Rb, r, k
+
+    msg = b"edge vector message"
+    good, Rb, r, k = sig_for(msg, pkb, a)
+    S = (r + (k % _L) * a) % _L
+    add("valid", pkb, msg, good)
+    add("wrong message", pkb, b"another message", good)
+    add("empty message", pkb, b"", sig_for(b"", pkb, a)[0])
+    # Non-canonical S.
+    add("S + L (non-canonical s)", pkb, msg, Rb + (S + _L).to_bytes(32, "little"))
+    add("S = L", pkb, msg, Rb + _L.to_bytes(32, "little"))
+    add("S = 2^256 - 1", pkb, msg, Rb + b"\xff" * 32)
+    add("S with bit 253 set", pkb, msg, Rb + (S | (1 << 253)).to_bytes(32, "little"))
+    add("S = 0", pkb, msg, Rb + bytes(32))
+    # Wrong lengths (the hex carries other sizes): rejected before any curve arithmetic.
+    add("signature 63 bytes", pkb, msg, good[:-1])
+    add("signature 65 bytes", pkb, msg, good + b"\x00")
+    add("empty signature", pkb, msg, b"")
+    add("public key 31 bytes", pkb[:-1], msg, good)
+    add("public key 33 bytes", pkb + b"\x00", msg, good)
+    add("empty public key", b"", msg, good)
+    # Points that do not decode.
+    bad_pt = next(y for y in range(2, 100) if _xrecover(y, 0) is None).to_bytes(32, "little")
+    add("public key not on the curve", bad_pt, msg, good)
+    add("R not on the curve", pkb, msg, bad_pt + S.to_bytes(32, "little"))
+    add("public key y = p (non-canonical identity)", _P.to_bytes(32, "little"), msg, good)
+    add("public key all ones", b"\xff" * 32, msg, good)
+
+    tors = _torsion()
+    assert len(tors) == 8, tors
+    # Small-order public keys (canonical encodings, and y + p for the ones with y < 19).
+    keys = []
+    for i, (x, y) in enumerate(tors):
+        keys.append((f"torsion #{i}", _enc((x, y))))
+        if y < 19:
+            keys.append((f"torsion #{i} non-canonical y+p", (y + _P | ((x & 1) << 255)).to_bytes(32, "little")))
+    for label, e in keys:
+        add(f"small-order key ({label}), R=identity S=0", e, msg, _enc((0, 1)) + bytes(32))
+        add(f"small-order key ({label}), R=B S=1", e, msg, _enc(_B) + (1).to_bytes(32, "little"))
+        add(f"small-order key ({label}), R=key S=0", e, msg, e + bytes(32))
+    # Small-order R with a real key: S = k*a makes the cofactored equation hold up to R.
+    for i, t in enumerate(tors):
+        Rt = _enc(t)
+        kk = H(Rt, pkb, msg) % _L
+        add(f"small-order R (torsion #{i}), S = k*a", pkb, msg, Rt + (kk * a % _L).to_bytes(32, "little"))
+    # Mixed-order public key A + T: the cofactorless equation holds only when k = 0 mod 8.
+    for ti in (1, 4, 7):
+        Amb = _enc(_add(A, tors[ti]))
+        for want in (True, False):
+            for n in range(1, 400):
+                m = b"mixed-key-%d" % n
+                s_, Rb_, r_, k_ = sig_for(m, Amb, a)
+                if (k_ % _L % 8 == 0) == want:
+                    break
+            add(f"mixed-order key (A + torsion #{ti}), k {'=' if want else '!='} 0 mod 8", Amb, m, s_)
+    # Mixed-order R + T: [S]B = R + [k]A fails by T (cofactored checks accept it).
+    for ti in (1, 2, 4):
+        add(f"mixed-order R (R + torsion #{ti})", pkb, msg, sig_for(msg, pkb, a, b"mixedR", tors[ti])[0])
+    add("torsion key and torsion R, S=0", _enc(tors[4]), msg, _enc(tors[5]) + bytes(32))
+    add("non-canonical R (identity as y = p + 1), S=0", pkb, msg, (_P + 1).to_bytes(32, "little") + bytes(32))
+    return out
+
+
 def model_cases() -> list:
     out = []
     for i in range(5):
@@ -1430,6 +1586,7 @@ def main():
     vectors["ratelimit"] = ratelimit_cases()
     vectors["succession"] = succession_script()
     vectors["compaction"] = compaction_script()
+    vectors["ed25519_edge"] = ed25519_edge_cases()
     json.dump(vectors, sys.stdout, sort_keys=True, indent=None, separators=(",", ":"))
     sys.stdout.write("\n")
 

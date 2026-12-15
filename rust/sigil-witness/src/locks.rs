@@ -171,8 +171,8 @@ impl<'a> Ctx<'a> {
                 }
                 n >= k
             }
-            "after" => self.now.map_or(true, |now| now >= get("t").and_then(Json::as_int).unwrap_or(i128::MAX)),
-            "before" => self.now.map_or(true, |now| now < get("t").and_then(Json::as_int).unwrap_or(i128::MIN)),
+            "after" => self.now.is_none_or(|now| now >= get("t").and_then(Json::as_int).unwrap_or(i128::MAX)),
+            "before" => self.now.is_none_or(|now| now < get("t").and_then(Json::as_int).unwrap_or(i128::MIN)),
             "hash" => {
                 let h = get("h").and_then(Json::as_str).unwrap_or("");
                 match self.preimages.get(h) {

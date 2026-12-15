@@ -25,6 +25,9 @@ _ORDER_KEYS = ("desk", "witness", "count", "starter", "purchase_id", "serials", 
                "payment_tid", "ref", "refs", "state")
 
 
+PAY_MARGIN = 60   # seconds a quote must still be valid when the buyer starts paying
+
+
 class DeskRefusal(Exception):
     """A desk's error reply."""
 
@@ -179,11 +182,7 @@ class Buyer:
         w.release_expired_pledges()
         refs, outputs = w.payment_outputs_many(q["asset"], [(q["address"], q["amount"])], refs=refs,
                                                change_home=self.change_home)
-        for r in refs:
-            home = w.dossier.output(r)["home"]
-            if home not in self.trusted.get(witness.pk, ()) and home != q["address"]["home"]:
-                raise ValueError(f"the desk does not trust {home[:12]}, where the coin you would pay with lives; "
-                                 "nothing was paid (the desk operator can add it with --trust)")
+        self._check_history_trusted(witness, refs, q["address"]["home"])
         header, body, tid = w.prepare(refs, outputs)
         order["payment_tid"], order["ref"] = tid, model.ref(tid, 0)
         w.outgoing_payments.add(tid)
@@ -200,6 +199,26 @@ class Buyer:
         w.completed.append(tid)
         order["state"] = "paid"
         self.save()
+
+    def _check_history_trusted(self, witness, refs: list, payment_home: str) -> None:
+        """Refuse, before paying, a payment the desk would refuse for the constellations in its history.
+
+        The desk verifies the whole dossier with its own trust policy: every coin the payment consumed,
+        at any depth, must live at a constellation the desk trusts, or it refuses and the payer's coin
+        is stuck at an address only the desk can spend. The desk advertises its trusted set in its
+        ``info``, so the whole ancestry is checked against it here, not just the coin spent (PAID_STAMPS 4.3).
+        """
+        w = self.w
+        ok = set(self.trusted.get(witness.pk, ())) | {payment_home}
+        history = w.dossier.ancestry([r["tx"] for r in refs])
+        homes = {w.dossier.output(r)["home"] for r in refs}
+        for tx in history.transitions.values():
+            for r in tx["body"]["inputs"]:
+                homes.add(w.dossier.output(r)["home"])
+        bad = sorted(h for h in homes if h not in ok)
+        if bad:
+            raise ValueError(f"the desk does not trust {bad[0][:12]}, where a coin in the history of the coin you would pay "
+                             "with lives; nothing was paid (the desk operator can add it with --trust)")
 
     def _split(self, asset: str, amount: int) -> list:
         """A coin of exactly ``amount``: split one with a transition to ourselves (no desk involved)."""
@@ -248,9 +267,11 @@ class Buyer:
                 self._quote(witness, client, order)
             if order["payment_tid"] is None:
                 q = order["quote"]
-                if int(w.clock()) >= q["expires"]:
+                if int(w.clock()) + PAY_MARGIN >= q["expires"]:
+                    # A payment sealed just before the deadline can still reach the desk after it, and the desk
+                    # refuses an expired unpaid quote: the coin would be stuck at the desk's address.
                     self._drop(order)
-                    self._error(witness, "quote expired before it was paid; nothing was paid")
+                    self._error(witness, "quote expired, or too close to expiring, to pay safely; nothing was paid")
                     return 0
                 if not self._cap_ok(witness, q["amount"], bought_here):
                     self._drop(order)

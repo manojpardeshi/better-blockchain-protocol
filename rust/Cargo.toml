@@ -6,11 +6,11 @@ members = ["sigil-witness", "sigil-bench"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.75"
+rust-version = "1.89"
 
 [workspace.dependencies]
 blake2b_simd = "1"
-ed25519-dalek = { version = "2", features = ["batch", "rand_core"] }
+ed25519-dalek = { version = "3", features = ["batch"] }
 rand = "0.8"
 hex = "0.4"
 redb = "2"

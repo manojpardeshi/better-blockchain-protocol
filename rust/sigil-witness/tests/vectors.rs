@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use sigil_witness::charter::Registry;
-use sigil_witness::crypto::{digest, verify, KeyPair};
+use sigil_witness::crypto::{decode_pk, decode_sig, digest, verify, verify_many, verify_message, KeyPair, SigCheck};
 use sigil_witness::json::{parse, parse_str, Json};
 use sigil_witness::locks::{evaluate, well_formed};
 use sigil_witness::model::{sigil_of, transition_id, unlock_message};
@@ -56,6 +56,61 @@ fn keys_and_signatures() {
         let msg = unlock_message(&"s".repeat(64), &"t".repeat(64), Json::Int(1700000000 + i));
         assert_eq!(kp.sign("unlock", &msg), s(c, "unlock_sig"));
     }
+}
+
+/// Raw Ed25519 edge cases (non-canonical S, small-order and mixed-order points, bad lengths):
+/// the Rust verdict must equal the reference's (OpenSSL), for single verification and for the
+/// batch path with other valid signatures alongside. SIGIL_EDGE_REPORT=1 prints every verdict.
+#[test]
+fn ed25519_edge_cases() {
+    let v = vectors();
+    let cases = arr(&v, "ed25519_edge");
+    assert!(cases.len() > 60);
+    let report = std::env::var("SIGIL_EDGE_REPORT").is_ok();
+    let check = |c: &Json| -> Option<SigCheck> {
+        Some(SigCheck {
+            pk: decode_pk(s(c, "pk"))?,
+            msg: hex::decode(s(c, "msg")).unwrap(),
+            sig: decode_sig(s(c, "sig"))?,
+        })
+    };
+    let valid = check(&cases[0]).expect("the first vector is a well-formed valid signature");
+    // The documented exception (docs/BENCHMARKS.md, "Batch verification"): dalek's batch equation
+    // is cofactored, so a signature whose R or key carries a torsion component that single
+    // verification refuses can pass the batch. Exactly these vectors, unchanged by the move from
+    // ed25519-dalek 2 to 3; `--no-batch-verify` gives exact parity. Any other difference, or one
+    // of these starting to agree, fails the test so that it is looked at.
+    let batch_accepts_what_python_refuses = [
+        "small-order key (torsion #0 non-canonical y+p), R=key S=0",
+        "small-order key (torsion #2 non-canonical y+p), R=key S=0",
+        "small-order key (torsion #4), R=identity S=0",
+        "small-order key (torsion #6 non-canonical y+p), R=B S=1",
+        "small-order key (torsion #7), R=B S=1",
+        "mixed-order key (A + torsion #4), k != 0 mod 8",
+        "mixed-order R (R + torsion #4)",
+    ];
+    let mut failures = Vec::new();
+    for c in cases {
+        let want = matches!(c.get("python"), Some(Json::Bool(true)));
+        let single = check(c).is_some_and(|k| verify_message(&k.pk, &k.msg, &k.sig));
+        let batch = match check(c) {
+            None => false,
+            Some(k) => {
+                let mk = |c: &SigCheck| SigCheck { pk: c.pk, msg: c.msg.clone(), sig: c.sig };
+                let got = verify_many(&[mk(&valid), mk(&k), mk(&valid)], true);
+                assert!(got[0] && got[2], "valid neighbours of {}", s(c, "name"));
+                got[1]
+            }
+        };
+        if report {
+            println!("EDGE\t{}\tpython={want}\tsingle={single}\tbatch={batch}", s(c, "name"));
+        }
+        let want_batch = want || batch_accepts_what_python_refuses.contains(&s(c, "name"));
+        if single != want || batch != want_batch {
+            failures.push(format!("{}: python {want}, rust single {single}, rust batch {batch}", s(c, "name")));
+        }
+    }
+    assert!(failures.is_empty(), "Rust disagrees with the reference:\n{}", failures.join("\n"));
 }
 
 #[test]

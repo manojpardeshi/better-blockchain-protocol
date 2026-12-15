@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from .crypto import KeyPair
+from .locks import keys_in
 from .network import Network
 from .validate import Dossier
 from .wallet import Wallet
@@ -295,6 +296,10 @@ def save(wallet: Wallet, wallet_dir: str) -> None:
         "aborted": wallet.aborted,
         "stamps": {pk: list(v) for pk, v in wallet.stamps.items() if v},
         "stamp_orders": wallet.stamp_orders,
+        # What keys.json must hold (public keys only), and whether it was encrypted: a keys.json that
+        # was swapped for a plaintext or a stale one is refused at load instead of trusted (WAL-5).
+        "key_ids": sorted(wallet.keys),
+        "keys_encrypted": getattr(wallet, "_keystore", None) is not None,
         "confirmed": sorted(list(c) for c in wallet._confirmed),
         # Equivocation proofs found (docs/design/BONDS.md 5.1) and the local exposure cap (6).
         "proofs": wallet.proofs,
@@ -323,6 +328,9 @@ def load(wallet_dir: str, network, passphrase: str | None = None, *, keys: bool 
 
 def _restore(wallet_dir: str, network, state: dict, passphrase: str | None = None, keys: bool = True) -> Wallet:
     seeds = _read_keys(wallet_dir)
+    if state.get("keys_encrypted") is True and not is_envelope(seeds):
+        raise ValueError("keys.json is not encrypted, but this wallet's keys were: refusing to load it "
+                         "(restore the encrypted keys.json from a backup)")
     keystore, unloaded, public_only = None, False, []
     if is_envelope(seeds):
         if keys:
@@ -354,6 +362,16 @@ def _restore(wallet_dir: str, network, state: dict, passphrase: str | None = Non
         w.keys[pk] = _LockedKey()   # enough to count balances; any signing attempt fails
     w.dossier = dossier
     w.holdings = state["holdings"]
+    key_ids = state.get("key_ids")
+    if isinstance(key_ids, list):
+        # A key the wallet recorded and no longer finds is only fatal if a parcel it holds is locked to it.
+        needed = set()
+        for h in w.holdings.values():
+            needed |= keys_in(h["parcel"]["lock"])
+        lost = (set(key_ids) & needed) - set(w.keys)
+        if lost:
+            raise ValueError(f"keys.json lacks {len(lost)} key(s) that parcels in this wallet are locked to "
+                             f"(e.g. {sorted(lost)[0][:12]}): it is not this wallet's keys file, or a stale copy")
     # Pledges are (gen, tid, expires). Older wallets stored (gen, tid): those
     # authorisations carry no expiry, which current witnesses refuse to newly
     # bind, so expires=0 is safe (release still needs every witness's status).
