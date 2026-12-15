@@ -1,0 +1,405 @@
+"""The bond auditor: signs one exact claim of a bond (docs/design/BONDS.md 5.2).
+
+    python -m sigil.auditor run --key key.json --directory directory.json --policy policy.json \\
+                                --db auditor.db [--host 127.0.0.1] [--port 7300] [--tls-cert F --tls-key F]
+
+A bond (``locks.bond``) is released by an equivocation proof *and* ``k`` of its independent
+auditors, and an auditor's signature binds one exact transition (``model.unlock_message``). The
+witnesses that seal a claim only check that the proof is two valid votes, which a key holder can
+sign for a constellation it invented, so the auditors do the judging: a signature is given only if
+
+1. the proof is about a real constellation (its charter is known here, is one this auditor
+   trusts, and lists the accused witness), and the accused is the witness the bond names;
+2. this auditor's key is one of the bond's auditors, and the bond verifies and is unspent now;
+3. the claim spends exactly that bond and pays exactly what the policy says: a bounty to
+   the claimer and the rest to the beneficiary;
+4. ``expires`` lies within the next hour;
+5. it never signed another transition for this bond (kept in ``auditor.db`` and written before
+   the signature leaves).
+
+Policy file (JSON)::
+
+    {"beneficiary": {"home": CID, "lock": LOCK}, "claimer_bps": 1000,
+     "require_real_conflict": false, "trusted": [CID, ...]}
+"""
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler
+
+from . import locks, model
+from .bonds import BondError, manifest_dossier, parse_bond_lock, verify_bond
+from .charter import faults
+from .crypto import KeyPair
+from .proofs import verify_equivocation
+from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
+                        ConnectionLimiter, RateLimiter, client_key, is_loopback)
+from .server import MAX_BODY, RemoteWitness, Unreachable, _HTTPServer, tls_server_context
+from .validate import InvalidDossier, TrustPolicy, Verifier
+from .wallet import Wallet
+from .witness import Rejected
+
+EXPIRY_WINDOW = 3600  # a claim must expire within this many seconds of the auditor's clock
+BPS = 10_000
+
+
+class AuditRefused(Rejected):
+    """The auditor declines to sign (the reason goes back to the claimer)."""
+
+
+def payout(amount: int, claimer_bps: int) -> tuple[int, int]:
+    """``(claimer, beneficiary)`` amounts of a bond of ``amount``: the bounty rounds down."""
+    claimer = amount * claimer_bps // BPS
+    return claimer, amount - claimer
+
+
+class Auditor:
+    """The auditor's logic, independent of HTTP.
+
+    ``network`` supplies the auditor's own view of the constellations: its registry (what a
+    "real" charter is) and STATUS queries. ``policy`` is the parsed policy file.
+    """
+
+    def __init__(self, key: KeyPair, network, policy: dict, db_path: str, *, clock=None,
+                 min_auditors: int = 1, min_k: int = 1, deep: bool = False):
+        ben = policy.get("beneficiary")
+        if not (isinstance(ben, dict) and isinstance(ben.get("home"), str) and locks.well_formed(ben.get("lock"))):
+            raise ValueError("policy needs a beneficiary {home, lock}")
+        bps = policy.get("claimer_bps", 1000)
+        if not isinstance(bps, int) or isinstance(bps, bool) or not 0 <= bps <= BPS:
+            raise ValueError("claimer_bps must be an integer from 0 to 10000")
+        self.key, self.network = key, network
+        self.beneficiary = {"home": ben["home"], "lock": ben["lock"]}
+        self.claimer_bps = bps
+        self.require_real_conflict = bool(policy.get("require_real_conflict", False))
+        self.clock = clock or getattr(network, "clock", None) or (lambda: int(time.time()))
+        self.min_auditors, self.min_k, self.deep = min_auditors, min_k, deep
+        trusted = policy.get("trusted")
+        if trusted is None:
+            trusted = network.configured() if hasattr(network, "configured") else set(network.registry.ids())
+        # The constellations this auditor calls real: never whatever a dossier or gossip taught
+        # its registry (anyone can mint a genesis charter).
+        self.trusted = set(trusted)
+        self.wallet = Wallet("auditor", network, None, trusted=self.trusted, clock=self.clock)
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(db_path, check_same_thread=False)
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=FULL")
+        self._db.execute("CREATE TABLE IF NOT EXISTS signed (bond_sigil TEXT PRIMARY KEY, tid TEXT NOT NULL)")
+        self._db.commit()
+
+    def close(self) -> None:
+        self._db.close()
+
+    @property
+    def pk(self) -> str:
+        return self.key.pk
+
+    def info(self) -> dict:
+        return {"pk": self.pk, "payout": {"beneficiary": self.beneficiary, "claimer_bps": self.claimer_bps}}
+
+    # ---------------------------------------------------------------- checks
+
+    def _refuse(self, why: str):
+        raise AuditRefused(why)
+
+    def _proof_is_real(self, proof: dict, info: dict) -> None:
+        policy = TrustPolicy(self.network.registry, self.trusted)
+        if not verify_equivocation(proof, self.network.registry):
+            self._refuse("the proof is not two conflicting votes by a member of a known charter")
+        a = proof["a"]
+        if not policy.trusts(a["constellation"]):
+            self._refuse("the proof is about a constellation this auditor does not know")
+        if a["witness"] != info["witness"]:
+            self._refuse("the proof accuses a witness other than the bond's")
+        if self.require_real_conflict:
+            self._real_conflict(proof)
+
+    def _real_conflict(self, proof: dict) -> None:
+        """At least f + 1 current members of the constellation report the sigil bound, at that
+        generation, to one of the two transitions: an independent witness that the sigil exists."""
+        a, b = proof["a"], proof["b"]
+        charter = self.network.registry.latest(a["constellation"])
+        members = set(charter["witnesses"]) if charter else set()
+        seen = set()
+        for w in self.network.witnesses(a["constellation"]):
+            if w.pk not in members or w.pk in seen:
+                continue
+            try:
+                st = w.status(a["sigil"])
+            except Rejected:
+                continue
+            if st.get("gen") == a["gen"] and st.get("tid") in (a["tid"], b["tid"]):
+                seen.add(w.pk)
+        if len(seen) < faults(len(members)) + 1:
+            self._refuse("too few members of the constellation confirm the sigil was used")
+
+    def _check_claim(self, bond: dict, header: dict, body: dict, info: dict, parcel: dict, ref: dict) -> tuple:
+        sigil = model.sigil_of(parcel)
+        ok_body = (isinstance(body, dict) and set(body) == {"inputs", "outputs", "genesis", "memo"}
+                   and body["genesis"] is None and isinstance(body["memo"], str) and body["inputs"] == [ref]
+                   and isinstance(body["outputs"], list))
+        if not ok_body:
+            self._refuse("the claim must spend exactly the bond")
+        try:
+            gen = header["inputs"][0][1]
+            ok_header = (isinstance(gen, int) and not isinstance(gen, bool) and gen >= 0
+                         and header == model.header([[sigil, gen]], body))
+        except (KeyError, TypeError, IndexError, ValueError):
+            ok_header = False
+        if not ok_header:
+            self._refuse("the header does not commit to this body and the bond")
+        claimer, rest = payout(parcel["amount"], self.claimer_bps)
+        outs = body["outputs"]
+        want = ([claimer] if claimer else []) + [rest]
+        if len(outs) != len(want) or not all(Verifier._parcel_ok(o) for o in outs):
+            self._refuse("the outputs are not the policy's payout")
+        if any(o["asset"] != parcel["asset"] or o["amount"] != amt for o, amt in zip(outs, want)):
+            self._refuse("the outputs are not the policy's payout")
+        ben = outs[-1]
+        if ben["home"] != self.beneficiary["home"] or ben["lock"] != self.beneficiary["lock"]:
+            self._refuse("the beneficiary output is not the policy's beneficiary")
+        return sigil, model.transition_id(header)
+
+    # ------------------------------------------------------------------ sign
+
+    def sign(self, req: dict) -> dict:
+        """``POST /v0/audit/sign``: the auditor's signature over this exact claim, or a refusal."""
+        with self._lock:
+            return self._sign(req)
+
+    def _sign(self, req: dict) -> dict:
+        try:
+            bond, proof, header, body, expires = req["bond"], req["proof"], req["header"], req["body"], req["expires"]
+            ref = bond["ref"]
+            if not (isinstance(proof, dict) and isinstance(header, dict) and isinstance(ref, dict)):
+                raise ValueError("malformed claim")
+            # 4. expiry window.
+            now = int(self.clock())
+            if type(expires) is not int or not now <= expires <= now + EXPIRY_WINDOW:
+                self._refuse(f"expires must be within the next {EXPIRY_WINDOW} seconds")
+            dossier = manifest_dossier({"dossier": bond.get("dossier")})
+            try:
+                # Before the bond is believed: only constellations this auditor trusts.
+                home = dossier.output(ref)["home"]
+                if home not in self.trusted:
+                    self._refuse("the bond's home is not a constellation this auditor trusts")
+                parcel = self.wallet.verifier.verify_parcel(dossier, ref)
+            except InvalidDossier as e:
+                self._refuse(f"the bond's history is not valid: {e}")
+            info = parse_bond_lock(parcel["lock"])
+            if info is None:
+                self._refuse("the parcel is not a bond")
+            # 2. this auditor must be one of the bond's.
+            if self.pk not in info["auditors"]:
+                self._refuse("this auditor is not one of the bond's auditors")
+            # 1. the proof is about a real constellation and the bond's witness.
+            self._proof_is_real(proof, info)
+            # The bond verifies and is unspent now (the independence rule is relative to the
+            # constellation the witness served: the proof's).
+            rep = verify_bond(self.wallet, {"ref": ref}, dossier, witness_pk=info["witness"],
+                              serving_cid=proof["a"]["constellation"], now=now, min_unbond=-(1 << 62),
+                              min_auditors=self.min_auditors, min_k=self.min_k, deep=self.deep)
+            if not rep.ok:
+                self._refuse("the bond does not verify: " + "; ".join(rep.reasons))
+            # 3. the exact claim.
+            sigil, tid = self._check_claim(bond, header, body, info, parcel, ref)
+            # 5. one transition per bond, for ever: recorded before the signature is returned.
+            row = self._db.execute("SELECT tid FROM signed WHERE bond_sigil = ?", (sigil,)).fetchone()
+            if row is not None and row[0] != tid:
+                self._refuse("this auditor already signed a different claim of this bond")
+            if row is None:
+                self._db.execute("INSERT INTO signed (bond_sigil, tid) VALUES (?, ?)", (sigil, tid))
+                self._db.commit()
+            return {"sig": locks.sign_unlock(self.key, sigil, tid, expires)}
+        except (KeyError, TypeError, AttributeError, BondError) as e:
+            raise ValueError(f"malformed claim: {type(e).__name__}") from e
+
+
+# --------------------------------------------------------------- the server
+
+class AuditorServer:
+    """Serves an ``Auditor`` over HTTP: ``GET /v0/audit/info``, ``POST /v0/audit/sign``."""
+
+    def __init__(self, auditor: Auditor, host: str = "127.0.0.1", port: int = 0, *, rate_limit: float | None = None,
+                 rate_burst: int = DEFAULT_BURST, tls_cert: str | None = None, tls_key: str | None = None):
+        if (tls_cert is None) != (tls_key is None):
+            raise ValueError("tls_cert and tls_key go together")
+        self.auditor = auditor
+        tls = tls_server_context(tls_cert, tls_key) if tls_cert is not None else None
+        if rate_limit is None:
+            rate_limit = 0 if is_loopback(host) else DEFAULT_RATE
+        self.limiter = RateLimiter(rate_limit, rate_burst) if rate_limit > 0 else None
+        server = self
+
+        class Handler(BaseHTTPRequestHandler):
+            timeout = IDLE_TIMEOUT
+
+            def log_message(self, *args):
+                pass
+
+            def _admitted(self) -> bool:
+                if server.limiter is None:
+                    return True
+                wait = server.limiter.admit(client_key(self.client_address[0]))
+                if not wait:
+                    return True
+                self._reply(429, {"error": "rejected", "message": "rate limited"}, {"Retry-After": str(wait)})
+                return False
+
+            def do_GET(self):
+                if not self._admitted():
+                    return
+                if self.path.split("?", 1)[0] == "/v0/audit/info":
+                    return self._reply(200, {"ok": server.auditor.info()})
+                self._reply(404, {"error": "bad_request", "message": "unknown path"})
+
+            def do_POST(self):
+                if not self._admitted():
+                    return
+                try:
+                    if self.path != "/v0/audit/sign":
+                        return self._reply(404, {"error": "bad_request", "message": "unknown path"})
+                    n = int(self.headers.get("Content-Length", "0"))
+                    if not 0 <= n <= 4 * MAX_BODY:
+                        raise ValueError("body too large")
+                    try:
+                        body = json.loads(self.rfile.read(n) or b"{}")
+                    except RecursionError:
+                        raise ValueError("invalid JSON: nesting too deep") from None
+                    if not isinstance(body, dict):
+                        raise ValueError("body must be an object")
+                    self._reply(200, {"ok": server.auditor.sign(body)})
+                except Rejected as e:
+                    self._reply(403, {"error": "rejected", "message": str(e)})
+                except (ValueError, KeyError, TypeError, AttributeError) as e:
+                    self._reply(400, {"error": "bad_request", "message": str(e)})
+                except Exception:
+                    self._reply(500, {"error": "internal", "message": "internal error"})
+
+            def _reply(self, code, obj, headers=None):
+                data = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                for k, v in (headers or {}).items():
+                    self.send_header(k, v)
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except OSError:
+                    pass
+
+        conns = ConnectionLimiter(MAX_CONNECTIONS, MAX_CLIENT_CONNECTIONS if self.limiter is not None else None)
+        self.httpd = _HTTPServer((host, port), Handler, conns, tls)
+        self._thread = None
+
+    @property
+    def url(self) -> str:
+        host, port = self.httpd.server_address[:2]
+        return f"{'https' if self.httpd.tls is not None else 'http'}://{host}:{port}"
+
+    def start(self) -> "AuditorServer":
+        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def serve_forever(self) -> None:
+        self.httpd.serve_forever()
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        if self._thread is not None:
+            self._thread.join()
+        self.auditor.close()
+
+
+class RemoteAuditor(RemoteWitness):
+    """An auditor reached over HTTP. Nothing it sends is trusted: a signature is checked by
+    whoever uses it (the bond's witnesses verify it when the claim is sealed)."""
+
+    def __init__(self, url: str, timeout: float = 10.0, *, cafile: str | None = None):
+        self.url = url.rstrip("/")
+        self.timeout = timeout
+        self.admin_token = None
+        self.cafile = cafile
+        self.admin_url = None
+        info = self._get("audit/info", 1 << 16)
+        try:
+            pay = info["payout"]
+            ben, bps = pay["beneficiary"], pay["claimer_bps"]
+            if not (isinstance(info["pk"], str) and isinstance(ben, dict) and isinstance(bps, int)
+                    and not isinstance(bps, bool) and 0 <= bps <= BPS
+                    and isinstance(ben.get("home"), str) and locks.well_formed(ben.get("lock"))):
+                raise TypeError
+        except (KeyError, TypeError):
+            raise self._malformed("audit info") from None
+        self.pk = info["pk"]
+        self.beneficiary = {"home": ben["home"], "lock": ben["lock"]}
+        self.claimer_bps = bps
+
+    def __repr__(self):
+        return f"RemoteAuditor({self.url}, {self.pk[:8]})"
+
+    def sign(self, req: dict) -> str:
+        out = self._call("audit/sign", req)
+        sig = out.get("sig") if isinstance(out, dict) else None
+        if not isinstance(sig, str):
+            raise self._malformed("audit sign")
+        return sig
+
+
+__all__ = ["Auditor", "AuditorServer", "AuditRefused", "RemoteAuditor", "Unreachable", "payout"]
+
+
+# --------------------------------------------------------------------- main
+
+def _run(args) -> None:
+    from .server import RemoteNetwork
+    from .witnessd import load_key
+    with open(args.directory) as f:
+        d = json.load(f)
+    network = RemoteNetwork.from_directory(d, base=os.path.dirname(os.path.abspath(args.directory)))
+    with open(args.policy) as f:
+        policy = json.load(f)
+    aud = Auditor(load_key(args.key), network, policy, args.db)
+    srv = AuditorServer(aud, args.host, args.port, tls_cert=args.tls_cert, tls_key=args.tls_key)
+    print(json.dumps({"auditor": aud.pk, "url": srv.url}), flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.httpd.server_close()
+        aud.close()
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(prog="sigil.auditor", description="Sigil bond auditor")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    r = sub.add_parser("run", help="serve /v0/audit/info and /v0/audit/sign")
+    r.add_argument("--key", required=True)
+    r.add_argument("--directory", required=True, help="network directory JSON (docs/WIRE.md)")
+    r.add_argument("--policy", required=True)
+    r.add_argument("--db", required=True, help="auditor.db: the transition signed per bond")
+    r.add_argument("--host", default="127.0.0.1")
+    r.add_argument("--port", type=int, default=7300)
+    r.add_argument("--tls-cert", metavar="FILE")
+    r.add_argument("--tls-key", metavar="FILE")
+    r.set_defaults(fn=_run)
+    args = p.parse_args(argv)
+    try:
+        args.fn(args)
+    except (ValueError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main()

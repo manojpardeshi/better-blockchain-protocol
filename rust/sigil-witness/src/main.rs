@@ -194,6 +194,9 @@ enum Cmd {
         /// Keep state in memory only. FOR BENCHMARKS ONLY: a restart forgets every vote.
         #[arg(long)]
         unsafe_memory_store: bool,
+        /// Signed bonds document served at GET /v0/bonds, re-read on every request (docs/design/BONDS.md).
+        #[arg(long, value_name = "FILE")]
+        bonds: Option<String>,
     },
 }
 
@@ -281,6 +284,7 @@ fn main() {
             no_batch_verify,
             threads,
             unsafe_memory_store,
+            bonds,
         } => run(RunArgs {
             key,
             registry,
@@ -299,6 +303,7 @@ fn main() {
             batch: !no_batch_verify,
             threads,
             memory: unsafe_memory_store,
+            bonds,
         }),
     };
     if let Err(e) = r {
@@ -494,6 +499,7 @@ struct RunArgs {
     batch: bool,
     threads: Option<usize>,
     memory: bool,
+    bonds: Option<String>,
 }
 
 fn run(a: RunArgs) -> Result<(), String> {
@@ -570,7 +576,7 @@ fn run(a: RunArgs) -> Result<(), String> {
             _ => println!("witness {} awaiting ADOPT into {} listening on {scheme}://{}:{}", short(&w.pk), short(cid), addr.ip(), addr.port()),
         }
         let _ = std::io::stdout().flush();
-        let public = server::router_with_limits(w.clone(), token.clone(), limiter);
+        let public = server::router_with_bonds(w.clone(), token.clone(), limiter, a.bonds.clone());
         let (public, admin) = match net.admin {
             Some(l) => {
                 let admin = server::router_with_limits(w.clone(), token, None);
