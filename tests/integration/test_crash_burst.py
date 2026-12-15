@@ -56,7 +56,7 @@ class Burst(IntegrationCase):
     def run_burst(self, kind: str, seed: int, mutant: str | None = None, rust_bin: str | None = None) -> tuple[list, dict]:
         """Run one seed; returns (violations, stats). Nothing is asserted here."""
         rng = random.Random(seed)
-        cid, (i,) = self.c.constellation(f"burst{kind[:2]}{seed}", [kind], start=False)
+        cid, (i,) = self.c.constellation(f"burst{kind[:2]}{seed}x{len(self.c.witnesses)}", [kind], start=False)
         orig = self.c.command
 
         def command(j):
