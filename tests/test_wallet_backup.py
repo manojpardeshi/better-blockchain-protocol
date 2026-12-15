@@ -3,10 +3,9 @@
 import io
 import json
 import os
-import shutil
 import tarfile
 
-from sigil import cli, wallet_store
+from sigil import wallet_store
 from tests.wallet_cli_case import WalletCase
 
 

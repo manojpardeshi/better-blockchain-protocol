@@ -710,6 +710,7 @@ class RemoteWitness:
             conn = http.client.HTTPConnection(u.hostname, u.port, timeout=self.timeout)
         expired, held = threading.Event(), []
         dups = []
+        r = None  # closed below: an open response keeps the socket alive after conn.close()
 
         def expire():
             expired.set()
@@ -761,6 +762,8 @@ class RemoteWitness:
             raise
         finally:
             timer.cancel()
+            if r is not None:
+                r.close()
             conn.close()
             for d in dups:
                 d.close()
