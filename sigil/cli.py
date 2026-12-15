@@ -596,13 +596,16 @@ def cmd_bonds(args):
     return rep
 
 
-def _load_entry(path: str) -> tuple[dict, Dossier]:
+def _load_entry(path: str, limits=None) -> tuple[dict, Dossier]:
+    """A bond file: its dossier came from a witness's published document, so it is a stranger's (DOS-1)."""
     try:
+        if limits is not None:
+            limits.check_size_of(os.path.getsize(path))
         with open(path) as f:
             obj = json.load(f)
         ref = obj["ref"]
-        return ref, Dossier.from_json(json.dumps(obj["dossier"]))
-    except (OSError, ValueError, KeyError, TypeError) as e:
+        return ref, Dossier.from_json(json.dumps(obj["dossier"]), limits)
+    except (OSError, ValueError, KeyError, TypeError, InvalidDossier) as e:
         raise CliError(f"malformed bond file: {e}") from e
 
 
@@ -616,7 +619,7 @@ def cmd_claim_bond(args):
     from .proofs import verify_equivocation
     from .witness import Rejected
     w = _load(args)
-    ref, dossier = _load_entry(args.bond)
+    ref, dossier = _load_entry(args.bond, w.policy.limits)
     # 1. the bond is a bond, and a real one history-wise.
     parcel = w.watch(dossier, ref)
     info = bonds.parse_bond_lock(parcel["lock"])

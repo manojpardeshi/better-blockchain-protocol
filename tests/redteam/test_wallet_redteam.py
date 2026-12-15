@@ -247,3 +247,19 @@ class Wal6PassphraseHygiene(WalletCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Dos1BondFileLimits(unittest.TestCase):
+    """DOS-1: a bond file's dossier is a stranger's and meets the policy Limits like any other."""
+
+    def test_oversized_bond_file_is_refused_before_parsing(self):
+        import tempfile
+
+        from sigil.validate import Limits
+        lim = Limits()
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "bond.json")
+            with open(p, "w") as f:
+                f.write('{"ref": {}, "dossier": {"pad": "' + "x" * (lim.max_bytes + 10) + '"}}')
+            with self.assertRaises(cli.CliError):
+                cli._load_entry(p, lim)
