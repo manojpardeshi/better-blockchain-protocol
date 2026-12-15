@@ -34,7 +34,6 @@ import json
 import os
 import random
 import shutil
-import signal
 import sys
 import tempfile
 import threading
@@ -46,12 +45,12 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 
 from sigil import Wallet, locks, model
-from sigil.charter import Registry, charter_hash, faults, quorum
+from sigil.charter import Registry, charter_hash, faults
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
 from sigil.swap import _pays, propose_swap
 from sigil.validate import InvalidDossier, TrustPolicy, Verifier
 from sigil.wallet import SealFailed, mirror_acks
-from sigil.witness import Conflict, Rejected
+from sigil.witness import Rejected
 
 from . import invariants
 from .payment_recovery import RecoverySealTrace

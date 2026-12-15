@@ -9,7 +9,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from sigil import InvalidDossier, Network, SealFailed, Wallet, locks, model  # noqa: E402
 from sigil.proofs import verify_equivocation  # noqa: E402
 from sigil.swap import atomic_swap  # noqa: E402
-from sigil.wallet import request_seal  # noqa: E402
 from tests.adversary import Equivocator  # noqa: E402
 from tests.test_security import manual_spend  # noqa: E402
 

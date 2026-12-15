@@ -12,6 +12,54 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff
+      - name: ruff (rule set in pyproject.toml)
+        run: ruff check .
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-lint-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+      # Not blocking yet: clippy currently reports pre-existing findings (large Err
+      # variants, MSRV-incompatible APIs, auto-deref, type complexity). Make it
+      # blocking by removing continue-on-error once they are cleaned up.
+      # `cargo fmt --check` is deliberately absent: the tree is not rustfmt-formatted
+      # and a mass reformat is out of scope.
+      - name: clippy
+        continue-on-error: true
+        run: cargo clippy --locked --manifest-path rust/Cargo.toml -- -D warnings
+
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: pip-audit (Python dependencies)
+        run: |
+          pip install pip-audit
+          pip-audit -r <(python -c 'import tomllib;print("\n".join(tomllib.load(open("pyproject.toml","rb"))["project"]["dependencies"]))')
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo audit (rust/Cargo.lock)
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit --file rust/Cargo.lock
+
   test:
     runs-on: ubuntu-latest
     strategy:

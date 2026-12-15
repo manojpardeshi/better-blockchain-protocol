@@ -8,7 +8,6 @@ was only partly voted when the home died. Then the old quorum comes back.
 
 import json
 import signal
-import unittest
 
 from sigil import model
 from sigil.charter import taken_over, verify_chain
