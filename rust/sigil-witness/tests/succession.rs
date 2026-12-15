@@ -310,7 +310,7 @@ async fn standby_over_http() {
     assert_eq!((c, info.get("role"), info.get("version"), info.get("fenced")), (200, Some(&Json::str("standby")), Some(&Json::Int(0)), Some(&Json::Bool(false))));
     // Operator calls: disabled without a token, refused with a wrong one, never rate limited.
     let (c, r) = http(open_addr, "POST", "/v0/probe", Some("Bearer t"), "{}").await;
-    assert_eq!((c, r.get("message").and_then(Json::as_str)), (403, Some("rotation calls are disabled on this witness (no admin token)")));
+    assert_eq!((c, r.get("message").and_then(Json::as_str)), (403, Some("admin calls are disabled on this witness (no admin token)")));
     let (c, _) = http(addr, "POST", "/v0/succeed", Some("Bearer x"), "{}").await;
     assert_eq!(c, 403);
     for _ in 0..3 {

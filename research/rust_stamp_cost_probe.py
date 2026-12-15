@@ -22,7 +22,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
-from research.stamp_cost_probe import _latency_summary, _request  # noqa: E402
+from research.stamp_cost_probe import TOKEN, _latency_summary, _request  # noqa: E402
 from sigil.crypto import KeyPair  # noqa: E402
 from sigil.server import RemoteWitness  # noqa: E402
 from sigil.stamps import StampMint, blind, unblind, verify_stamp  # noqa: E402
@@ -121,15 +121,19 @@ def run(count: int = 100, stamp_bits: int = 2048, concurrency: int = 1,
         mint = StampMint(stamp_bits)
         with open(store + ".stamps.json", "x") as stream:
             json.dump({field: format(value, "x") for field, value in mint.numbers().items()}, stream)
+        token_file = os.path.join(tmp, "stamp.token")
+        with open(token_file, "w") as stream:
+            stream.write(TOKEN + "\n")
         port = _free_port()
         command = [rust_bin, "run", "--key", key, "--registry", registry,
                    "--constellation", cid, "--store", store, "--host", "127.0.0.1",
-                   "--port", str(port), "--stamps"]
+                   "--port", str(port), "--stamps", "--stamp-token", token_file]
         with open(log, "w") as output:
             process = subprocess.Popen(command, cwd=ROOT, stdout=output,
                                        stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         try:
             witness = _wait_ready(f"http://127.0.0.1:{port}", process, log)
+            witness.admin_token = TOKEN  # sell_stamp is an operator call
             if witness.cid != cid or witness.pk != witness_key.pk or witness.stamps is None:
                 raise RuntimeError("Rust witness announced unexpected identity or stamp key")
             public = witness.stamps.public

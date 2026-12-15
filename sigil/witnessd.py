@@ -5,7 +5,8 @@
                                      [--committee m1.pub m2.pub m3.pub m4.pub --dead-man SECONDS]
     python -m sigil.witnessd run     --key key.json --registry registry.json --constellation <cid> \\
                                      --store data.db [--require-existing-store] [--host 127.0.0.1] [--port 7000] [--stamps] \\
-                                     [--init-stamps] [--admin-token FILE] [--adopt] [--rate-limit R] [--rate-burst B]
+                                     [--init-stamps] [--admin-token FILE] [--stamp-token FILE] [--desk-config FILE] \\
+                                     [--adopt] [--rate-limit R] [--rate-burst B]
                                      [--tls-cert FILE --tls-key FILE | --insecure-http]
                                      [--admin-host H --admin-port P]
     python -m sigil.witnessd standby --key key.json --registry registry.json --constellation <cid> \\
@@ -27,6 +28,12 @@ new member with ``--adopt`` and it waits, voting on nothing, until an operator
 sends ``/v0/adopt`` (``RemoteNetwork.rotate`` does). The rotation calls
 (``/v0/freeze``, ``/v0/adopt``) need the token in ``--admin-token FILE``;
 without it they are disabled.
+
+Stamps are sold only through a payment gate (docs/design/PAID_STAMPS.md): ``/v0/sell_stamp``
+is an operator call. ``--stamp-token FILE`` holds a second token that authorises it and nothing
+else (the stamp desk's, ``python -m sigil.deskd``); ``--stamps`` needs it or ``--admin-token``.
+``--desk-config FILE`` (JSON ``{url, pk, asset, amount, max_batch}``) is what ``/v0/info`` then
+advertises as ``desk``.
 
 A witness listening on a non-loopback ``--host`` limits each client to
 ``--rate-limit`` requests per second (default 20, bursts of ``--rate-burst``,
@@ -67,7 +74,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from .charter import Registry, charter_body, constellation_id, successor_clause
 from .crypto import KeyPair
 from .ratelimit import DEFAULT_BURST, DEFAULT_RATE
-from .server import StandbyServer, WitnessServer, require_secure_exposure
+from .server import StandbyServer, WitnessServer, _desk_advert, require_secure_exposure
 from .stamps import StampMint
 from .store import WitnessStore
 from .succession import Standby, StandbyStore
@@ -192,6 +199,23 @@ def load_admin_token(path: str | None) -> str | None:
     if not token:
         raise SystemExit(f"{path}: empty admin token")
     return token
+
+
+def load_desk_config(path: str | None) -> dict | None:
+    """The stamp-desk advertisement of ``--desk-config`` (``None`` without the flag).
+
+    Exactly ``{url, pk, asset, amount, max_batch}`` in the shape clients accept
+    (``server._desk_advert``): anything else would be ignored by every client, so it is refused here.
+    """
+    if path is None:
+        return None
+    with open(path) as f:
+        cfg = json.load(f)
+    if not isinstance(cfg, dict) or set(cfg) != {"url", "pk", "asset", "amount", "max_batch"} \
+            or _desk_advert(cfg) != cfg:
+        raise SystemExit(f"{path}: a desk config is {{url, pk, asset, amount, max_batch}}: an http(s) url, "
+                         "string pk and asset, positive integer amount, max_batch in 1..1024")
+    return cfg
 
 
 def build_witness(key: str, registry: str, cid: str, store: str, stamps: bool = False,
@@ -350,10 +374,15 @@ def standby(args) -> None:
 def run(args) -> None:
     check_transport(args)
     token = load_admin_token(args.admin_token)
+    stamp_token = load_admin_token(args.stamp_token)
+    desk = load_desk_config(args.desk_config)
+    if args.stamps and token is None and stamp_token is None:
+        raise SystemExit("--stamps needs an admin or stamp token: stamps are sold only through the desk")
     w = build_witness(args.key, args.registry, args.constellation, args.store, args.stamps, args.adopt,
                       args.init_stamps, args.require_existing_store)
     server = WitnessServer(w, args.host, args.port, admin_token=token, rate_limit=args.rate_limit,
-                           rate_burst=args.rate_burst, bonds_file=args.bonds, **_transport(args))
+                           rate_burst=args.rate_burst, stamp_token=stamp_token, desk=desk, bonds_file=args.bonds,
+                           **_transport(args))
     stop = _install_stop_handler()
     server.start()
     if w.cid is None:
@@ -467,10 +496,16 @@ def main(argv=None) -> None:
                    help="restart only from an initialized witness store; refuse missing or empty state")
     r.add_argument("--host", default="127.0.0.1")
     r.add_argument("--port", type=int, default=7000)
-    r.add_argument("--stamps", action="store_true", help="require a stamp with every spend")
+    r.add_argument("--stamps", action="store_true",
+                   help="require a stamp with every spend (stamps are sold only through the desk: needs "
+                        "--admin-token or --stamp-token)")
     r.add_argument("--init-stamps", action="store_true", help="enable stamps on an existing store for the first time")
     r.add_argument("--admin-token", metavar="FILE",
                    help="file holding the operator token that authorises /v0/freeze and /v0/adopt")
+    r.add_argument("--stamp-token", metavar="FILE",
+                   help="file holding a token that authorises /v0/sell_stamp and nothing else (the stamp desk's)")
+    r.add_argument("--desk-config", metavar="FILE",
+                   help="JSON {url, pk, asset, amount, max_batch}: the stamp desk /v0/info advertises (needs --stamps)")
     r.add_argument("--adopt", action="store_true",
                    help="on a fresh store, do not join: wait for /v0/adopt into a later charter version")
     r.add_argument("--rate-limit", type=_rate, metavar="R", default=None,
@@ -492,6 +527,8 @@ def main(argv=None) -> None:
     args = p.parse_args(argv)
     if args.cmd == "run" and args.init_stamps and not args.stamps:
         p.error("--init-stamps requires --stamps")
+    if args.cmd == "run" and args.desk_config and not args.stamps:
+        p.error("--desk-config requires --stamps")
     if args.cmd == "keygen":
         try:
             print(generate_key(args.out).pk)

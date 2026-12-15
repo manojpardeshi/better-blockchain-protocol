@@ -1,7 +1,7 @@
 # Design: paid stamps (the stamp desk)
 
-Status: design for implementation. Nothing here exists in the code yet except
-where section 1 says "today". Companion to [V1_SCOPE.md](../V1_SCOPE.md) and
+Status: implemented (tasks 1 to 15; task 16, measurement, is not done). Section 1
+describes the code before this change, as it was when the design was written. Companion to [V1_SCOPE.md](../V1_SCOPE.md) and
 [BONDS.md](BONDS.md). Verified against commit `0c43c44`.
 
 Goal: a stamp (SPEC §3.10) is obtainable only by paying a Sigil asset, the

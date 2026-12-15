@@ -15,6 +15,7 @@ from sigil import model, wallet_store
 from sigil.ratelimit import DEFAULT_BURST
 from sigil.wallet import SealFailed, Wallet
 from sigil.witness import Rejected
+from tests.stamp_tools import operator_buy_stamps
 from tests.integration.harness import MIXED, IntegrationCase, bare_client, manual_spend, poll, wait_until
 
 ATTACKER = "127.0.0.2"
@@ -137,7 +138,7 @@ class AdmissionTests(IntegrationCase):
         (s, (_g, _tid, expires)), = alice.pledged.items()
         self.assertTrue(all(w.status(s)["tid"] is None for w in net.witnesses(S)))
         # alice buys two blind stamps from every witness; they survive a wallet restart.
-        alice.buy_stamps(S, 2)
+        operator_buy_stamps(alice, S, 2, c.token)
         wallet_store.save(alice, adir)
         alice = wallet_store.load(adir, self.net({S: c.urls(idx)}))
         self.assertEqual(sorted(len(v) for v in alice.stamps.values()), [2, 2, 2, 2])
@@ -160,34 +161,10 @@ class AdmissionTests(IntegrationCase):
                 w.spend(dict(reqs[0], stamp=spare[w.pk][0]))
             self.assertIn("stamp", str(e.exception))
             self.assertIsNone(w.status(reqs[0]["sigil"])["tid"])
-        bob.buy_stamps(S, 1)
+        operator_buy_stamps(bob, S, 1, c.token)
         bob.pay(alice, usd, 3)
         self.assertEqual((alice.balance(usd), bob.balance(usd)), (88, 12))
         self.check_invariants({"alice": alice, "bob": bob})
-
-    def test_cli_wallet_pays_in_a_stamped_constellation(self):
-        """BUG (CLI, medium: CLI unusable against stamp-requiring witnesses): the command-line
-        wallet has no way to obtain stamps, so it can never pay when the home's witnesses run
-        with ``--stamps`` (the deployment SPEC §5.6 recommends wherever stamps can be paid for).
-
-        Scenario: S's witnesses (Rust and Python) require a stamp with every SPEND. ``Wallet``
-        can buy them (``buy_stamps``) and ``wallet_store`` persists them, but ``sigil/cli.py``
-        exposes no command for it, and ``pay`` does not buy any: every witness answers "missing
-        or spent stamp", ``pay`` fails with SealFailed and the parcel stays pledged until the
-        authorisation expires.
-
-        Suggested fix: a ``buy-stamps CID COUNT`` command (``Wallet.buy_stamps`` + save), and/or
-        have ``pay`` buy one stamp per witness that advertises a stamp key in ``/v0/info`` when
-        the wallet holds none for it.
-        """
-        S, idx = self.c.constellation("stamped", MIXED, extra={"rust": ["--stamps"], "python": ["--stamps"]})
-        self.write_directory({S: self.c.urls(idx)})
-        for who in ("alice", "bob"):
-            self.cli(who, "init", "--home", S, "--name", who)
-        usd = self.cli("alice", "issue", "USD", "100")["asset"]
-        self.cli("alice", "buy-stamps", S, "2")
-        pay, _ = self.cli_pay("alice", "bob", usd, 10)
-        self.cli("bob", "receive", pay)
 
 
 def _answers(url: str) -> bool:

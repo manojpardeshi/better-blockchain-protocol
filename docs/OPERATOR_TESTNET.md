@@ -51,8 +51,11 @@ witness (TLS, admin listener, supervised restarts) start from the
    its own limits. A reverse proxy can make every request appear to come from
    one address; apply limits at the proxy and review
    [admission control](WIRE.md#admission-control). The current
-   `--stamps` flag does not establish pricing: `/v0/sell_stamp` will
-   blind-sign for any caller.
+   `--stamps` flag does not establish pricing by itself: `/v0/sell_stamp` is
+   an operator call (it needs `--admin-token` or `--stamp-token`), and prices
+   exist only if you run the stamp desk (`python -m sigil.deskd`, WIRE.md
+   "Stamp desk"). Back up each desk's wallet directory and `desk.db` with the
+   witness store: the wallet holds the payments received.
 5. **Agree on recovery before startup.** Back up private keys, wallet data
    and registry material securely. Wallet keys are encrypted at rest when a
    passphrase is given at `init` (`--passphrase-file FILE`,

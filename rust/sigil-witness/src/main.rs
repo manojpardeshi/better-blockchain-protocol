@@ -6,7 +6,8 @@
 //!                       [--committee m1.pub m2.pub m3.pub m4.pub --dead-man SECONDS]
 //! sigil-witness run     --key key.json --registry registry.json --constellation <cid> \
 //!                       --store data.redb [--require-existing-store] [--host 127.0.0.1] [--port 7000] [--stamps] \
-//!                       [--init-stamps] [--admin-token FILE] [--adopt] [--rate-limit R] [--rate-burst B]
+//!                       [--init-stamps] [--admin-token FILE] [--stamp-token FILE] [--desk-config FILE] \
+//!                       [--adopt] [--rate-limit R] [--rate-burst B]
 //!                       [--tls-cert FILE --tls-key FILE | --insecure-http] [--admin-host H --admin-port P]
 //! sigil-witness standby --key key.json --registry registry.json --constellation <cid> \
 //!                       --store standby.redb [--require-existing-store] [--host 127.0.0.1] [--port 7100] [--wait] \
@@ -38,6 +39,11 @@
 //! creating a stamp key for the first time requires `--init-stamps`. A fresh
 //! store joins charter version 0; a new member of a later version is started with `--adopt`
 //! and waits for `/v0/adopt`. The rotation calls need the token in `--admin-token FILE`.
+//!
+//! Stamps are sold only through a payment gate (docs/design/PAID_STAMPS.md): `/v0/sell_stamp` is
+//! an operator call. `--stamp-token FILE` is a second token that authorises it and nothing else
+//! (the stamp desk's); `--stamps` needs it or `--admin-token`. `--desk-config FILE` (JSON
+//! `{url, pk, asset, amount, max_batch}`) is what `/v0/info` then advertises as `desk`.
 //!
 //! A witness listening on a non-loopback `--host` limits each client to `--rate-limit` requests
 //! per second (default 20, bursts of `--rate-burst`, default 100; docs/WIRE.md "Admission
@@ -165,6 +171,12 @@ enum Cmd {
         /// File holding the operator token that authorises /v0/freeze and /v0/adopt.
         #[arg(long, value_name = "FILE")]
         admin_token: Option<String>,
+        /// File holding a token that authorises /v0/sell_stamp and nothing else (the stamp desk's).
+        #[arg(long, value_name = "FILE")]
+        stamp_token: Option<String>,
+        /// JSON {url, pk, asset, amount, max_batch}: the stamp desk /v0/info advertises.
+        #[arg(long, value_name = "FILE", requires = "stamps")]
+        desk_config: Option<String>,
         /// On a fresh store, do not join: wait for /v0/adopt into a later charter version.
         #[arg(long)]
         adopt: bool,
@@ -202,6 +214,37 @@ enum Cmd {
         #[arg(long, value_name = "FILE")]
         bonds: Option<String>,
     },
+}
+
+/// The stamp-desk advertisement of `--desk-config`: exactly `{url, pk, asset, amount, max_batch}`
+/// in the shape clients accept (`sigil.server._desk_advert`); anything else would be ignored by
+/// every client, so it is refused here.
+fn load_desk_config(path: &str) -> Result<Json, String> {
+    let bad = || {
+        format!(
+            "{path}: a desk config is {{url, pk, asset, amount, max_batch}}: an http(s) url, a 64-hex-digit pk, a string asset, \
+             positive integer amount, max_batch in 1..1024"
+        )
+    };
+    let text = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let v = parse(&text).map_err(|e| format!("{path}: {e}"))?;
+    let m = v.as_obj().ok_or_else(bad)?;
+    let text_of = |k: &str| m.get(k).and_then(Json::as_str).filter(|s| !s.is_empty());
+    let int_of = |k: &str| match m.get(k) {
+        Some(Json::Int(i)) => Some(*i),
+        _ => None,
+    };
+    let ok = m.len() == 5
+        && text_of("url").is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
+        && text_of("pk").is_some_and(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        && text_of("asset").is_some()
+        && int_of("amount").is_some_and(|a| a > 0)
+        && int_of("max_batch").is_some_and(|b| (1..=1024).contains(&b));
+    if ok {
+        Ok(v)
+    } else {
+        Err(bad())
+    }
 }
 
 fn pub_path(key: &str) -> String {
@@ -279,6 +322,8 @@ fn main() {
             stamps,
             init_stamps,
             admin_token,
+            stamp_token,
+            desk_config,
             adopt,
             rate_limit,
             rate_burst,
@@ -302,6 +347,8 @@ fn main() {
             stamps,
             init_stamps,
             admin_token,
+            stamp_token,
+            desk_config,
             adopt,
             rate_limit,
             rate_burst,
@@ -498,6 +545,8 @@ struct RunArgs {
     stamps: bool,
     init_stamps: bool,
     admin_token: Option<String>,
+    stamp_token: Option<String>,
+    desk_config: Option<String>,
     adopt: bool,
     rate_limit: Option<f64>,
     rate_burst: u32,
@@ -517,6 +566,11 @@ fn run(a: RunArgs) -> Result<(), String> {
         return Err(format!("constellation {cid} is not in {}", a.registry));
     }
     let token = a.admin_token.as_deref().map(load_admin_token).transpose()?;
+    let stamp_token = a.stamp_token.as_deref().map(load_admin_token).transpose()?;
+    let desk = a.desk_config.as_deref().map(load_desk_config).transpose()?;
+    if a.stamps && token.is_none() && stamp_token.is_none() {
+        return Err("--stamps needs an admin or stamp token: stamps are sold only through the desk".into());
+    }
     if a.require_existing_store && !std::path::Path::new(&a.store).exists() {
         return Err(format!("{}: --require-existing-store needs the original initialized witness store", a.store));
     }
@@ -558,6 +612,9 @@ fn run(a: RunArgs) -> Result<(), String> {
         }
         w = w.with_stamps(key);
     }
+    if let Some(d) = desk {
+        w = w.with_desk(d);
+    }
     w.batch_verify = a.batch;
     let w = Arc::new(w);
     // Admission control (docs/WIRE.md): on by default unless we only listen on loopback.
@@ -582,10 +639,10 @@ fn run(a: RunArgs) -> Result<(), String> {
             _ => println!("witness {} awaiting ADOPT into {} listening on {scheme}://{}:{}", short(&w.pk), short(cid), addr.ip(), addr.port()),
         }
         let _ = std::io::stdout().flush();
-        let public = server::router_with_bonds(w.clone(), token.clone(), limiter, a.bonds.clone());
+        let public = server::router_with_bonds(w.clone(), token.clone(), stamp_token.clone(), limiter, a.bonds.clone());
         let (public, admin) = match net.admin {
             Some(l) => {
-                let admin = server::router_with_limits(w.clone(), token, None);
+                let admin = server::router_with_tokens(w.clone(), token, stamp_token, None);
                 (server::gate_operator_calls(public, server::Listener::Public, &server::ADMIN_METHODS),
                  Some((l, server::gate_operator_calls(admin, server::Listener::Admin, &server::ADMIN_METHODS))))
             }

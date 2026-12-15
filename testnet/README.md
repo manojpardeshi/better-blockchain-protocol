@@ -15,13 +15,14 @@ python -m testnet.up   --dir ./tn     # restart the same witnesses on their stor
 rm -rf ./tn                           # start over
 ```
 
-`up` creates the directory on first use and prints each constellation id with its witness URLs. Witnesses are detached and keep running until `down`. Add `--stamps` to make witnesses require a [stamp](../sigil/stamps.py) with every spend.
+`up` creates the directory on first use and prints each constellation id with its witness URLs. Witnesses are detached and keep running until `down`. Add `--stamps` to make witnesses require a [stamp](../sigil/stamps.py) with every spend. Stamps are sold only to the holder of `stamp.token` (written to the testnet directory, passed to every witness as `--stamp-token`); the launcher starts no stamp desk. To sell stamps for a Sigil payment, run `python -m sigil.deskd` per witness (docs/WIRE.md "Stamp desk"), and for tests use `Testnet.stamp_token()` with `tests/stamp_tools.operator_buy_stamps`.
 Use at least one constellation and 1–128 witnesses per constellation; invalid sizes are rejected before any keys or stores are created.
 
 ```
 tn/
   keys/<name>-<i>.json   witness private keys (mode 0600); .pub alongside
   data/<name>-<i>.db     witness stores (SQLite WAL); *.stamps.json with --stamps
+  stamp.token            the scoped token that lets a stamp desk (or an operator) buy stamps (--stamps)
   logs/<name>-<i>.log    witness output
   registry.json          charter registry
   directory.json         network directory: {"constellations": {cid: [url, ...]}}

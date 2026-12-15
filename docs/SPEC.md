@@ -232,7 +232,7 @@ A version with a committee is rotated as in §5.4 (its members FREEZE and sign),
 ### 5.6 Admission control
 A witness reachable from the open network MUST limit what anonymous clients can make it do, and MUST refuse a request it does not admit before processing it (no state change; see "Refusing is safe" above). Two mechanisms exist:
 * **Rate limits** (WIRE.md "Admission control"): a token bucket per client address. This is the default for a witness listening on a non-loopback address. It needs no payment system, so it is the only mechanism that works out of the box.
-* **Stamps** (§3.10): SPEND requires a prepaid blind stamp. Stamps price attention without letting the witness discriminate, but the protocol does not say how a stamp is paid for: a witness that sells stamps to anyone who asks (`sell_stamp` is a blind RSA signature) limits nothing. A deployment that gates `sell_stamp` behind payment SHOULD require stamps in addition to the rate limit.
+* **Stamps** (§3.10): SPEND requires a prepaid blind stamp. Stamps price attention without letting the witness discriminate, but the protocol core does not say how a stamp is paid for: a witness that sells stamps to anyone who asks (`sell_stamp` is a blind RSA signature) limits nothing. The reference implementation therefore makes `sell_stamp` an operator call and sells stamps through a stamp desk that takes a Sigil payment first (docs/WIRE.md "Stamps are sold through a desk"); a deployment that sells stamps SHOULD require them in addition to the rate limit.
 
 The rate limit is not normative in its parameters (WIRE.md gives the defaults). An attacker with many addresses gets proportionally more capacity; stamps with real payment are what price that out.
 

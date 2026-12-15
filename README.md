@@ -77,7 +77,8 @@ $S --wallet bob   receive payment.json [--deep]   # verifies, then takes custody
 $S --wallet bob   balance; $S --wallet bob assets; $S --wallet bob export-dossier
 $S --wallet bob   trust <other-cid>               # accept parcels homed there too (by default a wallet
                                                    # trusts only its home and the directory's constellations)
-$S --wallet alice buy-stamps <cid> 10             # for homes whose witnesses require stamps
+$S --wallet alice buy-stamps <cid> 10             # pay each stamp desk of a home whose witnesses require stamps
+$S --wallet alice buy-stamps <cid> 3 --starter    # the desk's free starter allowance (bootstraps a new wallet)
 $S --wallet bob   bonds <cid>                     # verify the bonds a constellation's witnesses publish; bond cover
 $S --wallet bob   gossip [--scan 20]              # exchange charters and equivocation proofs; --scan looks for conflicting votes
 $S --wallet dave  claim-bond --bond bond.json --gossip --auditor URL --auditor URL --out receipt.json

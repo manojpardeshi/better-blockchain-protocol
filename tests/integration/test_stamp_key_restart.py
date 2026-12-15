@@ -12,7 +12,7 @@ from sigil.witnessd import load_mint
 from sigil.store import WitnessStore
 
 from tests.integration.compat_harness import (Daemon, make_tmpdir, new_constellation,
-                                              requires_rust, run_cli)
+                                              requires_rust, run_cli, write_token)
 
 
 def _read_with_v2_format_guard(path: str) -> None:
@@ -25,16 +25,23 @@ def _read_with_v2_format_guard(path: str) -> None:
                     raise ValueError(f"store format {v!r} is newer than this version reads")
 
 
-class StampKeyRestartTests(unittest.TestCase):
+class _Tokens:
+    @staticmethod
+    def token_file(d: str) -> str:
+        return write_token(d)[1]
+
+
+class StampKeyRestartTests(_Tokens, unittest.TestCase):
     def exercise(self, kind: str) -> None:
         d = make_tmpdir(self, f"stamp-key-{kind}")
         c = new_constellation(d, kind, 1)
         store = os.path.join(d, f"witness.{kind}")
+        token, token_file = write_token(d)
         daemon = Daemon(kind, c["keys"][0], c["registry"], c["cid"], store,
-                        os.path.join(d, "witness.log"), args=["--stamps"])
+                        os.path.join(d, "witness.log"), args=["--stamps", "--stamp-token", token_file])
         self.addCleanup(daemon.stop)
         daemon.start()
-        witness = RemoteWitness(daemon.url)
+        witness = RemoteWitness(daemon.url, admin_token=token)  # sell_stamp is an operator call
         public = witness.stamps.public
         sold = buy_stamp(public, witness.sell_stamp)
         self.assertTrue(verify_stamp(public, sold))
@@ -117,7 +124,7 @@ class StampKeyRestartTests(unittest.TestCase):
         # An old store may have sold stamps before public-key pinning existed.
         sidecar = store + ".stamps.json"
         old_public = load_mint(sidecar, bits=1024).public
-        daemon.args = ["--stamps"]
+        daemon.args = ["--stamps", "--stamp-token", self.token_file(d)]
         daemon.start()
         self.assertEqual(RemoteWitness(daemon.url).stamps.public, old_public)
         daemon.stop()
@@ -134,7 +141,7 @@ class StampKeyRestartTests(unittest.TestCase):
         self.exercise_legacy("rust")
 
 
-class FirstActivationTests(unittest.TestCase):
+class FirstActivationTests(_Tokens, unittest.TestCase):
     def exercise(self, kind: str) -> None:
         d = make_tmpdir(self, f"stamp-activation-{kind}")
         c = new_constellation(d, kind, 1)
@@ -145,7 +152,7 @@ class FirstActivationTests(unittest.TestCase):
         daemon.start()
         daemon.stop()
         # An awaiting-ADOPT witness has no member but may have sold stamps.
-        daemon.args = ["--stamps"]
+        daemon.args = ["--stamps", "--stamp-token", self.token_file(d)]
         failed = run_cli(daemon.command())
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("missing stamp key", failed.stdout + failed.stderr)
@@ -159,11 +166,11 @@ class FirstActivationTests(unittest.TestCase):
             self.assertTrue(os.path.islink(sidecar))
         finally:
             os.unlink(sidecar)
-        daemon.args = ["--stamps", "--init-stamps"]
+        daemon.args = ["--stamps", "--stamp-token", self.token_file(d), "--init-stamps"]
         daemon.start()
         self.assertIsNotNone(RemoteWitness(daemon.url).stamps)
         daemon.stop()
-        daemon.args = ["--stamps"]
+        daemon.args = ["--stamps", "--stamp-token", self.token_file(d)]
         daemon.start()  # after first activation, --init-stamps is no longer needed
 
     def test_python(self):
@@ -181,7 +188,7 @@ class FirstActivationTests(unittest.TestCase):
         store.append([("stamp", "sold-and-redeemed", True)])
         store.close()
         daemon = Daemon("python", c["keys"][0], c["registry"], c["cid"], store_path,
-                        os.path.join(d, "witness.log"), args=["--stamps", "--init-stamps"])
+                        os.path.join(d, "witness.log"), args=["--stamps", "--stamp-token", write_token(d)[1], "--init-stamps"])
         failed = run_cli(daemon.command())
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("redeemed stamps exist", failed.stdout + failed.stderr)

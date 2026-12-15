@@ -157,8 +157,9 @@ charter registry.
 
 **Residual risk — Medium.**
 * **Stamps are opt-in (rate limit fixed).** Stamps still default to off in
-  `Network`, `sigil.witnessd` and `sigil-witness`, and `/v0/sell_stamp` still
-  blind-signs for anyone who asks (payment is outside the protocol). But a witness
+  `Network`, `sigil.witnessd` and `sigil-witness`, and `/v0/sell_stamp` is an
+  operator call that only the stamp desk (which takes a Sigil payment first) or the
+  operator can use. But a witness
   listening on a non-loopback address now limits each client (IPv4 address or
   IPv6 /64) to 20 requests/s, bursts of 100, in both daemons (SPEC §5.6, WIRE.md
   "Admission control"); a refused request is HTTP 429 `rejected` and never reaches
@@ -187,7 +188,7 @@ attack now fails with "untrusted constellation".
 **Mitigation:**
 * ~~**P1:** make stamps (or an equivalent proof-of-work / rate limit) the default for
   any witness exposed to the open network~~ **done** (per-client rate limit by
-  default); still open: gate `/v0/sell_stamp` behind payment in deployments.
+  default); `/v0/sell_stamp` is now operator-only and sold through the stamp desk (PAID_STAMPS.md); a deployment still has to run the desk and set a price.
 * **P2:** bound gossip by *total bytes and total witnesses*, not just item counts.
   Per charter: **done**. Per store: still open (10 000 constellations × 1024
   versions × 64 KiB is a bound, not a small one); the rate limit bounds how fast it
@@ -363,7 +364,7 @@ verdicts from the golden vectors):
   thousands of addresses still gets thousands of buckets: CPU (≤ 64 signature checks
   per SPEND, a few thousand per gossip message) and storage (≤ ~70 KB per accepted
   SPEND, new sigils are free) scale with the addresses it controls. Pricing that out
-  needs stamps with real payment (`sell_stamp` gated by the deployment) or network
+  needs stamps with real payment (the stamp desk: `sell_stamp` is operator-only) or network
   filtering; it is an economic parameter (ROADMAP Phase 4), not code.
 * **Total state.** No witness bounds its total storage: sigils are free to create,
   so the per-request bounds and the rate limit bound the *rate* of growth, not the

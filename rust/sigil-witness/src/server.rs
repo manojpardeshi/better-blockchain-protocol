@@ -2,13 +2,13 @@
 //!
 //! | Method | Path            | Body                | `ok` result            |
 //! |--------|-----------------|---------------------|------------------------|
-//! | GET    | `/v0/info`      | —                   | `{pk, constellation, version, frozen, stamps: {n, e} \| null}` |
+//! | GET    | `/v0/info`      | —                   | `{pk, constellation, version, frozen, stamps: {n, e} \| null, features, desk}` |
 //! | GET    | `/v0/charters`  | —                   | `{cid: [charter, …]}`  |
 //! | GET    | `/v0/charters/<cid>` | —              | `[charter, …]`, `[]` if unknown |
 //! | POST   | `/v0/spend`     | `{request}`         | vote                   |
 //! | POST   | `/v0/release`   | `{sigil, proof}`    | new generation         |
 //! | POST   | `/v0/status`    | `{sigil}`           | `{gen, tid, votes}`    |
-//! | POST   | `/v0/sell_stamp`| `{blinded: hex}`    | blind signature (hex)  |
+//! | POST   | `/v0/sell_stamp`| `{blinded: hex}` (admin or stamp token) | blind signature (hex)  |
 //! | GET    | `/v0/proofs`    | —                   | `{proofs, forks}`      |
 //! | GET    | `/v0/bonds`     | —                   | the signed bonds document, or `null` (docs/design/BONDS.md) |
 //! | POST   | `/v0/gossip`    | `{charters?, proofs?, forks?}` | `{charters, proofs, forks}` (counts accepted) |
@@ -29,9 +29,11 @@
 //! signatures (SPEND, RELEASE, gossip, FREEZE, ADOPT) runs on the blocking pool, never on the
 //! async workers.
 //!
-//! The rotation calls (`freeze`, `adopt`) need `Authorization: Bearer <admin token>`; without
-//! a configured token they are refused. Their bodies may be up to [`MAX_ADMIN_BODY`], read
-//! only after the token was checked.
+//! The operator calls (`freeze`, `adopt`, `settled`, `sell_stamp`) need `Authorization: Bearer
+//! <admin token>`; without a configured token they are refused. `sell_stamp`, the stamp desk's
+//! call, is also authorised by the scoped stamp token, which opens nothing else. Their bodies
+//! may be up to [`MAX_ADMIN_BODY`] (`sell_stamp`: [`MAX_BODY`]), read only after the token was
+//! checked.
 //!
 //! Transport security (docs/WIRE.md "Transport security"): [`load_tls`] reads a PEM certificate
 //! chain and key into a rustls acceptor (TLS 1.2 minimum) that [`serve_tls`] handshakes every
@@ -72,7 +74,9 @@ use crate::witness::{Error, Outcome, Witness};
 pub const MAX_BODY: usize = 1 << 20;
 /// ADOPT carries every predecessor's evidence.
 pub const MAX_ADMIN_BODY: usize = 256 << 20;
-pub const ADMIN_METHODS: [&str; 3] = ["freeze", "adopt", "settled"];
+pub const ADMIN_METHODS: [&str; 4] = ["freeze", "adopt", "settled", "sell_stamp"];
+/// The operator calls the scoped stamp token authorises.
+pub const SCOPED_METHODS: [&str; 1] = ["sell_stamp"];
 /// A standby member's operator calls (SPEC §5.5).
 pub const STANDBY_ADMIN_METHODS: [&str; 4] = ["standby", "succeed", "probe", "settled"];
 
@@ -108,6 +112,7 @@ fn result_response(r: Result<Json, Error>) -> Response {
 struct App {
     w: Arc<Witness>,
     admin_token: Option<Arc<str>>,
+    stamp_token: Option<Arc<str>>,
     /// The signed bonds document served at `GET /v0/bonds`, re-read on every request.
     bonds: Option<Arc<str>>,
 }
@@ -156,11 +161,22 @@ pub fn router_with_admin(w: Arc<Witness>, admin_token: Option<String>) -> Router
 /// bucket in `limiter` (the client is the peer address [`serve`] records; without one, all
 /// requests share one bucket).
 pub fn router_with_limits(w: Arc<Witness>, admin_token: Option<String>, limiter: Option<Arc<RateLimiter>>) -> Router {
-    router_with_bonds(w, admin_token, limiter, None)
+    router_with_bonds(w, admin_token, None, limiter, None)
 }
 
-/// [`router_with_limits`], serving the signed bonds document in `bonds` (a file) at `GET /v0/bonds`.
-pub fn router_with_bonds(w: Arc<Witness>, admin_token: Option<String>, limiter: Option<Arc<RateLimiter>>, bonds: Option<String>) -> Router {
+/// [`router_with_limits`], with a scoped `stamp_token` that authorises `/v0/sell_stamp` alone.
+pub fn router_with_tokens(w: Arc<Witness>, admin_token: Option<String>, stamp_token: Option<String>, limiter: Option<Arc<RateLimiter>>) -> Router {
+    router_with_bonds(w, admin_token, stamp_token, limiter, None)
+}
+
+/// [`router_with_tokens`], serving the signed bonds document in `bonds` (a file) at `GET /v0/bonds`.
+pub fn router_with_bonds(
+    w: Arc<Witness>,
+    admin_token: Option<String>,
+    stamp_token: Option<String>,
+    limiter: Option<Arc<RateLimiter>>,
+    bonds: Option<String>,
+) -> Router {
     let r = Router::new()
         .route("/v0/info", get(info))
         .route("/v0/charters", get(charters))
@@ -169,7 +185,7 @@ pub fn router_with_bonds(w: Arc<Witness>, admin_token: Option<String>, limiter: 
         .route("/v0/bonds", get(bonds_doc))
         .route("/v0/:method", post(call).fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) }))
         .fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) })
-        .with_state(App { w, admin_token: admin_token.map(Arc::from), bonds: bonds.map(Arc::from) });
+        .with_state(App { w, admin_token: admin_token.map(Arc::from), stamp_token: stamp_token.map(Arc::from), bonds: bonds.map(Arc::from) });
     limited(r, limiter, &ADMIN_METHODS)
 }
 
@@ -257,14 +273,21 @@ fn field<'a>(body: &'a Json, k: &str) -> Result<&'a Json, Response> {
     body.get(k).ok_or_else(|| bad_request(&format!("'{k}'")))
 }
 
-/// Constant-time comparison of the `Authorization` header with `Bearer <token>`.
-fn check_admin(token: Option<&str>, headers: &HeaderMap) -> Result<(), Response> {
-    let Some(token) = token else {
-        return Err(error(StatusCode::FORBIDDEN, "rejected", "rotation calls are disabled on this witness (no admin token)", None));
-    };
-    let want = format!("Bearer {token}");
+/// Constant-time comparison of the `Authorization` header with `Bearer <token>`, for every
+/// token that authorises `method`: the admin token, and for a scoped method the stamp token.
+fn check_admin(method: &str, admin: Option<&str>, stamp: Option<&str>, headers: &HeaderMap) -> Result<(), Response> {
+    let scoped = SCOPED_METHODS.contains(&method);
+    let tokens: Vec<&str> = admin.into_iter().chain(stamp.filter(|_| scoped)).collect();
+    if tokens.is_empty() {
+        return Err(error(StatusCode::FORBIDDEN, "rejected", "admin calls are disabled on this witness (no admin token)", None));
+    }
     let got = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()).unwrap_or(b"");
-    let same = got.len() == want.len() && got.iter().zip(want.as_bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    let mut same = false;
+    for token in tokens {
+        let want = format!("Bearer {token}");
+        // every token is compared, whatever the first said
+        same |= got.len() == want.len() && got.iter().zip(want.as_bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+    }
     if same {
         Ok(())
     } else {
@@ -279,14 +302,21 @@ async fn blocking(f: impl FnOnce() -> Outcome + Send + 'static) -> Result<Outcom
 
 /// Check the token of an operator call (before its body is read), then read and parse the body:
 /// a JSON object of at most [`MAX_BODY`] bytes ([`MAX_ADMIN_BODY`] for an operator call).
-async fn read_body(admin: bool, token: Option<&str>, headers: &HeaderMap, body: Body) -> Result<Json, Response> {
+async fn read_body(
+    method: &str,
+    admin: bool,
+    tokens: (Option<&str>, Option<&str>),
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<Json, Response> {
     if admin {
-        check_admin(token, headers)?;
+        check_admin(method, tokens.0, tokens.1, headers)?;
     }
     // A client that stops sending is dropped, never waited on forever (an authorised operator
-    // sending ADOPT evidence is given all the time it needs).
-    let limit = if admin { MAX_ADMIN_BODY } else { MAX_BODY };
-    let patience = if admin { Duration::MAX } else { IDLE_TIMEOUT };
+    // sending ADOPT evidence is given all the time it needs). `sell_stamp` carries one number.
+    let big = admin && !SCOPED_METHODS.contains(&method);
+    let limit = if big { MAX_ADMIN_BODY } else { MAX_BODY };
+    let patience = if big { Duration::MAX } else { IDLE_TIMEOUT };
     let bytes = match tokio::time::timeout(patience, to_bytes(body, limit)).await {
         Ok(Ok(b)) => b,
         Ok(Err(_)) => return Err(bad_request("body too large")),
@@ -296,7 +326,7 @@ async fn read_body(admin: bool, token: Option<&str>, headers: &HeaderMap, body: 
         Json::Obj(Default::default())
     } else {
         // Evidence nests what requests carried a few levels deeper (as in the store).
-        match if admin { parse_with_depth(&bytes, MAX_DEPTH + 16) } else { parse(&bytes) } {
+        match if big { parse_with_depth(&bytes, MAX_DEPTH + 16) } else { parse(&bytes) } {
             Ok(v) => v,
             Err(e) => return Err(bad_request(&e.to_string())),
         }
@@ -309,7 +339,7 @@ async fn read_body(admin: bool, token: Option<&str>, headers: &HeaderMap, body: 
 
 async fn call(State(app): State<App>, Path(method): Path<String>, headers: HeaderMap, body: Body) -> Response {
     let admin = ADMIN_METHODS.contains(&method.as_str());
-    let body = match read_body(admin, app.admin_token.as_deref(), &headers, body).await {
+    let body = match read_body(&method, admin, (app.admin_token.as_deref(), app.stamp_token.as_deref()), &headers, body).await {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -421,7 +451,7 @@ async fn sb_proofs(State(app): State<StandbyApp>) -> Response {
 
 async fn sb_call(State(app): State<StandbyApp>, Path(method): Path<String>, headers: HeaderMap, body: Body) -> Response {
     let admin = STANDBY_ADMIN_METHODS.contains(&method.as_str());
-    let body = match read_body(admin, app.admin_token.as_deref(), &headers, body).await {
+    let body = match read_body(&method, admin, (app.admin_token.as_deref(), None), &headers, body).await {
         Ok(b) => b,
         Err(r) => return r,
     };

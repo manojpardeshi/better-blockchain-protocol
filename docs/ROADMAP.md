@@ -4,7 +4,7 @@ Priority: **prove it first**. Every phase ends with something testable, and the 
 
 Status legend: ⬜ not started · 🟨 in progress · ✅ done
 
-v1 scope and the designs for the open Phase 4 stamp and bond items: [V1_SCOPE.md](V1_SCOPE.md), [design/PAID_STAMPS.md](design/PAID_STAMPS.md), [design/BONDS.md](design/BONDS.md) (designs only, not implemented).
+v1 scope and the designs for the open Phase 4 stamp and bond items: [V1_SCOPE.md](V1_SCOPE.md), [design/PAID_STAMPS.md](design/PAID_STAMPS.md), [design/BONDS.md](design/BONDS.md) (the stamp desk is implemented; the bond design is not).
 
 ## Phase 0: Harden v0
 | | Item | Why |
@@ -44,7 +44,7 @@ v1 scope and the designs for the open Phase 4 stamp and bond items: [V1_SCOPE.md
 | ✅ | Constellation succession (dead-man takeover): successor committees, mirror before vote, fenced standby members (SPEC §5.5), Python and Rust, TLAPS-proved safety (`formal/SigilSuccProofs.tla`) |
 | ⬜ | Arbiter objects for shared state (AMMs, auctions) |
 | ⬜ | Issuer redemption: re-mint coins with short histories |
-| 🟨 | Stamp pricing and bond sizing: the [operator worksheet](ECONOMICS.md) makes assumptions explicit, but measured costs, paid stamp issuance, exposure limits and collectible bonds are still needed |
+| 🟨 | Stamp pricing and bond sizing: the [operator worksheet](ECONOMICS.md) makes assumptions explicit, but measured costs, exposure limits and collectible bonds are still needed (paid stamp issuance exists: the stamp desk) |
 
 ## Phase 5: Public testnet and audit (#12)
 Track the evidence needed for the no-value external pilot and any later

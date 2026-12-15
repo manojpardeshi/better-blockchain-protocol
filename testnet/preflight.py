@@ -2,7 +2,8 @@
 
     python -m testnet.preflight --registry registry.json --directory directory.json
 
-Only GET /v0/info and GET /v0/charters/<cid> are sent. This is a configuration
+Only GET /v0/info and GET /v0/charters/<cid> are sent, plus (for a member that advertises stamps) one
+tokenless POST /v0/sell_stamp, which must be refused. This is a configuration
 and reachability check, not a safety proof or a replacement for operator drills.
 
 With ``--require-tls`` (release gate A2, docs/RELEASE_GATES.md) the check also
@@ -27,7 +28,8 @@ from urllib.parse import urlsplit
 
 from sigil.charter import Registry
 from sigil.encoding import load_unique_json
-from sigil.server import RemoteStandby, RemoteWitness, tls_client_context
+from sigil.server import RemoteStandby, RemoteWitness, Unreachable, tls_client_context
+from sigil.witness import Rejected
 
 
 def _url_error(url, allow_http: bool) -> str | None:
@@ -189,6 +191,15 @@ def check(directory: dict, registry: Registry, *, timeout: float = 3.0,
                     errors.append(f"{cid} {role} {url}: checkpointed charter requires checkpoint feature")
                 if client.pk not in keys:
                     errors.append(f"{cid} {role} {url}: public key is not in current charter")
+                if info.get("stamps") is not None:
+                    try:  # stamps are sold only to the operator or a desk (docs/design/PAID_STAMPS.md)
+                        client.sell_stamp(2)
+                        errors.append(f"{cid} {role} {url}: sells stamps without a token")
+                    except Unreachable:
+                        pass
+                    except Rejected as exc:
+                        if "admin" not in str(exc):
+                            errors.append(f"{cid} {role} {url}: sell_stamp refused for another reason than the token ({exc})")
                 found.append(client.pk)
                 if chain != expected_chain:
                     errors.append(f"{cid} {role} {url}: served charter chain differs from registry")
@@ -221,6 +232,8 @@ _ERROR_CODES = (
     ("member is frozen or fenced", "frozen_or_fenced_member"),
     ("checkpointed charter requires checkpoint feature", "missing_checkpoint_feature"),
     ("public key is not in current charter", "unexpected_public_key"),
+    ("sells stamps without a token", "open_stamp_sales"),
+    ("sell_stamp refused for another reason", "stamp_gate_unexpected"),
     ("served charter chain differs", "charter_chain_mismatch"),
     ("duplicate public key among endpoints", "duplicate_public_key"),
     ("endpoint keys do not match", "endpoint_keys_mismatch"),

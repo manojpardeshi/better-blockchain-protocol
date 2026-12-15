@@ -267,13 +267,17 @@ def cmd_trust(args):
     return {"trusted": sorted(w.policy.trusted)}
 
 
+# --- buy-stamps (stamp desks: docs/design/PAID_STAMPS.md) --------------------------------------
 def cmd_buy_stamps(args):
-    w = _load(args)
+    """Pay each stamp-selling witness's desk (``sigil/stampdesk_client.py`` has the logic)."""
+    from .stampdesk_client import buy_stamps
     if args.count <= 0:
         raise CliError("count must be positive")
-    w.buy_stamps(args.cid, args.count)
-    wallet_store.save(w, args.wallet)  # bought stamps are money: never lose them
-    return {"stamps": {pk: len(v) for pk, v in w.stamps.items() if v}}
+    w = _load(args)
+    save = lambda: wallet_store.save(w, args.wallet)  # noqa: E731
+    return buy_stamps(w, save, args.cid, args.count, max_price=args.max_price, starter=args.starter,
+                      exact=args.exact, change_home=args.change_home, resume_only=args.resume)
+# --- end buy-stamps -----------------------------------------------------------------------------
 
 
 def _deliver_payment(w: Wallet, args, tid: str, *, replace: bool) -> None:
@@ -807,6 +811,11 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("trust"); s.set_defaults(fn=cmd_trust); s.add_argument("cid")
     s = sub.add_parser("buy-stamps"); s.set_defaults(fn=cmd_buy_stamps)
     s.add_argument("cid"); s.add_argument("count", type=int)
+    s.add_argument("--max-price", type=int, help="most to pay each desk in total (default: advertised price x count)")
+    s.add_argument("--starter", action="store_true", help="take only the free starter allowance")
+    s.add_argument("--exact", action="store_true", help="pay with a coin of exactly the price")
+    s.add_argument("--change-home", help="constellation for the change output of the payment")
+    s.add_argument("--resume", action="store_true", help="finish unfinished orders only; buy nothing new")
     s = sub.add_parser("encrypt-keys", help="encrypt a plaintext keys.json"); s.set_defaults(fn=cmd_encrypt_keys)
     s = sub.add_parser("change-passphrase", help="re-encrypt keys.json under a new passphrase")
     s.set_defaults(fn=cmd_change_passphrase)

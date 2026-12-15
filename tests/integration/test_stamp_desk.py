@@ -1,0 +1,63 @@
+"""Scenario: stamps are sold only through desks (docs/design/PAID_STAMPS.md), on a mixed Rust and Python constellation.
+
+A home constellation H (no stamps) is where the desks are paid. S is stamp-requiring: two Rust and two Python
+witnesses, each with its own desk process. The wallets are real CLI processes.
+"""
+
+import unittest
+
+from sigil.server import RemoteWitness
+from sigil.witness import Rejected
+from tests.integration.desk_harness import DeskCase
+
+
+class StampDeskTests(DeskCase):
+    PRICE = 5
+
+    def test_sell_stamp_is_closed_to_the_public(self):
+        self.build()
+        for i in self.sidx:
+            w = RemoteWitness(self.c.url(i))
+            with self.assertRaises(Rejected) as e:
+                w.sell_stamp(2)
+            self.assertIn("admin", str(e.exception))
+
+    def test_cli_buys_from_desks_and_pays_in_the_stamped_constellation(self):
+        self.build()
+        self.cli("bob", "init", "--home", self.S, "--name", "bob")
+        out = self.cli("alice", "buy-stamps", self.S, "2")
+        self.assertEqual(out["errors"], [], out)
+        self.assertEqual(sorted(out["stamps"].values()), [2, 2, 2, 2])
+        self.assertEqual(out["spent"], {self.usd: 4 * 2 * self.PRICE})
+        self.assertEqual(self.cli("alice", "balance", self.usd)[self.usd], 1000 - 40)
+        # The desks were paid: each holds its price (read the desk wallets read-only).
+        for d in self.fleet.desks.values():
+            self.assertEqual(self.cli_desk_balance(d), 2 * self.PRICE)
+        self.move_to_stamped("alice", 960)
+        pay, _ = self.cli_pay("alice", "bob", self.usd, 10)
+        self.cli("bob", "receive", pay)
+        self.assertEqual(self.cli("bob", "balance", self.usd)[self.usd], 10)
+        # The payment spent one stamp at every witness of S.
+        self.assertEqual(sorted(self.cli("alice", "buy-stamps", self.S, "1", "--resume")["stamps"].values()), [1] * 4)
+        self.check_invariants({"alice": self.load_wallet("alice"), "bob": self.load_wallet("bob"), **self.desk_wallets()})
+
+    def test_starter_allowance_bootstraps_a_wallet_with_no_stamps(self):
+        self.build(starter_count=5)
+        self.cli("bob", "init", "--home", self.S, "--name", "bob")
+        self.move_to_stamped("alice", 1000)                     # alice's coin lives at S: spending it needs stamps
+        out = self.cli("alice", "buy-stamps", self.S, "5", "--starter")
+        self.assertEqual((out["errors"], sorted(out["stamps"].values())), ([], [5, 5, 5, 5]))
+        self.assertEqual(out["spent"], {})
+        out = self.cli("alice", "buy-stamps", self.S, "1")
+        self.assertEqual(out["errors"], [], out)
+        pay, _ = self.cli_pay("alice", "bob", self.usd, 10)
+        self.cli("bob", "receive", pay)
+        self.assertEqual(self.cli("bob", "balance", self.usd)[self.usd], 10)
+        self.check_invariants({"alice": self.load_wallet("alice"), "bob": self.load_wallet("bob"), **self.desk_wallets()})
+        # The allowance is per client key and window: asking again is refused with a retry time.
+        out = self.cli("alice", "buy-stamps", self.S, "1", "--starter")
+        self.assertEqual({e["status"] for e in out["errors"]}, {403})
+
+
+if __name__ == "__main__":
+    unittest.main()

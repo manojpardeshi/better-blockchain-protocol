@@ -7,7 +7,7 @@ Layout of a wallet directory::
     .lock         flock target serialising state-changing CLI commands (contents unused)
     state.json    name, home, deep_threshold, pledge_ttl, max_skew, trust policy,
                   holdings, pledged, pending transitions, issued addresses,
-                  stamps, confirmed
+                  stamps, stamp_orders (purchases from a stamp desk, in flight or done), confirmed
     dossier.json  the wallet's dossier (Dossier.to_json)
 
 BACK UP THE WALLET DIRECTORY. In Sigil there is no ledger to restore from:
@@ -294,6 +294,7 @@ def save(wallet: Wallet, wallet_dir: str) -> None:
         "spent": sorted(wallet.spent),
         "aborted": wallet.aborted,
         "stamps": {pk: list(v) for pk, v in wallet.stamps.items() if v},
+        "stamp_orders": wallet.stamp_orders,
         "confirmed": sorted(list(c) for c in wallet._confirmed),
         # Equivocation proofs found (docs/design/BONDS.md 5.1) and the local exposure cap (6).
         "proofs": wallet.proofs,
@@ -390,6 +391,10 @@ def _restore(wallet_dir: str, network, state: dict, passphrase: str | None = Non
     w.kill_switches = set(state.get("kill_switches", []))
     w.aborted = state.get("aborted", {})
     w.stamps = defaultdict(list, {pk: list(v) for pk, v in state["stamps"].items()})
+    orders = state.get("stamp_orders", {})   # wallets saved before the stamp desk have none
+    if not isinstance(orders, dict):
+        raise ValueError("invalid stamp_orders in wallet state")
+    w.stamp_orders = orders
     w._confirmed = {tuple(c) for c in state["confirmed"]}
     w.proofs = dict(state.get("proofs", {}))
     w.max_exposure = {h: dict(a) for h, a in state.get("max_exposure", {}).items()}

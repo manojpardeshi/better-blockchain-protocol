@@ -149,9 +149,12 @@ fn redeemed_legacy_store_cannot_initialize_new_stamp_key() {
     let cid = String::from_utf8(genesis.stdout).unwrap().trim().to_string();
     let store = dir.join("witness.redb");
     write_raw(&store, &[("stamp".into(), "already-redeemed".into(), Json::Bool(true).canonical())]);
+    let token = dir.join("stamp.token");
+    std::fs::write(&token, "desk-token\n").unwrap(); // stamps are sold only through a desk: a token is required
     let run = std::process::Command::new(binary)
         .args(["run", "--key", key.to_str().unwrap(), "--registry", registry.to_str().unwrap(),
-               "--constellation", &cid, "--store", store.to_str().unwrap(), "--stamps", "--init-stamps"])
+               "--constellation", &cid, "--store", store.to_str().unwrap(), "--stamps", "--init-stamps",
+               "--stamp-token", token.to_str().unwrap()])
         .output().unwrap();
     assert!(!run.status.success());
     assert!(String::from_utf8_lossy(&run.stderr).contains("redeemed stamps exist"));
