@@ -79,6 +79,22 @@ A standby member of a successor committee (SPEC §5.5) is served like a witness 
 
 `RemoteNetwork(directory, committees={cid: [standby URL, …]})` sends acks with every payment. `RemoteNetwork.succeed(cid, new_urls, admin_token, committee_urls=…, dead_man=…)` drives a dead-man takeover in two phases: it first reads `dead` from each standby member's `/v0/info` and sends SUCCEED only if a quorum reports the version dead (a member that signs fences at once, so a minority must never be asked alone; a successor body some member signed must be completed, never abandoned); then each standby member signs the next charter only if the dead-man condition holds for it; with a quorum, the new chain is gossiped, the new members adopt the signers' mirror logs, and the new committee (if any) enters standby with the same handover. `RemoteNetwork.rotate` of a version with a committee also asks the committee to co-sign, passing the members' signatures as the request. A charter's `successor` clause is set at genesis with `witnessd genesis --committee K … --dead-man S` (both daemons).
 
+## Transport security
+
+Votes, seals and proofs are signed and verified end to end, so TLS is not what makes a payment safe. It protects what signatures do not: the operator token on the rotation calls, a client's choice of witness, and the privacy of who asks about what. Both daemons implement it identically.
+
+**Server TLS.** `witnessd run` / `witnessd standby` (and `sigil-witness run` / `standby`) accept `--tls-cert FILE --tls-key FILE` (PEM; the certificate file may hold the full chain, the key is PKCS#8, PKCS#1 or SEC1). Given both, the listener speaks HTTPS and nothing else, with TLS 1.2 as the minimum version. Giving only one of the two is an error. The handshake of a connection counts against the same connection caps and idle timeout as a plain request, so a client that stalls its handshake is dropped like any other. The certificate is read once at start; a renewed certificate needs a restart.
+
+**Insecure exposure is refused.** A daemon asked to listen on a non-loopback address (`--host`, and `--admin-host` below) without TLS refuses to start with an error naming the address, unless `--insecure-http` is given. Loopback (`127.0.0.1`, `::1`, `localhost`) without TLS stays allowed, for tests and a local testnet. `--insecure-http` exists for a deployment that terminates TLS in front of the daemon (a reverse proxy or a service mesh); it is never a default. It is a refusal, not a rewrite: the daemon never falls back from TLS to plain HTTP.
+
+**Client verification.** A client that is given an `https://` URL verifies the server certificate against its trust roots and checks that it covers the host in the URL (a DNS name or an IP address in the certificate's subjectAltName). There is no option to skip verification. The trust roots are the system's by default; `cafile` (`RemoteWitness`, `RemoteStandby` and `RemoteNetwork` take it, as a path or as PEM text) replaces them with one CA bundle, which is what a constellation with its own CA wants. A failed verification is an unreachable witness, like any connection failure. Redirects are never followed, so a certificate error cannot be steered around.
+
+**Directory `ca`.** The network directory may carry an optional top-level `"ca"`: the path of a CA bundle (relative paths are relative to the directory file) or PEM text itself (anything containing `-----BEGIN`). It becomes the `cafile` of the `RemoteNetwork` built from the directory (`RemoteNetwork.from_directory`). Without it, system trust applies.
+
+**Admin separation.** The operator calls are the ones marked `(admin)` above: `freeze`, `adopt` and `settled` on a witness, `standby`, `succeed`, `probe` and `settled` on a standby member. By default they are served on the main listener, authorised by the bearer token (unchanged, for compatibility). With `--admin-host H --admin-port P` the daemon opens a second listener (same TLS settings) and serves the operator calls only there: on the main listener they are answered `403 rejected` ("operator calls are served on the admin listener only") before the token or the body is read, even with a valid token. The admin listener serves `GET /v0/info` (so a client can identify the member) and the operator calls, and answers anything else `404 bad_request`; the bearer token is still required for every operator call and `--admin-token` is required with `--admin-port`. The intent is a loopback or private-network address. `--admin-host` defaults to `127.0.0.1`; `--admin-port 0` picks a free port. A client reaches it with `admin_url` (`RemoteWitness`, `RemoteStandby`) or, for a whole network, the directory's optional `"admin": {"<witness url>": "<admin url>"}` map: operator calls for a listed URL go to its admin URL, everything else to the public one.
+
+**Rust standby probes.** The Rust standby's heartbeat prober (`--members`) speaks plain `http://` only (`probe_url`), so members it probes must be reachable over a private plain-HTTP address or through loopback; the Python standby probes `https://` members, verifying them against `--ca-file`.
+
 ## Admission control
 
 A witness on the open network must not serve every request of every client (SPEC §5.6). Both daemons apply these rules, with the same defaults:
@@ -141,7 +157,7 @@ A wallet builds its store as `GossipStore(network.registry)`, so newly learned c
 {"constellations": {"<cid>": ["http://host:port", "..."]},
  "committees":     {"<cid>": ["http://host:port", "..."]}}
 ```
-`committees` is optional.
+`committees` is optional. Optional top-level `"ca"` and `"admin"` entries are described under "Transport security"; a directory without a `"constellations"` key may carry them next to its constellation ids (they are the only non-list values).
 
 **Charter registry**: the verified charter chains a participant starts from.
 ```json
