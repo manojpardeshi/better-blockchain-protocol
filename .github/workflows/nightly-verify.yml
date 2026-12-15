@@ -1,0 +1,58 @@
+name: nightly-verify
+
+# Short bounded runs of the cargo-fuzz targets (rust/sigil-witness/fuzz/run.sh) and the
+# Kani proofs (rust/sigil-witness/proofs, docs/VERIFY_RUST.md section 2).
+on:
+  schedule:
+    - cron: "43 4 * * *"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Seconds per fuzz target"
+        default: "120"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - run: cargo install cargo-fuzz --locked
+      - name: Seed corpus
+        working-directory: rust/sigil-witness
+        run: cargo run --release --manifest-path proofs/Cargo.toml --bin gen_seeds -- fuzz/corpus
+      - name: Run every fuzz target
+        working-directory: rust/sigil-witness
+        run: fuzz/run.sh "${{ inputs.fuzz_seconds || '120' }}" | tee fuzz-summary.txt
+      - name: Fail on crashes
+        working-directory: rust/sigil-witness
+        run: |
+          if grep -E "panicked|SUMMARY|Test unit written" fuzz-summary.txt; then exit 1; fi
+          if grep -E "^== .* \(exit [1-9]" fuzz-summary.txt; then exit 1; fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: fuzz-logs
+          path: |
+            rust/sigil-witness/fuzz/logs
+            rust/sigil-witness/fuzz/artifacts
+          if-no-files-found: ignore
+
+  kani:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo install kani-verifier --locked --version 0.68.0 && cargo kani setup
+      # docs/VERIFY_RUST.md section 2: `cd rust/sigil-witness/proofs && cargo kani`.
+      # The votes_of_seal, lock and parser harnesses are documented as not completing,
+      # so they are excluded here; the harnesses that do complete run to a result.
+      - name: Kani proofs
+        working-directory: rust/sigil-witness/proofs
+        run: |
+          for h in quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisfies_invariant \
+                   spend_refines_tla_and_preserves_invariant release_refines_tla_and_preserves_invariant; do
+            cargo kani --harness "$h"
+          done
