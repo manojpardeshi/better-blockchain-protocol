@@ -35,10 +35,15 @@ attempts can consume stamps and cost resources. The [reference wallet](../sigil/
 asks every member for a vote, consuming up to *n* stamps for a one input payment
 when all members require them. Each witness sells its own stamps.
 
-The public `/v0/sell_stamp` endpoint currently blind signs without collecting
-payment ([WIRE admission control](WIRE.md)). Setting `paid_stamp_gate` to `false`
-marks a witness as having zero effective revenue and a negative margin against a
-caller who can ask for free stamps, regardless of the quoted `stamp_price`.
+`/v0/sell_stamp` is an operator call: the witness signs only for its operator or
+the stamp desk, and the desk signs only after taking a Sigil payment (see
+[WIRE](WIRE.md) "Stamps are sold through a desk"). A witness whose stamps are
+sold any other way (an operator who hands out tokens, a starter allowance that
+gives stamps away, a desk that is not running) has no such guarantee. Setting
+`paid_stamp_gate` to `false` marks a witness as having zero effective revenue and
+a negative margin against a caller who can get free stamps, regardless of the
+quoted `stamp_price`. The desk's free starter allowance (a few stamps per client
+per day, to bootstrap a wallet) is a cost the operator carries.
 The worksheet does not
 model network floods, invalid or reused stamps, Sybil addresses, or availability.
 Rate limits and network controls remain necessary.
@@ -201,8 +206,11 @@ probe does not by itself close the production cost or paid stamp release gates.
    requests, and storage growth over the intended retention period.
 2. **Measure sale and payment cost.** Include RSA blind signing, payment processor
    charges, refunds or failed payments, and key operations. Only set
-   `paid_stamp_gate` to `true` after the sale endpoint actually enforces payment
-   before signing. There is no such gate in the reference daemon today.
+   `paid_stamp_gate` to `true` only for a witness whose stamps are sold through
+   a running stamp desk (`sigil.deskd`), which enforces payment before the
+   witness signs; the desk's payment is in a Sigil asset, so payment processor
+   charges and refunds do not apply, but the cost of keeping the desk's wallet
+   and its starter allowance does.
 3. **Allocate fixed cost.** Divide the operating cost you intend stamps to fund
    by a conservative count of paid, redeemed stamps over the same period. If
    expected demand is low, the allocation rises. The worksheet reports only a

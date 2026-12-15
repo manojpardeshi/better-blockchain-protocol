@@ -27,7 +27,7 @@ Companion designs (implementation-ready, not yet implemented):
 | Mint | Spends part of the issuer's `mint:<asset>` right; the declared cap bounds supply. | `cli.cmd_mint`, `Wallet.mint`, `validate.check_transfer_values` ("mint right cannot grow") |
 | Membership rotation | Operator-driven: members freeze for the next charter, new members ADOPT the union of evidence. Safety proved on an abstract model, code linked by conformance tests. | `RemoteNetwork.rotate`, `Witness.freeze/adopt`, docs/WIRE.md, docs/OPERATOR_TESTNET.md drills |
 | Constellation succession | Charter names a successor committee; dead-man takeover; mirror-before-vote. | `sigil/succession.py`, `RemoteNetwork.succeed`, SPEC §5.5 |
-| Stamps | A home may require one blind stamp per SPEND per witness. v1 pays for them through the stamp desk ([PAID_STAMPS.md](design/PAID_STAMPS.md)). | `Witness.spend`, `Wallet.buy_stamps` |
+| Stamps | A home may require one blind stamp per SPEND per witness. v1 pays for them through the stamp desk ([PAID_STAMPS.md](design/PAID_STAMPS.md)). | `Witness.spend`, `sigil/desk.py`, `sigil/deskd.py`, `sigil/stampdesk_client.py`, `cli.cmd_buy_stamps` |
 | Bonds | A witness's bond is a parcel with `locks.bond`; v1 adds publication, verification and claiming ([BONDS.md](design/BONDS.md)). | `locks.bond`, `tests/test_security.py::test_equivocation_slashes_a_bond` |
 
 Both witness implementations (Python reference, Rust `sigil-witness`) are in
@@ -131,10 +131,10 @@ version (`proofs.verify_seal`).
 
 **Proposal.** Every home that accepts value from outside its operators runs
 witnesses with `--stamps` and the stamp desk of [PAID_STAMPS.md](design/PAID_STAMPS.md),
-**plus** the per-client rate limit (on by default off loopback). Today stamps
-are free to anyone (`/v0/sell_stamp` is public, section 1 of PAID_STAMPS), so a
-`--stamps` home without the desk limits nothing, and OPERATOR_TESTNET already says
-so. Closed pilots may run without stamps.
+**plus** the per-client rate limit (on by default off loopback). `sell_stamp` is
+operator-only and the desk is how stamps are sold (implemented; PAID_STAMPS.md),
+so a `--stamps` home without a running desk sells nothing to the public, and a
+home whose operator hands the stamp token to anyone limits nothing. Closed pilots may run without stamps.
 
 Cost model for sizing: the reference wallet asks every witness of the home to
 vote on every input (`request_seal`), so a one-input payment uses n stamps (one

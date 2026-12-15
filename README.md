@@ -77,7 +77,8 @@ $S --wallet bob   receive payment.json [--deep]   # verifies, then takes custody
 $S --wallet bob   balance; $S --wallet bob assets; $S --wallet bob export-dossier
 $S --wallet bob   trust <other-cid>               # accept parcels homed there too (by default a wallet
                                                    # trusts only its home and the directory's constellations)
-$S --wallet alice buy-stamps <cid> 10             # for homes whose witnesses require stamps
+$S --wallet alice buy-stamps <cid> 10             # pay each stamp desk of a home whose witnesses require stamps
+$S --wallet alice buy-stamps <cid> 3 --starter    # the desk's free starter allowance (bootstraps a new wallet)
 ```
 
 After a quorum outage, `python3 -m sigil.cli --wallet alice pending` lists the full transaction IDs still pending in the saved wallet. This read-only command works offline and reports the wallet’s local view.

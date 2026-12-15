@@ -1,8 +1,8 @@
 """Admission control for a witness on the open network (docs/WIRE.md "Admission control").
 
 Stamps (``sigil.stamps``) price a witness's attention, but they are opt-in and
-``/v0/sell_stamp`` blind-signs for anyone who asks, so stamps alone limit
-nothing until a deployment puts a payment channel in front of them. A witness
+only as strong as the payment behind them (``/v0/sell_stamp`` is an operator
+call; the stamp desk, ``sigil.deskd``, sells stamps for a Sigil payment). A witness
 listening on a non-loopback address therefore limits every client by default:
 
 * a **token bucket per client** (``RateLimiter``): ``rate`` requests per second,
