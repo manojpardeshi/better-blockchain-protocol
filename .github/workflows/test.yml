@@ -58,7 +58,10 @@ jobs:
       - name: cargo audit (rust/Cargo.lock)
         run: |
           cargo install cargo-audit --locked
-          cargo audit --file rust/Cargo.lock
+          # RUSTSEC-2026-0620 (curve25519-dalek AVX-512 backend) is ignored until the
+          # ed25519-dalek 3 upgrade lands: in the locked 4.1.3 that backend is compiled only by
+          # a nightly toolchain, and the witness is built with stable. Remove with the upgrade.
+          cargo audit --file rust/Cargo.lock --ignore RUSTSEC-2026-0620
 
   test:
     runs-on: ubuntu-latest
