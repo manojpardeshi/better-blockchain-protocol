@@ -6,6 +6,8 @@ Each mutation must match exactly once, so a refactor cannot silently disarm it.
 
 * ``nopersist``: ``Witness::persist`` queues an empty batch, so records (votes, bindings)
   never reach the store and a SIGKILL makes the witness forget what it voted.
+* ``noawait``: SPEND replies without waiting for its batch to be durable, and commits take 15 ms
+  (an fsync's latency), so a SIGKILL between reply and commit loses a vote a client holds.
 * ``noexpiry``: SPEND newly binds on an expired authorisation (SPEC §5.1 step 4).
 
 Building takes a few minutes the first time (``workdir/target`` is reused afterwards), so
@@ -22,6 +24,12 @@ MUTATIONS = {
     "nopersist": ("src/witness.rs",
                   'self.store.submit(vec![("record".into(), sigil.to_string(), rec.to_json())])',
                   "{ let _ = (sigil, rec); self.store.submit(vec![]) }"),
+    # Two edits: reply without waiting, and a 15 ms commit (an fsync's latency), so that the window
+    # between reply and commit is wide enough for a random SIGKILL to land in it.
+    "noawait": [("src/server.rs", "app.w.store.wait_async(seq).await; // persist before answering (SPEC §5)",
+                 "let _ = seq; // MUTANT: answer before the commit"),
+                ("src/store.rs", "    txn.commit()?;\n    Ok(())",
+                 "    std::thread::sleep(std::time::Duration::from_millis(15));\n    txn.commit()?;\n    Ok(())")],
     "noexpiry": ("src/witness.rs", "if now > expires {", "if false && now > expires {"),
 }
 
@@ -32,14 +40,15 @@ def build(name: str, workdir: str) -> str:
     if os.path.exists(src):
         shutil.rmtree(src)
     shutil.copytree(os.path.join(ROOT, "rust"), src, ignore=shutil.ignore_patterns("target", "fuzz", "proofs"))
-    rel, old, new = MUTATIONS[name]
-    path = os.path.join(src, "sigil-witness", rel)
-    with open(path) as f:
-        text = f.read()
-    if text.count(old) != 1:
-        raise RuntimeError(f"mutation {name}: {old!r} occurs {text.count(old)} times in {rel}")
-    with open(path, "w") as f:
-        f.write(text.replace(old, new))
+    edits = MUTATIONS[name]
+    for rel, old, new in (edits if isinstance(edits, list) else [edits]):
+        path = os.path.join(src, "sigil-witness", rel)
+        with open(path) as f:
+            text = f.read()
+        if text.count(old) != 1:
+            raise RuntimeError(f"mutation {name}: {old!r} occurs {text.count(old)} times in {rel}")
+        with open(path, "w") as f:
+            f.write(text.replace(old, new))
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(workdir, "target"))
     subprocess.run(["cargo", "build", "--release", "--locked", "-p", "sigil-witness",
                     "--manifest-path", os.path.join(src, "Cargo.toml")], env=env, check=True,

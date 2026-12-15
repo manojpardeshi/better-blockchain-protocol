@@ -21,7 +21,7 @@ from unittest import mock
 
 from sigil import Wallet, model
 from sigil.server import RemoteNetwork, RemoteWitness
-from sigil.swap import atomic_swap
+from tests.swapwarn import atomic_swap_quiet as atomic_swap
 from sigil.witness import Conflict, Rejected
 from testnet import Testnet
 from testnet.launcher import _runs

@@ -54,7 +54,11 @@ these is silently emulated.
 code. Recommendation: keep the code, mark it `experimental` in `docs/WIRE.md`
 and the CLI help, and add an explicit sentence to the `receive` help; do not
 delete it because the model checkers and conformance tests cover the pledge and
-abort paths it shares with ordinary payments.
+abort paths it shares with ordinary payments. **Done in the library:** `swap.py`'s
+docstring says "EXPERIMENTAL, NOT SUPPORTED IN v1" and `atomic_swap` emits
+`swap.ExperimentalSwapWarning` (a `UserWarning`) on every call; the swap tests
+filter it explicitly (`tests/swapwarn.py`) and `tests/test_swap_experimental.py`
+checks it is emitted. `docs/WIRE.md` and the CLI help are still to do.
 
 ## 3. Trust and failure assumptions
 
@@ -97,7 +101,7 @@ version (`proofs.verify_seal`).
 | Fewer than q members of the current version alive when a rotation is needed | FREEZE needs the authority's quorum (`charter.verify_chain` requires `quorum(len(authority))` signatures of the previous version's authority). No rotation is possible. | None in protocol. If the version has a successor committee, the committee can take over after the dead-man period (SPEC §5.5). |
 | Version has a successor committee and the committee loses its quorum | Every vote needs mirror acks from a committee quorum (`Witness.spend` raises "needs mirror acks"), so the home **stops voting** and cannot rotate or be succeeded. SPEC §5.5 L1: this is permanent. | Prevention only: rotate onto a new committee while the old one is healthy (SPEC §9 "Committees"). |
 | Partition longer than `dead_man` between a live version and its committee | The committee may retire the live version. Safe, but needless; old seals stay valid; holders deep-confirm history sealed by a succeeded version (`Wallet.deep_after_succession`, default on). | Operators re-establish a new version. |
-| Witness crash and restart on the same store | Store is replayed; nothing is forgotten (SQLite WAL, `synchronous=FULL`; Rust store group commit before reply). | Restart. |
+| Witness crash and restart on the same store | Store is replayed; nothing is forgotten (SQLite WAL, `synchronous=FULL`; Rust store group commit before reply). Evidence and its limits: VERIFICATION §4d (crash injection at every write point, SIGKILL bursts against the real binaries; a power-loss test is not possible without a block device). | Restart. |
 | Loss of the wallet directory | Money is lost: see section 6. | None. |
 | A witness's stamp key sidecar is lost | The daemon refuses to start (`witnessd.build_witness`; Rust `main.rs`), because a new key would invalidate every stamp sold. | Restore the sidecar. |
 
@@ -143,33 +147,43 @@ per witness); a stamp is consumed even if the SPEND is then rejected
 
 ## 5. Operational limits to enforce
 
-These are **proposals**. Each states what the code does today, the proposed
-limit, and why. Numbers need measurement on target hardware
+Section 5.1 is **enforced** in the code. 5.2 and 5.3 are **proposals**: each
+states what the code does today, the proposed limit, and why. Numbers need measurement on target hardware
 (`research/stamp_cost_probe.py`, `bench/bench_python.py dossier`).
 
-### 5.1 Holder-side validator limits
+### 5.1 Holder-side validator limits (enforced)
 
-Today `validate.Verifier` and `Dossier.from_json` apply **no** limit on the
-number of transitions, bytes or depth of a received dossier (checked: no cap in
-`validate.py`, `cli.cmd_receive`, `verify_payment.verify_payment`). A payee, and
-above all a stamp desk that receives payment files from strangers, can be made
-to spend unbounded CPU and memory. Lock size is already bounded
-(`locks.MAX_DEPTH 8`, `MAX_NODES 64`, `MAX_KEYS 64`, `MAX_EQUIVOCATIONS 64`).
+`validate.Verifier` enforces the limits below. They are fields of
+`validate.Limits`, carried by the holder's `TrustPolicy` (`TrustPolicy(registry,
+trusted, limits=Limits(...))`; there are no module-level knobs), checked while the
+dossier is walked and **before** the signature work they bound, and a breach is
+an `InvalidDossier("... exceeds <limit> ...")`. Nothing is stored. Lock size was
+already bounded (`locks.MAX_DEPTH 8`, `MAX_NODES 64`, `MAX_KEYS 64`,
+`MAX_EQUIVOCATIONS 64`).
 
-| Limit | Proposed default | Rationale |
-|---|---:|---|
-| Payment file / dossier size on load | 16 MiB | About 6,500 hops at 2.4 KB per hop (BENCHMARKS, n = 4); larger n has bigger seals, so the byte cap binds first. |
-| Transitions in a received dossier **that the payee does not already hold** | 2,000 | About 1.4 s cold verification in the Python reference (0.7 ms per hop at n = 4); bounds a hostile payer's cost. Honest long-lived coins are refreshed by paying yourself into a fresh coin only when delta dossiers are impossible; see below. |
-| Ancestry depth (longest path from the parcel to genesis) | 2,000 | Same bound; also bounds the verifier's explicit stack. |
-| Signature checks per `receive` | 50,000 | Safety net for large n (q + 1 checks per hop); about 8 s Python worst case. |
-| Charter chains accepted from one dossier | 64 chains, 1,024 versions each | Already the gossip caps (`gossip.MAX_CHARTERS`, `MAX_CHAIN`); reuse them. |
+| Limit (`Limits` field) | Default | Enforced where | Rationale |
+|---|---:|---|---|
+| `max_bytes`: payment file / dossier size on load | 16 MiB | `Dossier.from_json(data, limits)`; `verify_payment.main` (checks `stat` before reading) | About 6,500 hops at 2.4 KB per hop (BENCHMARKS, n = 4); `research/results/dossier_growth.md`: a 512-hop chain is 1.2 MB and a 64-leaf fan-in 1.6 MB, so honest dossiers are two orders of magnitude below it. The CLI `receive` path does not call it yet: see the note below. |
+| `max_transitions`: transitions one verification walks that are **new to the verifier** | 2,000 | `Verifier._verify` | About 1.4 s cold verification in the Python reference (0.7 ms per hop at n = 4). History the verifier already holds is cached and not counted, so a long-lived coin is not refused for its age. The largest honest case measured (growth report, 618 transitions) is under a third of it. |
+| `max_depth`: longest chain of such transitions | 2,000 | `Verifier._verify` | Same bound; the walk is iterative, so Python's recursion limit never applies. |
+| `max_inputs`, `max_outputs` per transition | 256 each | `Verifier._verify`, `Verifier._check` | Each input costs one seal check (q signatures); the widest transition any wallet or benchmark builds has a handful. |
+| `max_votes_per_seal` | 128 (`charter.MAX_WITNESSES`) | `Verifier._check_spend` | A seal cannot honestly carry more votes than its charter has members. |
+| `max_signature_checks` per `verify_parcel` / `verify_transition` | 50,000 | `Verifier._charge`, charged as an upper bound before each seal and charter chain is verified | About 8 s Python worst case; charges `len(votes)` plus the lock's keys per input and every signature of a charter chain not yet known. |
+| `max_charter_chains`, `max_charter_versions` per dossier | 64, 1,024 | `Verifier._add_charters` | The gossip caps (`gossip.MAX_CHARTERS`, `MAX_CHAIN`). |
+| payment references per `verify_payment` file | 256 (`max_outputs`) | `verify_payment.verify_payment` | One reference per output of a payment. |
 
-A dossier over a limit is rejected with `InvalidDossier("dossier exceeds <limit>")`
-and nothing is stored. The refusal is a **usability** limit: a coin with more
-than ~2,000 un-held hops cannot be received until recursive proofs or issuer
-redemption exist (both excluded). Implementation belongs in
-`Verifier.verify_parcel` and `Dossier.from_json`; it is not part of this
-workstream.
+The refusal is a **usability** limit: a coin with more than ~2,000 un-held hops
+cannot be received until recursive proofs or issuer redemption exist (both
+excluded). A policy change (`TrustPolicy.trust`, a conviction) clears the verifier's
+cache, after which a very old coin counts as new again.
+
+Not yet enforced end to end: `cli.cmd_receive` (a file `open`/`json.load` followed by
+`Dossier.from_json(json.dumps(...))`) and `Wallet`'s own `TrustPolicy` still use the
+defaults without the byte cap, because `cmd_receive` does not pass `limits` to
+`from_json` and does not stat the file first. The helper is
+`TrustPolicy.limits.check_size_of(os.path.getsize(path))` before reading, and
+`Dossier.from_json(text, policy.limits)`; the call-site change belongs in
+`sigil/cli.py` (workstream owner of the CLI).
 
 ### 5.2 Value exposure per constellation relative to bonds
 
@@ -249,7 +263,7 @@ its external evidence exists.
 | **A2** independent identity and protected endpoints | `testnet/preflight.py` (checks exact directory); PAID_STAMPS adds an admin-token requirement for `sell_stamp`, so the existing admin-path checks cover it; preflight should also verify that `/v0/sell_stamp` answers 403 without a token (PAID_STAMPS task 14). | Distinct operators, hosts, keys and stores; TLS; proof that admin paths refuse outsiders; operator attestations. |
 | **A3** independent payments and fault recovery | Acceptance drills are written (`OPERATOR_TESTNET.md`); add a paid-stamp purchase drill and a bond-claim drill (new tests above as the local rehearsal). | Running drills with separate outside operators and an independent client; drill logs. |
 | **A4** operations and incident control | Runbook, preflight, key-quarantine text; add desk backup and restore steps (wallet dir, `desk.db`) to the runbook. | Operators' monitoring, backups, on-call, restore drills, key quarantine in practice. |
-| **B1** bounded v1 scope and sustained independent operation | This document is the scope draft; section 5 limits are to be implemented and tested; exclusions are enforced in help text. | Three or more outside-run constellations operating over time; incident record; owner acceptance of residual risk. |
+| **B1** bounded v1 scope and sustained independent operation | This document is the scope draft; the section 5.1 validator limits are enforced and tested (5.2 and 5.3 remain proposals); exclusions are enforced in help text. | Three or more outside-run constellations operating over time; incident record; owner acceptance of residual risk. |
 | **B2** measured economics and enforceable exposure | PAID_STAMPS gives the paid-stamp gate (`paid_stamp_gate` in `research/economics.py` can then be true); BONDS gives bond publication, verification, claim path and an exposure estimator; probes exist (`research/stamp_cost_probe.py`, `rust_stamp_cost_probe.py`). | Real cost measurements on production hardware, real bond assets and homes, independent auditors who actually sign claims, a rehearsed claim, and **enforcement** of exposure caps (a holder policy, not a network rule: BONDS section 6). |
 | **B3** independent audit and remediation | Freeze a candidate commit; keep SPEC, threat model and the two designs consistent with code; fix findings. | The audit itself and independent retest. |
 | **B4** legal and final release decision | None (documentation only). | Counsel, final spec freeze, go/no-go. |

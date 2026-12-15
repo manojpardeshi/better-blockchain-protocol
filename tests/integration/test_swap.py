@@ -1,7 +1,8 @@
 """Scenario 2: two-party atomic swaps across two mixed constellations, with kill switches."""
 
 from sigil import model
-from sigil.swap import atomic_swap, propose_swap
+from sigil.swap import propose_swap
+from tests.swapwarn import atomic_swap_quiet as atomic_swap
 from sigil.validate import Dossier, InvalidDossier, TrustPolicy, Verifier
 from sigil.wallet import SealFailed, Wallet
 from tests.integration.harness import MIXED, IntegrationCase
