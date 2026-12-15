@@ -14,8 +14,11 @@ sign for a constellation it invented, so the auditors do the judging: a signatur
 3. the claim spends exactly that bond and pays exactly what the policy says: a bounty to
    the claimer and the rest to the beneficiary;
 4. ``expires`` lies within the next hour;
-5. it never signed another transition for this bond (kept in ``auditor.db`` and written before
-   the signature leaves).
+5. it signs one transition per bond at a time (kept in ``auditor.db`` with the ``expires`` it signed,
+   and written before the signature leaves): a different transition is signed only once the earlier
+   one's ``expires`` plus ``max_skew`` (120 s, the wallet's skew) has passed, so a claim that was
+   collected and never submitted cannot block the bond for ever (BOND-4), and two claims are never
+   both sealable (a witness refuses a spend after ``expires``, and its clock may lag by the skew).
 
 Policy file (JSON)::
 
@@ -50,6 +53,7 @@ from .validate import InvalidDossier, TrustPolicy, Verifier
 from .wallet import Wallet
 from .witness import Rejected
 
+MAX_SKEW = 120  # clock skew the wallets and witnesses tolerate (SPEC 5.1); a new claim waits this long past the last one's expiry
 EXPIRY_WINDOW = 3600  # a claim must expire within this many seconds of the auditor's clock
 BPS = 10_000
 
@@ -88,7 +92,7 @@ class Auditor:
     def __init__(self, key: KeyPair, network, policy: dict, db_path: str, *, clock=None,
                  min_unbond: int = DEFAULT_MIN_UNBOND, min_auditors: int = MIN_AUDITORS, min_k: int = MIN_K,
                  deep: bool = True, allow_short_horizon: bool = False, allow_few_auditors: bool = False,
-                 allow_shallow: bool = False):
+                 allow_shallow: bool = False, max_skew: int = MAX_SKEW):
         """The defaults are the holder's (``bonds.verify_bond``): a 90 day unbond horizon, 3 auditors with
         k >= 2, deep confirmation. Anything weaker raises ``ValueError`` unless the matching ``allow_*`` is
         passed (``allow_short_horizon``: ``min_unbond`` below 90 days, negative for no horizon at all;
@@ -104,6 +108,7 @@ class Auditor:
         if not isinstance(bps, int) or isinstance(bps, bool) or not 0 <= bps <= BPS:
             raise ValueError("claimer_bps must be an integer from 0 to 10000")
         self.key, self.network = key, network
+        self.max_skew = max_skew
         self.beneficiary = {"home": ben["home"], "lock": ben["lock"]}
         self.claimer_bps = bps
         self.require_real_conflict = bool(policy.get("require_real_conflict", False))
@@ -120,7 +125,11 @@ class Auditor:
         self._db = sqlite3.connect(db_path, check_same_thread=False)
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=FULL")
-        self._db.execute("CREATE TABLE IF NOT EXISTS signed (bond_sigil TEXT PRIMARY KEY, tid TEXT NOT NULL)")
+        self._db.execute("CREATE TABLE IF NOT EXISTS signed (bond_sigil TEXT PRIMARY KEY, tid TEXT NOT NULL,"
+                         " expires INTEGER)")
+        if "expires" not in {r[1] for r in self._db.execute("PRAGMA table_info(signed)")}:
+            # A store from before BOND-4: its rows have no expiry, so they keep blocking (NULL).
+            self._db.execute("ALTER TABLE signed ADD COLUMN expires INTEGER")
         self._db.commit()
 
     def close(self) -> None:
@@ -239,13 +248,20 @@ class Auditor:
                 self._refuse("the bond does not verify: " + "; ".join(rep.reasons))
             # 3. the exact claim.
             sigil, tid = self._check_claim(bond, header, body, info, parcel, ref)
-            # 5. one transition per bond, for ever: recorded before the signature is returned.
-            row = self._db.execute("SELECT tid FROM signed WHERE bond_sigil = ?", (sigil,)).fetchone()
-            if row is not None and row[0] != tid:
-                self._refuse("this auditor already signed a different claim of this bond")
+            # 5. one transition per bond at a time: recorded before the signature is returned. A different
+            # transition waits for the earlier one's expiry plus the skew margin (BOND-4); a row with no
+            # recorded expiry (an older store) blocks for ever, as before.
+            row = self._db.execute("SELECT tid, expires FROM signed WHERE bond_sigil = ?", (sigil,)).fetchone()
             if row is None:
-                self._db.execute("INSERT INTO signed (bond_sigil, tid) VALUES (?, ?)", (sigil, tid))
-                self._db.commit()
+                self._db.execute("INSERT INTO signed (bond_sigil, tid, expires) VALUES (?, ?, ?)", (sigil, tid, expires))
+            elif row[0] == tid:   # the same claim again, perhaps with a later expiry; a legacy row stays blocking
+                if row[1] is not None:
+                    self._db.execute("UPDATE signed SET expires = ? WHERE bond_sigil = ?", (max(row[1], expires), sigil))
+            elif row[1] is not None and now > row[1] + self.max_skew:
+                self._db.execute("UPDATE signed SET tid = ?, expires = ? WHERE bond_sigil = ?", (tid, expires, sigil))
+            else:
+                self._refuse("this auditor already signed a different claim of this bond")
+            self._db.commit()
             return {"sig": locks.sign_unlock(self.key, sigil, tid, expires)}
         except (KeyError, TypeError, AttributeError, BondError) as e:
             raise ValueError(f"malformed claim: {type(e).__name__}") from e

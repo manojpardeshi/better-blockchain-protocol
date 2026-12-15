@@ -253,9 +253,6 @@ class Bond4WithheldClaim(unittest.TestCase):
         for a in self.auditors:
             self.addCleanup(a.close)
 
-    # sigil/auditor.py is being changed by another owner: this is the failing test of the fix described in
-    # docs/AI_THREAT_MODEL.md (BOND-4). Remove the decorator when Auditor._sign lets a claim be replaced.
-    @unittest.expectedFailure
     def test_a_claim_that_is_never_submitted_does_not_block_the_next_one_for_ever(self):
         from sigil.witness import Rejected
         w = self.w
@@ -282,6 +279,46 @@ class Bond4WithheldClaim(unittest.TestCase):
         self.auditors[0].sign(w.claim_request(mallory, w.proof)[0])
         with self.assertRaises(Rejected):
             self.auditors[0].sign(w.claim_request(honest, w.proof)[0])
+
+    def test_the_margin_and_the_same_claim(self):
+        """Just inside expires + skew a different claim is still refused; the same claim can be re-signed."""
+        from sigil.witness import Rejected
+        w = self.w
+        mallory, honest = w.holder("mallory"), w.holder("honest")
+        held = w.claim_request(mallory, w.proof)[0]
+        a = self.auditors[0]
+        a.sign(held)
+        w.net.clock.advance(held["expires"] - int(w.net.clock()) + 100)   # past expires, inside the 120 s margin
+        with self.assertRaises(Rejected):
+            a.sign(w.claim_request(honest, w.proof)[0])
+        again = dict(held, expires=int(w.net.clock()) + 600)    # the same claim with a new expiry
+        a.sign(again)                                # is not a second claim
+
+    def test_a_store_from_before_the_fix_keeps_blocking(self):
+        import os
+        import sqlite3
+        from sigil.auditor import Auditor
+        from sigil.witness import Rejected
+        w = self.w
+        path = os.path.join(w.dir, "legacy.db")
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE signed (bond_sigil TEXT PRIMARY KEY, tid TEXT NOT NULL)")
+        db.commit()
+        db.close()
+        a = Auditor(w.auditor_keys[0], w.net, w.policy(), path)     # migrates in place
+        self.addCleanup(a.close)
+        mallory, honest = w.holder("mallory"), w.holder("honest")
+        a.sign(w.claim_request(mallory, w.proof)[0])
+        a.close()
+        db = sqlite3.connect(path)
+        db.execute("UPDATE signed SET expires = NULL")
+        db.commit()
+        db.close()
+        a = Auditor(w.auditor_keys[0], w.net, w.policy(), path)
+        self.addCleanup(a.close)
+        w.net.clock.advance(100000)
+        with self.assertRaises(Rejected):
+            a.sign(w.claim_request(honest, w.proof)[0])
 
 
 if __name__ == "__main__":

@@ -35,6 +35,7 @@ All notable changes to this project are documented in this file. The format is b
   Launchers, the compose files, the systemd units and the test harnesses call `init-store` once; the
   lost-store drill now asserts the refusal and records the explicit-re-init finding. See
   docs/OPERATOR_TESTNET.md "Lost store".
+- Bond auditor, BOND-4: it no longer refuses every other claim of a bond for ever after signing one. `auditor.db` keeps the signed `expires` with the transition (older stores migrate in place and their rows keep blocking), and a different claim is signed once `now > expires + 120` s (`Auditor(max_skew=)`); the same claim may be signed again with a new expiry. A claim withheld by an equivocator can no longer block slashing until unbond.
 - The bond auditor is secure by default: it signs only for a bond with at least 90 days before its
   unbond time, at least 3 auditors with k >= 2 and a deep-confirmed ancestry (the holder's defaults),
   and refuses to start weaker unless `--allow-short-horizon`, `--allow-few-auditors` or
