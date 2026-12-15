@@ -331,17 +331,29 @@ class Wallet:
         """STATUS of ``sigil`` from ``w`` (None if it could not be asked); its votes are noted."""
         st = _status(w, sigil)
         if st is not None:
-            self.note_votes(st.get("votes"))
+            self.note_votes(st.get("votes"), sigil=sigil)  # a witness shows votes for what was asked, nothing else
         return st
 
-    def note_votes(self, votes) -> list:
+    def _indexable(self, v: dict) -> bool:
+        """Could ``v`` ever be half of a proof we would keep? Only a vote of a charter member of a
+        constellation we trust (``add_proof``): any other vote is cheap for anyone to sign by the
+        thousand, and must not push a real one out of the bounded index (BOND-1)."""
+        version = v["version"]
+        if type(version) is not int or not self.policy.trusts(v["constellation"]):
+            return False
+        charter = self.network.registry.charter(v["constellation"], version)
+        return charter is not None and v["witness"] in charter["witnesses"]
+
+    def note_votes(self, votes, sigil: str | None = None) -> list:
         """Remember votes seen, and keep any equivocation proof they reveal.
 
         Two valid votes by one witness for different transitions at one
         ``(constellation, sigil, gen)`` are a proof (SPEC §3.8). Only a proof about a
         constellation we trust, with a charter that lists the witness, is kept: a key holder
         can sign two votes for a constellation it invented. Votes that are not valid are
-        ignored. The index is bounded (``VOTE_INDEX_MAX``). Returns the new proofs.
+        ignored, and so are votes no proof could be built from (a constellation we do not
+        trust, a witness its charter does not list) and, with ``sigil``, votes for any other
+        sigil. The index is bounded (``VOTE_INDEX_MAX``). Returns the new proofs.
         """
         found = []
         if not isinstance(votes, list):
@@ -350,6 +362,8 @@ class Wallet:
             try:
                 key = (v["witness"], v["constellation"], v["sigil"], v["gen"])
                 if not all(isinstance(x, str) for x in key[:3]) or not isinstance(v["tid"], str):
+                    continue
+                if (sigil is not None and v["sigil"] != sigil) or not self._indexable(v):
                     continue
                 seen = self._votes.get(key)
                 if seen is not None and seen["tid"] == v["tid"]:

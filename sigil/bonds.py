@@ -230,6 +230,19 @@ def verify_bond(wallet, entry: dict, dossier: Dossier, *, witness_pk: str, servi
     # 4. Home independence.
     if parcel["home"] == serving_cid:
         fail("bond is homed at the constellation the witness serves")
+    else:
+        # A second constellation id over the same keys is the same operators (BOND-3): the witnesses that
+        # double-spend at one could withdraw the bond at the other. Code can see shared *keys*; the
+        # witness itself may not vote on its own bond, and no more members may be shared than the bond
+        # home's own fault bound, or its safety assumption already fails.
+        here = wallet.network.registry.latest(parcel["home"])
+        there = wallet.network.registry.latest(serving_cid)
+        if here is not None and witness_pk in here["witnesses"]:
+            fail("the witness is a member of the bond's home")
+        if here is not None and there is not None:
+            shared = set(here["witnesses"]) & set(there["witnesses"])
+            if len(shared) > faults(len(here["witnesses"])):
+                fail("bond home shares members with the witness's constellation")
     if any(frozenset((parcel["home"], serving_cid)) == frozenset(p) for p in shared_operators):
         fail("bond home shares operators with the witness's constellation")
     # 6. Unspent: a STATUS quorum, never the manifest.
