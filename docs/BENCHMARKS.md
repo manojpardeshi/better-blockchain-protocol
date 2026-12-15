@@ -33,7 +33,9 @@ contacts witnesses sequentially, verifies each vote, and the recipient verifies 
 | Software | Python 3.13.16, `cryptography` 50.0.1 on OpenSSL 3.0.13; rustc 1.97.0, `ed25519-dalek` 2.2 (AVX2 backend), `blake2b_simd` 1, `redb` 2.6, `axum` 0.7 / `tokio` 1 |
 
 The raw data is in [`bench/results.json`](../bench/results.json). It holds every run, the
-fsync probes taken before and after, and the machine description.
+fsync probes taken before and after, and the machine description. Both published probes
+used `/tmp` on the ext4 filesystem mounted at `/`. The historical results did not
+record the temporary directories selected by the Python workloads.
 
 ## How to reproduce
 
@@ -42,6 +44,12 @@ cargo build --release --manifest-path rust/Cargo.toml
 python3 bench/run_all.py            # ~15 min; --quick for a smoke run; writes bench/results.json
 python3 bench/interop.py            # wire-compatibility check (not a benchmark)
 ```
+
+To select the filesystem for a new run, set `TMPDIR` to an existing writable directory
+on that filesystem, for example `TMPDIR=/mnt/bench python3 bench/run_all.py --quick --out trial.json`.
+The suite uses Python's resolved temporary directory for the in-process databases, HTTP
+and latency witness stores, both fsync probes and the machine's filesystem description.
+Each fsync result records that directory. The `--out` path selects where to save the JSON.
 
 The full runner requires Linux with readable `/proc/cpuinfo`, `taskset`, both release
 executables (`sigil-witness` and `sigil-bench`), and CPUs 0–3 in the process's allowed
