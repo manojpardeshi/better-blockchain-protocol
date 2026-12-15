@@ -133,6 +133,8 @@ class Testnet:
                "--store", w["store"], "--host", self.host, "--port", str(w["port"])]
         if w.get("stamps"):
             cmd.append("--stamps")
+        if self.host not in ("127.0.0.1", "::1", "localhost"):
+            cmd.append("--insecure-http")  # a non-loopback testnet is plain HTTP by explicit choice
         with open(w["log"], "a") as log:
             p = subprocess.Popen(cmd, env=_env(), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, start_new_session=detach)

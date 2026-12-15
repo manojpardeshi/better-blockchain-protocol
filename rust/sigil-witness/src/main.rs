@@ -7,11 +7,20 @@
 //! sigil-witness run     --key key.json --registry registry.json --constellation <cid> \
 //!                       --store data.redb [--require-existing-store] [--host 127.0.0.1] [--port 7000] [--stamps] \
 //!                       [--init-stamps] [--admin-token FILE] [--adopt] [--rate-limit R] [--rate-burst B]
+//!                       [--tls-cert FILE --tls-key FILE | --insecure-http] [--admin-host H --admin-port P]
 //! sigil-witness standby --key key.json --registry registry.json --constellation <cid> \
 //!                       --store standby.redb [--require-existing-store] [--host 127.0.0.1] [--port 7100] [--wait] \
 //!                       [--admin-token FILE] [--members URL ...] [--probe-every S] \
 //!                       [--rate-limit R] [--rate-burst B]
+//!                       [--tls-cert FILE --tls-key FILE | --insecure-http] [--admin-host H --admin-port P]
 //! ```
+//!
+//! Transport security (docs/WIRE.md "Transport security"): `--tls-cert` and `--tls-key` make the
+//! listener speak HTTPS (rustls, TLS 1.2 minimum). A non-loopback `--host` (or `--admin-host`)
+//! without TLS is refused unless `--insecure-http` says TLS terminates in front of the daemon.
+//! `--admin-port` opens a second listener, at `--admin-host` (default 127.0.0.1), that serves the
+//! operator calls only; the main listener then refuses them even with a valid token (it needs
+//! `--admin-token`). The standby's heartbeat prober (`--members`) speaks plain `http://` only.
 //!
 //! `standby` serves a member of a successor committee (SPEC §5.5): it mirrors bindings, probes
 //! the version's members (`--members`, every `--probe-every` seconds) and signs a successor when
@@ -110,6 +119,21 @@ enum Cmd {
         /// Requests a client may burst above the rate.
         #[arg(long, value_name = "B", default_value_t = ratelimit::DEFAULT_BURST)]
         rate_burst: u32,
+        /// PEM certificate chain: serve HTTPS (TLS 1.2 minimum). Needs --tls-key.
+        #[arg(long, value_name = "FILE", requires = "tls_key")]
+        tls_cert: Option<String>,
+        /// PEM private key of --tls-cert.
+        #[arg(long, value_name = "FILE", requires = "tls_cert")]
+        tls_key: Option<String>,
+        /// Allow plain HTTP on a non-loopback address (only where TLS terminates in front of this daemon).
+        #[arg(long)]
+        insecure_http: bool,
+        /// Address of the operator-only listener (default 127.0.0.1; with --admin-port).
+        #[arg(long, value_name = "H", requires = "admin_port")]
+        admin_host: Option<String>,
+        /// Serve the operator calls only on this second listener (0: any free port); the main listener refuses them.
+        #[arg(long, value_name = "P", requires = "admin_token")]
+        admin_port: Option<u16>,
     },
     /// Serve a witness.
     Run {
@@ -146,6 +170,21 @@ enum Cmd {
         /// Requests a client may burst above the rate.
         #[arg(long, value_name = "B", default_value_t = ratelimit::DEFAULT_BURST)]
         rate_burst: u32,
+        /// PEM certificate chain: serve HTTPS (TLS 1.2 minimum). Needs --tls-key.
+        #[arg(long, value_name = "FILE", requires = "tls_key")]
+        tls_cert: Option<String>,
+        /// PEM private key of --tls-cert.
+        #[arg(long, value_name = "FILE", requires = "tls_cert")]
+        tls_key: Option<String>,
+        /// Allow plain HTTP on a non-loopback address (only where TLS terminates in front of this daemon).
+        #[arg(long)]
+        insecure_http: bool,
+        /// Address of the operator-only listener (default 127.0.0.1; with --admin-port).
+        #[arg(long, value_name = "H", requires = "admin_port")]
+        admin_host: Option<String>,
+        /// Serve the operator calls only on this second listener (0: any free port); the main listener refuses them.
+        #[arg(long, value_name = "P", requires = "admin_token")]
+        admin_port: Option<u16>,
         /// Verify each signature on its own instead of Ed25519 batch verification.
         #[arg(long)]
         no_batch_verify: bool,
@@ -199,6 +238,11 @@ fn main() {
             probe_every,
             rate_limit,
             rate_burst,
+            tls_cert,
+            tls_key,
+            insecure_http,
+            admin_host,
+            admin_port,
         } => standby(StandbyArgs {
             key,
             registry,
@@ -213,6 +257,7 @@ fn main() {
             probe_every,
             rate_limit,
             rate_burst,
+            net: Transport { tls_cert, tls_key, insecure_http, admin_host, admin_port },
         }),
         Cmd::Run {
             key,
@@ -228,6 +273,11 @@ fn main() {
             adopt,
             rate_limit,
             rate_burst,
+            tls_cert,
+            tls_key,
+            insecure_http,
+            admin_host,
+            admin_port,
             no_batch_verify,
             threads,
             unsafe_memory_store,
@@ -245,6 +295,7 @@ fn main() {
             adopt,
             rate_limit,
             rate_burst,
+            net: Transport { tls_cert, tls_key, insecure_http, admin_host, admin_port },
             batch: !no_batch_verify,
             threads,
             memory: unsafe_memory_store,
@@ -325,6 +376,106 @@ fn genesis(name: &str, keys: &[String], out: &str, committee: &[String], dead_ma
     Ok(())
 }
 
+/// The TLS and admin-listener flags both daemons take (docs/WIRE.md "Transport security").
+struct Transport {
+    tls_cert: Option<String>,
+    tls_key: Option<String>,
+    insecure_http: bool,
+    admin_host: Option<String>,
+    admin_port: Option<u16>,
+}
+
+/// What a daemon serves with: an optional TLS acceptor and an optional bound admin listener.
+struct Listeners {
+    tls: Option<server::TlsAcceptor>,
+    admin: Option<std::net::TcpListener>,
+}
+
+impl Transport {
+    /// Refuse an insecure exposure and read the certificate, before anything else is opened.
+    /// The admin listener is bound here (std, non-blocking) so a bad address fails at start.
+    fn open(&self, host: &str) -> Result<Listeners, String> {
+        let admin_host = self.admin_host.as_deref().unwrap_or("127.0.0.1");
+        let mut exposed = vec![("--host", host)];
+        if self.admin_port.is_some() {
+            exposed.push(("--admin-host", admin_host));
+        }
+        server::require_secure_exposure(&exposed, self.tls_cert.is_some(), self.insecure_http)?;
+        let tls = match (&self.tls_cert, &self.tls_key) {
+            (Some(c), Some(k)) => Some(server::load_tls(c, k)?),
+            (None, None) => None,
+            _ => return Err("--tls-cert and --tls-key go together".into()),
+        };
+        let admin = match self.admin_port {
+            Some(p) => {
+                let l = std::net::TcpListener::bind((admin_host, p)).map_err(|e| format!("{admin_host}:{p}: {e}"))?;
+                l.set_nonblocking(true).map_err(|e| e.to_string())?;
+                Some(l)
+            }
+            None => None,
+        };
+        Ok(Listeners { tls, admin })
+    }
+}
+
+/// A shutdown signal that any number of servers can wait on. The signal handlers are installed
+/// when this is called (before the daemon announces it is listening), not when first polled.
+fn shutdown_fanout() -> (impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    #[cfg(unix)]
+    let (mut term, mut int) = {
+        use tokio::signal::unix::{signal, SignalKind};
+        (signal(SignalKind::terminate()).expect("SIGTERM handler"), signal(SignalKind::interrupt()).expect("SIGINT handler"))
+    };
+    let h = tokio::spawn(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = int.recv() => {}
+            _ = term.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = tx.send(true);
+    });
+    let wait = move || {
+        let mut rx = rx.clone();
+        Box::pin(async move {
+            let _ = rx.wait_for(|v| *v).await;
+        }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+    };
+    (wait, h)
+}
+
+/// Serve `public` on `listener`, and `admin` (the operator-call router) on the admin listener
+/// if there is one, until a termination signal.
+async fn serve_all(
+    listener: tokio::net::TcpListener,
+    public: axum::Router,
+    admin: Option<(std::net::TcpListener, axum::Router)>,
+    per_client: Option<usize>,
+    tls: Option<server::TlsAcceptor>,
+    scheme: &str,
+    wait: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+) -> Result<(), String> {
+    let main = tokio::spawn(server::serve_tls(listener, public, per_client, tls.clone(), wait()));
+    let adm = match admin {
+        Some((l, router)) => {
+            let l = tokio::net::TcpListener::from_std(l).map_err(|e| e.to_string())?;
+            if let Ok(a) = l.local_addr() {
+                println!("operator calls on {scheme}://{}:{}", a.ip(), a.port());
+                let _ = std::io::stdout().flush();
+            }
+            Some(tokio::spawn(server::serve_tls(l, router, None, tls, wait())))
+        }
+        None => None,
+    };
+    main.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    if let Some(a) = adm {
+        a.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 struct RunArgs {
     key: String,
     registry: String,
@@ -339,6 +490,7 @@ struct RunArgs {
     adopt: bool,
     rate_limit: Option<f64>,
     rate_burst: u32,
+    net: Transport,
     batch: bool,
     threads: Option<usize>,
     memory: bool,
@@ -346,6 +498,7 @@ struct RunArgs {
 
 fn run(a: RunArgs) -> Result<(), String> {
     let (cid, host, port) = (a.cid.as_str(), a.host.as_str(), a.port);
+    let net = a.net.open(host)?;
     let kp = load_key(&a.key)?;
     let reg = load_registry(&a.registry)?;
     if !reg.contains(cid) {
@@ -408,16 +561,25 @@ fn run(a: RunArgs) -> Result<(), String> {
     rt.block_on(async {
         let listener = tokio::net::TcpListener::bind((host, port)).await.map_err(|e| format!("{host}:{port}: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let scheme = if net.tls.is_some() { "https" } else { "http" };
+        let (wait, _signals) = shutdown_fanout();
         match (w.cid(), w.version()) {
             (Some(c), Some(v)) => {
-                println!("witness {} of {} v{} listening on http://{}:{}", short(&w.pk), short(&c), v, addr.ip(), addr.port())
+                println!("witness {} of {} v{} listening on {scheme}://{}:{}", short(&w.pk), short(&c), v, addr.ip(), addr.port())
             }
-            _ => println!("witness {} awaiting ADOPT into {} listening on http://{}:{}", short(&w.pk), short(cid), addr.ip(), addr.port()),
+            _ => println!("witness {} awaiting ADOPT into {} listening on {scheme}://{}:{}", short(&w.pk), short(cid), addr.ip(), addr.port()),
         }
         let _ = std::io::stdout().flush();
-        server::serve(listener, server::router_with_limits(w.clone(), token, limiter), per_client, shutdown_signal())
-            .await
-            .map_err(|e| e.to_string())
+        let public = server::router_with_limits(w.clone(), token.clone(), limiter);
+        let (public, admin) = match net.admin {
+            Some(l) => {
+                let admin = server::router_with_limits(w.clone(), token, None);
+                (server::gate_operator_calls(public, server::Listener::Public, &server::ADMIN_METHODS),
+                 Some((l, server::gate_operator_calls(admin, server::Listener::Admin, &server::ADMIN_METHODS))))
+            }
+            None => (public, None),
+        };
+        serve_all(listener, public, admin, per_client, net.tls, scheme, wait).await
     })?;
     drop(rt);
     store.close(); // flush every queued write before exiting
@@ -439,9 +601,11 @@ struct StandbyArgs {
     probe_every: Option<f64>,
     rate_limit: Option<f64>,
     rate_burst: u32,
+    net: Transport,
 }
 
 fn standby(a: StandbyArgs) -> Result<(), String> {
+    let net = a.net.open(&a.host)?;
     probe_url::validate_probe_urls(&a.members).map_err(|e| format!("--members: {e}"))?;
     let (cid, host, port) = (a.cid.as_str(), a.host.as_str(), a.port);
     let kp = load_key(&a.key)?;
@@ -481,33 +645,26 @@ fn standby(a: StandbyArgs) -> Result<(), String> {
             Some((c, v)) => format!("{} v{v}", short(&c)),
             None => format!("(awaiting STANDBY into {})", short(cid)),
         };
-        println!("standby {} for {} listening on http://{}:{}", short(&m.pk), where_, addr.ip(), addr.port());
+        let scheme = if net.tls.is_some() { "https" } else { "http" };
+        let (wait, _signals) = shutdown_fanout();
+        println!("standby {} for {} listening on {scheme}://{}:{}", short(&m.pk), where_, addr.ip(), addr.port());
         let _ = std::io::stdout().flush();
-        server::serve(listener, server::standby_router(m.clone(), token, limiter, a.members.clone()), per_client, shutdown_signal())
-            .await
-            .map_err(|e| e.to_string())
+        let public = server::standby_router(m.clone(), token.clone(), limiter, a.members.clone());
+        let (public, admin) = match net.admin {
+            Some(l) => {
+                let admin = server::standby_router(m.clone(), token, None, a.members.clone());
+                (server::gate_operator_calls(public, server::Listener::Public, &server::STANDBY_ADMIN_METHODS),
+                 Some((l, server::gate_operator_calls(admin, server::Listener::Admin, &server::STANDBY_ADMIN_METHODS))))
+            }
+            None => (public, None),
+        };
+        serve_all(listener, public, admin, per_client, net.tls, scheme, wait).await
     })?;
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(rt);
     store.close();
     println!("stopped");
     Ok(())
-}
-
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term.recv() => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 /// A `--rate-limit`: a finite number of requests per second, at least 0 (0 means no limit). A

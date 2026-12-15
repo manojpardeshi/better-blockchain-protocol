@@ -15,12 +15,19 @@ Rotation (SPEC §5.4) is exposed as ``POST /v0/freeze`` and ``POST /v0/adopt``.
 Freezing is irreversible, so both are operator calls: they need
 ``Authorization: Bearer <admin token>`` and are disabled on a witness
 started without one. ``RemoteNetwork.rotate`` drives a rotation over them.
+
+Transport security (docs/WIRE.md "Transport security"): the servers take a TLS
+certificate and key (HTTPS, TLS 1.2 minimum) and an optional second, operator-only
+listener; the clients verify server certificates (system trust, or ``cafile``) and
+have no option to skip that.
 """
 
 import hmac
 import http.client
 import json
+import os
 import socket
+import ssl
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,17 +52,77 @@ FEATURES = ["checkpoint"]
 ADMIN_METHODS = ("freeze", "adopt", "settled")
 
 
+# --------------------------------------------------------------------- TLS
+
+def tls_server_context(cert: str, key: str) -> ssl.SSLContext:
+    """A server-side context for ``cert`` (PEM chain) and ``key``: TLS 1.2 at the least."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+_client_contexts: dict = {}
+
+
+def tls_client_context(cafile: str | None = None) -> ssl.SSLContext:
+    """The context a client verifies servers with: certificate chain and hostname both checked.
+
+    ``cafile`` is the path of a CA bundle or PEM text itself (it then replaces the system
+    trust roots); ``None`` is system trust. There is no way to turn verification off.
+    """
+    ctx = _client_contexts.get(cafile)
+    if ctx is None:
+        if cafile is None:
+            ctx = ssl.create_default_context()
+        elif "-----BEGIN" in cafile:
+            ctx = ssl.create_default_context(cadata=cafile)
+        else:
+            ctx = ssl.create_default_context(cafile=cafile)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        _client_contexts[cafile] = ctx
+    return ctx
+
+
+def require_secure_exposure(listeners: list, tls: bool, insecure_http: bool = False) -> None:
+    """Refuse (``ValueError``) a non-loopback listener without TLS unless ``insecure_http``.
+
+    ``listeners`` are ``(name, host)`` pairs, e.g. ``("--host", "0.0.0.0")``.
+    """
+    if tls or insecure_http:
+        return
+    for name, host in listeners:
+        if not is_loopback(host):
+            raise ValueError(f"{name} {host} is not a loopback address and TLS is not configured: refusing to "
+                             "serve plain HTTP (give --tls-cert and --tls-key, or --insecure-http if TLS "
+                             "terminates in front of this daemon)")
+
+
 # ------------------------------------------------------------------ server
 
 class _HTTPServer(ThreadingHTTPServer):
-    """A threading HTTP server that refuses connections over its caps (closed unread)."""
+    """A threading HTTP server that refuses connections over its caps (closed unread).
+
+    With ``tls`` (an ``ssl.SSLContext``) accepted connections are wrapped without handshaking;
+    the handshake runs in the connection's own thread, under its idle timeout, so a client that
+    stalls it holds neither the accept loop nor more than its share of the connection caps.
+    """
 
     daemon_threads = True
     request_queue_size = 128  # the default of 5 drops bursts of connects (clients retry after 1 s)
 
-    def __init__(self, addr, handler, conns: ConnectionLimiter):
+    def __init__(self, addr, handler, conns: ConnectionLimiter, tls: ssl.SSLContext | None = None,
+                 admin: bool = False):
         self.conns = conns
+        self.tls = tls
+        self.is_admin = admin  # the operator-only listener
         super().__init__(addr, handler)
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        if self.tls is not None:
+            sock = self.tls.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
 
     def process_request(self, request, client_address):
         key = client_key(client_address[0])
@@ -86,15 +153,27 @@ class WitnessServer:
     ``None`` (the default) means ``DEFAULT_RATE`` on a non-loopback ``host``
     and no limit on loopback; ``0`` means no limit. Rotation calls are never
     limited (they are refused before their body is read without the token).
+
+    ``tls_cert`` and ``tls_key`` (PEM files) make the listener speak HTTPS. ``admin_port``
+    (with ``admin_host``) opens a second listener, with the same TLS settings, that serves the
+    operator calls and ``GET /v0/info`` only; the main listener then refuses the operator calls
+    even with a valid token (docs/WIRE.md "Transport security"). ``admin_port=0`` picks a free
+    port; ``None`` keeps the operator calls on the main listener.
     """
 
     admin_methods = ADMIN_METHODS
 
     def __init__(self, witness: Witness, host: str = "127.0.0.1", port: int = 0, *,
                  admin_token: str | None = None, rate_limit: float | None = None,
-                 rate_burst: int = DEFAULT_BURST):
+                 rate_burst: int = DEFAULT_BURST, tls_cert: str | None = None, tls_key: str | None = None,
+                 admin_host: str = "127.0.0.1", admin_port: int | None = None):
+        if (tls_cert is None) != (tls_key is None):
+            raise ValueError("tls_cert and tls_key go together")
+        if admin_port is not None and admin_token is None:
+            raise ValueError("an admin listener needs an admin token")
         self.witness = witness
         self.admin_token = admin_token
+        tls = tls_server_context(tls_cert, tls_key) if tls_cert is not None else None
         if rate_limit is None:
             rate_limit = 0 if is_loopback(host) else DEFAULT_RATE
         self.limiter = RateLimiter(rate_limit, rate_burst) if rate_limit > 0 else None
@@ -133,10 +212,20 @@ class WitnessServer:
                             {"Retry-After": str(wait)})
                 return False
 
+            def handle(self):
+                if isinstance(self.connection, ssl.SSLSocket):
+                    try:  # under the idle timeout set by setup()
+                        self.connection.do_handshake()
+                    except (OSError, ssl.SSLError):  # includes timeouts and non-TLS clients
+                        return
+                super().handle()
+
             def do_GET(self):
                 if not self._admitted(self.path.removeprefix("/v0/"), False):
                     return
                 path = self.path.split("?", 1)[0]  # a query is ignored, as by the Rust witness
+                if self.server.is_admin and path != "/v0/info":
+                    return self._reply(404, {"error": "bad_request", "message": "unknown path", "vote": None})
                 if path == "/v0/info":
                     return self._reply(200, {"ok": server.info()})
                 if path == "/v0/charters":
@@ -160,6 +249,11 @@ class WitnessServer:
                 try:
                     method = self.path.removeprefix("/v0/")
                     admin = method in server.admin_methods
+                    if server.admin_listener is not None and admin != self.server.is_admin:
+                        if admin:  # an operator call on the public listener, token or not
+                            raise Rejected("operator calls are served on the admin listener only")
+                        return self._reply(404, {"error": "bad_request", "message": "unknown path",
+                                                 "vote": None})
                     if admin:  # before reading the (large) body
                         server.check_admin(self.headers.get("Authorization"))
                     n = int(self.headers.get("Content-Length", "0"))
@@ -200,13 +294,29 @@ class WitnessServer:
                     pass
 
         conns = ConnectionLimiter(MAX_CONNECTIONS, MAX_CLIENT_CONNECTIONS if self.limiter is not None else None)
-        self.httpd = _HTTPServer((host, port), Handler, conns)
+        self.httpd = _HTTPServer((host, port), Handler, conns, tls)
+        self.admin_listener = None
+        if admin_port is not None:
+            try:
+                self.admin_listener = _HTTPServer((admin_host, admin_port), Handler,
+                                                  ConnectionLimiter(MAX_CONNECTIONS, None), tls, admin=True)
+            except BaseException:
+                self.httpd.server_close()
+                raise
         self._thread = None
+        self._admin_thread = None
 
     @property
     def url(self) -> str:
         host, port = self.httpd.server_address[:2]
-        return f"http://{host}:{port}"
+        return f"{'https' if self.httpd.tls is not None else 'http'}://{host}:{port}"
+
+    @property
+    def admin_url(self) -> str | None:
+        if self.admin_listener is None:
+            return None
+        host, port = self.admin_listener.server_address[:2]
+        return f"{'https' if self.admin_listener.tls is not None else 'http'}://{host}:{port}"
 
     def info(self) -> dict:
         w = self.witness
@@ -271,13 +381,23 @@ class WitnessServer:
     def start(self) -> "WitnessServer":
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self._thread.start()
+        if self.admin_listener is not None:
+            self._admin_thread = threading.Thread(target=self.admin_listener.serve_forever, daemon=True)
+            self._admin_thread.start()
         return self
 
     def serve_forever(self) -> None:
+        if self.admin_listener is not None and self._admin_thread is None:
+            self._admin_thread = threading.Thread(target=self.admin_listener.serve_forever, daemon=True)
+            self._admin_thread.start()
         self.httpd.serve_forever()
 
     def stop(self) -> None:
         self._closing.set()
+        if self.admin_listener is not None:
+            if self._admin_thread is not None:
+                self.admin_listener.shutdown()
+            self.admin_listener.server_close()
         self.httpd.shutdown()
         self.httpd.server_close()
 
@@ -301,9 +421,14 @@ class StandbyServer(WitnessServer):
 
     def __init__(self, standby, host: str = "127.0.0.1", port: int = 0, *, admin_token: str | None = None,
                  members: list | None = None, probe_every: float | None = None,
-                 rate_limit: float | None = None, rate_burst: int = DEFAULT_BURST):
+                 rate_limit: float | None = None, rate_burst: int = DEFAULT_BURST,
+                 tls_cert: str | None = None, tls_key: str | None = None,
+                 admin_host: str = "127.0.0.1", admin_port: int | None = None,
+                 cafile: str | None = None):
         super().__init__(standby, host, port, admin_token=admin_token, rate_limit=rate_limit,
-                         rate_burst=rate_burst)
+                         rate_burst=rate_burst, tls_cert=tls_cert, tls_key=tls_key,
+                         admin_host=admin_host, admin_port=admin_port)
+        self.cafile = cafile  # trust roots for probing ``https://`` members
         self.standby = standby
         self.members = list(members or [])
         self.probe_every = probe_every
@@ -326,7 +451,7 @@ class StandbyServer(WitnessServer):
                 return
             challenge = secrets.token_hex(16)
             try:
-                hb = RemoteWitness(url, 5.0).heartbeat(challenge)
+                hb = RemoteWitness(url, 5.0, cafile=self.cafile).heartbeat(challenge)
             except Rejected:
                 return
             with self._lock:
@@ -535,10 +660,13 @@ class RemoteWitness:
     admin_methods = ADMIN_METHODS
     max_response = MAX_RESPONSE  # the largest reply read (operator calls: MAX_ADMIN_BODY)
 
-    def __init__(self, url: str, timeout: float = 5.0, *, admin_token: str | None = None):
+    def __init__(self, url: str, timeout: float = 5.0, *, admin_token: str | None = None,
+                 cafile: str | None = None, admin_url: str | None = None):
         self.url = url.rstrip("/")
         self.timeout = timeout
         self.admin_token = admin_token  # sent with the rotation calls only
+        self.cafile = cafile  # CA bundle (path or PEM) for ``https://``; None: system trust
+        self.admin_url = admin_url.rstrip("/") if admin_url else None  # where the operator calls go
         info = self._info()
         self.pk, self.cid, self.version = info["pk"], info.get("constellation"), info.get("version")
         stamps = info.get("stamps")
@@ -563,7 +691,7 @@ class RemoteWitness:
         return info
 
     def _exchange(self, method: str, path: str, data: bytes | None, headers: dict, cap: int,
-                  budget: float) -> bytes:
+                  budget: float, base: str | None = None) -> bytes:
         """One HTTP exchange, all of it within ``budget`` seconds; the body of a 200 reply.
 
         A watchdog shuts the socket down when the budget runs out, which ends any read in
@@ -571,12 +699,17 @@ class RemoteWitness:
         Redirects are never followed. Raises ``_Error`` for any other status, ``OSError`` /
         ``HTTPException`` / ``ValueError`` for anything else that went wrong.
         """
-        u = urllib.parse.urlsplit(self.url)
+        u = urllib.parse.urlsplit(base or self.url)
         if u.scheme not in ("http", "https") or not u.hostname:
-            raise ValueError(f"not an http(s) URL: {self.url!r}")
-        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-        conn = cls(u.hostname, u.port, timeout=self.timeout)
+            raise ValueError(f"not an http(s) URL: {base or self.url!r}")
+        if u.scheme == "https":
+            # Certificate chain and hostname are always verified (``cafile``, else system trust).
+            conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=self.timeout,
+                                               context=tls_client_context(self.cafile))
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=self.timeout)
         expired, held = threading.Event(), []
+        dups = []
 
         def expire():
             expired.set()
@@ -591,7 +724,15 @@ class RemoteWitness:
         timer.daemon = True
         timer.start()
         try:
-            conn.connect()
+            if u.scheme == "https":
+                # Connect and handshake by hand so the watchdog also ends a handshake that is
+                # trickled: wrapping detaches the raw socket, so the watchdog holds a duplicate.
+                raw = socket.create_connection((u.hostname, u.port or 443), self.timeout)
+                dups.append(raw.dup())
+                held.append(dups[0])
+                conn.sock = tls_client_context(self.cafile).wrap_socket(raw, server_hostname=u.hostname)
+            else:
+                conn.connect()
             held.append(conn.sock)
             if expired.is_set():
                 raise TimeoutError("no connection in time")
@@ -621,15 +762,17 @@ class RemoteWitness:
         finally:
             timer.cancel()
             conn.close()
+            for d in dups:
+                d.close()
         if r.status != 200:
             raise _Error(r.status, body)
         return body
 
     def _request(self, method: str, path: str, data: bytes | None, headers: dict, what: str, cap: int,
-                 budget: float):
+                 budget: float, base: str | None = None):
         """The ``ok`` result of a call, else the error its reply means (``Unreachable`` if malformed)."""
         try:
-            reply = _parse(self._exchange(method, path, data, headers, cap, budget))
+            reply = _parse(self._exchange(method, path, data, headers, cap, budget, base))
         except _Error as e:
             self._error(e, get=method == "GET")
         except (OSError, http.client.HTTPException, *_MALFORMED_JSON) as e:
@@ -651,7 +794,8 @@ class RemoteWitness:
             headers["Authorization"] = f"Bearer {self.admin_token}"
         cap = MAX_ADMIN_BODY if admin else min(MAX_REPLY, self.max_response)
         budget = (ADMIN_DEADLINE if admin else REPLY_DEADLINE) * self.timeout
-        return self._request("POST", f"/v0/{method}", json.dumps(body).encode(), headers, method, cap, budget)
+        return self._request("POST", f"/v0/{method}", json.dumps(body).encode(), headers, method, cap, budget,
+                             self.admin_url if admin else None)
 
     def _error(self, e: _Error, get: bool = False):
         """Raise what an error reply means: ``Conflict``, ``Rejected``, or ``Unreachable`` if malformed.
@@ -818,10 +962,13 @@ class RemoteStandby(RemoteWitness):
 
     admin_methods = STANDBY_ADMIN_METHODS
 
-    def __init__(self, url: str, timeout: float = 5.0, *, admin_token: str | None = None):
+    def __init__(self, url: str, timeout: float = 5.0, *, admin_token: str | None = None,
+                 cafile: str | None = None, admin_url: str | None = None):
         self.url = url.rstrip("/")
         self.timeout = timeout
         self.admin_token = admin_token
+        self.cafile = cafile
+        self.admin_url = admin_url.rstrip("/") if admin_url else None
         info = self._info()
         self.pk, self.cid, self.version = info["pk"], info.get("constellation"), info.get("version")
         self.stamps = None
@@ -898,10 +1045,15 @@ class RemoteNetwork:
     members (SPEC §5.5).
     """
 
+    cafile: str | None = None            # class defaults: plain-HTTP, no operator listeners
+    admin_urls: dict = {}
+
     def __init__(self, directory: dict, *, timeout: float = 5.0, registry: Registry | None = None,
-                 committees: dict | None = None):
+                 committees: dict | None = None, cafile: str | None = None, admin_urls: dict | None = None):
         self.registry = registry or Registry()
         self.timeout = timeout
+        self.cafile = cafile  # CA bundle (path or PEM) every ``https://`` witness is verified with
+        self.admin_urls: dict[str, str] = dict(admin_urls or {})  # witness URL -> its admin listener
         self.urls: dict[str, list] = {cid: list(urls) for cid, urls in directory.items()}
         self.committees: dict[str, list] = {cid: list(urls) for cid, urls in (committees or {}).items()}
         self._clients: dict[str, RemoteWitness] = {}
@@ -914,11 +1066,43 @@ class RemoteNetwork:
         for cid in self.urls:
             self.refresh_charters(cid)
 
+    def _tls(self, url: str) -> dict:
+        """The transport settings of a client for ``url``: CA bundle and operator listener."""
+        out = {}
+        if self.cafile is not None:
+            out["cafile"] = self.cafile
+        if url.rstrip("/") in self.admin_urls:
+            out["admin_url"] = self.admin_urls[url.rstrip("/")]
+        return out
+
+    @classmethod
+    def from_directory(cls, d: dict, *, base: str | None = None, **kw) -> "RemoteNetwork":
+        """A network from a parsed directory file (docs/WIRE.md "Files"): the flat
+        ``{cid: [url]}`` form or ``{"constellations": ..., "committees": ...}``, with the optional
+        ``"ca"`` (path, relative to ``base``, or PEM text) and ``"admin"`` entries."""
+        d = dict(d)
+        ca, admin = d.pop("ca", None), d.pop("admin", None)
+        if ca is not None:
+            if not isinstance(ca, str) or not ca:
+                raise ValueError('directory "ca" must be a path or PEM text')
+            if "-----BEGIN" not in ca:
+                ca = ca if os.path.isabs(ca) or base is None else os.path.join(base, ca)
+                if not os.path.isfile(ca):
+                    raise ValueError(f'directory "ca": no such file: {ca}')
+        if admin is not None and not (isinstance(admin, dict) and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in admin.items())):
+            raise ValueError('directory "admin" must map witness URLs to admin URLs')
+        kw.setdefault("cafile", ca)
+        kw.setdefault("admin_urls", {k.rstrip("/"): v for k, v in (admin or {}).items()})
+        if "constellations" in d:
+            return cls(d["constellations"], committees=d.get("committees"), **kw)
+        return cls(d, **kw)
+
     def _standby_client(self, url: str) -> RemoteStandby | None:
         c = self._standbys.get(url)
         if c is None:
             try:
-                c = self._standbys[url] = RemoteStandby(url, self.timeout)
+                c = self._standbys[url] = RemoteStandby(url, self.timeout, **self._tls(url))
             except Rejected:  # unreachable, refused (e.g. rate limited) or a malformed reply
                 return None
         return c
@@ -932,7 +1116,7 @@ class RemoteNetwork:
         c = self._clients.get(url)
         if c is None:
             try:
-                c = self._clients[url] = RemoteWitness(url, self.timeout)
+                c = self._clients[url] = RemoteWitness(url, self.timeout, **self._tls(url))
             except Rejected:  # unreachable, refused (e.g. rate limited) or a malformed reply
                 return None
         return c
@@ -1006,12 +1190,12 @@ class RemoteNetwork:
         """
         token = admin_token.get if isinstance(admin_token, dict) else (lambda _url: admin_token)
         chain, cur = self._current(cid)
-        new = [RemoteWitness(u, self.timeout, admin_token=token(u)) for u in new_urls]
+        new = [RemoteWitness(u, self.timeout, admin_token=token(u), **self._tls(u)) for u in new_urls]
         standbys, succ = self._new_committee(committee_urls, dead_man, token)
         olds = []
         for url in self.urls.get(cid, []):
             try:
-                olds.append(RemoteWitness(url, self.timeout, admin_token=token(url)))
+                olds.append(RemoteWitness(url, self.timeout, admin_token=token(url), **self._tls(url)))
             except Rejected:
                 continue
         plan_key = (cid, charter_hash(cur), tuple(w.pk for w in new), tuple(m.pk for m in standbys),
@@ -1072,13 +1256,13 @@ class RemoteNetwork:
         chain, cur = self._current(cid)
         if cur.get("successor") is None:
             raise ValueError("this version names no successor committee")
-        new = [RemoteWitness(u, self.timeout, admin_token=token(u)) for u in new_urls]
+        new = [RemoteWitness(u, self.timeout, admin_token=token(u), **self._tls(u)) for u in new_urls]
         standbys, succ = self._new_committee(committee_urls, dead_man, token)
         # Alone, the committee carries exactly the version's checkpoint (SPEC §5.7).
         members = []
         for url in self.committees.get(cid, []):
             try:
-                members.append(RemoteStandby(url, self.timeout, admin_token=token(url)))
+                members.append(RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url)))
             except Rejected:
                 continue
         ck = _gate_checkpoint(plan_checkpoint(cur, settled_answers(members), compact=False), cur, new + standbys)
@@ -1093,7 +1277,7 @@ class RemoteNetwork:
         agree = set()
         for url in self.committees.get(cid, []):
             try:
-                m = RemoteStandby(url, self.timeout)
+                m = RemoteStandby(url, self.timeout, **self._tls(url))
                 info = m.info()
             except Rejected:
                 continue
@@ -1114,7 +1298,7 @@ class RemoteNetwork:
         token = admin_token.get if isinstance(admin_token, dict) else (lambda _url: admin_token)
         n = 0
         for url in self.committees.get(cid, []):
-            n += RemoteStandby(url, self.timeout, admin_token=token(url)).probe(self.urls.get(cid, []))
+            n += RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url)).probe(self.urls.get(cid, []))
         return n
 
     def _current(self, cid: str) -> tuple[list, dict]:
@@ -1129,7 +1313,7 @@ class RemoteNetwork:
             return [], None
         if dead_man is None:
             raise ValueError("a new committee needs a dead_man period")
-        standbys = [RemoteStandby(u, self.timeout, admin_token=token(u)) for u in urls]
+        standbys = [RemoteStandby(u, self.timeout, admin_token=token(u), **self._tls(u)) for u in urls]
         return standbys, successor_clause([m.pk for m in standbys], dead_man)
 
     def _committee_sign(self, cid, cur, nxt, member_sigs, snapshots, token, ck=None) -> dict:
@@ -1137,7 +1321,7 @@ class RemoteNetwork:
         committee = cur["successor"]["committee"]
         for url in self.committees.get(cid, []):
             try:
-                m = RemoteStandby(url, self.timeout, admin_token=token(url))
+                m = RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url))
                 sig, snap = m.succeed(nxt, member_sigs, ck)
             except Rejected:  # includes Unreachable
                 continue
@@ -1161,7 +1345,7 @@ class RemoteNetwork:
         for url in dict.fromkeys(everyone):
             for chains in batches:
                 try:
-                    RemoteWitness(url, self.timeout).gossip({"charters": chains})
+                    RemoteWitness(url, self.timeout, **self._tls(url)).gossip({"charters": chains})
                 except Rejected:
                     pass
         pending = []

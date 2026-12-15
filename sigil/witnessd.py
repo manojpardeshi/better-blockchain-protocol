@@ -6,10 +6,14 @@
     python -m sigil.witnessd run     --key key.json --registry registry.json --constellation <cid> \\
                                      --store data.db [--require-existing-store] [--host 127.0.0.1] [--port 7000] [--stamps] \\
                                      [--init-stamps] [--admin-token FILE] [--adopt] [--rate-limit R] [--rate-burst B]
+                                     [--tls-cert FILE --tls-key FILE | --insecure-http]
+                                     [--admin-host H --admin-port P]
     python -m sigil.witnessd standby --key key.json --registry registry.json --constellation <cid> \\
                                      --store standby.db [--require-existing-store] [--host 127.0.0.1] [--port 7100] [--wait] \\
                                      [--admin-token FILE] [--members URL ...] [--probe-every S] \\
-                                     [--rate-limit R] [--rate-burst B]
+                                     [--rate-limit R] [--rate-burst B] [--ca-file FILE]
+                                     [--tls-cert FILE --tls-key FILE | --insecure-http]
+                                     [--admin-host H --admin-port P]
 
 ``keygen`` writes the private key (mode 0600) and its public key next to it
 (``key.pub``). ``genesis`` builds charter version 0 from public keys and
@@ -37,6 +41,14 @@ asked cooperatively or once the dead-man period has passed (``/v0/standby``,
 by for version 0 at once; with ``--wait`` it waits for the handover of a later
 version (docs/WIRE.md "Succession").
 
+Transport security (docs/WIRE.md "Transport security"): ``--tls-cert`` and ``--tls-key`` make
+the listener speak HTTPS (TLS 1.2 minimum). A non-loopback ``--host`` (or ``--admin-host``)
+without TLS is refused unless ``--insecure-http`` says TLS terminates in front of the daemon.
+``--admin-port`` opens a second listener, at ``--admin-host`` (default 127.0.0.1), that serves
+the operator calls only; the main listener then refuses them even with a valid token (it needs
+``--admin-token``). A standby probes ``https://`` members verifying them against ``--ca-file``
+(default: system trust).
+
 Every vote is made durable before it is sent (SPEC §5), so the daemon may be
 killed at any moment, even with SIGKILL, and restarted on the same store.
 """
@@ -55,7 +67,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from .charter import Registry, charter_body, constellation_id, successor_clause
 from .crypto import KeyPair
 from .ratelimit import DEFAULT_BURST, DEFAULT_RATE
-from .server import StandbyServer, WitnessServer
+from .server import StandbyServer, WitnessServer, require_secure_exposure
 from .stamps import StampMint
 from .store import WitnessStore
 from .succession import Standby, StandbyStore
@@ -290,17 +302,44 @@ def _wait_for_stop(stop: _StopRequest) -> None:
         time.sleep(0.1)
 
 
+def check_transport(args) -> None:
+    """Validate the TLS and admin-listener flags before anything else is opened."""
+    if bool(args.tls_cert) != bool(args.tls_key):
+        raise SystemExit("sigil.witnessd: --tls-cert and --tls-key go together")
+    if args.admin_port is None and args.admin_host is not None:
+        raise SystemExit("sigil.witnessd: --admin-host needs --admin-port")
+    if args.admin_port is not None and args.admin_token is None:
+        raise SystemExit("sigil.witnessd: --admin-port needs --admin-token (the operator calls are authorised by it)")
+    listeners = [("--host", args.host)]
+    if args.admin_port is not None:
+        listeners.append(("--admin-host", args.admin_host or "127.0.0.1"))
+    try:
+        require_secure_exposure(listeners, bool(args.tls_cert), args.insecure_http)
+    except ValueError as e:
+        raise SystemExit(f"sigil.witnessd: {e}") from None
+
+
+def _transport(args) -> dict:
+    return {"tls_cert": args.tls_cert, "tls_key": args.tls_key,
+            "admin_host": args.admin_host or "127.0.0.1", "admin_port": args.admin_port}
+
+
+def _admin_note(server) -> str:
+    return f" (operator calls on {server.admin_url})" if server.admin_url else ""
+
+
 def standby(args) -> None:
+    check_transport(args)
     token = load_admin_token(args.admin_token)
     m = build_standby(args.key, args.registry, args.constellation, args.store, args.wait,
                       args.require_existing_store)
     server = StandbyServer(m, args.host, args.port, admin_token=token, members=args.members,
                            probe_every=args.probe_every, rate_limit=args.rate_limit,
-                           rate_burst=args.rate_burst)
+                           rate_burst=args.rate_burst, cafile=args.ca_file, **_transport(args))
     stop = _install_stop_handler()
     server.start()
     where = f"{m.cid[:12]} v{m.version}" if m.cid else f"(awaiting STANDBY into {args.constellation[:12]})"
-    print(f"standby {m.pk[:12]} for {where} listening on {server.url}", flush=True)
+    print(f"standby {m.pk[:12]} for {where} listening on {server.url}{_admin_note(server)}", flush=True)
     _wait_for_stop(stop)
     server.stop()
     with server._lock:
@@ -309,18 +348,19 @@ def standby(args) -> None:
 
 
 def run(args) -> None:
+    check_transport(args)
     token = load_admin_token(args.admin_token)
     w = build_witness(args.key, args.registry, args.constellation, args.store, args.stamps, args.adopt,
                       args.init_stamps, args.require_existing_store)
     server = WitnessServer(w, args.host, args.port, admin_token=token, rate_limit=args.rate_limit,
-                           rate_burst=args.rate_burst)
+                           rate_burst=args.rate_burst, **_transport(args))
     stop = _install_stop_handler()
     server.start()
     if w.cid is None:
-        print(f"witness {w.pk[:12]} awaiting ADOPT into {args.constellation[:12]} listening on {server.url}",
+        print(f"witness {w.pk[:12]} awaiting ADOPT into {args.constellation[:12]} listening on {server.url}{_admin_note(server)}",
               flush=True)
     else:
-        print(f"witness {w.pk[:12]} of {w.cid[:12]} v{w.version} listening on {server.url}", flush=True)
+        print(f"witness {w.pk[:12]} of {w.cid[:12]} v{w.version} listening on {server.url}{_admin_note(server)}", flush=True)
     _wait_for_stop(stop)
     print("stopping", flush=True)
     server.stop()
@@ -342,6 +382,21 @@ def _rate(v: str) -> float:
     if not math.isfinite(r) or r < 0:
         raise argparse.ArgumentTypeError(f"must be a finite number >= 0 (0 disables the limit), not {v!r}")
     return r
+
+
+def _add_transport(p, standby: bool = False) -> None:
+    p.add_argument("--tls-cert", metavar="FILE", help="PEM certificate chain: serve HTTPS (TLS 1.2 minimum)")
+    p.add_argument("--tls-key", metavar="FILE", help="PEM private key of --tls-cert")
+    p.add_argument("--insecure-http", action="store_true",
+                   help="allow plain HTTP on a non-loopback address (only where TLS terminates in front of "
+                        "this daemon); without it such a start is refused")
+    p.add_argument("--admin-host", metavar="H", default=None,
+                   help="address of the operator-only listener (default 127.0.0.1; with --admin-port)")
+    p.add_argument("--admin-port", type=int, metavar="P", default=None,
+                   help="serve the operator calls only on this second listener (0: any free port); the main "
+                        "listener then refuses them")
+    if standby:
+        p.add_argument("--ca-file", metavar="FILE", help="CA bundle for probing https:// members (default: system trust)")
 
 
 def main(argv=None) -> None:
@@ -378,6 +433,7 @@ def main(argv=None) -> None:
                          "non-loopback host, none on loopback)")
     sb.add_argument("--rate-burst", type=int, metavar="B", default=DEFAULT_BURST,
                     help=f"requests a client may burst above the rate (default {DEFAULT_BURST})")
+    _add_transport(sb, standby=True)
 
     r = sub.add_parser("run", help="serve a witness")
     r.add_argument("--key", required=True)
@@ -399,6 +455,7 @@ def main(argv=None) -> None:
                         "non-loopback host, none on loopback)")
     r.add_argument("--rate-burst", type=int, metavar="B", default=DEFAULT_BURST,
                    help=f"requests a client may burst above the rate (default {DEFAULT_BURST})")
+    _add_transport(r)
 
     args = p.parse_args(argv)
     if args.cmd == "run" and args.init_stamps and not args.stamps:
