@@ -163,6 +163,7 @@ class TlsInteropTests(IntegrationCase):
                 self.assertNotEqual(p.returncode, 0, (w["kind"], host))
                 self.assertIn("--insecure-http", p.stderr, (w["kind"], host, p.stdout))
             # with the flag it is served as plain HTTP, and with TLS it needs no flag
+            self.c.ensure_store(i)   # `run` never creates a store
             cmd = self.c.command(i)
             cmd[cmd.index("--host") + 1] = "0.0.0.0"
             for extra, scheme in ((["--insecure-http"], "http"), (self.tls, "https")):

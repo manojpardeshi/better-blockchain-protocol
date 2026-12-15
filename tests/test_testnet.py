@@ -173,6 +173,7 @@ class TestnetReadinessTests(unittest.TestCase):
             try:
                 tn.start(0)
                 tn.wait_ready(0)
+                tn.init_store(1)   # the one-time store creation also saves state; keep it out of the failing window
                 previous = state.read_bytes()
                 launched = []
 
