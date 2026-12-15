@@ -358,7 +358,7 @@ fn round_half_even(x: f64, digits: String, exp: i32) -> (String, i32) {
         return (digits, exp);
     }
     let low = &full[..k];
-    if low.as_bytes()[k - 1] % 2 == 0 {
+    if low.as_bytes()[k - 1].is_multiple_of(2) {
         return checked(x, low.trim_end_matches('0'), exp).unwrap_or((digits, exp));
     }
     // low + 1 in the last place, carrying; a carry out of the top digit raises the exponent.
