@@ -15,9 +15,9 @@ would run it. The drills, in order (later ones reuse the funds and witnesses of 
                            pending; with quorum back on the same stores it is recovered and credited once.
 ``wallet_backup_restore``  backup, restore into a new directory, the restored wallet pays; plaintext
                            backups and concurrent state-changing commands are refused.
-``lost_store_quarantine``  a witness whose store is gone: refused with ``--require-existing-store`` (which
-                           the launcher passes on every restart); and, recorded as a FINDING, what the
-                           daemon does by default without that flag.
+``lost_store_quarantine``  a witness whose store is gone: refused by default (``run`` needs the store
+                           ``init-store`` made, with or without the legacy flag); and, recorded as a
+                           FINDING, what an operator's explicit ``init-store`` on the lost path does.
 
 The result is JSON on ``--out`` (schema_version 1): per drill ``passed``, the gate it evidences,
 step-by-step observations and, where a drill found something an operator must know, ``findings``.
@@ -257,10 +257,11 @@ class Drills:
     def drill_lost_store_quarantine(self):
         """Gate A4: a witness restarted without its store must not rejoin silently.
 
-        What the repository enforces: ``--require-existing-store`` (both daemons) refuses to start; the
-        launcher passes it on every restart of a witness that has served. What it does NOT enforce: without
-        that flag the daemon happily starts a new empty store and rejoins version 0 with no memory of its
-        votes. That is recorded as a finding, not fixed here.
+        Enforced by default in both daemons: ``run`` and ``standby`` start only from a store that
+        ``init-store`` initialised, so a missing or emptied store is refused (the legacy
+        ``--require-existing-store`` flag is a no-op). What is NOT enforceable: an operator who runs
+        ``init-store`` again on the lost path makes a new, empty store for the old key. That is recorded
+        as a FINDING (the procedure is to quarantine the key and rotate), after the drill has shown it.
         """
         constellation = [i for i, w in enumerate(self.tn.witnesses) if w["cid"] == self.cids[0]]
         victim, pk, votes = self.witness_with_votes("alice", constellation)
@@ -276,7 +277,7 @@ class Drills:
         expect(parked, "found no store file to remove")
         self.note("store moved aside (a lost store)", witness=w["name"], files=len(parked))
         try:
-            # 1. the launcher: restarts with --require-existing-store and the daemon refuses to start.
+            # 1. the launcher restarts the witness: the daemon refuses (no init-store is run again).
             self.tn.start(victim)
             try:
                 self.tn.wait_ready(victim, timeout=15)
@@ -286,23 +287,25 @@ class Drills:
                 raise DrillFailure("the launcher restarted a witness whose store was gone")
             expect(not os.path.exists(w["store"]), "the refused start created a store")
             self.tn.kill(victim)  # reap
-            # 2. the same restart by hand with the flag: refused.
-            guarded = self._raw_witness(victim, "--require-existing-store")
-            try:
-                code = guarded.wait(15)
-            except subprocess.TimeoutExpired:
-                guarded.kill()
-                guarded.wait()
-                raise DrillFailure("--require-existing-store did not stop a witness with a lost store") from None
-            expect(code != 0, "--require-existing-store exited 0")
-            expect(not os.path.exists(w["store"]), "the refused start created a store")
-            self.note("--require-existing-store refuses to start on a lost store", exit_code=code)
-            # 3. FINDING: the same restart without the flag.
-            unguarded = self._raw_witness(victim)
+            # 2. the same restart by hand, with and without the deprecated flag: refused by default.
+            for extra in ((), ("--require-existing-store",)):
+                proc = self._raw_witness(victim, *extra)
+                try:
+                    code = proc.wait(15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                    raise DrillFailure(f"a witness with a lost store started by default (flags {extra})") from None
+                expect(code != 0, f"a restart on a lost store exited 0 (flags {extra})")
+                expect(not os.path.exists(w["store"]), "the refused start created a store")
+                self.note("restart on a lost store refused by default", flags=list(extra), exit_code=code)
+            # 3. FINDING: an explicit init-store on the lost path is an operator decision no daemon can veto.
+            self.tn.init_store(victim)
+            reinit = self._raw_witness(victim)
             try:
                 deadline = time.monotonic() + 20
                 rejoined = False
-                while time.monotonic() < deadline and unguarded.poll() is None:
+                while time.monotonic() < deadline and reinit.poll() is None:
                     try:
                         rejoined = RemoteWitness(self.tn.url(victim), timeout=1).pk == pk
                         break
@@ -316,19 +319,19 @@ class Drills:
                     except Rejected:
                         forgot = True
             finally:
-                unguarded.kill()
-                unguarded.wait()
-            self.note("restart WITHOUT --require-existing-store", rejoined_silently=rejoined, forgot_its_votes=forgot)
+                reinit.kill()
+                reinit.wait()
+            self.note("restart after an explicit init-store on the lost path", rejoined=rejoined, forgot_its_votes=forgot)
             if rejoined:
                 self.findings.append({
-                    "id": "lost-store-silent-rejoin",
+                    "id": "lost-store-explicit-reinit",
                     "severity": "operational hazard",
-                    "summary": "Without --require-existing-store a witness started with its old key and an empty or "
-                               "missing store opens a new store, joins version 0 again and serves, having forgotten "
-                               "every vote it gave; it could then vote for a conflicting spend of a sigil it already "
-                               "bound. Nothing in the daemon (Python or Rust) detects a lost store otherwise. Only the "
-                               "flag and operator procedure (quarantine the key, rotate) prevent it; after the first "
-                               "start every supervised restart must pass the flag.",
+                    "summary": "A missing or emptied store is refused by default, but `init-store` on the lost path "
+                               "creates a new store for the old key, which then joins version 0 again and serves, "
+                               "having forgotten every vote it gave; it could vote for a conflicting spend of a sigil "
+                               "it already bound. No daemon can tell that deliberate act from a first start. Only the "
+                               "operator procedure prevents it: a key whose store is lost is quarantined, never "
+                               "re-initialised, and the witness is rotated out (docs/OPERATOR_TESTNET.md, Lost store).",
                     "observed_forgot_vote": forgot,
                 })
         finally:

@@ -183,6 +183,7 @@ class ChaosCluster(Cluster):
         return os.path.join(self.dir, "skew", self.witnesses[i]["name"])
 
     def start(self, i: int) -> None:
+        self.ensure_store(i)
         self._ensure_proxies(i)
         env = dict(os.environ)
         env["PYTHONPATH"] = ROOT + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")

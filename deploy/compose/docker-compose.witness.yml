@@ -4,8 +4,16 @@
 # a constellation. See deploy/README.md.
 #
 #   cp .env.example .env && $EDITOR .env          # SIGIL_CONSTELLATION, SIGIL_PUBLIC_HOST
-#   (create ./secrets/*, ./config/registry.json, and bootstrap the store once: deploy/README.md)
+#   (create ./secrets/*, ./config/registry.json)
+#   docker compose -f docker-compose.witness.yml run --rm --no-deps witness init-store \
+#       --key=/run/secrets/witness_key --registry=/config/registry.json \
+#       --constellation=$SIGIL_CONSTELLATION --store=/data/witness.redb     # ONCE, first start only
 #   docker compose -f docker-compose.witness.yml up -d
+#
+# The service never creates its store: `run` refuses a missing, empty or foreign store (the default; the
+# old --require-existing-store flag is a no-op), so with `restart: unless-stopped` a restart on a lost
+# volume fails instead of starting a witness with no memory of its votes. init-store is a separate one-time
+# command, deliberately NOT part of `command:` below (deploy/README.md, "First start").
 #
 # State is the named volume `witness-data` (the store is a safety record: `down -v` DESTROYS the
 # witness's memory of its votes; never do it for a key you intend to keep using).
@@ -29,7 +37,6 @@ services:
       - --registry=/config/registry.json
       - --constellation=${SIGIL_CONSTELLATION:?set SIGIL_CONSTELLATION in .env}
       - --store=/data/witness.redb
-      - --require-existing-store          # always: a restart without its store must fail
       - --host=0.0.0.0
       - --port=7443
       - --tls-cert=/run/secrets/tls_cert

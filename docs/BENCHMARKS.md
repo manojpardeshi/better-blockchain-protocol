@@ -325,7 +325,7 @@ full records; rotating to the same keys would compact them.
   own votes; ADOPT is the reference's fixed rule (a lone live binding is inherited only without
   a sibling at its generation, otherwise CONTESTED with `candidates`; a re-used key abstains
   where it already voted); RELEASE of a CONTESTED record removes the candidates a proof kills.
-  A new member is started with `--adopt` and waits for `/v0/adopt`.
+  A new member is initialised with `init-store --adopt` (the harness does it) and waits for `/v0/adopt`.
 * §3.10 stamps: blind RSA-FDH selling (`/v0/sell_stamp`), one redemption per serial on SPEND,
   redeemed serials in the store, the key in `<store>.stamps.json` (the reference's file and
   format, created on first use).

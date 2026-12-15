@@ -8,8 +8,8 @@ Layout of a testnet directory::
     registry.json                charter registry (docs/WIRE.md)
     directory.json               network directory (docs/WIRE.md)
     testnet.json                 launcher state: one entry per witness, with port and pid
-                                 (``started`` once it has served: restarts then pass
-                                 ``--require-existing-store``)
+                                 (``initialised`` once ``init-store`` has created its store: only the
+                                 first start runs it, so a store lost later is refused by ``run``)
 
 ``Testnet`` is used by ``python -m testnet.up`` / ``testnet.down`` and by
 ``tests/test_testnet.py`` (which also kills and restarts witnesses).
@@ -141,6 +141,10 @@ class Testnet:
         if ((p is not None and p.poll() is None)
                 or (w["pid"] is not None and _runs(w["pid"], w["store"]))):
             raise RuntimeError(f"{w['name']} is already running; stop it before restarting")
+        if not w.get("initialised"):
+            # The one-time step: a store is created only here, for a witness that has never started. A
+            # restart on a lost store is then refused by ``run`` (docs/OPERATOR_TESTNET.md "Lost store").
+            self.init_store(i)
         cmd = [sys.executable, "-m", "sigil.witnessd", "run", "--key", w["key"],
                "--registry", self.path("registry.json"), "--constellation", w["cid"],
                "--store", w["store"], "--host", self.host, "--port", str(w["port"])]
@@ -148,11 +152,6 @@ class Testnet:
             # Stamps are sold only through a desk (docs/design/PAID_STAMPS.md): the witness gets the scoped
             # token a desk would hold, and ``stamp_token()`` hands the same one to tests and operators.
             cmd += ["--stamps", "--stamp-token", self.stamp_token_file()]
-        if w.get("started"):
-            # Quarantine a lost store: once this witness has served, a restart must find the store it
-            # served from. Without the flag a missing or emptied store silently rejoins version 0
-            # with no memory of its votes (docs/OPERATOR_TESTNET.md "Lost store").
-            cmd.append("--require-existing-store")
         if self.host not in ("127.0.0.1", "::1", "localhost"):
             cmd.append("--insecure-http")  # a non-loopback testnet is plain HTTP by explicit choice
         with open(w["log"], "a") as log:
@@ -167,6 +166,15 @@ class Testnet:
             self._discard_start(i)
             w["pid"] = previous_pid
             raise
+
+    def init_store(self, i: int) -> None:
+        """Create witness ``i``'s store (``init-store``, idempotent) and record that it exists."""
+        w = self.witnesses[i]
+        extra = ["--stamps"] if w.get("stamps") else []
+        _witnessd("init-store", "--key", w["key"], "--registry", self.path("registry.json"),
+                  "--constellation", w["cid"], "--store", w["store"], *extra)
+        w["initialised"] = True
+        self._save()
 
     def _discard_start(self, i: int) -> None:
         """Reap a child launched by this controller without writing state."""
@@ -223,9 +231,6 @@ class Testnet:
                 info = reply.get("ok") if isinstance(reply, dict) else None
                 if isinstance(info, dict):
                     if info.get("pk") == expected_pk and info.get("constellation") == w["cid"]:
-                        if not w.get("started"):
-                            w["started"] = True  # from now on a restart must find its store
-                            self._save()
                         return
                     raise RuntimeError(f"{w['name']} at {self.url(i)} has an unexpected identity: "
                                        f"expected pk={expected_pk!r}, constellation={w['cid']!r}; "

@@ -605,9 +605,18 @@ Implemented as `sigil/bonds.py` (B1), `Wallet.confirm_unspent` / `Wallet.authori
 * **Beneficiary.** The auditors publish `{home, lock}` and the claimer picks a fresh salt per
   claim (a fixed salt would give every claim the same sigil). The claimer share is
   `floor(amount * claimer_bps / 10000)`; the beneficiary gets the rest.
-* **Auditor bond checks** run `verify_bond` with no horizon (a late claim is still a claim),
-  `min_auditors = min_k = 1` and no deep confirmation by default (policy knobs of `Auditor`);
-  the auditor's trusted set is its configured directory unless the policy file lists others.
+* **Auditor bond checks** run `verify_bond` with the same secure defaults as a holder: a 90 day
+  minimum unbond horizon (`--min-unbond-days`, `Auditor(min_unbond=)`), `min_auditors = 3`,
+  `min_k = 2` and deep confirmation of the bond's ancestry. An `Auditor` or `python -m sigil.auditor run`
+  configured weaker is refused at start unless the explicit opt-out is given: `--allow-short-horizon`
+  (`allow_short_horizon=True`; without `--min-unbond-days` it means no horizon at all, so a late claim
+  is still a claim), `--allow-few-auditors` and `--no-deep-confirm` (`allow_shallow=True`), each meant
+  for tests and local testnets and each logged as a warning. **Consequence of the default horizon:**
+  an auditor now refuses a claim against a bond that is already within 90 days of its unbond time,
+  although the equivocation may have happened while the bond still backed the witness; a deployment
+  that wants late claims signed must say so with `--allow-short-horizon` (and `--min-unbond-days` set
+  to the time a claim needs to seal, at least the one-hour expiry window).
+  The auditor's trusted set is its configured directory unless the policy file lists others.
 * **`claim-bond` does not refuse a proof about an unknown constellation itself**; the auditors
   judge (so an operator-made proof fails with the auditors' reasons). It does refuse a proof that
   accuses another witness than the bond's, a spent bond and fewer than `k` signatures, all before

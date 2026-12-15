@@ -117,41 +117,49 @@ class DaemonLifecycleTests(unittest.TestCase):
                         self.assertEqual(http(dmn.url, "/v0/info")[1]["ok"]["pk"], pk)
                         dmn.stop()
 
-    def test_require_existing_store_refuses_missing_or_unjoined_state(self):
+    def test_uninitialised_witness_store_is_refused_by_default(self):
+        """Was ``test_require_existing_store_refuses_missing_or_unjoined_state``: the refusal that needed
+        ``--require-existing-store`` is now the default (and the flag a no-op). The store ``init-store
+        --adopt`` makes (a witness waiting for ADOPT) used to be refused as 'unjoined'; it is a legitimate
+        initialised store now and restarts, still waiting."""
         for kind in KINDS:
             with self.subTest(kind=kind):
                 ext = "redb" if kind == "rust" else "db"
                 store = os.path.join(self.d, f"resume-{kind}.{ext}")
                 port = free_port()
                 base = ["run", "--key", self.c["keys"][0], "--registry", self.c["registry"],
-                        "--constellation", self.c["cid"], "--store", store,
-                        "--port", str(port), "--require-existing-store"]
+                        "--constellation", self.c["cid"], "--store", store, "--port", str(port)]
 
-                missing = run_cli(daemon_cmd(kind, *base), timeout=15)
-                self.assertNotEqual(missing.returncode, 0)
-                self.assertIn("require-existing-store", missing.stderr)
-                self.assertFalse(os.path.exists(store), "a guarded restart created a missing store")
-                self.assertTrue(port_free(port), "a guarded restart opened a listener")
+                for extra in ((), ("--require-existing-store",)):
+                    missing = run_cli(daemon_cmd(kind, *base, *extra), timeout=15)
+                    self.assertNotEqual(missing.returncode, 0)
+                    self.assertIn("init-store", missing.stderr)
+                    self.assertFalse(os.path.exists(store), "a restart created a missing store")
+                    self.assertTrue(port_free(port), "a restart opened a listener")
 
                 with open(store, "wb"):
                     pass
                 empty = run_cli(daemon_cmd(kind, *base), timeout=15)
                 self.assertNotEqual(empty.returncode, 0)
+                self.assertIn("init-store", empty.stderr)
                 self.assertTrue(port_free(port), "an empty store opened a listener")
                 os.unlink(store)
+                for leftover in (store + "-wal", store + "-shm"):
+                    if os.path.exists(leftover):
+                        os.unlink(leftover)
 
                 waiting = self.daemon(kind, store=store, args=["--adopt"]).start()
                 self.assertEqual(waiting.stop(), 0)
-                unjoined = run_cli(daemon_cmd(kind, *base), timeout=15)
-                self.assertNotEqual(unjoined.returncode, 0)
-                self.assertIn("joined witness identity", unjoined.stderr)
-                self.assertTrue(port_free(port), "an unjoined store opened a listener")
+                # Restarted WITHOUT --adopt it still waits (the store says so): it never joins version 0 bare.
+                again = self.daemon(kind, store=store).start()
+                self.assertIsNone(http(again.url, "/v0/info")[1]["ok"]["constellation"])
+                self.assertEqual(again.stop(), 0)
                 if kind == "rust":
-                    memory = run_cli(daemon_cmd(kind, *base, "--unsafe-memory-store"), timeout=15)
+                    memory = run_cli(daemon_cmd(kind, *base, "--require-existing-store", "--unsafe-memory-store"), timeout=15)
                     self.assertNotEqual(memory.returncode, 0)
                     self.assertIn("--unsafe-memory-store", memory.stderr)
 
-    def test_require_existing_store_resumes_votes(self):
+    def test_restart_on_the_initialised_store_resumes_votes(self):
         for kind in KINDS:
             with self.subTest(kind=kind):
                 ext = "redb" if kind == "rust" else "db"
@@ -166,29 +174,30 @@ class DaemonLifecycleTests(unittest.TestCase):
                 vote = body["ok"]
                 self.assertEqual(dmn.stop(), 0)
 
-                resumed = Daemon(kind, c["keys"][0], c["registry"], c["cid"], store, store + ".log",
-                                 args=["--require-existing-store"])
+                resumed = Daemon(kind, c["keys"][0], c["registry"], c["cid"], store, store + ".log")
                 self.addCleanup(lambda: resumed.proc and resumed.stop(signal.SIGKILL))
                 resumed.start()
                 status = http(resumed.url, "/v0/status", {"sigil": req["sigil"]})[1]["ok"]
                 self.assertEqual(status["votes"], [vote])
                 self.assertEqual(resumed.stop(), 0)
 
-    def test_require_existing_standby_store_refuses_missing_or_unjoined_state(self):
+    def test_uninitialised_standby_store_is_refused_by_default(self):
+        """Was ``test_require_existing_standby_store_refuses_missing_or_unjoined_state``: refused by default
+        now; a store made by ``init-store --standby --wait`` (unjoined) is initialised and restarts."""
         for kind in KINDS:
             with self.subTest(kind=kind):
                 ext = "redb" if kind == "rust" else "db"
                 store = os.path.join(self.d, f"standby-resume-{kind}.{ext}")
                 port = free_port()
                 base = ["standby", "--key", self.c["committee"][0], "--registry", self.c["registry"],
-                        "--constellation", self.c["cid"], "--store", store,
-                        "--port", str(port), "--require-existing-store"]
+                        "--constellation", self.c["cid"], "--store", store, "--port", str(port)]
 
-                missing = run_cli(daemon_cmd(kind, *base), timeout=15)
-                self.assertNotEqual(missing.returncode, 0)
-                self.assertIn("require-existing-store", missing.stderr)
-                self.assertFalse(os.path.exists(store), "a guarded restart created a missing store")
-                self.assertTrue(port_free(port), "a guarded restart opened a listener")
+                for extra in ((), ("--require-existing-store",)):
+                    missing = run_cli(daemon_cmd(kind, *base, *extra), timeout=15)
+                    self.assertNotEqual(missing.returncode, 0)
+                    self.assertIn("init-store", missing.stderr)
+                    self.assertFalse(os.path.exists(store), "a restart created a missing store")
+                    self.assertTrue(port_free(port), "a restart opened a listener")
 
                 with open(store, "wb"):
                     pass
@@ -196,13 +205,15 @@ class DaemonLifecycleTests(unittest.TestCase):
                 self.assertNotEqual(empty.returncode, 0)
                 self.assertTrue(port_free(port), "an empty store opened a listener")
                 os.unlink(store)
+                for leftover in (store + "-wal", store + "-shm"):
+                    if os.path.exists(leftover):
+                        os.unlink(leftover)
 
                 waiting = self.daemon(kind, role="standby", store=store, args=["--wait"]).start()
                 self.assertEqual(waiting.stop(), 0)
-                unjoined = run_cli(daemon_cmd(kind, *base, "--wait"), timeout=15)
-                self.assertNotEqual(unjoined.returncode, 0)
-                self.assertIn("joined standby identity", unjoined.stderr)
-                self.assertTrue(port_free(port), "an unjoined store opened a listener")
+                again = self.daemon(kind, role="standby", store=store).start()   # restarts without --wait: still waiting
+                self.assertIsNone(http(again.url, "/v0/info")[1]["ok"]["constellation"])
+                self.assertEqual(again.stop(), 0)
 
     def test_sigterm_under_load_keeps_every_answered_vote(self):
         for kind in KINDS:
@@ -299,7 +310,16 @@ class BadConfigTests(unittest.TestCase):
 
     def run_daemon(self, kind, *, sub="run", key=None, registry=None, cid=None, store=None, port=None, extra=()):
         ext = "redb" if kind == "rust" else "db"
-        store = store or os.path.join(self.d, f"{kind}-{os.urandom(4).hex()}.{ext}")
+        if store is None:
+            # A default store is a properly initialised one (a missing store is refused before any other
+            # setup is looked at), so each case reaches the check it is about. A key or constellation
+            # that init-store itself refuses leaves no store, and run then refuses the missing store.
+            store = os.path.join(self.d, f"{kind}-{os.urandom(4).hex()}.{ext}")
+            init = ["init-store", "--key", key or self.c["keys"][0], "--registry", registry or self.c["registry"],
+                    "--constellation", cid or self.c["cid"], "--store", store]
+            if sub == "standby":
+                init.append("--standby")
+            run_cli(daemon_cmd(kind, *init), timeout=15)
         port = port or free_port()
         args = [sub, "--key", key or self.c["keys"][0], "--registry", registry or self.c["registry"],
                 "--constellation", cid or self.c["cid"], "--store", store, "--port", str(port), *extra]
@@ -319,17 +339,18 @@ class BadConfigTests(unittest.TestCase):
             "missing registry": (dict(registry=os.path.join(d, "nope-reg.json")), "nope-reg.json"),
             "tampered registry": (dict(registry=f["tampered"]), "invalid charter chain"),
             "constellation not in registry": (dict(cid="ab" * 32), "not in"),
-            "key not a member": (dict(key=self.outsider), "not a member"),
-            "store of another key": (dict(key=self.c["keys"][1], store=self.bound[kind]), "different witness key"),
+            # init-store refuses a key outside the charter (StoreInitTests); run then finds no store
+            "key not a member": (dict(key=self.outsider), "init-store"),
+            "store of another key": (dict(key=self.c["keys"][1], store=self.bound[kind]), "belongs to witness key"),
+            "store directory missing": (dict(store=os.path.join(d, "nodir", "x.store")), "init-store"),
             "store of another constellation": (dict(cid=self.other_cid, store=self.bound[kind]), "constellation"),
             "empty admin token": (dict(extra=("--admin-token", f["empty_token"])), "empty admin token"),
             "missing admin token": (dict(extra=("--admin-token", os.path.join(d, "nope.token"))), "nope.token"),
             "port in use": (dict(port=self.listener.getsockname()[1]), "in use"),
             "unresolvable host": (dict(extra=("--host", "999.1.1.1", "--insecure-http")), ""),
             "zero burst": (dict(extra=("--rate-limit", "5", "--rate-burst", "0")), "burst"),
-            "store directory missing": (dict(store=os.path.join(d, "nodir", "x.store")), ""),
             "garbage store": (dict(store=f["garbage"]), ""),
-            "standby key not in committee": (dict(sub="standby"), "successor committee"),
+            "standby key not in committee": (dict(sub="standby"), "init-store"),   # init-store says why (StoreInitTests)
         }
 
     def test_bad_configs_exit_with_a_clear_error(self):

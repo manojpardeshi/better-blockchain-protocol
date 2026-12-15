@@ -280,6 +280,8 @@ class DaemonFlagTests(unittest.TestCase):
             self.assertIn(want, p.stderr)
 
     def spawn(self, *args):
+        # A daemon starts only from an initialised store (the refusals above never get that far).
+        self.assertEqual(self.run_d("init-store", *self.base[1:]).returncode, 0)
         p = subprocess.Popen([sys.executable, "-m", "sigil.witnessd", *self.base, *args], cwd=ROOT, env=self.env,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.addCleanup(lambda: (p.poll() is None and p.send_signal(signal.SIGKILL), p.wait(), p.stdout.close()))

@@ -294,7 +294,37 @@ def init_store(key: str, registry: str, cid: str, store: str, *, role: str = "wi
         raise SystemExit("--adopt and --stamps are for a witness store, --wait for a standby store")
     join = ("adopt" if adopt else "genesis") if role == "witness" else ("wait" if wait else "genesis")
     existed = os.path.lexists(store)
-    ws = (WitnessStore if role == "witness" else StandbyStore)(store)
+    # A new store is built under ``<store>.init-tmp`` and renamed into place once complete, so the store
+    # path either does not exist or holds a finished store (a crash cannot leave a half-created file). A
+    # leftover ``.init-tmp`` is an unfinished init and is discarded. An existing store path (older stores,
+    # an interrupted older init) is completed in place.
+    work = store if existed else store + ".init-tmp"
+    if not existed:
+        for suffix in ("", "-wal", "-shm"):
+            if os.path.lexists(work + suffix):
+                os.unlink(work + suffix)
+    try:
+        _init_store_at(kp, reg, cid, store, work, role, join, adopt, wait, stamps)
+        if not existed:
+            os.replace(work, store)
+            dfd = os.open(os.path.dirname(os.path.abspath(store)), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+    except BaseException:
+        if not existed:
+            for suffix in ("", "-wal", "-shm"):
+                if os.path.lexists(work + suffix):
+                    os.unlink(work + suffix)
+        raise
+    return {"store": store, "role": role, "pk": kp.pk, "constellation": cid, "join": join, "created": not existed}
+
+
+def _init_store_at(kp, reg, cid: str, store: str, work: str, role: str, join: str, adopt: bool, wait: bool,
+                   stamps: bool) -> None:
+    """Initialise (or verify) the store file at ``work`` (named ``store`` in messages); the marker is last."""
+    ws = (WitnessStore if role == "witness" else StandbyStore)(work)
     try:
         state = ws.load()
         marker = state.get("init")
@@ -302,7 +332,7 @@ def init_store(key: str, registry: str, cid: str, store: str, *, role: str = "wi
             check_marker(store, state, role, kp.pk, cid)
             if marker.get("join") != join:
                 raise _refuse_store(store, f"store was initialised to join by {marker.get('join')!r}, not {join!r}")
-            return {"store": store, "role": role, "pk": kp.pk, "constellation": cid, "join": join, "created": False}
+            return
         joined = state["member"] if role == "witness" else (state["standby"] and
                                                             (state["standby"]["constellation"], 0))
         if state["pk"] not in (None, kp.pk):
@@ -338,7 +368,6 @@ def init_store(key: str, registry: str, cid: str, store: str, *, role: str = "wi
                     raise SystemExit(f"{cid[:12]} has rotated past version 0: init-store --wait, then /v0/standby")
                 m.enter(cid, 0, [])
         ws.append([("init", "", {"role": role, "pk": kp.pk, "constellation": cid, "join": join})])
-        return {"store": store, "role": role, "pk": kp.pk, "constellation": cid, "join": join, "created": not existed}
     finally:
         ws.close()
 

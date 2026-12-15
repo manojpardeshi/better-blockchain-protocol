@@ -88,7 +88,10 @@ version (`proofs.verify_seal`).
   fault tolerant. Proposal: v1 deployments use n >= 4 (n >= 7 for value above
   the small-payment tier of section 5).
 * **Lost store.** A member that loses its store must never be restarted with
-  the same key (it could sign a conflicting vote). The runbook's response is to
+  the same key (it could sign a conflicting vote). Both daemons refuse by
+  default to start from a missing, empty or foreign store: a store is created
+  only by the one-time `init-store`, which an operator must never run on a lost
+  store. The runbook's response is to
   quarantine the key and rotate while a quorum of the current members is still
   available. If more than n - q members lose state, the protocol offers no
   recovery (OPERATOR_TESTNET "Agree on recovery before startup").

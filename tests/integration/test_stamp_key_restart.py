@@ -185,7 +185,11 @@ class FirstActivationTests(_Tokens, unittest.TestCase):
         c = new_constellation(d, "redeemed", 1)
         store_path = os.path.join(d, "witness.db")
         store = WitnessStore(store_path)
-        store.append([("stamp", "sold-and-redeemed", True)])
+        # A store a previous version wrote: joined (an uninitialised store is refused before the stamp
+        # checks are reached), with a redeemed stamp and no pinned key.
+        with open(c["keys"][0]) as f:
+            pk = json.load(f)["pk"]
+        store.append([("pk", "", pk), ("member", "", [c["cid"], 0]), ("stamp", "sold-and-redeemed", True)])
         store.close()
         daemon = Daemon("python", c["keys"][0], c["registry"], c["cid"], store_path,
                         os.path.join(d, "witness.log"), args=["--stamps", "--stamp-token", write_token(d)[1], "--init-stamps"])

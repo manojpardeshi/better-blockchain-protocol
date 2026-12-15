@@ -21,6 +21,12 @@ Policy file (JSON)::
 
     {"beneficiary": {"home": CID, "lock": LOCK}, "claimer_bps": 1000,
      "require_real_conflict": false, "trusted": [CID, ...]}
+
+Secure by default (docs/design/BONDS.md section 4 and 11): the auditor signs only for a bond that still
+has at least ``--min-unbond-days`` (default 90) before its unbond time, names at least ``--min-auditors``
+(3) auditors with ``k >= --min-k`` (2), and whose ancestry is deep-confirmed. A configuration weaker than
+that is refused at start unless its opt-out is given, loudly named: ``--allow-short-horizon``,
+``--allow-few-auditors``, ``--no-deep-confirm`` (for tests and local testnets only).
 """
 
 import argparse
@@ -33,7 +39,7 @@ import time
 from http.server import BaseHTTPRequestHandler
 
 from . import locks, model
-from .bonds import BondError, manifest_dossier, parse_bond_lock, verify_bond
+from .bonds import DEFAULT_MIN_UNBOND, MIN_AUDITORS, MIN_K, BondError, manifest_dossier, parse_bond_lock, verify_bond
 from .charter import faults
 from .crypto import KeyPair
 from .proofs import verify_equivocation
@@ -46,6 +52,20 @@ from .witness import Rejected
 
 EXPIRY_WINDOW = 3600  # a claim must expire within this many seconds of the auditor's clock
 BPS = 10_000
+
+
+def weaknesses(min_unbond: int, min_auditors: int, min_k: int, deep: bool, allow_short_horizon: bool,
+               allow_few_auditors: bool, allow_shallow: bool) -> list:
+    """What makes an auditor configuration weaker than the secure defaults and is not opted out of."""
+    weak = []
+    if min_unbond < DEFAULT_MIN_UNBOND and not allow_short_horizon:
+        weak.append(f"min_unbond {min_unbond}s is shorter than the {DEFAULT_MIN_UNBOND}s default (allow_short_horizon)")
+    if (min_auditors < MIN_AUDITORS or min_k < MIN_K) and not allow_few_auditors:
+        weak.append(f"min_auditors={min_auditors}, min_k={min_k} is weaker than {MIN_AUDITORS} and {MIN_K} "
+                    "(allow_few_auditors)")
+    if not deep and not allow_shallow:
+        weak.append("deep confirmation is off (allow_shallow)")
+    return weak
 
 
 class AuditRefused(Rejected):
@@ -66,7 +86,17 @@ class Auditor:
     """
 
     def __init__(self, key: KeyPair, network, policy: dict, db_path: str, *, clock=None,
-                 min_auditors: int = 1, min_k: int = 1, deep: bool = False):
+                 min_unbond: int = DEFAULT_MIN_UNBOND, min_auditors: int = MIN_AUDITORS, min_k: int = MIN_K,
+                 deep: bool = True, allow_short_horizon: bool = False, allow_few_auditors: bool = False,
+                 allow_shallow: bool = False):
+        """The defaults are the holder's (``bonds.verify_bond``): a 90 day unbond horizon, 3 auditors with
+        k >= 2, deep confirmation. Anything weaker raises ``ValueError`` unless the matching ``allow_*`` is
+        passed (``allow_short_horizon``: ``min_unbond`` below 90 days, negative for no horizon at all;
+        ``allow_few_auditors``: fewer auditors or a lower k; ``allow_shallow``: no deep confirmation)."""
+        weak = weaknesses(min_unbond, min_auditors, min_k, deep, allow_short_horizon, allow_few_auditors, allow_shallow)
+        if weak:
+            raise ValueError("auditor configuration weaker than the secure defaults, and not explicitly allowed: "
+                             + "; ".join(weak))
         ben = policy.get("beneficiary")
         if not (isinstance(ben, dict) and isinstance(ben.get("home"), str) and locks.well_formed(ben.get("lock"))):
             raise ValueError("policy needs a beneficiary {home, lock}")
@@ -78,7 +108,7 @@ class Auditor:
         self.claimer_bps = bps
         self.require_real_conflict = bool(policy.get("require_real_conflict", False))
         self.clock = clock or getattr(network, "clock", None) or (lambda: int(time.time()))
-        self.min_auditors, self.min_k, self.deep = min_auditors, min_k, deep
+        self.min_unbond, self.min_auditors, self.min_k, self.deep = min_unbond, min_auditors, min_k, deep
         trusted = policy.get("trusted")
         if trusted is None:
             trusted = network.configured() if hasattr(network, "configured") else set(network.registry.ids())
@@ -203,7 +233,7 @@ class Auditor:
             # The bond verifies and is unspent now (the independence rule is relative to the
             # constellation the witness served: the proof's).
             rep = verify_bond(self.wallet, {"ref": ref}, dossier, witness_pk=info["witness"],
-                              serving_cid=proof["a"]["constellation"], now=now, min_unbond=-(1 << 62),
+                              serving_cid=proof["a"]["constellation"], now=now, min_unbond=self.min_unbond,
                               min_auditors=self.min_auditors, min_k=self.min_k, deep=self.deep)
             if not rep.ok:
                 self._refuse("the bond does not verify: " + "; ".join(rep.reasons))
@@ -363,12 +393,30 @@ __all__ = ["Auditor", "AuditorServer", "AuditRefused", "RemoteAuditor", "Unreach
 def _run(args) -> None:
     from .server import RemoteNetwork
     from .witnessd import load_key
+    # The secure defaults; each weakening is its own loudly named flag (and refused without it). Checked
+    # first, before anything is read or opened.
+    min_unbond = args.min_unbond_days * 86400 if args.min_unbond_days is not None else (
+        -(1 << 62) if args.allow_short_horizon else DEFAULT_MIN_UNBOND)
+    weak = weaknesses(min_unbond, args.min_auditors, args.min_k, not args.no_deep_confirm, args.allow_short_horizon,
+                      args.allow_few_auditors, args.no_deep_confirm)
+    if weak:
+        raise ValueError("weaker than the secure defaults, and not explicitly allowed (--allow-short-horizon, "
+                         "--allow-few-auditors, --no-deep-confirm): " + "; ".join(weak))
     with open(args.directory) as f:
         d = json.load(f)
     network = RemoteNetwork.from_directory(d, base=os.path.dirname(os.path.abspath(args.directory)))
     with open(args.policy) as f:
         policy = json.load(f)
-    aud = Auditor(load_key(args.key), network, policy, args.db)
+    aud = Auditor(load_key(args.key), network, policy, args.db, min_unbond=min_unbond,
+                  min_auditors=args.min_auditors, min_k=args.min_k, deep=not args.no_deep_confirm,
+                  allow_short_horizon=args.allow_short_horizon, allow_few_auditors=args.allow_few_auditors,
+                  allow_shallow=args.no_deep_confirm)
+    for flag, used in (("--allow-short-horizon", args.allow_short_horizon),
+                       ("--allow-few-auditors", args.allow_few_auditors),
+                       ("--no-deep-confirm", args.no_deep_confirm)):
+        if used:
+            print(f"WARNING: {flag}: this auditor verifies bonds more weakly than the secure defaults "
+                  "(tests and local testnets only)", file=sys.stderr, flush=True)
     srv = AuditorServer(aud, args.host, args.port, tls_cert=args.tls_cert, tls_key=args.tls_key)
     print(json.dumps({"auditor": aud.pk, "url": srv.url}), flush=True)
     try:
@@ -392,6 +440,21 @@ def main(argv=None) -> None:
     r.add_argument("--port", type=int, default=7300)
     r.add_argument("--tls-cert", metavar="FILE")
     r.add_argument("--tls-key", metavar="FILE")
+    r.add_argument("--min-unbond-days", type=float, metavar="D", default=None,
+                   help=f"sign only for a bond with at least D days before its unbond time "
+                        f"(default {DEFAULT_MIN_UNBOND // 86400}; a smaller D needs --allow-short-horizon)")
+    r.add_argument("--min-auditors", type=int, metavar="N", default=MIN_AUDITORS,
+                   help=f"sign only for a bond naming at least N auditors (default {MIN_AUDITORS})")
+    r.add_argument("--min-k", type=int, metavar="K", default=MIN_K,
+                   help=f"sign only for a bond with k >= K (default {MIN_K})")
+    r.add_argument("--allow-short-horizon", action="store_true",
+                   help="OPT-OUT, tests and local testnets only: accept a bond with a short unbond horizon "
+                        "(with no --min-unbond-days, any horizon)")
+    r.add_argument("--allow-few-auditors", action="store_true",
+                   help=f"OPT-OUT, tests and local testnets only: allow --min-auditors below {MIN_AUDITORS} "
+                        f"or --min-k below {MIN_K}")
+    r.add_argument("--no-deep-confirm", action="store_true",
+                   help="OPT-OUT, tests and local testnets only: skip deep confirmation of the bond's ancestry")
     r.set_defaults(fn=_run)
     args = p.parse_args(argv)
     try:

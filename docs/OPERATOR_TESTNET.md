@@ -116,7 +116,19 @@ python -m sigil.witnessd genesis --name orion \
 ```
 
 Each operator verifies that registry, sets `CID` to its verified constellation
-ID, and runs only their own key and store:
+ID, and runs only their own key and store. First create the store, **once**:
+
+```sh
+python -m sigil.witnessd init-store --key /private/w1.json \
+  --registry registry.json --constellation "$CID" --store /persistent/w1.db
+```
+
+`init-store` writes the witness key, joins charter version 0 and, last, a marker
+that binds the store to that key and constellation; it serves nothing and exits.
+It is safe to run again after an interruption (it completes what is missing and
+does nothing to a store it already initialised), and it refuses a store that
+belongs to another key, constellation or role. Then start the witness, now and on
+every restart:
 
 ```sh
 python -m sigil.witnessd run --key /private/w1.json \
@@ -127,29 +139,38 @@ python -m sigil.witnessd run --key /private/w1.json \
   --admin-token /private/w1-admin-token
 ```
 
-(`sigil-witness run` takes the same flags.) Loopback-only deployments behind
+(`sigil-witness init-store` and `sigil-witness run` take the same flags.) Loopback-only deployments behind
 your own TLS front end use `--host 127.0.0.1` instead of the TLS flags.
 [`deploy/`](../deploy/README.md) has hardened systemd units and a compose file
 for exactly this layout, with the token and TLS key as credential files.
 
-The command above is for a **one-time bootstrap** of a new witness store. Run it
-outside the process supervisor and verify that the witness joined the agreed
-charter. Then add `--require-existing-store` to the supervisor's `run` command
-and every restart. Both Python and
-Rust witness daemons then refuse a missing store or a store without a persisted
-witness identity and membership before opening a listener. Do not use the flag
-for a fresh member waiting for ADOPT. The flag cannot identify a stale but
-nonempty backup; operators must still protect, back up and quarantine state as
-described above.
+**`run` never creates a store.** It starts only from a store that `init-store`
+initialised and, before opening a listener, refuses a missing, empty or foreign
+one (a different key, constellation or role), in both daemons. This is the default;
+the former `--require-existing-store` flag is still accepted and does nothing, so
+existing unit files keep working. `init-store` belongs to the one-time bootstrap,
+run by hand or by provisioning: never put it in a supervisor's start command
+(`ExecStartPre=`, a container `command:`, a restart hook), where it would
+re-create a lost store and defeat the check. A store from before the marker
+existed is initialised if it holds a joined identity. The check cannot identify a
+stale but nonempty backup (an old copy of the store is a valid store that has
+forgotten later votes); operators must still protect, back up and quarantine
+state as described above.
 
-For a successor committee member, bootstrap the standby store once without
-`--require-existing-store`. A version 0 standby joins immediately; a fresh
-`--wait` standby remains unjoined until `/v0/standby` completes. After the
-standby has joined, add `--require-existing-store` to its supervised `standby`
-command. Both daemons then refuse a missing store or one without a persisted
-standby identity and membership before opening a listener. The flag cannot
-identify a stale but nonempty backup, so the same store protection and backup
-rules apply.
+A witness that joins a constellation that has already rotated (a new member of
+version 1 or later, or a re-used key with a new store) is initialised with
+`init-store --adopt`: it joins nothing, votes on nothing, and waits, across
+restarts, for the `/v0/adopt` call that carries the predecessors' evidence
+(`RemoteNetwork.rotate` makes it). Plain `init-store` on a constellation that
+has rotated past version 0 is refused for the same reason.
+
+For a successor committee member, run `init-store --standby` once with the same
+key, registry, constellation and store flags. A version 0 standby joins
+immediately; `init-store --standby --wait` creates a standby that remains
+unjoined until `/v0/standby` completes, and keeps waiting across restarts. Then
+start it with `standby`, now and on every restart. Both daemons refuse a missing,
+empty or foreign standby store before opening a listener, and the same store
+protection and backup rules apply.
 
 The token file must contain a nonempty secret. The daemon checks it for
 operator calls; it does not provision the file or protect the network. If
@@ -290,17 +311,33 @@ operator's deployment.
 ### Lost store
 
 A witness key started against a missing or empty store is a safety failure: it
-has forgotten its votes. **Nothing in the daemons detects this on its own.**
-Without `--require-existing-store`, `sigil.witnessd run` and
-`sigil-witness run` open a new store and, unless the constellation has
-rotated past version 0, join version 0 again and serve, with no memory of what
-they voted (the drill demonstrates this: the restarted witness answers
-`status` for a sigil it had bound without its vote). `--require-existing-store`
-is the guard, and it only works if every restart passes it: put it in the
-supervisor's command after the bootstrap start (the `deploy/` units do), and
-treat a refusal as an incident. The local launcher (`testnet.up`) does this
-itself once a witness has served. Recovery is the one in the runbook above:
-quarantine the key and rotate while a quorum of current members remains.
+has forgotten its votes and could sign a conflicting one, and f such witnesses
+double-spend. **Both daemons refuse it by default.** `sigil.witnessd run`,
+`sigil-witness run` and their `standby` commands start only from a store that
+`init-store` initialised (it carries a marker binding it to the key,
+constellation and role), so a missing, emptied or replaced store stops the
+daemon before any listener opens, with an error that says why. The drill
+(`python -m testnet.drills`, `lost_store_quarantine`) shows it on the local
+testnet: the launcher's restart is refused, so is a restart by hand, with or
+without the deprecated `--require-existing-store` flag, and no store is created.
+
+What the daemons cannot stop is an operator who runs `init-store` on the lost
+path: that makes a new store for the old key, and the witness forgets every
+vote it gave. The drill records that as a finding. So the procedure is:
+
+1. A refusal to start with a store error is an **incident**, not a nuisance. Do
+   not run `init-store` to "fix" it, do not copy an old backup over the store
+   (a stale backup is a valid store that lacks later votes), and do not
+   remove the check.
+2. **Quarantine the key.** A key whose store is lost must never be started again,
+   by any daemon, on any host.
+3. Recover by rotation while a quorum of the current members remains: the
+   constellation adopts a new member (a new key, or the old key with a new store)
+   that is initialised with `init-store --adopt` and receives its evidence by
+   ADOPT. If more than n - q members lose state there is no recovery.
+
+The local launcher (`testnet.up`) runs `init-store` only the first time it starts
+a witness and records that, so later restarts rely on the daemon's refusal.
 
 ### Recover a payment after quorum returns
 
@@ -395,8 +432,14 @@ The design is [design/BONDS.md](design/BONDS.md). A bond backs **one witness key
    bond after `T` (one transition into the new bond).
 5. **Claim drill (gate B2).** On a testnet with a witness you control as the "equivocator": run
    three auditors (`python -m sigil.auditor run --key K --directory D --policy P --db auditor.db`;
-   the policy names the beneficiary address, `claimer_bps` and `"require_real_conflict": true`),
-   make that witness sign two transitions for one sigil, have a payer run `cli gossip --scan 20`
+   the policy names the beneficiary address, `claimer_bps` and `"require_real_conflict": true`).
+   An auditor is **secure by default**: it signs only for a bond with at least 90 days before its
+   unbond time (`--min-unbond-days`), at least 3 auditors with `k >= 2` (`--min-auditors`, `--min-k`),
+   and a deep-confirmed ancestry, the same defaults a holder applies in `cli bonds`; it refuses to
+   start with anything weaker unless the matching opt-out is named: `--allow-short-horizon`,
+   `--allow-few-auditors`, `--no-deep-confirm` (tests and local testnets only; each prints a
+   warning). Note that the horizon applies to the claim too: a bond already within 90 days of its
+   unbond time is not signed for by a default auditor (BONDS.md section 11). Then make that witness sign two transitions for one sigil, have a payer run `cli gossip --scan 20`
    after receiving, then from an unrelated wallet
    `cli claim-bond --bond bond.json --gossip --auditor URL --auditor URL --out receipt.json`.
    Record the receipt, that `cli bonds` then reports the bond spent with value 0, and that a

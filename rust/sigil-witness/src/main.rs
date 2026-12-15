@@ -633,45 +633,72 @@ struct InitArgs {
     stamps: bool,
 }
 
-/// `init-store`: see the module documentation. Everything the first start does is written here and
-/// the marker last, so a crash before it leaves a store `run` still refuses and this command completes.
+/// `init-store`: see the module documentation. A new store is built under `<store>.init-tmp` and
+/// renamed into place once complete, so the store path either does not exist or holds a finished
+/// store: a crash cannot leave a half-created file (redb cannot reopen one) that neither `run` nor a
+/// retried `init-store` could use. A leftover `.init-tmp` is by construction an unfinished init and
+/// is discarded. An existing store path (a store from before markers, or an interrupted older init)
+/// is completed in place.
 fn init_store(a: InitArgs) -> Result<(), String> {
     let kp = load_key(&a.key)?;
     let reg = load_registry(&a.registry)?;
-    let cid = a.cid.as_str();
-    if !reg.contains(cid) {
+    let cid = a.cid.clone();
+    if !reg.contains(&cid) {
         return Err(format!("constellation {cid} is not in {}", a.registry));
     }
     let role = if a.standby { "standby" } else { "witness" };
     let join = if a.standby { if a.wait { "wait" } else { "genesis" } } else if a.adopt { "adopt" } else { "genesis" };
     let pk = kp.pk.clone();
     let existed = std::fs::symlink_metadata(&a.store).is_ok();
-    let (store, loaded) = Store::open(&a.store)?;
-    let report = |created: bool| {
-        println!(
-            "{}",
-            obj([
-                ("store", Json::str(&a.store)),
-                ("role", Json::str(role)),
-                ("pk", Json::str(&pk)),
-                ("constellation", Json::str(cid)),
-                ("join", Json::str(join)),
-                ("created", Json::Bool(created)),
-            ])
-            .canonical_string()
-        )
-    };
+    let work = if existed { a.store.clone() } else { format!("{}.init-tmp", a.store) };
+    if !existed {
+        let _ = std::fs::remove_file(&work);
+    }
+    let done = init_store_at(&a, &work, kp, reg, role, join, &pk);
+    if !existed {
+        if let Err(e) = done {
+            let _ = std::fs::remove_file(&work);
+            return Err(e);
+        }
+        std::fs::rename(&work, &a.store).map_err(|e| format!("{}: {e}", a.store))?;
+        // Make the rename durable: a directory's entries are flushed through the directory itself.
+        let dir = std::path::Path::new(&a.store).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        if let Ok(d) = std::fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    } else {
+        done?;
+    }
+    println!(
+        "{}",
+        obj([
+            ("store", Json::str(&a.store)),
+            ("role", Json::str(role)),
+            ("pk", Json::str(&pk)),
+            ("constellation", Json::str(&cid)),
+            ("join", Json::str(join)),
+            ("created", Json::Bool(!existed)),
+        ])
+        .canonical_string()
+    );
+    Ok(())
+}
+
+/// Initialise (or verify) the store file at `work`; the marker is written last.
+fn init_store_at(a: &InitArgs, work: &str, kp: KeyPair, reg: sigil_witness::charter::Registry, role: &str, join: &str, pk: &str)
+    -> Result<(), String> {
+    let cid = a.cid.as_str();
+    let (store, loaded) = Store::open(work)?;
     if loaded.init.is_some() {
-        let have = check_marker(&a.store, role, &loaded, &pk, cid)?;
+        let have = check_marker(&a.store, role, &loaded, pk, cid)?;
+        store.close();
         if have != join {
             return Err(refuse(&a.store, &format!("store was initialised to join by {have:?}, not {join:?}"), false));
         }
-        store.close();
-        report(false);
         return Ok(());
     }
     if loaded.pk.as_deref().is_some_and(|p| p != pk) {
-        return Err(refuse(&a.store, &format!("store belongs to witness key {}, not {}", short(loaded.pk.as_deref().unwrap_or("")), short(&pk)), false));
+        return Err(refuse(&a.store, &format!("store belongs to witness key {}, not {}", short(loaded.pk.as_deref().unwrap_or("")), short(pk)), false));
     }
     let bound = if a.standby {
         loaded.standby.as_ref().and_then(|s| s.get("constellation")).and_then(Json::as_str).map(str::to_string)
@@ -701,11 +728,10 @@ fn init_store(a: InitArgs) -> Result<(), String> {
             }
         }
     }
-    let marker = obj([("role", Json::str(role)), ("pk", Json::str(&pk)), ("constellation", Json::str(cid)), ("join", Json::str(join))]);
+    let marker = obj([("role", Json::str(role)), ("pk", Json::str(pk)), ("constellation", Json::str(cid)), ("join", Json::str(join))]);
     let seq = store.submit(vec![("init".into(), String::new(), marker)]);
     store.wait(seq);
     store.close();
-    report(!existed);
     Ok(())
 }
 

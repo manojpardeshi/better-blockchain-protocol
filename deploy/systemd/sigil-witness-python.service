@@ -4,8 +4,10 @@
 #   (also install sigil-witness.sysusers and witness.env.example, create the credential files)
 #   systemctl daemon-reload && systemctl enable --now sigil-witness-python
 #
-# The unit ALWAYS passes --require-existing-store: the store is created once by hand (README, "First
-# start") and a restart that cannot find it must fail, not quietly start a new empty one.
+# The store is created ONCE by hand with `init-store` (deploy/README.md, "First start"), never by this unit:
+# `run` refuses to start from a missing, empty or foreign store (that is the default; the old
+# --require-existing-store flag is a no-op), so a restart that cannot find its store fails instead of
+# quietly starting an empty one. Do NOT add `init-store` to ExecStartPre= or any restart path.
 # Secrets (witness key, admin token, TLS key) are credentials: systemd copies them into a private,
 # read-only directory (%d) for the service only; they are not in the environment or on a command line.
 
@@ -17,8 +19,6 @@ Wants=network-online.target
 StartLimitIntervalSec=300
 StartLimitBurst=5
 ConditionPathExists=/etc/sigil-witness/registry.json
-# Refuse to start (rather than create) when the store is gone: a lost store is an incident.
-AssertPathExists=/var/lib/sigil-witness/witness.db
 
 [Service]
 Type=exec
@@ -36,7 +36,6 @@ ExecStart=/opt/sigil/venv/bin/python -m sigil.witnessd run \
     --registry /etc/sigil-witness/registry.json \
     --constellation ${SIGIL_CONSTELLATION} \
     --store /var/lib/sigil-witness/witness.db \
-    --require-existing-store \
     --host ${SIGIL_HOST} --port ${SIGIL_PORT} \
     --tls-cert %d/tls.crt --tls-key %d/tls.key \
     --admin-host 127.0.0.1 --admin-port ${SIGIL_ADMIN_PORT} \

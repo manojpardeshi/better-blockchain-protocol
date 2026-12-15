@@ -21,9 +21,13 @@ All of them give the witness the same shape:
   token. Reach the admin listener through an SSH tunnel or a private network.
 * **Secrets are files, not environment or command line**: the witness key, admin token and TLS key come from
   systemd credentials (`LoadCredential=`, readable only by the service) or compose file secrets.
-* **`--require-existing-store` on every supervised start.** The store is a safety record. A restart that cannot find
-  it must fail rather than create an empty one (see [Lost store](../docs/OPERATOR_TESTNET.md#lost-store)).
-  The units also assert the store exists; if the unit refuses to start, do not "fix" it by deleting the flag.
+* **The store is created once, by `init-store`, never by the service.** The store is a safety record. `run` starts
+  only from a store `init-store` initialised (it carries a marker binding it to the witness key and constellation)
+  and refuses a missing, empty or foreign one, so a restart that cannot find its store fails rather than start an
+  empty witness (see [Lost store](../docs/OPERATOR_TESTNET.md#lost-store)). This is the default; the former
+  `--require-existing-store` flag is accepted and does nothing. If the unit refuses to start with a store error, do
+  **not** "fix" it by running `init-store` again: that is exactly what the refusal prevents. Never put `init-store` in
+  `ExecStartPre=`, a compose `command:` or a restart hook.
 * **A restart policy** that stops retrying a crash loop (systemd `StartLimitBurst`; compose `unless-stopped`
   is gentler, so watch the health state).
 
@@ -47,21 +51,32 @@ the other operators first: generate the key, send only the `.pub`, compare the g
    sudo install -m 0644 witness.env.example /etc/sigil-witness/witness.env && sudoedit /etc/sigil-witness/witness.env
    ```
 
-2. Create the store **once**, without `--require-existing-store`, as the service user, outside the supervisor.
-   Stop it as soon as `GET /v0/info` shows the agreed key and constellation:
+2. Create the store **once** with `init-store`, as the service user, outside the supervisor. It writes the witness
+   key, joins charter version 0 and finally a marker binding the store to the key and constellation, then exits
+   (it serves nothing). If it is interrupted, run it again: it completes what is missing and does nothing to a
+   store it already initialised.
 
    ```sh
    sudo -u sigil-witness install -d -m 0700 /var/lib/sigil-witness
-   sudo -u sigil-witness /usr/local/bin/sigil-witness run \
+   sudo -u sigil-witness /usr/local/bin/sigil-witness init-store \
      --key /etc/sigil-witness/credentials/witness-key.json --registry /etc/sigil-witness/registry.json \
-     --constellation "$CID" --store /var/lib/sigil-witness/witness.redb --port 7000      # loopback, plain HTTP
-   curl -s http://127.0.0.1:7000/v0/info      # then Ctrl-C
+     --constellation "$CID" --store /var/lib/sigil-witness/witness.redb
    ```
 
    (The service user cannot read root-owned credentials; for this one-time step copy the key to a temporary
    path it can read and remove it afterwards, or run the step as root and `chown -R sigil-witness` the
-   directory.) For the Python daemon use `python -m sigil.witnessd run ... --store .../witness.db`.
-   In a container, run the same command once with the volume mounted and without `--require-existing-store`.
+   directory.) For the Python daemon use `python -m sigil.witnessd init-store ... --store .../witness.db`.
+   In the compose deployment run it once with the volume mounted (command in the compose file header):
+   `docker compose -f docker-compose.witness.yml run --rm --no-deps witness init-store --key=/run/secrets/witness_key
+   --registry=/config/registry.json --constellation=$SIGIL_CONSTELLATION --store=/data/witness.redb`.
+
+   A witness that joins an existing constellation by rotation (it is not in charter version 0) is initialised with
+   `init-store --adopt`: it joins nothing, waits for the `/v0/adopt` call the rotation sends it, and keeps waiting
+   across restarts. A standby member of a successor committee is initialised with `init-store --standby` (add
+   `--wait` for one that stands by only for a later version).
+
+   If a witness that has already served lost its store, **do not run `init-store` again**: quarantine the key
+   and rotate the witness out ([Lost store](../docs/OPERATOR_TESTNET.md#lost-store)).
 
 3. Install and start the supervised service:
 

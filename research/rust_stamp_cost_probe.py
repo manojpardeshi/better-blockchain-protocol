@@ -125,6 +125,9 @@ def run(count: int = 100, stamp_bits: int = 2048, concurrency: int = 1,
         with open(token_file, "w") as stream:
             stream.write(TOKEN + "\n")
         port = _free_port()
+        # A daemon starts only from a store init-store made; --stamps pins the key written above.
+        subprocess.run([rust_bin, "init-store", "--key", key, "--registry", registry, "--constellation", cid,
+                        "--store", store, "--stamps"], cwd=ROOT, check=True, capture_output=True)
         command = [rust_bin, "run", "--key", key, "--registry", registry,
                    "--constellation", cid, "--store", store, "--host", "127.0.0.1",
                    "--port", str(port), "--stamps", "--stamp-token", token_file]

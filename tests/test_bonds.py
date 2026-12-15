@@ -347,6 +347,90 @@ class ProofCollectionTests(unittest.TestCase):
             return json.loads(r.read())["ok"]["proofs"]
 
 
+class AuditorDefaultsTests(unittest.TestCase):
+    """The auditor is secure by default (BONDS.md 4 and 11): a 90 day unbond horizon, 3 auditors with
+    k >= 2, deep confirmation; anything weaker is refused unless its opt-out is named."""
+
+    WEAK = dict(min_unbond=-(1 << 62), allow_short_horizon=True)
+
+    def auditor(self, w, **kw):
+        a = Auditor(w.auditor_keys[0], w.net, w.policy(), os.path.join(w.dir, f"d{os.urandom(3).hex()}.db"), **kw)
+        self.addCleanup(a.close)
+        return a
+
+    def world(self, **kw):
+        w = BondWorld(**kw)
+        self.addCleanup(w.close)
+        w.double_spend()
+        return w, w.holder("hunter")
+
+    def test_the_defaults_are_the_holders(self):
+        w = BondWorld()
+        self.addCleanup(w.close)
+        a = self.auditor(w)
+        self.assertEqual((a.min_unbond, a.min_auditors, a.min_k, a.deep), (B.DEFAULT_MIN_UNBOND, B.MIN_AUDITORS, B.MIN_K, True))
+        self.assertEqual(B.DEFAULT_MIN_UNBOND, 90 * DAY)
+
+    def test_a_weaker_configuration_is_refused_without_its_opt_out(self):
+        w = BondWorld()
+        self.addCleanup(w.close)
+        for kw, flag in (({"min_unbond": 30 * DAY}, "allow_short_horizon"), ({"min_unbond": -1}, "allow_short_horizon"),
+                         ({"min_auditors": 2}, "allow_few_auditors"), ({"min_k": 1}, "allow_few_auditors"),
+                         ({"deep": False}, "allow_shallow")):
+            with self.subTest(kw=kw):
+                with self.assertRaises(ValueError) as ctx:
+                    self.auditor(w, **kw)
+                self.assertIn(flag, str(ctx.exception))
+                self.auditor(w, **kw, **{flag: True})   # the named opt-out makes it start
+        # The other opt-outs do not cover it.
+        with self.assertRaises(ValueError):
+            self.auditor(w, deep=False, allow_short_horizon=True, allow_few_auditors=True)
+
+    def test_a_short_horizon_bond_is_refused_by_default_and_signed_with_the_opt_out(self):
+        w, hunter = self.world(unbond_in=30 * DAY)
+        req = w.claim_request(hunter, w.proof)[0]
+        with self.assertRaises(AuditRefused) as ctx:
+            self.auditor(w).sign(req)
+        self.assertIn("unbond horizon", str(ctx.exception))
+        self.assertIn("sig", self.auditor(w, **self.WEAK).sign(req))
+
+    def test_a_bond_with_few_auditors_is_refused_by_default(self):
+        w, hunter = self.world(n_auditors=2, k=1)
+        req = w.claim_request(hunter, w.proof)[0]
+        with self.assertRaises(AuditRefused) as ctx:
+            self.auditor(w).sign(req)
+        self.assertIn("fewer than 3 auditors", str(ctx.exception))
+        self.assertIn("k below 2", str(ctx.exception))
+        self.assertIn("sig", self.auditor(w, min_auditors=1, min_k=1, allow_few_auditors=True).sign(req))
+
+    def test_the_command_line_refuses_a_weak_start_and_names_the_flag(self):
+        # (--no-deep-confirm is itself the loudly named opt-out for deep confirmation, so it is not refused.)
+        import contextlib
+        import io
+
+        from sigil import auditor as aud_main
+        w = BondWorld()
+        self.addCleanup(w.close)
+        key = os.path.join(w.dir, "aud.json")
+        from sigil.witnessd import generate_key
+        generate_key(key)
+        directory = os.path.join(w.dir, "directory.json")
+        with open(directory, "w") as f:
+            json.dump({"constellations": {w.X: ["http://127.0.0.1:1"], w.Y: ["http://127.0.0.1:2"]}}, f)
+        policy = os.path.join(w.dir, "policy.json")
+        with open(policy, "w") as f:
+            json.dump(w.policy(), f)
+        base = ["run", "--key", key, "--directory", directory, "--policy", policy, "--db", os.path.join(w.dir, "a.db"),
+                "--port", "0"]
+        for flags, name in ((["--min-auditors", "1"], "--allow-few-auditors"), (["--min-unbond-days", "1"], "--allow-short-horizon")):
+            with self.subTest(flags=flags), contextlib.redirect_stderr(io.StringIO()) as err, \
+                    self.assertRaises(SystemExit) as ctx:
+                aud_main.main([*base, *flags])
+            self.assertEqual(ctx.exception.code, 1)
+            self.assertIn("weaker than the secure defaults", err.getvalue())
+            self.assertIn(name, err.getvalue())
+
+
 class AuditorTests(unittest.TestCase):
     def setUp(self):
         self.w = BondWorld()

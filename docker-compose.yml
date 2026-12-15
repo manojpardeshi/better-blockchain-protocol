@@ -6,7 +6,13 @@
 #   docker compose down        # keeps state; `down -v` wipes keys and stores
 #
 # `init` creates the keys, the genesis charter and directory.json once, in the
-# shared `net` volume. Each witness keeps its durable store in its own volume.
+# shared `net` volume, and each witness's store (`init-store`) in its own data
+# volume (init mounts them under /stores). Each witness keeps its durable store
+# in that volume. A witness never creates its store: `run` refuses a missing or
+# empty one, so a restart (`restart: unless-stopped` runs the same command every
+# time) on a lost volume fails instead of starting a witness that has forgotten
+# its votes. `init` creates stores only on the pass that creates the
+# constellation, so it cannot mask a lost volume later.
 # Witnesses are published on host loopback ports 7001-7004. This compose file
 # is for local tests only: /net contains every witness private key, and the
 # clients share one bridge address, so the witness rate limit is disabled.
@@ -44,6 +50,10 @@ services:
     tmpfs: ["/data"]
     volumes:
       - net:/net
+      - data1:/stores/w1
+      - data2:/stores/w2
+      - data3:/stores/w3
+      - data4:/stores/w4
 
   witness1:
     <<: *witness

@@ -26,11 +26,11 @@ class DrillTests(unittest.TestCase):
         self.assertEqual({x["gate"] for x in record["drills"]}, {"A1", "A4"})
         for x in record["drills"]:
             self.assertTrue(x["observations"], x["name"])
-        # The finding: without --require-existing-store a lost store rejoins silently and forgets votes.
-        self.assertEqual([f["id"] for f in record["findings"]], ["lost-store-silent-rejoin"])
+        # The finding: an explicit init-store on a lost store gives the old key an empty store.
+        self.assertEqual([f["id"] for f in record["findings"]], ["lost-store-explicit-reinit"])
         self.assertTrue(record["findings"][0]["observed_forgot_vote"])
         quarantine = record["drills"][-1]["observations"]
-        self.assertTrue(any("refuses to start" in o["step"] for o in quarantine), quarantine)
+        self.assertTrue(any("refused by default" in o["step"] for o in quarantine), quarantine)
 
     def test_a_record_is_never_overwritten_and_names_are_checked(self):
         with tempfile.TemporaryDirectory(prefix="sigil-drills-test-") as d:

@@ -80,9 +80,9 @@ python -m testnet.drills --out drills.json          # add --two for two constell
 
 It uses loopback HTTP and temporary directories and never overwrites an existing
 record; see the [runbook](../docs/OPERATOR_TESTNET.md#local-drill-script-gates-a1-and-a4-repo-verifiable-parts).
-Once a local witness has served, `testnet.up` restarts it with
-`--require-existing-store`, so a deleted store is refused rather than silently
-replaced by an empty one.
+`testnet.up` runs `init-store` only the first time it starts a witness; after that
+the daemon itself refuses a deleted or emptied store (it never creates one), so a
+lost store is refused rather than silently replaced by an empty one.
 
 For a real deployment, `python -m testnet.preflight --require-tls` also checks
 HTTPS, certificate verification and refusal of unauthenticated operator calls.
@@ -94,11 +94,17 @@ HTTPS, certificate verification and refusal of unauthenticated operator calls.
 ```bash
 python -m sigil.witnessd keygen  --out w1.json            # also writes w1.pub
 python -m sigil.witnessd genesis --name orion --keys w1.pub w2.pub w3.pub w4.pub --out registry.json
+python -m sigil.witnessd init-store --key w1.json --registry registry.json \
+    --constellation <cid printed by genesis> --store w1.db       # once: creates the store
 python -m sigil.witnessd run --key w1.json --registry registry.json \
     --constellation <cid printed by genesis> --store w1.db --port 7001
 ```
 
-`run` verifies every charter chain in the registry, then restores the witness from its store, or joins the constellation on first start, and serves until SIGTERM/SIGINT. Each vote is committed to the store before it is sent, so the daemon can be killed at any point.
+`init-store` creates the store, joins charter version 0 and binds the store to the key and constellation; it takes
+`--adopt` for a witness that joins a rotated constellation by ADOPT, `--stamps` to create the stamp key, and
+`--standby [--wait]` for a successor-committee member. `run` verifies every charter chain in the registry, then restores
+the witness from its store and serves until SIGTERM/SIGINT; it refuses a missing, empty or foreign store (never run
+`init-store` again on a lost store: see the runbook's "Lost store"; `--require-existing-store` is a no-op). Each vote is committed to the store before it is sent, so the daemon can be killed at any point.
 
 ## Docker
 
@@ -123,6 +129,6 @@ original keys and stores. It uses ports 7001–7004 and skips the lifecycle test
 if any of them are already occupied. The test builds under a tag unique to its
 Compose project and removes that tag, its containers and its volumes after the run.
 
-A one-shot `init` service (`testnet/docker-init.sh`) writes the keys, the genesis charter and the directory files into a shared `net` volume. If setup stops before writing `cid`, a rerun reuses existing keys and restores any missing public file, but stops on a mismatched key pair. Each witness keeps its store in its own volume (`data1` to `data4`). `directory.internal.json` lists the URLs for clients inside the compose network.
+A one-shot `init` service (`testnet/docker-init.sh`) writes the keys, the genesis charter and the directory files into a shared `net` volume. If setup stops before writing `cid`, a rerun reuses existing keys and restores any missing public file, but stops on a mismatched key pair. Each witness keeps its store in its own volume (`data1` to `data4`); `init` creates those stores (`init-store`, mounted under `/stores/w<i>`) only on the pass that writes `cid`, so a later `docker compose up` never re-creates a lost volume's store and the witness refuses to start on it, as the daemon does everywhere. A witness container never creates its store. `directory.internal.json` lists the URLs for clients inside the compose network.
 
 This Compose setup is for local experiments only: all private keys sit in one shared volume, every container can read them, and the witness rate limit is disabled. Do not publish its ports beyond loopback. For independently operated nodes, use the [operator testnet runbook](../docs/OPERATOR_TESTNET.md).
