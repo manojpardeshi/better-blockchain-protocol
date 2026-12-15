@@ -1045,6 +1045,9 @@ class RemoteNetwork:
     members (SPEC §5.5).
     """
 
+    cafile: str | None = None            # class defaults: plain-HTTP, no operator listeners
+    admin_urls: dict = {}
+
     def __init__(self, directory: dict, *, timeout: float = 5.0, registry: Registry | None = None,
                  committees: dict | None = None, cafile: str | None = None, admin_urls: dict | None = None):
         self.registry = registry or Registry()
@@ -1065,7 +1068,12 @@ class RemoteNetwork:
 
     def _tls(self, url: str) -> dict:
         """The transport settings of a client for ``url``: CA bundle and operator listener."""
-        return {"cafile": self.cafile, "admin_url": self.admin_urls.get(url.rstrip("/"))}
+        out = {}
+        if self.cafile is not None:
+            out["cafile"] = self.cafile
+        if url.rstrip("/") in self.admin_urls:
+            out["admin_url"] = self.admin_urls[url.rstrip("/")]
+        return out
 
     @classmethod
     def from_directory(cls, d: dict, *, base: str | None = None, **kw) -> "RemoteNetwork":
