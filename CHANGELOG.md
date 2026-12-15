@@ -14,6 +14,12 @@ All notable changes to this project are documented in this file. The format is b
   `claim-bond` and `exposure`. Wallets now collect equivocation proofs from the votes they see.
 
 ### Changed
+- Rust witness: `ed25519-dalek` 2 to 3 (`curve25519-dalek` 4.1.3 to 5.1.0), which removes
+  RUSTSEC-2026-0620; the `cargo audit --ignore` for it is gone. The minimum Rust version rises
+  from 1.75 to 1.89 (required by the new crates' dependencies). Verification verdicts are unchanged
+  and are pinned by new `ed25519_edge` golden vectors (non-canonical S, small-order and
+  mixed-order keys and R, bad lengths) checked against the reference for single and batch
+  verification.
 - Removed unused imports and variables flagged by the linter.
 - `TrustPolicy.convict` and gossip admit an equivocation proof only for a charter the holder
   knows that lists the witness (`verify_equivocation(proof, registry)`); a lock still checks
