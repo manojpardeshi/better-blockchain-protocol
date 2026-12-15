@@ -107,6 +107,19 @@ If a `pay` completes an earlier payment that had been left pending (for example 
 
 Payments are handed from holder to holder as files; no server stores them. Receiving the same payment twice is a no-op; a tampered or already-spent payment is rejected. **Back up the wallet directory**: it holds your key seeds and your dossier, and in Sigil the dossier is the money. There is no ledger to recover it from.
 
+### Running a witness (operators)
+
+A witness never creates its own store. Create it once, then start it; `run` refuses a missing, empty or foreign store. Never run `init-store` on a lost store: quarantine the key instead ([runbook](docs/OPERATOR_TESTNET.md#lost-store)).
+
+```sh
+python -m sigil.witnessd keygen --out w1.json
+python -m sigil.witnessd init-store --key w1.json --registry registry.json --constellation "$CID" --store w1.db   # once
+python -m sigil.witnessd run --key w1.json --registry registry.json --constellation "$CID" --store w1.db \
+    --host 0.0.0.0 --port 7000 --tls-cert w1.crt --tls-key w1.tls.key --admin-host 127.0.0.1 --admin-port 7900 --admin-token token
+```
+
+Stamps are sold only through the stamp desk (`python -m sigil.deskd`, see [WIRE.md](docs/WIRE.md#stamps-are-sold-through-a-desk)); a witness does not sell them to the public. [`deploy/`](deploy/README.md) has supervised templates.
+
 ### Wallet safety: encryption, locking, backup
 
 - **Encrypted keys.** `init` encrypts `keys.json` (scrypt, n=2^17, r=8, p=1, then ChaCha20-Poly1305; the parameters and salt live in the versioned envelope and are authenticated) whenever a passphrase is available, in this order: `--passphrase-file FILE`, `$SIGIL_WALLET_PASSPHRASE`, or a `getpass` prompt on a terminal (asked twice on creation). The passphrase is never accepted as an argument value. `init --no-encrypt` keeps plaintext; with no terminal and no passphrase source, `init` falls back to plaintext and says so in a `warning` field (set `SIGIL_REQUIRE_ENCRYPTION=1` to make that an error). Decrypted seeds are held in memory only. Plaintext wallets still load; `encrypt-keys` migrates one (verified by decrypting before the atomic replace) and `change-passphrase [--new-passphrase-file F | $SIGIL_WALLET_NEW_PASSPHRASE]` re-encrypts. A wrong passphrase gives a JSON `PassphraseError` and leaves the wallet untouched. **A forgotten passphrase cannot be recovered.**
@@ -131,19 +144,23 @@ Payments are handed from holder to holder as files; no server stores them. Recei
 | `sigil/charter.py` | Constellation charters, membership rotation and successor committees |
 | `sigil/succession.py` | Successor committees (SPEC §5.5): standby members, mirror acks, heartbeats, dead-man takeover |
 | `sigil/stamps.py` | Blind RSA stamps for paying witnesses |
+| `sigil/desk.py`, `sigil/deskd.py`, `sigil/stampdesk_client.py` | The stamp desk: sells stamps for a Sigil payment (purchase state machine in `desk.db`), its daemon (`python -m sigil.deskd`), and the buyer behind `cli buy-stamps` ([design/PAID_STAMPS.md](docs/design/PAID_STAMPS.md)) |
 | `sigil/network.py` | In-process simulated network with fault injection |
-| `sigil/server.py`, `sigil/witnessd.py` | Wire protocol v0 (JSON over HTTP, including operator-only rotation and succession calls) and the witness and standby daemons |
-| `sigil/bonds.py`, `sigil/auditor.py`, `sigil/exposure.py` | Witness bonds: signed bonds document, bond verification and cover; the auditor service that countersigns a claim; the local exposure estimate and wallet cap ([design/BONDS.md](docs/design/BONDS.md)) |
+| `sigil/server.py`, `sigil/witnessd.py` | Wire protocol v0 (JSON over HTTP or HTTPS, with operator calls optionally on a separate listener) and the witness and standby daemons, including the one-time `init-store` |
+| `sigil/bonds.py`, `sigil/auditor.py`, `sigil/exposure.py` | Witness bonds: signed bonds document, bond verification and cover; the auditor service (`python -m sigil.auditor`) that countersigns a claim; the local exposure estimate and wallet cap ([design/BONDS.md](docs/design/BONDS.md)) |
 | `sigil/ratelimit.py` | Admission control: per-client rate limit (on by default off loopback), connection caps |
-| `rust/sigil-witness` | The Rust witness: wire-compatible drop-in for the Python daemon (spend, release, status, rotation, succession with standby members, stamps, gossip storage) |
-| `tests/` | Payments, security, recovery, rotation, succession, durability, deep confirmation, fuzzing, adversarial model checking |
+| `rust/sigil-witness` | The Rust witness: wire-compatible drop-in for the Python daemon (spend, release, status, rotation, succession with standby members, stamps, gossip storage, bonds document, TLS and the operator listener). Witness side only: no Rust wallet, desk or auditor |
+| `deploy/` | Templates for one operator's one witness: hardened systemd units and a TLS compose file ([deploy/README.md](deploy/README.md)); checked statically only |
+| `testnet/` | Local multi-process testnet, `testnet.preflight` (endpoint checks, `--require-tls`) and `testnet.drills` (`testnet/drills.py`: repo-verifiable operator drills) |
+| `tests/` | Payments, security, recovery, rotation, succession, durability and crash consistency, deep confirmation, fuzzing, adversarial model checking, red-team regressions; `tests/integration/` runs real daemon processes and the chaos harness |
+| `formal/` | TLA+ models, the TLAPS proofs and TLC configurations (`formal/check.sh`) |
 
 ## Status
 
-Scope and designs for a real-value v1 (a draft, not a readiness claim): [docs/V1_SCOPE.md](docs/V1_SCOPE.md), with implementation designs for [paid stamps](docs/design/PAID_STAMPS.md) and [witness bonds](docs/design/BONDS.md). The [release-gate register](docs/RELEASE_GATES.md) lists the evidence still required.
+Scope for a real-value v1 (a draft, not a readiness claim): [docs/V1_SCOPE.md](docs/V1_SCOPE.md). The designs for [paid stamps](docs/design/PAID_STAMPS.md) and [witness bonds](docs/design/BONDS.md) are implemented as v1 candidates. The [release-gate register](docs/RELEASE_GATES.md) lists the evidence still required, and [docs/AUDIT_PACKAGE.md](docs/AUDIT_PACKAGE.md) is the hand-off index for an outside auditor (scope, evidence and what it does not show, findings, how to reproduce, what was never run).
 
 This is a **research prototype**: a complete reference implementation of the v0 draft, with an in-process network simulation.
-A witness daemon listening on a non-loopback address limits each client to 20 requests per second (bursts of 100; `--rate-limit 0` disables it) and bounds what one request can make it store ([WIRE.md "Admission control"](docs/WIRE.md#admission-control), [AI_THREAT_MODEL §2.6](docs/AI_THREAT_MODEL.md#26-resource-exhaustion-t5)). It hasn't been audited. Its JSON-over-HTTP transport is suitable for local testing, but no public, independently operated testnet has been run yet. The [operator testnet runbook](docs/OPERATOR_TESTNET.md) records the deployment and recovery checks needed before outside operators join. The whitepaper's [limits and open problems](docs/WHITEPAPER.md#10-limits-and-open-problems) section lists what is still unsolved: dossier growth for payees that hold none of a coin's history (recursive proofs; payers already leave out what the payee holds, and witness records shrink to bare checkpoint entries at each rotation: [COMPACTION.md](docs/COMPACTION.md)), shared-state applications, the limits of constellation succession, and verification of the code itself (the protocol's safety theorem is machine-checked for unbounded sizes, also under rotation and succession: [VERIFICATION.md](docs/VERIFICATION.md)).
+A witness daemon listening on a non-loopback address limits each client to 20 requests per second (bursts of 100; `--rate-limit 0` disables it) and bounds what one request can make it store ([WIRE.md "Admission control"](docs/WIRE.md#admission-control), [AI_THREAT_MODEL §2.6](docs/AI_THREAT_MODEL.md#26-resource-exhaustion-t5)). It hasn't been audited. Both daemons terminate TLS themselves, refuse to listen on a non-loopback address without it, can serve operator calls on a separate listener, and start only from a store that `init-store` created ([WIRE.md](docs/WIRE.md#transport-security)); but no public, independently operated testnet has been run yet, the Docker images and systemd templates in `deploy/` have never been built or started on a host, and stamp cost and bond sizing have not been measured. The [operator testnet runbook](docs/OPERATOR_TESTNET.md) records the deployment and recovery checks needed before outside operators join. The whitepaper's [limits and open problems](docs/WHITEPAPER.md#10-limits-and-open-problems) section lists what is still unsolved: dossier growth for payees that hold none of a coin's history (recursive proofs; payers already leave out what the payee holds, and witness records shrink to bare checkpoint entries at each rotation: [COMPACTION.md](docs/COMPACTION.md)), shared-state applications, the limits of constellation succession, and verification of the code itself (the protocol's safety theorem is machine-checked for unbounded sizes, also under rotation and succession: [VERIFICATION.md](docs/VERIFICATION.md)).
 
 Sigil v0 assumes Ed25519 signatures remain unforgeable. A sufficiently capable quantum computer could forge owner unlocks and witness votes. The [post-quantum migration plan](docs/AI_THREAT_MODEL.md#6-crypto-agility-and-the-post-quantum-plan-t8) describes proposed changes and the open question of how to authenticate existing payment histories.
 

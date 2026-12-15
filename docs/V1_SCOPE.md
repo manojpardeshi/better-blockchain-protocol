@@ -7,14 +7,17 @@ which assumptions and limits a deployment must enforce. It does not certify
 that any gate in [RELEASE_GATES.md](RELEASE_GATES.md) is met; section 7 maps the
 gates to repository work and to what stays external.
 
-Every statement about current behaviour was checked against the code at commit
-`0c43c44` (function names are given so it can be re-checked). Items marked
-**Proposal** are recommendations for the v1 owner; they are not implemented and
-the numbers are starting points that need measurement. Items marked **OPEN
+Statements about current behaviour were first checked against the code at commit
+`0c43c44` and have been brought up to date with the stamp desk, bonds, TLS,
+wallet-safety and `init-store` work (function names are given so they can be
+re-checked; the candidate's commit is recorded at tagging time,
+[AUDIT_PACKAGE.md](AUDIT_PACKAGE.md)). Items marked
+**Proposal** are recommendations for the v1 owner; they are not enforced by the
+network and the numbers are starting points that need measurement. Items marked **OPEN
 QUESTION** are places where a decision made so far does not match the code.
 
-Companion designs (implementation-ready, not yet implemented):
-[PAID_STAMPS.md](design/PAID_STAMPS.md), [BONDS.md](design/BONDS.md).
+Companion designs (both implemented; neither measured nor drilled with outside
+parties): [PAID_STAMPS.md](design/PAID_STAMPS.md), [BONDS.md](design/BONDS.md).
 
 ## 1. Supported flows
 
@@ -139,9 +142,11 @@ version (`proofs.verify_seal`).
 **Proposal.** Every home that accepts value from outside its operators runs
 witnesses with `--stamps` and the stamp desk of [PAID_STAMPS.md](design/PAID_STAMPS.md),
 **plus** the per-client rate limit (on by default off loopback). `sell_stamp` is
-operator-only and the desk is how stamps are sold (implemented; PAID_STAMPS.md),
-so a `--stamps` home without a running desk sells nothing to the public, and a
-home whose operator hands the stamp token to anyone limits nothing. Closed pilots may run without stamps.
+operator-only (admin token or the scoped `--stamp-token`) and the desk is how
+stamps are sold (implemented; PAID_STAMPS.md), so a `--stamps` home without a
+running desk sells nothing to the public, and a home whose operator hands the
+stamp token to anyone limits nothing. The price, starter allowance and desk
+sizing are not measured. Closed pilots may run without stamps.
 
 Cost model for sizing: the reference wallet asks every witness of the home to
 vote on every input (`request_seal`), so a one-input payment uses n stamps (one
@@ -180,13 +185,10 @@ cannot be received until recursive proofs or issuer redemption exist (both
 excluded). A policy change (`TrustPolicy.trust`, a conviction) clears the verifier's
 cache, after which a very old coin counts as new again.
 
-Not yet enforced end to end: `cli.cmd_receive` (a file `open`/`json.load` followed by
-`Dossier.from_json(json.dumps(...))`) and `Wallet`'s own `TrustPolicy` still use the
-defaults without the byte cap, because `cmd_receive` does not pass `limits` to
-`from_json` and does not stat the file first. The helper is
-`TrustPolicy.limits.check_size_of(os.path.getsize(path))` before reading, and
-`Dossier.from_json(text, policy.limits)`; the call-site change belongs in
-`sigil/cli.py` (workstream owner of the CLI).
+The CLI applies the policy limits to files it reads from strangers: `cli.cmd_receive`
+checks the payment file's size with `TrustPolicy.limits.check_size_of` before
+reading it and parses with `Dossier.from_json(text, policy.limits)`, and the
+`claim-bond --bond` file is read the same way (`cli._load_entry`, DOS-1).
 
 ### 5.2 Value exposure per constellation relative to bonds
 
@@ -212,7 +214,12 @@ and the operator's published policy:
   figure, and publishes the cap it follows.
 
 This is a local policy, not network enforcement; it protects only holders who
-run it. See BONDS.md for what a bond does and does not cover.
+run it. See BONDS.md for what a bond does and does not cover. **Implemented:**
+`cli bonds` verifies published bonds and prints the cover, `cli exposure`
+compares holdings with the cover and takes `--max-home-exposure` and
+`--wallet-cap`, and a wallet cap set that way is saved and checked by
+`Wallet.receive` (`sigil/exposure.py`). The 0.5 haircut, the bond sizes and the
+auditors are still proposals.
 
 ### 5.3 Other limits
 
@@ -230,13 +237,15 @@ run it. See BONDS.md for what a bond does and does not cover.
 
 ## 6. Data-loss facts
 
-* **The wallet directory is the money.** `keys.json` (seeds) and `dossier.json`
+* **The wallet directory is the money.** `keys.json` (seeds, encrypted with a
+  passphrase by default: README "Wallet safety") and `dossier.json`
   (proofs that the parcels exist and are unspent-by-design) are both required.
   Losing either loses the funds; there is no ledger to rebuild from
   (`wallet_store.py` header, README). `state.json` holds holdings, pledges,
   pending transitions, issued addresses and **bought stamps**. Back up the whole
-  directory before and after state-changing commands; run one state-changing
-  command at a time per directory.
+  directory before and after state-changing commands (`cli backup`); every
+  state-changing command holds an exclusive lock on the directory, so a second
+  one fails with `WalletBusy` (or waits with `--lock-timeout`).
 * `Wallet.prune` drops history no longer needed; auto-prune after `pay` means an
   old dossier backup does not contain later history. Back up after each change.
 * Pending payments (`pending`, `recover-payment`) live only in the wallet
@@ -252,7 +261,9 @@ run it. See BONDS.md for what a bond does and does not cover.
   wallet's own proofs, because a bond claim needs a proof that may exist
   nowhere else.
 * Witness private keys, admin tokens and stamp keys are plain files (mode 0600);
-  there is no HSM or encrypted-at-rest support.
+  there is no HSM or encrypted-at-rest support for them. (Wallet keys, a desk's
+  wallet included when given a passphrase, are encrypted; the witness, desk and
+  auditor signing-key files are not.)
 
 ## 7. Release-gate map
 
@@ -262,13 +273,13 @@ its external evidence exists.
 
 | Gate | Repo work that supports it | What stays external |
 |---|---|---|
-| **A1** reproducible build and local faults | Existing: `python3 -m unittest discover`, local testnet, SIGKILL harness, Compose smoke, chaos workflow (`tests/integration/chaos`). New with v1: tests listed in PAID_STAMPS.md section 11 and BONDS.md section 9 must be in the default suite. | Running them on the pilot commit and retaining CI links and triage. |
-| **A2** independent identity and protected endpoints | `testnet/preflight.py` (checks exact directory); PAID_STAMPS adds an admin-token requirement for `sell_stamp`, so the existing admin-path checks cover it; preflight should also verify that `/v0/sell_stamp` answers 403 without a token (PAID_STAMPS task 14). | Distinct operators, hosts, keys and stores; TLS; proof that admin paths refuse outsiders; operator attestations. |
-| **A3** independent payments and fault recovery | Acceptance drills are written (`OPERATOR_TESTNET.md`); add a paid-stamp purchase drill and a bond-claim drill (new tests above as the local rehearsal). | Running drills with separate outside operators and an independent client; drill logs. |
-| **A4** operations and incident control | Runbook, preflight, key-quarantine text; add desk backup and restore steps (wallet dir, `desk.db`) to the runbook. | Operators' monitoring, backups, on-call, restore drills, key quarantine in practice. |
-| **B1** bounded v1 scope and sustained independent operation | This document is the scope draft; the section 5.1 validator limits are enforced and tested (5.2 and 5.3 remain proposals); exclusions are enforced in help text. | Three or more outside-run constellations operating over time; incident record; owner acceptance of residual risk. |
-| **B2** measured economics and enforceable exposure | PAID_STAMPS gives the paid-stamp gate (`paid_stamp_gate` in `research/economics.py` can then be true); BONDS gives bond publication, verification, claim path and an exposure estimator; probes exist (`research/stamp_cost_probe.py`, `rust_stamp_cost_probe.py`). | Real cost measurements on production hardware, real bond assets and homes, independent auditors who actually sign claims, a rehearsed claim, and **enforcement** of exposure caps (a holder policy, not a network rule: BONDS section 6). |
-| **B3** independent audit and remediation | Freeze a candidate commit; keep SPEC, threat model and the two designs consistent with code; fix findings. | The audit itself and independent retest. |
+| **A1** reproducible build and local faults | Existing: `python3 -m unittest discover`, local testnet, `python -m testnet.drills`, SIGKILL harness and crash sweep (`tests/test_crash_sweep.py`, `tests/integration/test_crash_burst.py`), Compose smoke (opt-in), chaos workflow (`tests/integration/chaos`), lint and dependency audit in CI. The desk and bond tests (PAID_STAMPS.md section 11, BONDS.md section 9) are in the default and integration suites. Every command is listed in [AUDIT_PACKAGE.md](AUDIT_PACKAGE.md) section 7. | Running them on the pilot commit and retaining CI links and triage. The nightly fuzz and Kani workflow and the Docker image build have not been executed. |
+| **A2** independent identity and protected endpoints | `testnet/preflight.py` (checks the exact directory; `--require-tls` also checks HTTPS, certificate verification and that an unauthenticated operator call is refused); TLS and the separate admin listener in both daemons; `sell_stamp` needs the admin or scoped stamp token; hardened templates in `deploy/` (checked statically only). | Distinct operators, hosts, keys and stores; real certificates; proof that the admin listener is unreachable from outside; operator attestations. |
+| **A3** independent payments and fault recovery | Acceptance drills are written (`OPERATOR_TESTNET.md`), with a local rehearsal in `testnet/drills.py`; the paid-stamp purchase is rehearsed by `tests/integration/test_deskd.py` and `test_desk_crash.py`; the bond claim is rehearsed in `tests/integration/test_bond_claim.py` (in-process witnesses behind real HTTP; **not** separate daemon processes) and written as a manual drill. | Running drills with separate outside operators and an independent client; drill logs; a bond claim against real daemons and auditors. |
+| **A4** operations and incident control | Runbook, preflight, key-quarantine text, desk backup note (wallet directory, `desk.db`), `init-store` and the refusal to start from a lost store, wallet backup and restore, and their local drills (`testnet.drills`). | Operators' monitoring, backups, on-call, restore drills on real hosts, key quarantine in practice. |
+| **B1** bounded v1 scope and sustained independent operation | This document is the scope draft; the section 5.1 validator limits are enforced and tested (5.2 has a holder-side estimate and wallet cap, 5.3 remains proposals); exclusions are stated here and the swap library warns (`swap.ExperimentalSwapWarning`); `docs/WIRE.md` and the CLI help for swaps are still to do. | Three or more outside-run constellations operating over time; incident record; owner acceptance of residual risk. |
+| **B2** measured economics and enforceable exposure | The stamp desk gives the paid-stamp gate (`paid_stamp_gate` in `research/economics.py` can then be true); bonds give publication, verification, the auditor service, `claim-bond` and an exposure estimator with a wallet cap; probes exist (`research/stamp_cost_probe.py`, `rust_stamp_cost_probe.py`) but were not run on target hardware. | Real cost measurements on production hardware, real bond assets and homes, independent auditors who actually sign claims, a rehearsed claim, and **enforcement** of exposure caps (a holder policy, not a network rule: BONDS section 6). |
+| **B3** independent audit and remediation | [AUDIT_PACKAGE.md](AUDIT_PACKAGE.md) is the hand-off index; freeze a candidate commit (recorded at tagging); keep SPEC, threat model and the two designs consistent with code; fix findings. | The audit itself and independent retest. |
 | **B4** legal and final release decision | None (documentation only). | Counsel, final spec freeze, go/no-go. |
 
 ## 8. Open questions

@@ -30,7 +30,9 @@ contacts witnesses sequentially, verifies each vote, and the recipient verifies 
 | CPU | Intel Xeon (Cascade Lake, AVX-512), 4 vCPUs, reported at 2.10 GHz (2.80 GHz in an earlier session on the same image) |
 | Virtualisation | container inside a Firecracker microVM (kernel 6.18.44-fc), shared host |
 | Disk | virtio block device, ext4; raw `fdatasync` p50 0.17 ms, p99 0.5–1.2 ms during the run (it was bimodal at times, with p50 up to 4 ms between runs) |
-| Software | Python 3.13.16, `cryptography` 50.0.1 on OpenSSL 3.0.13; rustc 1.97.0, `ed25519-dalek` 2.2 (AVX2 backend), `blake2b_simd` 1, `redb` 2.6, `axum` 0.7 / `tokio` 1 |
+| Software | Python 3.13.16, `cryptography` 50.0.1 on OpenSSL 3.0.13; rustc 1.97.0, `ed25519-dalek` 2.2 (AVX2 backend; the source tree has since moved to `ed25519-dalek` 3.0.0 on `curve25519-dalek` 5.1.0, see the note below), `blake2b_simd` 1, `redb` 2.6, `axum` 0.7 / `tokio` 1 |
+
+**The numbers on this page predate the `ed25519-dalek` 3 upgrade and were not re-measured.** The Rust witness now verifies each signature on its own by default, and batch verification is opt-in (`--batch-verify`). Every "batch" figure below (the `0.65 ms (batch)` headline, the "Rust batch" columns, and the "saves 30-50%" remark) therefore describes a mode that is **off by default**; the single-verification columns describe the default behaviour but on dalek 2.2.
 
 The raw data is in [`bench/results.json`](../bench/results.json). It holds every run, the
 fsync probes taken before and after, and the machine description. Both published probes
@@ -303,7 +305,8 @@ full records; rotating to the same keys would compact them.
 * is a library plus the `sigil-witness` binary;
 * uses the same files and flags as `python -m sigil.witnessd`;
 * `run` takes `--key`, `--registry`, `--constellation`, `--store`, `--host`, `--port`,
-  `--stamps`, `--admin-token FILE` and `--adopt`;
+  `--stamps`, `--admin-token FILE`, `--tls-cert`/`--tls-key` and the admin listener flags;
+  a store is created once by `init-store` (with `--adopt` for a witness that joins by rotation);
 * also provides `keygen` and `genesis`;
 * reads key files `{"seed", "pk"}` and charter registries `{cid: [charter…]}` written by the
   Python daemon, and the reverse works too.
@@ -329,7 +332,7 @@ full records; rotating to the same keys would compact them.
   A new member is initialised with `init-store --adopt` (the harness does it) and waits for `/v0/adopt`.
 * §3.10 stamps: blind RSA-FDH selling (`/v0/sell_stamp`), one redemption per serial on SPEND,
   redeemed serials in the store, the key in `<store>.stamps.json` (the reference's file and
-  format, created on first use).
+  format, created by `init-store --stamps`, or by `run --init-stamps` on an existing store).
 * Gossip storage (WIRE.md "Gossip"): chains extend the witness's registry, fork evidence and
   equivocation proofs are kept with the reference's admission rules and caps.
 

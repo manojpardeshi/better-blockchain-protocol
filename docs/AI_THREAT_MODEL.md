@@ -275,8 +275,12 @@ keys, but can **destroy** the holder's money by deleting the only copy (the doss
   early agent spends, and a separately predeclared owner-only claw-back path.
   Choose the lock before delegation; a delay alone does not give the owner a
   recovery path.
-* **P1:** hardware-key and threshold-signing guidance for high-value holders;
-  encrypted, redundant dossier backup (the format already supports it).
+* **P1:** hardware-key and threshold-signing guidance for high-value holders.
+  **Partly done:** wallet keys are encrypted at rest (scrypt and ChaCha20-Poly1305,
+  README "Wallet safety"), a replaced `keys.json` is refused (WAL-5), and `cli backup`
+  and `restore` archive the wallet with digests. Not done: redundant off-site backup
+  is the operator's job, decrypted seeds still live in process memory, and
+  restoring an old backup can make a wallet sign a conflicting transition.
 * **P2:** operator key hygiene, HSM-backed witness keys, and short witness terms
   with long bond unbonding so a compromised operator key ages out quickly.
 
@@ -480,9 +484,11 @@ Auditor independence, availability, and actual bond value still need an operator
 policy. Arbitrary proof-only equivocation locks would retain the old flaw.
 
 Second, the **parameters are unspecified** (ROADMAP Phase 4:
-"Stamp pricing and bond sizing"). Nothing today says how large a bond must be
-relative to the value a constellation homes, or how stamps are priced against
-spam cost. An AI adversary optimises against whatever numbers are chosen:
+"Stamp pricing and bond sizing"). The mechanisms now exist (the stamp desk;
+bond publication, verification, the auditor service and `claim-bond`; a holder-side
+exposure estimate), but nothing says how large a bond must be relative to the
+value a constellation homes, or how stamps are priced against spam cost, and none
+of it has been measured or drilled with outside parties. An AI adversary optimises against whatever numbers are chosen:
 under-priced stamps → spam; under-sized bonds → profitable double-spend where
 gain > slashed bonds; griefing where the attacker burns others' stamps / forces
 recovery work for little cost.

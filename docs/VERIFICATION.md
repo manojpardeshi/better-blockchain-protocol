@@ -861,8 +861,8 @@ properties hold on small instances (machine-checked, with mutation tests); the
 real witness code refines the proved model on non-rotation schedules (tested);
 two concrete safety-relevant bugs in the reference witness were found,
 reproduced and fixed, with the fixed ADOPT model-checked; and the wallet's
-pledge discipline is model-checked and conformance-tested, with ten open
-wallet bugs reproduced (§4b).
+pledge discipline is model-checked and conformance-tested, with ten wallet
+bugs reproduced and fixed (§4b).
 
 ---
 

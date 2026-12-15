@@ -1,6 +1,7 @@
 # Design: witness bonds (publication, verification, claiming)
 
-Status: design for implementation. Verified against commit `0c43c44`. Companion
+Status: implemented (section 11 lists where the code differs from the text). Sections
+1 to 10 are the original design, written against commit `0c43c44`. Companion
 to [V1_SCOPE.md](../V1_SCOPE.md) and [PAID_STAMPS.md](PAID_STAMPS.md).
 
 Goal: a holder can find a witness's bond, check that it exists, is unspent and

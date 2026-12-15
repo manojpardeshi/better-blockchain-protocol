@@ -33,6 +33,25 @@ passing a two-constellation pilot drill does not complete that milestone.
 | **B3. Independent audit and remediation** — external cryptography/protocol auditors; maintainers fix findings | Give auditors the frozen candidate commit, [specification](SPEC.md), [threat model](AI_THREAT_MODEL.md), source, tests and pilot incident record. Re-run affected tests and drills after each fix. | Agreed audit scope and severity rubric, report, finding tracker, fix commits, retest results and residual-risk decisions. | Independent auditors review cryptography and protocol, serious findings are resolved and independently retested, and the reviewed candidate is the one proposed for release. This **cannot be completed by repo CI or an LLM review**. |
 | **B4. Legal and final release decision** — project owner and qualified counsel, with operator input | Review each intended asset, jurisdiction, custody/redemption promise and operator arrangement; freeze the v1 specification only after audit and gate evidence are reconciled. | Counsel's jurisdiction-specific advice, final specification and release commit, evidence index and explicit go/no-go record. | Counsel has addressed the intended deployment, the v1 specification matches the reviewed implementation and supported scope, and the project owner accepts the documented residual risks. This is an **external decision**, not a test result. |
 
+## Evidence pointers (links only; no gate is marked passed)
+
+These are where the repository's own evidence for each gate lives. Following a
+link does not satisfy the gate; the pass condition in the tables above still
+needs the retained evidence it names. [AUDIT_PACKAGE.md](AUDIT_PACKAGE.md) is the
+auditor's index (scope, evidence and its limits, findings, reproduction commands,
+unexecuted items).
+
+| Gate | Repository evidence to start from |
+|---|---|
+| A1 | `python3 -m unittest discover`; `.github/workflows/test.yml`, `chaos.yml`; `python -m testnet.drills`; [AUDIT_PACKAGE.md section 7](AUDIT_PACKAGE.md#7-how-to-reproduce-every-check) (every command) |
+| A2 | `python -m testnet.preflight --require-tls`; [WIRE.md transport security](WIRE.md#transport-security); [deploy/README.md](../deploy/README.md) (templates, statically checked only) |
+| A3 | [OPERATOR_TESTNET.md acceptance drills](OPERATOR_TESTNET.md#testnet-acceptance-drills); paid-stamp purchase: `tests/integration/test_deskd.py`, `test_desk_crash.py`; bond claim: [OPERATOR_TESTNET.md bond drill](OPERATOR_TESTNET.md#witness-bonds-post-publish-roll-over-claim-drill) (not yet run against separate daemon processes) |
+| A4 | [OPERATOR_TESTNET.md lost store](OPERATOR_TESTNET.md#lost-store); `python -m testnet.drills` (`lost_store_quarantine`, `wallet_backup_restore`); `init-store` refusal tests `tests/integration/test_store_init.py` |
+| B1 | [V1_SCOPE.md](V1_SCOPE.md) (draft scope and the gate map in its section 7) |
+| B2 | [ECONOMICS.md](ECONOMICS.md); [design/PAID_STAMPS.md](design/PAID_STAMPS.md) and [design/BONDS.md](design/BONDS.md) (implemented; unmeasured and undrilled with outside parties); `research/stamp_cost_probe.py` |
+| B3 | [AUDIT_PACKAGE.md](AUDIT_PACKAGE.md); [VERIFICATION.md](VERIFICATION.md); [AI_THREAT_MODEL.md](AI_THREAT_MODEL.md) section 3 and 3.1 |
+| B4 | none in the repository |
+
 Record a gate as *open* when evidence is absent or a drill fails. Do not infer
 real-value readiness from passing CI, the local Compose fixture, a worksheet,
 or this checklist.

@@ -122,4 +122,4 @@ Certificate issuance and renewal (the daemon reads its certificate once at start
 restart), log shipping, metrics and alerting, disk-space monitoring, backups of the key and store, and the reverse
 proxy for deployments that terminate TLS in front of the daemon (use `--insecure-http` only for that, on a private
 path). The Rust standby's heartbeat prober (`sigil-witness standby --members https://...`) verifies member
-certificates against the system roots, or `--ca-file` once that flag is wired into the CLI.
+certificates against the system roots, or against the bundle given with `--ca-file`.

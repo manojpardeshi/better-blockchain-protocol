@@ -9,6 +9,7 @@ All notable changes to this project are documented in this file. The format is b
 - Lint (ruff, clippy), dependency audit (pip-audit, cargo-audit) and nightly fuzz and Kani
   workflows.
 - `SECURITY.md`, `CONTRIBUTING.md` and this changelog.
+- `docs/AUDIT_PACKAGE.md`: the hand-off index for an outside auditor (scope, architecture map, evidence and its limits, findings history, residual-risk ranking, reproduction commands, unexecuted items). Status documents (README, ROADMAP, PROJECT_ANALYSIS, V1_SCOPE, BENCHMARKS) updated to the current code; no code changed.
 - Witness bonds (docs/design/BONDS.md): `GET /v0/bonds` and `--bonds` in both daemons, `witnessd
   bonds-sign`, `sigil/bonds.py`, the auditor service, and the CLI commands `bonds`, `gossip`,
   `claim-bond` and `exposure`. Wallets now collect equivocation proofs from the votes they see.
