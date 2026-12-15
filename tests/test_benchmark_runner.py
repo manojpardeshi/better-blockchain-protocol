@@ -147,6 +147,29 @@ class BenchmarkRunnerTests(unittest.TestCase):
         with open(self.output) as f:
             self.assertEqual(f.read(), "old result")
 
+    def test_quick_run_uses_the_same_temp_directory_for_stores_and_probes(self):
+        measurements = {"votes_per_s": 1, "pay_p50_ms": 1}
+        with (mock.patch.object(tempfile, "tempdir", self.tmp.name),
+              mock.patch.object(run_all.sys, "argv", ["run_all.py", "--quick", "--out", self.output]),
+              mock.patch.object(run_all, "preflight", return_value="test CPU"),
+              mock.patch.object(subprocess, "run") as machine_command,
+              mock.patch.object(run_all, "rust", return_value=measurements) as rust,
+              mock.patch.object(run_all, "sh", return_value=measurements) as python_child,
+              mock.patch.object(run_all, "http_server"),
+              mock.patch.object(run_all, "write_results"),
+              mock.patch.object(sys, "stdout", new_callable=io.StringIO)):
+            run_all.main()
+        machine_command.assert_any_call(("df", "-T", self.tmp.name), capture_output=True, text=True)
+        probes = [call.args for call in rust.call_args_list if call.args[0] == "fsync"]
+        durable = [call.args for call in rust.call_args_list if "redb" in call.args]
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(len(durable), 2)
+        for args in probes + durable:
+            self.assertEqual(args[args.index("--dir") + 1], self.tmp.name)
+        self.assertTrue(python_child.call_count)
+        for call in python_child.call_args_list:
+            self.assertEqual(call.kwargs["env"]["TMPDIR"], self.tmp.name)
+
     def test_http_server_reaps_witness_on_readiness_failure(self):
         startup_error = TimeoutError("test readiness timeout")
         started = []

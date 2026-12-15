@@ -152,7 +152,8 @@ def validate_http_result(result: dict, requested_n: int) -> None:
 
 
 def python(*args) -> dict:
-    return sh([*PY, *args])
+    # sh() starts children in ROOT, which can differ from the caller's current directory.
+    return sh([*PY, *args], env={**os.environ, "TMPDIR": tempfile.gettempdir()})
 
 
 def summary(runs: list, key: str) -> dict:
@@ -160,7 +161,7 @@ def summary(runs: list, key: str) -> dict:
     return {"median": statistics.median(xs), "min": min(xs), "max": max(xs), "runs": runs}
 
 
-def machine(cpu: str) -> dict:
+def machine(cpu: str, storage_dir: str) -> dict:
     def cmd(*c):
         try:
             return subprocess.run(c, capture_output=True, text=True).stdout.strip()
@@ -170,7 +171,7 @@ def machine(cpu: str) -> dict:
     import ssl
     return {"cpu": cpu, "cores": os.cpu_count(), "kernel": platform.release(), "python": platform.python_version(),
             "cryptography": cryptography.__version__, "openssl": ssl.OPENSSL_VERSION, "rustc": cmd("rustc", "--version"),
-            "filesystem": cmd("df", "-T", "/tmp"), "virtualisation": cmd("systemd-detect-virt") or "unknown",
+            "filesystem": cmd("df", "-T", storage_dir), "virtualisation": cmd("systemd-detect-virt") or "unknown",
             "date": time.strftime("%Y-%m-%d %H:%M:%S %Z")}
 
 
@@ -206,16 +207,17 @@ def main():
     except (RuntimeError, ValueError) as e:
         ap.error(str(e))
     q = (lambda full, quick: quick if a.quick else full)
-    res = {"machine": machine(cpu), "fsync": [rust("fsync", "--iters", "500")]}
+    storage_dir = tempfile.gettempdir()
+    res = {"machine": machine(cpu, storage_dir), "fsync": [rust("fsync", "--iters", "500", "--dir", storage_dir)]}
 
     print("in-process votes/s ...", flush=True)
     inproc = {k: [] for k in ("rust_memory_1t", "python_memory", "rust_redb_1t", "python_sqlite", "rust_redb_32t", "rust_memory_4t")}
     for _ in range(reps):
         inproc["rust_memory_1t"].append(rust("inproc", "--n", q("20000", "3000"), "--threads", "1", "--store", "memory", pin="0"))
         inproc["python_memory"].append(python("inproc", "--n", q("3000", "500")))
-        inproc["rust_redb_1t"].append(rust("inproc", "--n", q("1500", "300"), "--threads", "1", "--store", "redb"))
+        inproc["rust_redb_1t"].append(rust("inproc", "--n", q("1500", "300"), "--threads", "1", "--store", "redb", "--dir", storage_dir))
         inproc["python_sqlite"].append(python("inproc", "--n", q("1500", "300"), "--store"))
-        inproc["rust_redb_32t"].append(rust("inproc", "--n", q("20000", "3000"), "--threads", "32", "--store", "redb"))
+        inproc["rust_redb_32t"].append(rust("inproc", "--n", q("20000", "3000"), "--threads", "32", "--store", "redb", "--dir", storage_dir))
         inproc["rust_memory_4t"].append(rust("inproc", "--n", q("40000", "4000"), "--threads", "4", "--store", "memory"))
     res["inproc"] = {k: summary(v, "votes_per_s") for k, v in inproc.items()}
 
@@ -251,7 +253,7 @@ def main():
 
     print("holder-side dossier verification ...", flush=True)
     res["dossier"] = python("dossier", "--lengths", q("1,10,100,1000", "1,10,100"))
-    res["fsync"].append(rust("fsync", "--iters", "500"))
+    res["fsync"].append(rust("fsync", "--iters", "500", "--dir", storage_dir))
 
     write_results(a.out, res)
     print(json.dumps({"inproc": {k: round(v["median"]) for k, v in res["inproc"].items()},
