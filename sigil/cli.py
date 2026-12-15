@@ -19,6 +19,16 @@ Commands (all print JSON on stdout):
                                          holding a swap we authorised, completed by the
                                          other party, also completes it here)
     export-dossier                       the whole dossier
+    encrypt-keys                         encrypt a plaintext keys.json with a passphrase
+    change-passphrase                    re-encrypt keys.json under a new passphrase
+    backup --out FILE [--allow-plaintext-keys]
+                                         archive the wallet directory (keys as stored)
+    restore FILE                         unpack a backup into a NEW wallet directory (--wallet)
+
+Wallet keys are encrypted by ``init`` whenever a passphrase is available (--passphrase-file,
+$SIGIL_WALLET_PASSPHRASE, or a terminal prompt); --no-encrypt opts out. Read-only commands
+(balance, assets, pending, export-dossier) never need the passphrase. State-changing
+commands hold an exclusive flock on the wallet directory (--lock-timeout to wait).
 
 Payments are holder-to-holder file hand-offs: no server stores them. A
 payment file is ``{"dossier": <ancestry dossier>, "refs": [ref, ...]}``.
@@ -31,9 +41,16 @@ The wallet directory holds money (see sigil/wallet_store.py): back it up.
 """
 
 import argparse
+import getpass
+import hashlib
+import io
 import json
 import os
 import sys
+import shutil
+import tarfile
+import tempfile
+import time
 
 from . import locks, model, wallet_store
 from .network import Network
@@ -57,15 +74,58 @@ def _network(path: str | None):
     return RemoteNetwork(d)
 
 
-def _load(args, *, recovery_tid: str | None = None, local: bool = False) -> Wallet:
+def _read_secret_file(path: str) -> str:
+    with open(path, encoding="utf-8") as f:
+        return f.read().removesuffix("\n").removesuffix("\r")
+
+
+def _can_prompt() -> bool:
+    return sys.stdin is not None and sys.stdin.isatty() and not os.environ.get("SIGIL_WALLET_NO_PROMPT")
+
+
+def _passphrase(args, *, new: bool = False, confirm: bool = False) -> str | None:
+    """Passphrase from --passphrase-file, then $SIGIL_WALLET_PASSPHRASE, then a terminal prompt.
+
+    ``new=True`` reads the new passphrase of change-passphrase (--new-passphrase-file,
+    $SIGIL_WALLET_NEW_PASSPHRASE). Never taken from an argument value. None if no source."""
+    f = getattr(args, "new_passphrase_file" if new else "passphrase_file", None)
+    env = os.environ.get("SIGIL_WALLET_NEW_PASSPHRASE" if new else "SIGIL_WALLET_PASSPHRASE")
+    if f is not None:
+        pw = _read_secret_file(f)
+    elif env is not None:
+        pw = env
+    elif _can_prompt():
+        pw = getpass.getpass("New wallet passphrase: " if new else "Wallet passphrase: ")
+        if confirm and getpass.getpass("Repeat passphrase: ") != pw:
+            raise CliError("passphrases do not match")
+    else:
+        return None
+    if not pw:
+        raise CliError("the passphrase must not be empty")
+    return pw
+
+
+def _need_passphrase(args, **kw) -> str:
+    pw = _passphrase(args, **kw)
+    if pw is None:
+        raise wallet_store.PassphraseError("a passphrase is required "
+                                           "(--passphrase-file, SIGIL_WALLET_PASSPHRASE, or a terminal prompt)")
+    return pw
+
+
+def _load(args, *, recovery_tid: str | None = None, local: bool = False, keys: bool = True) -> Wallet:
+    """Load the wallet. ``keys=False`` (read-only commands) never asks for the passphrase."""
     if not wallet_store.exists(args.wallet):
         raise CliError(f"no wallet at {args.wallet} (run init)")
+    pw = _passphrase(args) if keys and wallet_store.keys_encrypted(args.wallet) else None
     if local:
-        return wallet_store.load(args.wallet, Network())
+        return wallet_store.load(args.wallet, Network(), pw, keys=keys)
     if recovery_tid is None:
-        w = wallet_store.load(args.wallet, _network(args.directory))
+        w = wallet_store.load(args.wallet, _network(args.directory), pw, keys=keys)
     else:
-        w = wallet_store.load_for_recovery(args.wallet, recovery_tid, lambda: _network(args.directory))
+        w = wallet_store.load_for_recovery(args.wallet, recovery_tid, lambda: _network(args.directory), pw)
+    if not keys:
+        return w
     # Every authorisation is saved before any witness sees it (also on retries).
     w.on_pledge = lambda w: wallet_store.save(w, args.wallet)
     return w
@@ -103,10 +163,23 @@ def cmd_init(args):
             if any(entry.name != ".init.lock" for entry in entries):
                 raise CliError(f"wallet directory is not empty: {args.wallet}")
         w = Wallet(args.name, net, args.home, deep_threshold=args.deep_threshold)
+        pw = None if args.no_encrypt else _passphrase(args, confirm=True)
+        out = {"wallet": args.wallet, "name": w.name, "home": w.home}
+        if pw is not None:
+            w._keystore = wallet_store.KeyStore.new(pw)
+            out["encrypted"] = True
+        else:
+            if not args.no_encrypt and os.environ.get("SIGIL_REQUIRE_ENCRYPTION"):
+                raise wallet_store.PassphraseError("SIGIL_REQUIRE_ENCRYPTION is set but no passphrase was given")
+            out["encrypted"] = False
+            if not args.no_encrypt:
+                out["warning"] = ("no passphrase available (no terminal, --passphrase-file or "
+                                  "SIGIL_WALLET_PASSPHRASE): the keys are stored UNENCRYPTED; "
+                                  "run encrypt-keys")
         wallet_store.save(w, args.wallet)
     finally:
         os.unlink(lock)
-    return {"wallet": args.wallet, "name": w.name, "home": w.home}
+    return out
 
 
 def cmd_address(args):
@@ -145,7 +218,7 @@ def cmd_mint(args):
 
 
 def cmd_balance(args):
-    w = _load(args, local=True)
+    w = _load(args, local=True, keys=False)
     if args.asset:
         return {args.asset: w.balance(args.asset)}
     return _balances(w)
@@ -158,7 +231,7 @@ def cmd_pending(args):
 
 
 def cmd_assets(args):
-    w = _load(args, local=True)
+    w = _load(args, local=True, keys=False)
     return [{"asset": a, "name": _asset_name(w, a), "balance": b} for a, b in _balances(w).items()]
 
 
@@ -327,15 +400,135 @@ def cmd_receive(args):
 
 
 def cmd_export_dossier(args):
-    return json.loads(_load(args).dossier.to_json())
+    return json.loads(_load(args, keys=False).dossier.to_json())
+
+
+def cmd_encrypt_keys(args):
+    if wallet_store.keys_encrypted(args.wallet):
+        raise CliError("keys are already encrypted (use change-passphrase)")
+    n = wallet_store.encrypt_keys(args.wallet, _need_passphrase(args, confirm=True))
+    return {"wallet": args.wallet, "encrypted": True, "keys": n}
+
+
+def cmd_change_passphrase(args):
+    old = _need_passphrase(args)
+    n = wallet_store.change_passphrase(args.wallet, old, _need_passphrase(args, new=True, confirm=True))
+    return {"wallet": args.wallet, "encrypted": True, "keys": n}
+
+
+MANIFEST = "manifest.json"
+RESTORE_WARNING = (
+    "A restored backup is a snapshot. Anything done with this wallet after the backup is unknown to it: "
+    "(1) pledges (authorisations to spend, saved in state.json before witnesses see them) made later are "
+    "forgotten, so the restored wallet may select the same parcels and sign a conflicting transition, "
+    "which witnesses that already bound the first spend refuse and which can leave a parcel stuck; "
+    "(2) parcels received after the backup are missing from the dossier and holdings; "
+    "(3) keys created after the backup (addresses already given out) are missing, so money sent to them "
+    "cannot be spent. Restore only to recover from loss, never run the old and new wallet together, "
+    "and do not treat the restored balance as final until payers confirm what they sent.")
+
+
+def _skip(name: str) -> bool:
+    return name in (wallet_store.LOCK, ".init.lock") or name.startswith(".tmp-")
+
+
+def cmd_backup(args):
+    d = os.path.abspath(args.wallet)
+    if os.path.commonpath([d, os.path.abspath(args.out)]) == d:
+        raise CliError("write the backup outside the wallet directory")
+    if not args.allow_plaintext_keys and not wallet_store.keys_encrypted(args.wallet):
+        raise CliError("the wallet keys are not encrypted; run encrypt-keys first, or pass "
+                       "--allow-plaintext-keys to write an archive that anyone can spend from")
+    files = {}
+    for name in sorted(os.listdir(d)):
+        if _skip(name):
+            continue
+        path = os.path.join(d, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            raise CliError(f"unexpected entry in the wallet directory: {name}")
+        with open(path, "rb") as f:
+            files[name] = f.read()
+    manifest = {"v": 1, "created": int(time.time()), "encrypted_keys": wallet_store.keys_encrypted(args.wallet),
+                "files": {n: {"sha256": hashlib.sha256(b).hexdigest(), "blake2b": hashlib.blake2b(b).hexdigest(),
+                              "size": len(b)} for n, b in files.items()}}
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, data in [(MANIFEST, json.dumps(manifest, sort_keys=True).encode()), *files.items()]:
+            ti = tarfile.TarInfo(name)
+            ti.size, ti.mode, ti.mtime = len(data), 0o600, 0
+            tar.addfile(ti, io.BytesIO(data))
+    wallet_store._atomic_write(args.out, buf.getvalue(), 0o600, replace=False)
+    out = {"out": args.out, "files": sorted(files), "encrypted_keys": manifest["encrypted_keys"]}
+    if not manifest["encrypted_keys"]:
+        out["warning"] = "this archive contains PLAINTEXT secret keys: protect it like cash"
+    return out
+
+
+def _read_archive(path: str) -> dict:
+    """Parse and verify a backup; returns {name: bytes}. Rejects anything unexpected."""
+    try:
+        with tarfile.open(path, mode="r:") as tar:
+            members = tar.getmembers()
+            data = {}
+            for m in members:
+                name = m.name
+                if (not m.isfile() or name != os.path.basename(name) or name in ("", ".", "..")
+                        or "\\" in name or name in data or _skip(name)):
+                    raise CliError(f"unsafe or unexpected archive entry: {name!r}")
+                data[name] = tar.extractfile(m).read()
+    except (tarfile.TarError, EOFError) as e:
+        raise CliError(f"not a valid backup archive: {e}") from e
+    try:
+        manifest = json.loads(data.pop(MANIFEST))
+        listed = manifest["files"]
+        if manifest["v"] != 1 or set(listed) != set(data):
+            raise CliError("archive contents do not match its manifest")
+        for name, b in data.items():
+            if (hashlib.sha256(b).hexdigest() != listed[name]["sha256"]
+                    or hashlib.blake2b(b).hexdigest() != listed[name]["blake2b"]):
+                raise CliError(f"digest mismatch for {name}: the archive is corrupted or tampered with")
+    except (KeyError, TypeError, ValueError) as e:
+        raise CliError(f"backup manifest is missing or malformed: {e}") from e
+    if not {wallet_store.KEYS, wallet_store.STATE, wallet_store.DOSSIER} <= set(data):
+        raise CliError("archive lacks keys.json, state.json or dossier.json")
+    return data
+
+
+def cmd_restore(args):
+    target = os.path.abspath(args.wallet)
+    if os.path.islink(args.wallet) or os.path.lexists(args.wallet) and (
+            not os.path.isdir(args.wallet) or os.listdir(args.wallet)):
+        raise CliError(f"refusing to restore over an existing wallet or non-empty path: {args.wallet}")
+    data = _read_archive(args.archive)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=os.path.dirname(target), prefix=".restore-")
+    try:
+        os.chmod(tmp, 0o700)
+        for name, b in data.items():
+            wallet_store._atomic_write(os.path.join(tmp, name), b, 0o600)
+        os.rename(tmp, target)  # fails if target became a non-empty directory meanwhile
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return {"wallet": args.wallet, "files": sorted(data),
+            "encrypted_keys": wallet_store.keys_encrypted(args.wallet), "warning": RESTORE_WARNING}
+
+
+STATE_CHANGING = {"address", "issue", "mint", "pay", "recover-payment", "receive", "trust", "buy-stamps",
+                  "encrypt-keys", "change-passphrase", "backup"}
 
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sigil", description="Sigil command-line wallet")
     p.add_argument("--wallet", required=True, help="wallet directory (BACK IT UP)")
     p.add_argument("--directory", help="network directory JSON (optional for balance, assets, pending, and completed payment handoffs)")
+    p.add_argument("--passphrase-file", help="file holding the wallet passphrase (else $SIGIL_WALLET_PASSPHRASE, "
+                   "else a terminal prompt); there is deliberately no way to pass it as an argument")
+    p.add_argument("--lock-timeout", type=float, default=0.0,
+                   help="seconds to wait for another state-changing command on this wallet (default: fail at once)")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("init"); s.set_defaults(fn=cmd_init)
+    s.add_argument("--no-encrypt", action="store_true", help="store keys.json in plaintext (tests, automation)")
     s.add_argument("--home", required=True); s.add_argument("--name", default="wallet")
     s.add_argument("--deep-threshold", type=int, default=None)
     s = sub.add_parser("address"); s.set_defaults(fn=cmd_address); s.add_argument("--home")
@@ -361,6 +554,14 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("trust"); s.set_defaults(fn=cmd_trust); s.add_argument("cid")
     s = sub.add_parser("buy-stamps"); s.set_defaults(fn=cmd_buy_stamps)
     s.add_argument("cid"); s.add_argument("count", type=int)
+    s = sub.add_parser("encrypt-keys", help="encrypt a plaintext keys.json"); s.set_defaults(fn=cmd_encrypt_keys)
+    s = sub.add_parser("change-passphrase", help="re-encrypt keys.json under a new passphrase")
+    s.set_defaults(fn=cmd_change_passphrase)
+    s.add_argument("--new-passphrase-file", help="file with the new passphrase (else $SIGIL_WALLET_NEW_PASSPHRASE or prompt)")
+    s = sub.add_parser("backup", help="archive the wallet directory"); s.set_defaults(fn=cmd_backup)
+    s.add_argument("--out", required=True); s.add_argument("--allow-plaintext-keys", action="store_true")
+    s = sub.add_parser("restore", help="unpack a backup into a new wallet directory (--wallet)")
+    s.set_defaults(fn=cmd_restore); s.add_argument("archive")
     return p
 
 
@@ -369,11 +570,17 @@ def main(argv=None, out=None) -> int:
     out = out or sys.stdout
     p = parser()
     args = p.parse_args(argv)
-    if args.directory is None and args.cmd not in ("balance", "assets", "pending", "recover-payment"):
+    if args.directory is None and args.cmd not in ("balance", "assets", "pending", "recover-payment",
+                                                   "encrypt-keys", "change-passphrase", "backup", "restore"):
         p.error("--directory is required for this command")
     try:
-        result = args.fn(args)
-    except (CliError, InvalidDossier, SealFailed, ValueError, OSError) as e:
+        if args.cmd in STATE_CHANGING and wallet_store.exists(args.wallet):
+            # Held for the whole command, released by the kernel if we die.
+            with wallet_store.wallet_lock(args.wallet, args.lock_timeout):
+                result = args.fn(args)
+        else:
+            result = args.fn(args)
+    except (CliError, InvalidDossier, SealFailed, ValueError, OSError, wallet_store.WalletBusy) as e:
         print(json.dumps({"error": type(e).__name__, "message": str(e)}), file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True, indent=2), file=out)
