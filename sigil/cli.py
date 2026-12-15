@@ -363,13 +363,18 @@ def cmd_recover_payment(args):
 
 def cmd_receive(args):
     w = _load(args)
+    limits = w.policy.limits
     try:
+        # A payment file comes from a stranger: bound its size before reading or parsing it.
+        limits.check_size_of(os.path.getsize(args.payment))
         with open(args.payment) as f:
             obj = json.load(f)
-        dossier = Dossier.from_json(json.dumps(obj["dossier"]))
+        dossier = Dossier.from_json(json.dumps(obj["dossier"]), limits)
         refs = list(obj["refs"])
         ids = [model.parcel_id(r) for r in refs]
-    except (ValueError, KeyError, TypeError) as e:
+    except InvalidDossier:
+        raise
+    except (ValueError, KeyError, TypeError, RecursionError) as e:
         raise CliError(f"malformed payment file: {e}") from e
     # A multi-party transition (a swap) we authorised and the other party completed: record it
     # from their dossier (our wallet may lack an unlock it needs, e.g. after a crash).
