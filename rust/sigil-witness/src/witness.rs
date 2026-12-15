@@ -277,7 +277,7 @@ impl Witness {
     }
 
     /// [`Witness::open`]; with `adopt`, a fresh store does not join anything and waits for
-    /// ADOPT (`witnessd run --adopt`). A store that already joined is restored either way.
+    /// ADOPT (`witnessd init-store --adopt`). A store that already joined is restored either way.
     pub fn open_with(
         kp: KeyPair,
         mut registry: Registry,
@@ -314,7 +314,7 @@ impl Witness {
                 }
                 if chain.len() > 1 {
                     return Err(format!(
-                        "{} has rotated past version 0: a fresh store joins a later version only by ADOPT (start with --adopt)",
+                        "{} has rotated past version 0: a fresh store joins a later version only by ADOPT (initialise it with init-store --adopt)",
                         short(cid)
                     ));
                 }

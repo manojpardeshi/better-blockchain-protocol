@@ -9,6 +9,10 @@ state is the last value per ``(kind, key)``.
 Kinds:
 
 * ``pk``      -- the witness key this store belongs to (guards against mix-ups)
+* ``init``    -- the marker ``init-store`` writes last: ``{role, pk, constellation, join}``. A daemon
+  starts only from a store that carries it (or, for stores written before it existed, holds
+  a joined identity), so a lost or replaced store is refused instead of silently
+  rejoining with no memory of its votes
 * ``member``  -- ``[cid, version]`` the witness has joined
 * ``frozen``  -- hash of the successor charter the witness froze for (``true`` in older stores)
 * ``record``  -- key = sigil, value = the full ``Record`` as a dict
@@ -69,7 +73,7 @@ class WitnessStore:
     def load(self) -> dict:
         """Replay the log into the witness state, including its pinned stamp key."""
         state = {"pk": None, "member": None, "frozen": False, "records": {}, "stamps": set(),
-                 "stamp_key": None, "format": 0, "charters": {}}
+                 "stamp_key": None, "format": 0, "charters": {}, "init": None}
         for kind, key, value in self.db.execute("SELECT kind, key, value FROM log ORDER BY seq"):
             v = json.loads(value)
             if kind == "format":
@@ -85,7 +89,7 @@ class WitnessStore:
                 state["stamps"].add(key)
             elif kind == "stamp_key":
                 state["stamp_key"] = v
-            elif kind in ("pk", "member", "frozen"):
+            elif kind in ("pk", "member", "frozen", "init"):
                 state[kind] = v
         return state
 

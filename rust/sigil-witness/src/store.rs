@@ -8,8 +8,10 @@
 //! the canonical JSON of the current value. Kinds are those of `sigil/store.py`: `pk`,
 //! `member` (`[cid, version]`), `frozen` (the hash of the one successor charter the witness
 //! froze for), `record` (key = sigil, value = the record as the reference's `asdict(Record)`),
-//! `stamp` (key = a redeemed stamp serial), and `stamp_key` (the public key that keeps sold
-//! stamps valid across restarts). A standby member (`crate::succession`) uses the
+//! `stamp` (key = a redeemed stamp serial), `stamp_key` (the public key that keeps sold
+//! stamps valid across restarts) and `init` (the marker `init-store` writes last,
+//! `{role, pk, constellation, join}`: a daemon starts only from a store that carries it, or
+//! for stores older than the marker, a joined identity, so a lost store is refused). A standby member (`crate::succession`) uses the
 //! kinds of the reference's `StandbyStore`: `pk`, `standby` (`{constellation, version, since}`),
 //! `fenced` (`{constellation, version, charter}`) and `mirror` (key `"<version>|<sigil>"`, value
 //! that sigil's mirror log). Both also keep `charter` (key = a constellation id, value = the
@@ -72,6 +74,8 @@ pub struct Loaded {
     pub checkpoint: HashMap<String, Json>,
     /// Charter chains learned by gossip, ADOPT or STANDBY, keyed by constellation id.
     pub charters: HashMap<String, Json>,
+    /// The marker `init-store` writes last: `{role, pk, constellation, join}` (see `main.rs`).
+    pub init: Option<Json>,
 }
 
 /// Merge the charter chains a store kept into `registry` (`store.restore_charters`). Only chains
@@ -349,6 +353,7 @@ fn load(db: &Database) -> Result<Loaded, String> {
             "charter" => {
                 out.charters.insert(key.to_string(), value);
             }
+            "init" => out.init = Some(value),
             // A kind a later version wrote: skipped, so a store can roll back and forward.
             _ => {}
         }
