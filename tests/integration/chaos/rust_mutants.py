@@ -6,6 +6,8 @@ Each mutation must match exactly once, so a refactor cannot silently disarm it.
 
 * ``nopersist``: ``Witness::persist`` queues an empty batch, so records (votes, bindings)
   never reach the store and a SIGKILL makes the witness forget what it voted.
+* ``noawait``: SPEND replies without waiting for its batch to be durable (the reply can leave
+  before the commit), so a SIGKILL between reply and commit loses a vote a client holds.
 * ``noexpiry``: SPEND newly binds on an expired authorisation (SPEC §5.1 step 4).
 
 Building takes a few minutes the first time (``workdir/target`` is reused afterwards), so
@@ -22,6 +24,8 @@ MUTATIONS = {
     "nopersist": ("src/witness.rs",
                   'self.store.submit(vec![("record".into(), sigil.to_string(), rec.to_json())])',
                   "{ let _ = (sigil, rec); self.store.submit(vec![]) }"),
+    "noawait": ("src/server.rs", "app.w.store.wait_async(seq).await; // persist before answering (SPEC §5)",
+                "let _ = seq; // MUTANT: answer before the commit"),
     "noexpiry": ("src/witness.rs", "if now > expires {", "if false && now > expires {"),
 }
 

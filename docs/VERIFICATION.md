@@ -766,6 +766,46 @@ The last two chaos fixes make the code stricter than the models (rule 3 asks
 more members before releasing; succession asks before signing), so the
 verified properties still cover it.
 
+## 4d. Durability and validator-limit evidence (tests, not proofs)
+
+**Crash consistency of the Python store** (`tests/test_crash_sweep.py`, `tests/crash_sweep.py`).
+For SPEND, RELEASE, FREEZE, SETTLE and ADOPT a child process runs the operations against a SQLite
+connection that counts write statements (BEGIN, DELETE, INSERT, COMMIT) and calls `os._exit` just
+before or just after the K-th one, for every K and both phases (64 crash points: 12, 8, 4, 4, 4
+statements per scenario). The store is reopened and must be exactly the state before the interrupted
+operation (crash before COMMIT) or exactly the state after it (crash after COMMIT), compared with a
+deterministic baseline run; every answered vote must still be in STATUS and re-askable, a conflicting
+request must raise `Conflict` carrying that vote, and no `(sigil, gen)` may end with two tids. A
+torn-WAL test truncates the write-ahead log at about 100 offsets around every commit frame and checks
+each prefix opens to the state after the last commit wholly inside it. Seven in-memory mutants
+(`MUTANTS` in `crash_sweep.py`: records never persisted, answer before commit, a skipped release,
+freeze or settle write, ADOPT writing membership before records, a non-atomic batch) are each caught.
+
+**SIGKILL bursts against the real binaries** (`tests/integration/test_crash_burst.py`). The Rust
+`sigil-witness` and the Python `witnessd` are each SIGKILLed at a random moment during eight
+concurrent threads sending two conflicting SPENDs per sigil, restarted on the same store, for several
+seeds and kill cycles (`SIGIL_CRASH_SEEDS`, `SIGIL_CRASH_CYCLES`). Every vote a client received must
+still be in STATUS byte for byte, and asking again yields exactly one vote per sigil. This sharpens
+the chaos harness's S5 (which kills on a schedule under a wallet workload). The Python `nopersist`
+mutant is caught by default; the Rust `nopersist` and `noawait` (reply before commit) mutants with
+`SIGIL_CHAOS_RUST_MUTANTS=1`.
+
+**What this does not establish.** A killed process leaves the operating system's page cache intact, so
+neither test shows that a commit reached the disk; that rests on SQLite's `journal_mode=WAL` with
+`synchronous=FULL` (the WAL is fsynced at every commit; `tests/test_crash_sweep.py::Pragmas` pins both
+settings) and on redb's `Durability::Immediate` (`fdatasync` per commit) being honoured by the
+filesystem and drive. The torn-WAL test emulates losing an unsynced tail, not a drive that acknowledges
+an fsync it did not perform. Only the Python store is swept statement by statement; the Rust store is
+covered by SIGKILL timing only, with no injection inside redb. Stamp redemption (stamp row written
+before the record row, by design) and multi-witness behaviour are not swept.
+
+**Validator limits** (`tests/test_validator_limits.py`, `tests/test_fuzz_validate.py`): each limit in
+docs/V1_SCOPE.md 5.1 is checked on real dossiers (and that it fires before signature work), and
+adversarial shapes run on synthetic dossiers with real ids: a 960-node wide diamond (32**30 paths) is
+verified once per node, a chain past Python's recursion limit is walked iteratively, duplicated
+references and a 100,000-deep nested body give `InvalidDossier`. The fuzzer now also inflates
+dossiers (many inputs, outputs, votes, junk transitions, charter chains) under tight limits.
+
 ## 5. What is **not** verified (the honest gaps)
 
 The results above concern the **witness protocol and its abstract model** under
@@ -784,7 +824,7 @@ The results above concern the **witness protocol and its abstract model** under
   found by a targeted test, not by a model). `select`/change computation,
   `issue`/`mint`, stamps, the HTTP `RemoteNetwork` and multi-parcel
   bookkeeping are only covered by the existing unit tests.
-* **Swaps between two processes.** `swap.atomic_swap` runs both parties in one
+* **Swaps between two processes** (experimental, excluded from v1; `atomic_swap` warns). `swap.atomic_swap` runs both parties in one
   process. A real exchange also needs: checking exactly which of our inputs a
   proposed body consumes and that our change comes back (`_pays` checks only
   that we are paid); getting the counter-party's unlocks *before* releasing
@@ -798,8 +838,9 @@ The results above concern the **witness protocol and its abstract model** under
   proof replaces them with opaque identifiers. (`mypy` on the core modules
   surfaces only `Optional`-narrowing noise, no new finding.)
 * **Persistence / durability** (`sigil/store.py`): the SPEC §5 "durable before
-  you answer" requirement is inspected by hand, not model-checked; crash/restart
-  interleavings and SQLite semantics are not verified.
+  you answer" requirement is inspected by hand and tested (§4d: crash injection at
+  every write point, SIGKILL bursts), not model-checked; SQLite and redb semantics
+  and the disk's honouring of fsync are assumed, not verified.
 * **Networking, the server, concurrency** (`sigil/server.py`, `sigil/gossip.py`,
   `witnessd.py`, the testnet): out of scope. The models deliver messages
   atomically as honest-witness actions.
@@ -851,6 +892,8 @@ SIGIL_CONFORMANCE_SEEDS=120 SIGIL_CONFORMANCE_STEPS=150 \
 # the wallet: conformance of the real Wallet, and the open bugs (expected failures)
 python -m unittest tests.test_wallet_conformance tests.test_wallet_findings
 SIGIL_WALLET_SEEDS=80 SIGIL_WALLET_STEPS=80 python -m unittest tests.test_wallet_conformance
+
+python3 -m unittest tests.test_crash_sweep tests.test_validator_limits
 
 # integration suites on real processes (needs the Rust binary; ~20 min with the 180 s soak):
 cargo build --release --locked --manifest-path rust/Cargo.toml
