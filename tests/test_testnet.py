@@ -25,6 +25,7 @@ from sigil.swap import atomic_swap
 from sigil.witness import Conflict, Rejected
 from testnet import Testnet
 from testnet.launcher import _runs
+from tests.stamp_tools import operator_buy_stamps
 from tests.test_security import manual_spend
 
 
@@ -145,7 +146,7 @@ class StampedTestnetTests(unittest.TestCase):
         net = RemoteNetwork(tn.directory(), timeout=3)
         alice, bob = Wallet("alice", net, self.X), Wallet("bob", net, self.X)
         coin = alice.issue("C", 10)
-        alice.buy_stamps(self.X, 2)
+        operator_buy_stamps(alice, self.X, 2, tn.stamp_token())
         alice.pay(bob, coin, 1)
         public = RemoteWitness(tn.url(0)).stamps.public
 

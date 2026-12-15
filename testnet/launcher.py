@@ -69,6 +69,17 @@ class Testnet:
     def path(self, *parts: str) -> str:
         return os.path.join(self.dir, *parts)
 
+    def stamp_token_file(self) -> str:
+        """The scoped stamp token of this testnet (0600), created on first use."""
+        path = self.path("stamp.token")
+        if not os.path.exists(path):
+            wallet_store._atomic_write(path, os.urandom(16).hex() + "\n", 0o600)
+        return path
+
+    def stamp_token(self) -> str:
+        with open(self.stamp_token_file()) as f:
+            return f.read().strip()
+
     # ------------------------------------------------------------- creation
 
     def create(self, constellations: int = 2, witnesses: int = 4, stamps: bool = False) -> list:
@@ -132,7 +143,9 @@ class Testnet:
                "--registry", self.path("registry.json"), "--constellation", w["cid"],
                "--store", w["store"], "--host", self.host, "--port", str(w["port"])]
         if w.get("stamps"):
-            cmd.append("--stamps")
+            # Stamps are sold only through a desk (docs/design/PAID_STAMPS.md): the witness gets the scoped
+            # token a desk would hold, and ``stamp_token()`` hands the same one to tests and operators.
+            cmd += ["--stamps", "--stamp-token", self.stamp_token_file()]
         if self.host not in ("127.0.0.1", "::1", "localhost"):
             cmd.append("--insecure-http")  # a non-loopback testnet is plain HTTP by explicit choice
         with open(w["log"], "a") as log:

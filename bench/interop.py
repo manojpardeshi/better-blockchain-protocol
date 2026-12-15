@@ -44,6 +44,7 @@ from sigil.server import RemoteNetwork, RemoteWitness  # noqa: E402
 from sigil.swap import atomic_swap, propose_swap  # noqa: E402
 from sigil.wallet import SealFailed, mirror_acks, request_seal  # noqa: E402
 from sigil.witness import Conflict, Rejected  # noqa: E402
+from tests.stamp_tools import operator_buy_stamps  # noqa: E402
 
 RESULTS = []
 
@@ -483,6 +484,7 @@ class Interop:
             raise AssertionError("spent without a stamp")
         except Rejected as e:
             assert "stamp" in str(e)
+        rust.admin_token = self._token  # sell_stamp is an operator call (docs/design/PAID_STAMPS.md)
         st = buy_stamp(rust.stamps.public, rust.sell_stamp)
         assert rust.spend(dict(reqs[0], stamp=st))["witness"] == rust.pk
         try:
@@ -510,9 +512,9 @@ class Interop:
         net2 = RemoteNetwork({S: [c.url(i) for i in idx]}, timeout=10)
         carol, dave = self.W("carol", net2, S), self.W("dave", net2, S)
         gold = carol.issue("GOLD", 9)
-        carol.buy_stamps(S, 2)
+        operator_buy_stamps(carol, S, 2, self._token)
         carol.pay(dave, gold, 4)
-        dave.buy_stamps(S, 1)
+        operator_buy_stamps(dave, S, 1, self._token)
         dave.pay(carol, gold, 1)
         assert (carol.balance(gold), dave.balance(gold)) == (6, 3)
 

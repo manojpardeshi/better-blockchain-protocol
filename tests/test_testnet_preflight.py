@@ -314,3 +314,37 @@ class TestnetPreflightTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StampGatePreflightTests(unittest.TestCase):
+    """A witness that advertises stamps must refuse a tokenless sell_stamp (docs/design/PAID_STAMPS.md)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="sigil-preflight-stamps-")
+        cls.tn = Testnet(cls.tmp.name)
+        cls.tn.create(constellations=1, witnesses=1, stamps=True)
+        cls.tn.start_all()
+        cls.registry = load_registry(cls.tn.path("registry.json"))
+        with open(cls.tn.path("directory.json")) as stream:
+            cls.directory = json.load(stream)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tn.stop_all(signal.SIGKILL)
+        cls.tmp.cleanup()
+
+    def test_a_gated_stamp_seller_passes(self):
+        self.assertEqual(check(self.directory, self.registry, allow_http=True), [])
+
+    def test_an_open_stamp_seller_fails(self):
+        with patch("sigil.server.RemoteWitness.sell_stamp", return_value=5):
+            errors = check(self.directory, self.registry, allow_http=True)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("sells stamps without a token", errors[0])
+
+    def test_a_seller_refusing_for_another_reason_fails(self):
+        from sigil.witness import Rejected
+        with patch("sigil.server.RemoteWitness.sell_stamp", side_effect=Rejected("stamps are not sold here")):
+            errors = check(self.directory, self.registry, allow_http=True)
+        self.assertTrue(any("another reason than the token" in e for e in errors), errors)
