@@ -50,6 +50,11 @@ class SuccessionTests(IntegrationCase):
             c.witnesses[i]["pending"] = False
 
         def takeover():
+            # succeed needs only a quorum of the committee to see the home dead, and a member
+            # whose dead-man window is still open then neither signs nor fences. Wait for every
+            # member, so the tests can assert on all of them.
+            if not all(RemoteStandby(u).info()["dead"] for u in self.committee):
+                return None
             try:
                 return net.succeed(S, c.urls(new), c.token, committee_urls=c.urls(nk), dead_man=DEAD_MAN)
             except RotationIncomplete:
