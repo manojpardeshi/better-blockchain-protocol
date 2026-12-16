@@ -15,7 +15,10 @@ pub fn validate_probe_url(url: &str) -> Result<(), String> {
             "{url:?}: standby heartbeat probes support only http:// and https:// URLs"
         ));
     }
-    if url.contains('#') {
+    // Characters on which URL parsers disagree about where the host ends (backslash), that name an
+    // interface rather than a host (a zone id, `%`), or that never belong in an origin. The Python
+    // clients refuse the same spellings (`server.split_member_url`).
+    if url.contains('#') || url.chars().any(|c| c <= ' ' || c == '\x7f' || c == '\\' || c == '%') {
         return Err(invalid());
     }
     let uri: Uri = url.parse().map_err(|_| invalid())?;
@@ -76,6 +79,9 @@ mod tests {
             "http://user@example.test:7000",
             "http://:7000",
             "http://example.test:7000#fragment",
+            "http://[fe80::1%25eth0]:7000",
+            "http://example.test:7000\\@evil.test",
+            "http://example.test :7000",
         ] {
             assert!(validate_probe_url(url).is_err(), "{url}");
         }

@@ -85,8 +85,31 @@ def tls_client_context(cafile: str | None = None) -> ssl.SSLContext:
         else:
             ctx = ssl.create_default_context(cafile=cafile)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        # The host name must be in a subjectAltName: the legacy fallback to the subject's common
+        # name (a certificate with no SAN) is off, as it is in the Rust prober (rustls/webpki).
+        ctx.hostname_checks_common_name = False
         _client_contexts[cafile] = ctx
     return ctx
+
+
+def split_member_url(url: str):
+    """``urlsplit`` of a witness, standby or desk URL, refusing every spelling on which parsers differ.
+
+    The host a client connects to, the name its certificate must carry and the host a human reads in a
+    directory file must be the same thing. So: ``http`` or ``https`` only; no user information (the
+    ``http://good.example@evil.example`` family), no backslash, whitespace, control character, query or
+    fragment; a bracketed IPv6 host without a zone id (``%``); a numeric port from 1 to 65535 or none.
+    Raises ``ValueError``."""
+    if not isinstance(url, str) or any(c <= " " or c == "\x7f" or c == "\\" for c in url):
+        raise ValueError(f"not a plain http(s) URL: {url!r}")
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname or u.query or u.fragment or "?" in url or "#" in url:
+        raise ValueError(f"not an http(s) URL: {url!r}")
+    if "@" in u.netloc or "%" in u.netloc or u.netloc.endswith(":"):
+        raise ValueError(f"URL with user information, a zone id or an empty port: {url!r}")
+    if u.port == 0:
+        raise ValueError(f"URL with port 0: {url!r}")   # ``.port`` itself raises for 65536 and non-numbers
+    return u
 
 
 def require_secure_exposure(listeners: list, tls: bool, insecure_http: bool = False) -> None:
@@ -759,9 +782,7 @@ class RemoteWitness:
         Redirects are never followed. Raises ``_Error`` for any other status, ``OSError`` /
         ``HTTPException`` / ``ValueError`` for anything else that went wrong.
         """
-        u = urllib.parse.urlsplit(base or self.url)
-        if u.scheme not in ("http", "https") or not u.hostname:
-            raise ValueError(f"not an http(s) URL: {base or self.url!r}")
+        u = split_member_url(base or self.url)
         if u.scheme == "https":
             # Certificate chain and hostname are always verified (``cafile``, else system trust).
             conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=self.timeout,
@@ -1162,11 +1183,35 @@ class RemoteNetwork:
                 ca = ca if os.path.isabs(ca) or base is None else os.path.join(base, ca)
                 if not os.path.isfile(ca):
                     raise ValueError(f'directory "ca": no such file: {ca}')
+        if ca is not None:
+            try:  # a bundle that cannot be loaded is a configuration error, not "every member is down"
+                tls_client_context(ca)
+            except (ssl.SSLError, OSError, ValueError) as e:
+                raise ValueError(f'directory "ca": not a usable CA bundle ({getattr(e, "reason", None) or e})') from None
         if admin is not None and not (isinstance(admin, dict) and all(
                 isinstance(k, str) and isinstance(v, str) for k, v in admin.items())):
             raise ValueError('directory "admin" must map witness URLs to admin URLs')
+        admin_urls: dict[str, str] = {}
+        for k, v in (admin or {}).items():
+            try:
+                public, private = split_member_url(k), split_member_url(v)
+            except ValueError as e:
+                raise ValueError(f'directory "admin": {e}') from None
+            if k.rstrip("/") in admin_urls:
+                raise ValueError(f'directory "admin": {k!r} is listed twice')
+            if public.scheme == "https" and private.scheme != "https":
+                # The operator token would cross the network in the clear for a member whose public
+                # endpoint is TLS (the admin listener uses the same TLS settings, WIRE.md).
+                raise ValueError(f'directory "admin": {k!r} is https but its admin URL {v!r} is not')
+            admin_urls[k.rstrip("/")] = v
+        listed = {u.rstrip("/") for part in ((d.get("constellations") or {}), (d.get("committees") or {}), d)
+                  for urls in (part.values() if isinstance(part, dict) else ()) if isinstance(urls, list)
+                  for u in urls if isinstance(u, str)}
+        for k in admin_urls:
+            if k not in listed:  # it would silently never apply (the lookup is by exact URL)
+                raise ValueError(f'directory "admin": {k!r} is not a URL listed in the directory')
         kw.setdefault("cafile", ca)
-        kw.setdefault("admin_urls", {k.rstrip("/"): v for k, v in (admin or {}).items()})
+        kw.setdefault("admin_urls", admin_urls)
         if "constellations" in d:
             return cls(d["constellations"], committees=d.get("committees"), **kw)
         return cls(d, **kw)
