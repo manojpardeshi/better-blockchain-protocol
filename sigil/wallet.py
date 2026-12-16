@@ -371,6 +371,18 @@ class Wallet:
 
     # ----------------------------------------------------- equivocation proofs
 
+    @staticmethod
+    def _retired(w) -> bool | None:
+        """Does member ``w`` say its version is retired (``frozen``, or a standby member's
+        ``fenced``)? None if it cannot say; a stub that has no such question is not asked."""
+        ask = getattr(w, "retired", None)
+        if ask is None:
+            return False
+        try:
+            return bool(ask())
+        except (Rejected, OSError):
+            return None
+
     def _status(self, w, sigil: str) -> dict | None:
         """STATUS of ``sigil`` from ``w`` (None if it could not be asked); its votes are noted."""
         st = _status(w, sigil)
@@ -1132,9 +1144,14 @@ class Wallet:
         home = h["parcel"]["home"]
         # A wallet that missed a rotation would ask the retired members, which answer "nothing
         # bound" for what the current ones voted: learn the newest charter before the sweep.
+        # A refresh that fails changes nothing here: the sweep below also refuses while any
+        # member answers that its version is retired, whatever the registry says.
         refresh = getattr(self.network, "refresh_charters", None)
         if refresh is not None:
-            refresh(home)
+            try:
+                refresh(home)
+            except (Rejected, OSError):
+                pass
         charter = self.network.registry.latest(home)
         if charter is None:
             return False
@@ -1156,16 +1173,19 @@ class Wallet:
                 st = None if w.pk in self.network.down else self._status(w, sigil)
                 if st is None:
                     return False  # unreachable: it might hold a vote
+                if st["tid"] == CONTESTED:
+                    return False  # it holds the binding as a candidate (SPEC §5.4), not shown here
                 if (st["gen"] == gen and st["tid"] == tid) or any(
                         v["gen"] == gen and v["tid"] == tid for v in st["votes"]):
                     return False
         # A binding the successor committee mirrored is inherited by the members of a
         # successor if the home is taken over (SPEC §5.4/§5.5): it is not dead either.
         committee = charter.get("successor")
+        committee_members: dict = {}
         if committee is not None:
-            members = {m.pk: m for m in self.network.committee(home)}
+            committee_members = {m.pk: m for m in self.network.committee(home)}
             for pk in committee["committee"]:
-                m = members.get(pk)
+                m = committee_members.get(pk)
                 try:
                     st = m.status(sigil) if m is not None else None
                 except Rejected:
@@ -1174,6 +1194,15 @@ class Wallet:
                     return False  # unreachable: it might hold the binding
                 if [gen, tid] in st["bindings"]:
                     return False
+        # Every answer above came from the version we believe is current. If a member says its
+        # version is retired (frozen for a successor, or a standby member fenced for one), a
+        # successor exists that we may not know: its members can hold a vote that these answers
+        # cannot show, and a member that cannot say is treated the same way. A completed rotation
+        # or succession leaves at least f + 1 honest members frozen or fenced, and every member
+        # answered, so one of them tells us whatever our registry holds (SPEC §4 rule 3).
+        asked = [w for ws in members.values() for w in ws] + list(committee_members.values())
+        if any(self._retired(w) is not False for w in asked):
+            return False
         # If the local registry advanced while gathering replies, the new charter
         # needs its own complete STATUS sweep before this pledge may be released.
         if self.network.registry.latest(home) != charter:

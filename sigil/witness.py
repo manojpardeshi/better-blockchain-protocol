@@ -620,6 +620,11 @@ class Witness:
             return {"gen": 0, "tid": None, "votes": []}
         return {"gen": rec.gen, "tid": rec.tid, "votes": list(rec.votes)}
 
+    def retired(self) -> bool:
+        """Has this witness frozen for a successor? A frozen witness never votes again, and its
+        version is being replaced: a holder that is about to free a pledge asks (SPEC §4 rule 3)."""
+        return self.frozen
+
     def sell_stamp(self, blinded: int) -> int:
         if self.stamps is None:
             raise Rejected("this witness does not sell stamps")

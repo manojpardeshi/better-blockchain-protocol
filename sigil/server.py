@@ -935,6 +935,14 @@ class RemoteWitness:
         votes = [v for v in st["votes"][:MAX_STATUS_VOTES] if _vote_shaped(v)]
         return dict(st, votes=votes)
 
+    def retired(self) -> bool:
+        """Does the witness say (``/v0/info``, asked afresh) it has frozen for a successor? A reply
+        without a boolean ``frozen`` is malformed: the caller treats it as no answer."""
+        frozen = self._info().get("frozen")
+        if not isinstance(frozen, bool):
+            raise self._malformed("info")
+        return frozen
+
     def heartbeat(self, challenge: str) -> dict:
         hb = self._call("heartbeat", {"challenge": challenge})
         if not isinstance(hb, dict):
@@ -1124,6 +1132,13 @@ class RemoteStandby(RemoteWitness):
 
     def info(self) -> dict:
         return self._info()
+
+    def retired(self) -> bool:
+        """Does the standby member say (``/v0/info``, asked afresh) it has fenced for a successor?"""
+        fenced = self._info().get("fenced")
+        if not isinstance(fenced, bool):
+            raise self._malformed("info")
+        return fenced
 
 
 def _gate_checkpoint(ck: list, cur: dict, joining: list) -> list:
