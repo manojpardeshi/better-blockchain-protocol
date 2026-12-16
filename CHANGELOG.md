@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- `--trusted-proxy CIDR` (repeatable) on `witnessd run|standby`, `sigil-witness run|standby` and `sigil.deskd`: behind a proxy you operate, the client for the rate limit and the starter allowance is read from `X-Forwarded-For` (docs/WIRE.md, admission control).
+- Shared TLS name-case table run against both stacks, a dossier cost benchmark, and tests for hostile certificates, directories and a malicious stamp desk.
 - Lint (ruff, clippy), dependency audit (pip-audit, cargo-audit) and nightly fuzz and Kani
   workflows.
 - `SECURITY.md`, `CONTRIBUTING.md` and this changelog.
@@ -15,6 +17,7 @@ All notable changes to this project are documented in this file. The format is b
   `claim-bond` and `exposure`. Wallets now collect equivocation proofs from the votes they see.
 
 ### Fixed
+- Red-team pass (docs/AI_THREAT_MODEL.md section 3.2): the buyer delivers a resumed paid order only to the desk whose key signed its quote (DESK-10); the Python clients no longer accept a certificate with only a common name (TLS-2); member URLs with user info, backslashes, whitespace, zone ids, empty ports, queries or fragments are refused in the Python clients and the Rust prober (NET-1); a directory refuses an `admin` entry that names no member, duplicates, or a plain-http admin URL for an https member, and an unusable `ca` (NET-2, NET-3). Regression tests for the first pass's fixes were strengthened where a mutation survived, and `tests/test_mutants.py` keeps the check.
 - Red-team pass (docs/AI_THREAT_MODEL.md section 3.1): the desk caps concurrent quotes, no longer
   learns stranger charters, prunes unpaid quote keys, bounds in-flight purchase bytes and uses the
   validator limits; the buyer refuses to pay a quote about to expire or a history the desk does
