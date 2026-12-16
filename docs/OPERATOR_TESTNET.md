@@ -49,8 +49,13 @@ witness (TLS, admin listener, supervised restarts) start from the
    to 20 requests per second per observed client with a burst of 100. Do not
    pass `--rate-limit 0` to an exposed daemon unless the front end enforces
    its own limits. A reverse proxy can make every request appear to come from
-   one address; apply limits at the proxy and review
-   [admission control](WIRE.md#admission-control). The current
+   one address; either apply limits at the proxy, or start the daemon (and the
+   stamp desk) with `--trusted-proxy CIDR` for the proxy's address so that the
+   `X-Forwarded-For` header the proxy sets names the client (the proxy must
+   append the real peer and be the only route to the daemon; see
+   [admission control](WIRE.md#admission-control)). Clients themselves never
+   use `HTTP_PROXY`-style variables, follow redirects or honour `Alt-Svc`;
+   if a proxy is needed it belongs in the network path. The current
    `--stamps` flag does not establish pricing by itself: `/v0/sell_stamp` is
    an operator call (it needs `--admin-token` or `--stamp-token`), and prices
    exist only if you run the stamp desk (`python -m sigil.deskd`, WIRE.md
@@ -142,7 +147,9 @@ python -m sigil.witnessd run --key /private/w1.json \
 (`sigil-witness init-store` and `sigil-witness run` take the same flags.) Loopback-only deployments behind
 your own TLS front end use `--host 127.0.0.1` instead of the TLS flags.
 [`deploy/`](../deploy/README.md) has hardened systemd units and a compose file
-for exactly this layout, with the token and TLS key as credential files.
+for exactly this layout, with the token and TLS key as credential files. Its steps (secrets, `init-store`, start,
+restart, kill, lost store, preflight) are run end to end by the `containers` CI job, with throwaway
+credentials; follow the same order on your host.
 
 **`run` never creates a store.** It starts only from a store that `init-store`
 initialised and, before opening a listener, refuses a missing, empty or foreign
@@ -436,31 +443,86 @@ remain open.
 The design is [design/BONDS.md](design/BONDS.md). A bond backs **one witness key**, lives in a
 **different constellation** with no operator in common, and covers equivocation only.
 
-1. **Post.** The operator spends bond-asset parcels at the bond home into
-   `locks.bond(operator_pk, T, witness_pk, auditors, k)` with at least 3 independent auditors,
-   `k >= 2` and `T` at least 90 days ahead (`min_unbond`). The witness should not leave its
-   constellation before `T`.
+1. **Post.** The operator's wallet (at the bond home) makes an address locked as
+   `locks.bond(operator_pk, T, witness_pk, auditors, k)` with `bond-address --witness PK --auditor PK ... -k 2
+   --unbond-days D` (at least 3 independent auditors, `k >= 2`, `T` at least 90 days ahead: the holders'
+   and the auditors' `min_unbond`), then pays the bond asset to it with `pay` (the payee is the operator's own
+   wallet, so the parcel is in custody at once). The witness should not leave its constellation before `T`.
 2. **Publish.** `python -m sigil.witnessd bonds-sign --key witness.json --constellation CID --bond TID:I --dossier d.json --out bonds.json`
-   (each run raises `seq`), then start the daemon with `--bonds bonds.json` (Python or Rust). The
+   (`d.json` is the operator wallet's `export-dossier`; each run raises `seq`), then start the daemon with
+   `--bonds bonds.json` (Python or Rust, the file may be created after the daemon starts). The
    file is re-read on every request: replace it to add or roll over a bond, no restart.
 3. **Verify as a holder.** `cli --wallet W --directory D bonds CID` per witness: `ok`, `value`,
    `unspent` (a live STATUS quorum), the unbond time and the constellation's cover. A bond homed
    at the witness's own constellation, an untrusted home, a short horizon, fewer than 3 auditors
-   or an unreachable home counts as 0.
-4. **Roll over** before `T - min_unbond`: post the new bond, republish with both entries, then spend the old
-   bond after `T` (one transition into the new bond).
-5. **Claim drill (gate B2).** On a testnet with a witness you control as the "equivocator": run
-   three auditors (`python -m sigil.auditor run --key K --directory D --policy P --db auditor.db`;
-   the policy names the beneficiary address, `claimer_bps` and `"require_real_conflict": true`).
+   or an unreachable home counts as 0. The holder's wallet must trust both constellations (`trust CID`).
+4. **Roll over** before `T - min_unbond`: post the new bond, republish with both entries, then take the old
+   bond back after `T` with `unbond --bond TID:I` (the bond home's witnesses refuse it before `T`; a refused
+   attempt leaves its pledge standing for the authorisation's lifetime plus the skew margin, and a retry
+   repeats the same transition), and pay it into the new bond.
+5. **Claim drill (gate B2).** `python -m testnet.drills --out bond-drill.json --only bond` runs it against a
+   local testnet of its own: constellation S with four witnesses, the last of which is the chaos suite's
+   equivocating witness process (`tests/integration/chaos/byzantine.py`, which holds a real member key and
+   serves `--bonds`), constellation Y homing the bonds, and three auditors
+   (`python -m sigil.auditor run --key K --directory D --policy P --db auditor.db`; the policy names the
+   beneficiary address, `claimer_bps` and `"require_real_conflict": true`). The record has the bond ids, the
+   accused witness, the SHA-256 of the proof, the claim transaction, the auditors' signatures and the cover
+   before and after. The same flow runs with Rust and Python daemons in
+   `tests/integration/test_bond_claim_daemons.py`.
+
    An auditor is **secure by default**: it signs only for a bond with at least 90 days before its
    unbond time (`--min-unbond-days`), at least 3 auditors with `k >= 2` (`--min-auditors`, `--min-k`),
    and a deep-confirmed ancestry, the same defaults a holder applies in `cli bonds`; it refuses to
    start with anything weaker unless the matching opt-out is named: `--allow-short-horizon`,
    `--allow-few-auditors`, `--no-deep-confirm` (tests and local testnets only; each prints a
-   warning). Note that the horizon applies to the claim too: a bond already within 90 days of its
-   unbond time is not signed for by a default auditor (BONDS.md section 11). Then make that witness sign two transitions for one sigil, have a payer run `cli gossip --scan 20`
-   after receiving, then from an unrelated wallet
-   `cli claim-bond --bond bond.json --gossip --auditor URL --auditor URL --out receipt.json`.
-   Record the receipt, that `cli bonds` then reports the bond spent with value 0, and that a
-   second claim fails with `bond already spent`. Also record that one auditor alone cannot sign
-   and that a proof on an invented constellation is refused by every auditor.
+   warning). The drill uses none of them. The horizon is judged at the time of the equivocation when
+   at least `f + 1` other members of the accused witness's constellation attest, with their own signed vote
+   times, that it happened earlier than the claim: an honest claim that is signed late (the bond now has
+   fewer than 90 days left) still goes through if the equivocation happened while it had more
+   (BONDS.md section 11); an equivocation made inside the last 90 days is not signed for.
+
+   The commands the drill runs, in order. `$S` and `$Y` are the two constellation ids, `$DIR` the directory
+   file, `$PASSFILE` a file holding the wallet passphrase, `$WORK` a scratch directory, `$ASSET` the bond
+   asset; `bond-address`, `pay` and `bonds-sign` are run once for each of the four witnesses of S
+   (`$WITNESS_PK`, `$WITNESS_KEY`, `$BOND`), `unbond` and the claims are against the bond of the witness that
+   equivocates (`$BOND_FILE` is that bond as exported by `bonds --export-dir`), `$AUDITORn_PK` and
+   `$AUDITORn_URL` are the three auditors. Between the `unbond` and the `receive` line the drill makes that
+   witness vote twice for one sigil, once in a payment to Bob and once in a payment to Carol (library code:
+   no CLI wallet will sign two spends of one coin):
+
+<!-- bond-drill:begin -->
+```sh
+python -m sigil.cli --wallet $WALLETS/b-op --passphrase-file $PASSFILE --directory $DIR init --home $Y
+python -m sigil.cli --wallet $WALLETS/b-op --passphrase-file $PASSFILE --directory $DIR trust $S
+python -m sigil.cli --wallet $WALLETS/b-bob --passphrase-file $PASSFILE --directory $DIR init --home $S
+python -m sigil.cli --wallet $WALLETS/b-bob --passphrase-file $PASSFILE --directory $DIR trust $Y
+python -m sigil.cli --wallet $WALLETS/b-carol --passphrase-file $PASSFILE --directory $DIR init --home $S
+python -m sigil.cli --wallet $WALLETS/b-carol --passphrase-file $PASSFILE --directory $DIR trust $Y
+python -m sigil.cli --wallet $WALLETS/b-dave --passphrase-file $PASSFILE --directory $DIR init --home $Y
+python -m sigil.cli --wallet $WALLETS/b-dave --passphrase-file $PASSFILE --directory $DIR trust $S
+python -m sigil.cli --wallet $WALLETS/b-op --passphrase-file $PASSFILE --directory $DIR issue STAKE 4000 --home $Y
+python -m sigil.cli --wallet $WALLETS/b-op --passphrase-file $PASSFILE --directory $DIR bond-address --witness $WITNESS_PK -k 2 --unbond-days 100 --auditor $AUDITOR0_PK --auditor $AUDITOR1_PK --auditor $AUDITOR2_PK
+python -m sigil.cli --wallet $WALLETS/b-op --passphrase-file $PASSFILE --directory $DIR pay $WORK/bond-address.json $ASSET 1000 --out $WORK/bond-payment.json
+python -m sigil.cli --wallet $WALLETS/b-op --directory $DIR export-dossier > $WORK/operator-dossier.json
+python -m sigil.witnessd bonds-sign --key $WITNESS_KEY --constellation $S --bond $BOND --dossier $WORK/operator-dossier.json --out $WORK/bonds.json
+python -m sigil.cli --wallet $WALLETS/b-dave --passphrase-file $PASSFILE --directory $DIR bonds $S --export-dir $WORK/bonds
+python -m sigil.cli --wallet $WALLETS/b-op --passphrase-file $PASSFILE --directory $DIR unbond --bond $BOND
+python -m sigil.cli --wallet $WALLETS/b-bob --passphrase-file $PASSFILE --directory $DIR receive $WORK/payment-to-bob.json
+python -m sigil.cli --wallet $WALLETS/b-bob --passphrase-file $PASSFILE --directory $DIR gossip --scan 10
+python -m sigil.cli --wallet $WALLETS/b-carol --passphrase-file $PASSFILE --directory $DIR gossip
+python -m sigil.cli --wallet $WALLETS/b-bob --passphrase-file $PASSFILE --directory $DIR gossip --out $WORK/proofs.json
+python -m sigil.cli --wallet $WALLETS/b-dave --passphrase-file $PASSFILE --directory $DIR claim-bond --bond $BOND_FILE --gossip --out $WORK/receipt.json --auditor $AUDITOR0_URL
+python -m sigil.cli --wallet $WALLETS/b-dave --passphrase-file $PASSFILE --directory $DIR claim-bond --bond $BOND_FILE --proof $WORK/invented-proof.json --out $WORK/receipt.json --auditor $AUDITOR0_URL --auditor $AUDITOR1_URL --auditor $AUDITOR2_URL
+python -m sigil.cli --wallet $WALLETS/b-dave --passphrase-file $PASSFILE --directory $DIR claim-bond --bond $BOND_FILE --gossip --out $WORK/receipt.json --auditor $AUDITOR0_URL --auditor $AUDITOR1_URL --auditor $AUDITOR2_URL
+python -m sigil.cli --wallet $WALLETS/b-bob --passphrase-file $PASSFILE --directory $DIR bonds $S --min-unbond-days 90
+python -m sigil.cli --wallet $WALLETS/b-carol --passphrase-file $PASSFILE --directory $DIR bonds $S --min-unbond-days 90
+python -m sigil.cli --wallet $WALLETS/b-dave --passphrase-file $PASSFILE --directory $DIR bonds $S --min-unbond-days 90
+python -m sigil.cli --wallet $WALLETS/b-op --passphrase-file $PASSFILE --directory $DIR bonds $S --min-unbond-days 90
+python -m sigil.cli --wallet $WALLETS/b-carol --passphrase-file $PASSFILE --directory $DIR claim-bond --bond $BOND_FILE --gossip --out $WORK/receipt.json.again --auditor $AUDITOR0_URL --auditor $AUDITOR1_URL --auditor $AUDITOR2_URL
+```
+<!-- bond-drill:end -->
+
+   Record that a single auditor cannot sign (the first `claim-bond` above, with one `--auditor`: nothing is
+   spent) and that a proof on an invented constellation is refused by every auditor (the second one), that
+   `cli bonds` then reports the bond spent with value 0 for every holder and that the second claim fails
+   with `bond already spent`.

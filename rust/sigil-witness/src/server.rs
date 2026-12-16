@@ -67,7 +67,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub use tokio_rustls::TlsAcceptor;
 
 use crate::json::{obj, parse, parse_with_depth, Json, MAX_DEPTH};
-use crate::ratelimit::{client_key, ConnectionLimiter, RateLimiter, IDLE_TIMEOUT, MAX_CONNECTIONS};
+use crate::ratelimit::{client_key, ConnectionLimiter, RateLimiter, TrustedProxies, IDLE_TIMEOUT, MAX_CONNECTIONS};
 use crate::succession::Standby;
 use crate::witness::{Error, Outcome, Witness};
 
@@ -246,7 +246,8 @@ async fn admit(State((limiter, admin)): State<(Arc<RateLimiter>, &'static [&'sta
     if admin.contains(&path.strip_prefix("/v0/").unwrap_or(path)) {
         return next.run(req).await; // refused before their body is read, unless authorised
     }
-    let key = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| client_key(c.0.ip())).unwrap_or_default();
+    let forwarded: Vec<&str> = req.headers().get_all("x-forwarded-for").iter().map(|v| v.to_str().unwrap_or("?")).collect(); // a non-text value is malformed: not skipped
+    let key = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| limiter.key_for(c.0.ip(), &forwarded)).unwrap_or_default();
     let wait = limiter.admit(&key);
     if wait == 0 {
         return next.run(req).await;
@@ -570,7 +571,23 @@ pub async fn serve_tls<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    serve_inner(listener, app, ConnectionLimiter::new(MAX_CONNECTIONS, per_client), IDLE_TIMEOUT, tls, shutdown).await
+    serve_inner(listener, app, ConnectionLimiter::new(MAX_CONNECTIONS, per_client), IDLE_TIMEOUT, tls, TrustedProxies::default(), shutdown).await
+}
+
+/// [`serve_tls`] where connections from `proxies` (`--trusted-proxy`) share their address among all
+/// their clients, so they are exempt from the per-client cap (the total still holds).
+pub async fn serve_tls_proxied<F>(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    per_client: Option<usize>,
+    tls: Option<TlsAcceptor>,
+    proxies: TrustedProxies,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    serve_inner(listener, app, ConnectionLimiter::new(MAX_CONNECTIONS, per_client), IDLE_TIMEOUT, tls, proxies, shutdown).await
 }
 
 /// A rustls acceptor for the PEM certificate chain in `cert` and the private key in `key`
@@ -626,7 +643,7 @@ pub async fn serve_with<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    serve_inner(listener, app, conns, idle, None, shutdown).await
+    serve_inner(listener, app, conns, idle, None, TrustedProxies::default(), shutdown).await
 }
 
 async fn serve_inner<F>(
@@ -635,6 +652,7 @@ async fn serve_inner<F>(
     conns: Arc<ConnectionLimiter>,
     idle: Duration,
     tls: Option<TlsAcceptor>,
+    proxies: TrustedProxies,
     shutdown: F,
 ) -> io::Result<()>
 where
@@ -658,7 +676,8 @@ where
             _ = &mut shutdown => break,
         };
         while tasks.try_join_next().is_some() {}
-        let Some(slot) = conns.acquire(&client_key(addr.ip())) else {
+        let slot = if proxies.is_proxy(addr.ip()) { conns.acquire_proxy(&client_key(addr.ip())) } else { conns.acquire(&client_key(addr.ip())) };
+        let Some(slot) = slot else {
             drop(stream); // over a cap: closed unread
             continue;
         };

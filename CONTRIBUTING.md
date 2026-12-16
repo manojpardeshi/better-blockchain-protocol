@@ -26,6 +26,11 @@ Formal models (needs Java 21; downloads TLC and TLAPS on first run):
 See `docs/VERIFICATION.md` and `docs/VERIFY_RUST.md` for the proofs, fuzz targets and
 nightly runs, and `tests/integration` for the multi-process integration and chaos tests.
 
+Container images, compose files and systemd units (`Dockerfile*`, `docker-compose.yml`, `deploy/`) run only in the
+`containers` CI job; with Docker, `python deploy/tests/container_smoke.py image|compose` and
+`SIGIL_COMPOSE_SMOKE=1 python -m unittest -v tests.integration.test_daemon_ops.DockerComposeTests` run the same
+checks locally (`deploy/tests/systemd_smoke.sh` needs a disposable systemd host and sudo).
+
 ## Wire changes
 
 The wire format is defined in `docs/WIRE.md`. A change to it goes in this order:

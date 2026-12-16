@@ -18,6 +18,8 @@ misbehaves per request, choosing among the enabled ``--modes`` with a seeded RNG
 * ``always``: never fall back to honest behaviour (by default a quarter of the requests are
   answered honestly, so a Byzantine member mostly looks alive).
 
+``--bonds FILE`` serves a signed bonds document at ``GET /v0/bonds`` (as ``witnessd run --bonds``).
+
 With no applicable mode a request is answered like an honest witness would (an in-memory
 ``Witness``), so a Byzantine member mostly looks alive. Its store is never written: a
 Byzantine witness may forget anything.
@@ -120,7 +122,22 @@ class Byzantine:
         return "json", (200, {"ok": st})
 
 
-def serve(b: Byzantine, host: str, port: int) -> None:
+MAX_BONDS_FILE = 4 << 20
+
+
+def read_bonds(path: str | None):
+    """The signed bonds document of ``--bonds FILE`` (re-read on each request, as the daemons do), or None."""
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MAX_BONDS_FILE + 1)
+        return json.loads(data) if len(data) <= MAX_BONDS_FILE else None
+    except (OSError, ValueError):
+        return None
+
+
+def serve(b: Byzantine, host: str, port: int, bonds_file: str | None = None) -> None:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"
 
@@ -157,6 +174,8 @@ def serve(b: Byzantine, host: str, port: int) -> None:
                     return self._out(("json", (200, {"ok": {w.cid: b.genesis}})))
                 reg = w.registry
                 return self._out(("json", (200, {"ok": {c: reg.chain(c) for c in reg.ids()}})))
+            if path == "bonds":
+                return self._out(("json", (200, {"ok": read_bonds(bonds_file)})))
             if path == "proofs":
                 if b.pick("garbage") == "garbage":
                     return self._out(("raw", b.garbage("proofs")))
@@ -216,11 +235,12 @@ def main(argv=None) -> None:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--oversize", type=int, default=24 << 20)
     p.add_argument("--admin-token")
+    p.add_argument("--bonds", metavar="FILE", help="serve this signed bonds document at GET /v0/bonds")
     args, _unknown = p.parse_known_args(argv)
     b = Byzantine(load_key(args.key), load_registry(args.registry), args.constellation,
                   set(filter(None, args.modes.split(","))), args.seed, args.oversize)
     print(f"byzantine {b.w.pk[:12]} modes={sorted(b.modes)} on {args.host}:{args.port}", flush=True)
-    serve(b, args.host, args.port)
+    serve(b, args.host, args.port, args.bonds)
 
 
 if __name__ == "__main__":

@@ -190,6 +190,33 @@ class BondCliTests(BondCliCase):
         w.usd = usd
         return {"dossier": json.loads(m.dossier.ancestry([tid]).to_json()), "refs": [model.ref(tid, 0)]}
 
+    def test_bond_address_pay_then_unbond_only_after_the_unbond_time(self):
+        """The operator's side through the CLI: post a bond (bond-address, pay), try to unbond early, unbond."""
+        w = self.w
+        w.cli_init("opc")
+        asset = w.cli("opc", "issue", "STK", "500", "--home", w.Y)["asset"]
+        auditors = [a for k in w.auditor_keys for a in ("--auditor", k.pk)]
+        err = w.cli("opc", "bond-address", "--witness", w.byz.pk, *auditors, "-k", "0", "--unbond-days", "1", ok=False)
+        self.assertIn("not a valid bond", err["message"])
+        err = w.cli("opc", "bond-address", "--witness", w.byz.pk, *auditors, "-k", "2", ok=False)
+        self.assertIn("exactly one of --unbond-time and --unbond-days", err["message"])
+        addr = w.cli("opc", "bond-address", "--witness", w.byz.pk, *auditors, "-k", "2", "--unbond-days", "0.0007")
+        self.assertEqual(addr["home"], w.Y)
+        pay = os.path.join(w.dir, "bondpay.json")
+        w.cli("opc", "pay", w.write("bondaddr.json", {k: addr[k] for k in ("home", "lock", "salt")}), asset, "300",
+              "--out", pay)
+        with open(pay) as f:
+            ref = json.load(f)["refs"][0]
+        bond = f"{ref['tx']}:{ref['i']}"
+        # Before the unbond time the bond home's witnesses refuse, and nothing is spent.
+        err = w.cli("opc", "unbond", "--bond", bond, ok=False)
+        self.assertEqual(err["error"], "SealFailed", err)
+        self.assertEqual(w.cli("opc", "unbond", "--bond", "00" * 32 + ":0", ok=False)["error"], "CliError")
+        w.net.clock.advance(300)                           # the witnesses' clocks pass T (about 60 s ahead)
+        out = w.cli("opc", "unbond", "--bond", bond)
+        self.assertEqual((out["amount"], out["asset"], out["unbond_time"]), (300, asset, addr["unbond_time"]))
+        self.assertEqual(w.cli("opc", "balance", asset), {asset: 500})
+
     def test_issue_refuses_home_over_cap(self):
         w = self.w
         out = w.cli("bob", "exposure", "--wallet-cap", f"{w.X}:*=500")
