@@ -160,7 +160,9 @@ pub fn load_mint_checked(path: &str, bits: usize, create: bool) -> Result<StampK
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
             let key = StampKey::generate(bits);
+            crate::failpoint!("init:before_sidecar");
             crate::write_private_new(path, &key.numbers_json().canonical()).map_err(|e| format!("{path}: {e}"))?;
+            crate::failpoint!("init:sidecar_written");
             Ok(key)
         }
         Err(e) => Err(format!("{path}: {e}")),

@@ -27,8 +27,11 @@ Kinds:
   registry older than its own membership (stores written before have none)
 
 Each ``append`` is one transaction committed in WAL mode with
-``synchronous=FULL``, so once it returns the rows survive a crash or power
-loss, and a batch is applied entirely or not at all. The same transaction
+``synchronous=FULL`` (or, where the filesystem refuses WAL, in ``DELETE`` mode
+with ``synchronous=EXTRA``; the mode is read back and the store refuses to open
+in any other, see ``sigil/durability.py``), so once it returns the rows survive a
+crash or power loss, and a batch is applied entirely or not at all. On macOS the
+flushes are full ones (``F_FULLFSYNC``). The same transaction
 deletes the rows a batch supersedes, so the table keeps one row per
 ``(kind, key)`` (a store written before that may hold more; ``load`` still
 takes the last).
@@ -37,6 +40,7 @@ takes the last).
 import json
 import sqlite3
 
+from .durability import configure_sqlite
 from .encoding import canonical
 
 
@@ -48,8 +52,9 @@ class WitnessStore:
         # Callers serialise access (WitnessServer holds one lock per witness),
         # but its handler threads differ per request.
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
+        # WAL + synchronous=FULL, or (where the filesystem refuses WAL) DELETE + EXTRA, read back and
+        # verified; anything else raises DurabilityError and the daemon does not start (sigil/durability.py).
+        self.journal_mode = configure_sqlite(self.db, path, "witness store")
         # SQLite's default (1000 pages, 4 MiB) lets the log fill a small volume: a checkpoint
         # has to *grow* the database file, so once the log used the last free byte no write could
         # ever succeed again, and the witness refused every vote until restarted on a larger

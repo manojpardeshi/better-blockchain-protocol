@@ -8,6 +8,7 @@ process crash, SPEC §5).
 """
 
 import io
+import json
 import os
 import shutil
 import signal
@@ -162,6 +163,78 @@ class StampedTestnetTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         with open(tn.witnesses[0]["log"]) as f:
             self.assertTrue(f.read().rstrip().endswith("stopped"))
+
+
+class DeskTestnetTests(unittest.TestCase):
+    """``stamps=True`` on two constellations: an unstamped payment home and a stamped constellation, a desk per witness."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tn = _testnet(cls, constellations=2, witnesses=2, stamps=True)
+        cls.H, cls.S = list(cls.tn.directory())
+
+    def info(self, url, path):
+        import urllib.request
+        with urllib.request.urlopen(url + path, timeout=3) as r:
+            return json.loads(r.read())["ok"]
+
+    def test_every_stamped_witness_has_a_desk_it_advertises(self):
+        tn = self.tn
+        self.assertEqual([w["cid"] for w in tn.witnesses if w.get("desk")], [self.S, self.S])
+        self.assertEqual(tn.desks(), [2, 3])
+        self.assertFalse(any(tn.witnesses[i].get("stamps") for i in (0, 1)), "the payment home is unstamped")
+        for i in tn.desks():
+            d = tn.witnesses[i]["desk"]
+            advert = self.info(tn.url(i), "/v0/info")["desk"]
+            self.assertEqual(advert["url"], d["url"])
+            desk = self.info(d["url"], "/v0/desk/info")
+            self.assertEqual((desk["pk"], desk["payment_home"], desk["constellation"]), (advert["pk"], self.H, self.S))
+            self.assertEqual(desk["price"], {"asset": tn.desk_state["asset"], "amount": 5})
+            self.assertEqual(os.stat(d["key"]).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(tn.passphrase_file()).st_mode & 0o777, 0o600)
+
+    def test_a_desk_restart_keeps_its_state_and_sigterm_is_graceful(self):
+        tn = self.tn
+        i = tn.desks()[0]
+        d = tn.witnesses[i]["desk"]
+        before = self.info(d["url"], "/v0/desk/info")
+        tn.kill_desk(i, signal.SIGKILL)
+        tn.start_desk(i)
+        tn.wait_desk_ready(i)
+        self.assertEqual(self.info(d["url"], "/v0/desk/info"), before)
+        p = tn.desk_procs[i]
+        tn.kill_desk(i, signal.SIGTERM)
+        self.assertEqual(p.returncode, 0)
+        with open(d["log"]) as f:
+            self.assertTrue(f.read().rstrip().endswith("stopped"))
+        tn.start_desk(i)
+        tn.wait_desk_ready(i)
+
+    def test_state_is_reloaded_and_a_second_start_is_refused(self):
+        again = Testnet(self.tn.dir)
+        self.assertEqual((again.witnesses, again.desk_state), (self.tn.witnesses, self.tn.desk_state))
+        with self.assertRaisesRegex(RuntimeError, "already running"):
+            self.tn.start_desk(self.tn.desks()[0])
+
+    def test_the_treasury_holds_the_price_asset_and_can_pay(self):
+        tn = self.tn
+        net = RemoteNetwork(tn.directory(), timeout=3)
+        from sigil import wallet_store
+        with open(tn.passphrase_file()) as f:
+            pw = f.read().strip()
+        treasury = wallet_store.load(tn.desk_state["treasury"], net, pw)
+        self.assertEqual(treasury.balance(tn.desk_state["asset"]), 1_000_000)
+
+    def test_a_desk_needs_two_constellations_and_a_price(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                Testnet(d).create(constellations=1, witnesses=1, stamps=True, desks=True)
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                Testnet(d).create(constellations=2, witnesses=1, stamps=True, stamp_price=0)
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(ValueError):
+                Testnet(d).create(constellations=2, witnesses=1, stamps=False, desks=True)
 
 
 class TestnetReadinessTests(unittest.TestCase):

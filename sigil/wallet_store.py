@@ -15,7 +15,7 @@ the dossier *is* the money (the proof that your parcels exist) and the seeds
 are what unlock it. Lose either and the funds are gone. Keep the directory
 private: anyone with keys.json and dossier.json can spend your parcels.
 
-Every file is written atomically (temp file + fsync + ``os.replace``), keys
+Every file is written atomically (temp file + fsync + ``os.replace`` + a flush of the directory), keys
 before state, so a crash leaves either the old or the new version of each
 file. Save after *every* operation that changes state, and in particular
 before handing a payment to anyone (a pledge must never be forgotten).
@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 
 from .crypto import KeyPair
+from .durability import fsync_dir, fsync_fd
 from .locks import keys_in
 from .network import Network
 from .validate import Dossier
@@ -212,12 +213,13 @@ def _atomic_write(path: str, data, mode: int = 0o600, *, replace: bool = True) -
             os.fchmod(f.fileno(), mode)
             f.write(data)
             f.flush()
-            os.fsync(f.fileno())
+            fsync_fd(f.fileno())
         if replace:
             os.replace(tmp, path)
         else:
             os.link(tmp, path)  # publish the whole file only if the destination is still free
             os.unlink(tmp)
+        fsync_dir(d)  # the new name (and the old one's removal) must survive a crash too
     except BaseException:
         try:
             os.unlink(tmp)

@@ -50,8 +50,11 @@ def mirror_acks(network: Network, req: dict) -> list:
     return acks
 
 
-def request_seal(network: Network, req: dict, stamp_for=None) -> dict:
+def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozenset()) -> dict:
     """Ask every witness of the sigil's home to vote; assemble a seal.
+
+    ``convicted`` are witnesses the caller no longer counts (SPEC §3.6): a seal that only
+    reaches a quorum through their votes is no seal for that caller.
 
     For a home with a successor committee, the committee's mirror acks are
     collected first and carried in the request (SPEC §5.5).
@@ -82,7 +85,7 @@ def request_seal(network: Network, req: dict, stamp_for=None) -> dict:
     for version in sorted(by_version, reverse=True):
         votes = by_version[version]
         seal = model.seal_from_votes(votes)
-        if verify_seal(seal, network.registry):
+        if verify_seal(seal, network.registry, convicted):
             return seal
     raise SealFailed(req["sigil"], [v for vs in by_version.values() for v in vs], conflicts)
 
@@ -133,6 +136,8 @@ class Wallet:
     # generation on. From this generation the wallet moves the coin to a fresh address of its
     # own (generation 0) before anything else, leaving room for the move itself to fail and be
     # aborted a few times before the limit.
+    # How many death proofs of spent sigils the wallet keeps (``represent_releases``).
+    ABORTED_KEPT = 256
     REFRESH_GEN = MAX_GEN - 4
     VOTE_INDEX_MAX = 100_000  # votes remembered to spot equivocation (oldest dropped first)
 
@@ -251,12 +256,27 @@ class Wallet:
         # A delta dossier (SPEC §6.1) leaves out history we already hold: verify against
         # the union, our own entries winning, so everything below sees the full ancestry.
         try:
-            dossier = Dossier().merge(self.dossier).merge(dossier)
+            incoming, dossier = dossier, Dossier().merge(self.dossier).merge(dossier)
+            stronger = self._stronger_seals(dossier, incoming)
         except (AttributeError, TypeError, KeyError, ValueError) as e:
             raise InvalidDossier(f"malformed dossier: {type(e).__name__}") from e
         # The threshold applies to the whole payment per asset, so splitting
         # one large payment into many small parcels cannot dodge it.
-        parcels = [self.verifier.verify_parcel(dossier, r) for r in refs]
+        try:
+            parcels = [self.verifier.verify_parcel(dossier, r) for r in refs]
+        except InvalidDossier as e:
+            # A seal whose quorum counted a witness convicted since: ask for a fresh one.
+            if "lacks a quorum" not in str(e):
+                raise
+            tids = [r["tx"] for r in refs if isinstance(r, dict) and isinstance(r.get("tx"), str)]
+            try:
+                fixed = self.reinforce_seals(tids, dossier)
+            except (KeyError, TypeError, AttributeError, IndexError, ValueError) as err:
+                raise InvalidDossier(f"malformed dossier: {type(err).__name__}") from err
+            if not fixed:
+                raise
+            stronger |= fixed
+            parcels = [self.verifier.verify_parcel(dossier, r) for r in refs]
         self.note_seals(dossier.ancestry([r["tx"] for r in refs]).seals.values())
         totals: dict[str, int] = defaultdict(int)
         for p in parcels:
@@ -295,14 +315,38 @@ class Wallet:
                 raise InvalidDossier("too few of the parcel's witnesses answered to confirm it is unspent")
             if len(bound) > faults(len(keys)):
                 raise InvalidDossier("parcel's sigil is already consumed")
-            # Only the verified ancestry, and never over entries we already hold.
-            self.dossier.merge(dossier.ancestry([r["tx"]]))
+            # Only the verified ancestry, and never over entries we already hold, except a seal
+            # of ours that lost its quorum (a signer convicted since) for one that verified.
+            anc = dossier.ancestry([r["tx"]])
+            for key in stronger.intersection(anc.seals):
+                self.dossier.seals[key] = anc.seals[key]
+            self.dossier.merge(anc)
             self.holdings[model.parcel_id(r)] = {"ref": r, "parcel": p, "sigil": s, "gen": 0}
             if legacy:
                 self.legacy_keys.discard(p["lock"]["pk"])
                 self.issued.add(s)
             received.append(p)
         return received
+
+    def _stronger_seals(self, merged: Dossier, incoming: Dossier) -> set:
+        """Keys where ``incoming`` carries a seal that has a quorum for us and ours has not.
+
+        ``Dossier.merge`` keeps our own seal for a transition (a hostile copy must not make our
+        history unprovable). A seal of ours that counted the vote of a witness convicted since
+        would then shadow every good seal a payer sends, for good. Only a seal that verifies
+        under our policy (registry, convicted witnesses) replaces it, and only in ``merged``;
+        ``receive`` keeps it in our dossier once the parcel is verified.
+        """
+        out = set()
+        for key, new in incoming.seals.items():
+            cur = merged.seals.get(key)
+            if cur is None or cur is new or cur == new:
+                continue
+            if (verify_seal(new, self.network.registry, self.policy.convicted)
+                    and not verify_seal(cur, self.network.registry, self.policy.convicted)):
+                merged.seals[key] = new
+                out.add(key)
+        return out
 
     def confirm_unspent(self, parcel: dict) -> tuple[set, set, set]:
         """Ask every distinct member key of the parcel's home for STATUS of its sigil.
@@ -743,6 +787,7 @@ class Wallet:
         addr = to.address(home)
         refs, outputs = self.payment_outputs(asset, amount, addr)
         tid = self.transact(refs, outputs)
+        self.represent_releases([tid])   # a successor may hold a coin of this history contested
         to.receive(self.dossier.ancestry([tid], have=to.held_history()), [model.ref(tid, 0)])
         if self.auto_prune:
             self.prune()
@@ -877,7 +922,7 @@ class Wallet:
             req = {"sigil": s, "header": header, "home": p["home"], "lock": p["lock"],
                    "salt": p["salt"], "unlock": unlocks.get(s, locks.empty_unlock())}
             try:
-                seals.append(request_seal(self.network, req, self._stamp_for))
+                seals.append(request_seal(self.network, req, self._stamp_for, self.policy.convicted))
                 self.note_seals(seals[-1:])
             except SealFailed as e:
                 self.note_votes(e.votes + e.conflicts)
@@ -893,6 +938,53 @@ class Wallet:
         for seal in seals:
             self.dossier.add_seal(seal)
         return seals
+
+    # The most seals one receipt may ask the home's witnesses to vote for again.
+    REINFORCE_MAX = 32
+
+    def reinforce_seals(self, tids, dossier: Dossier | None = None) -> set:
+        """Replace seals in the ancestry of ``tids`` that lost their quorum by fresh ones.
+
+        Returns the keys (``model.seal_key``) of the seals replaced in ``dossier`` (default:
+        our own). A seal counts the votes of witnesses not convicted (SPEC §3.6). One that
+        reached its quorum with the vote of a witness convicted since (a Byzantine member
+        that equivocated for someone else) is no seal for a holder that knows the proof, and
+        never recovers by itself: the payment is refused for good. The remedy is a fresh seal:
+        the members of the home's current version vote again for the binding they hold, a
+        member of a successor version too (it adopted the binding, SPEC §5.4) and after the
+        authorisation's expiry (SPEC §4.2). Anyone holding the dossier can ask: the spend
+        request is the payer's own, from the dossier's unlocks. Only a seal that has its
+        quorum when no witness is excluded is retried (a forged seal costs nobody a request),
+        at most ``REINFORCE_MAX`` of them, and a fresh seal is kept only if it verifies under
+        our own policy, so nothing we would not accept is ever stored. One that cannot be
+        strengthened now (too few members hold the binding, a member is away) stays: call
+        again later.
+        """
+        dossier = self.dossier if dossier is None else dossier
+        fixed: set = set()
+        reg, convicted = self.network.registry, self.policy.convicted
+        for tid, tx in dossier.ancestry(tids).transitions.items():
+            for r, (s, _g) in zip(tx["body"]["inputs"], tx["header"]["inputs"]):
+                key = model.seal_key(s, tid)
+                seal = dossier.seals.get(key)
+                if seal is None or not verify_seal(seal, reg) or verify_seal(seal, reg, convicted):
+                    continue
+                if len(fixed) >= self.REINFORCE_MAX:
+                    return fixed
+                try:
+                    p = dossier.output(r)
+                    req = {"sigil": s, "header": tx["header"], "home": p["home"], "lock": p["lock"],
+                           "salt": p["salt"], "unlock": tx["unlocks"][s]}
+                    fresh = request_seal(self.network, req, self._stamp_for, convicted)
+                except SealFailed as e:
+                    self.note_votes(e.votes + e.conflicts)
+                    continue
+                except (KeyError, TypeError, AttributeError, IndexError, ValueError, InvalidDossier):
+                    continue
+                dossier.add_seal(fresh)
+                self.note_seals([fresh])
+                fixed.add(key)
+        return fixed
 
     def accept_completed(self, dossier: Dossier, tid: str) -> str:
         """Finish a pending transition from a counter-party's dossier holding it complete.
@@ -933,7 +1025,13 @@ class Wallet:
         tid = self.dossier.add_transition(header, body, unlocks)
         self.pending.pop(tid, None)
         for s, _g in header["inputs"]:
-            self.aborted.pop(s, None)
+            if s in self.aborted:
+                # Kept, as a spent sigil's: the payment's history may still be refused by a payee
+                # (a successor found the record contested) until the proof is shown again.
+                self.aborted[s]["spent"] = True
+        spent = [s for s, a in self.aborted.items() if a.get("spent")]
+        for s in spent[:max(0, len(spent) - self.ABORTED_KEPT)]:
+            del self.aborted[s]
         homes = {o["home"] for o in body["outputs"]} | {self.dossier.output(r)["home"] for r in body["inputs"]}
         self.dossier.add_charters(self.network.registry, homes)
         # A kill switch we spend comes back as a unit of the same asset: that unit is the kill
@@ -1032,6 +1130,11 @@ class Wallet:
         if int(self.clock()) <= expires + self.max_skew:
             return False  # a request still in flight could bind it
         home = h["parcel"]["home"]
+        # A wallet that missed a rotation would ask the retired members, which answer "nothing
+        # bound" for what the current ones voted: learn the newest charter before the sweep.
+        refresh = getattr(self.network, "refresh_charters", None)
+        if refresh is not None:
+            refresh(home)
         charter = self.network.registry.latest(home)
         if charter is None:
             return False
@@ -1134,19 +1237,47 @@ class Wallet:
 
     def _represent_release(self, sigil: str, home: str, gen: int) -> None:
         """Before spending ``sigil`` at ``gen``, release it again at every witness that
-        still holds the binding we aborted below ``gen``."""
+        still holds the binding we aborted below ``gen``: bound below ``gen``, or contested
+        (a successor that never saw the release found the record so, SPEC §5.4)."""
         a = self.aborted.get(sigil)
         if a is None or a["gen"] >= gen:
             return
         for w in self.network.witnesses(home):
             st = self._status(w, sigil)
-            if st is None or st["tid"] is None or st["gen"] >= gen:
+            if st is None or st["tid"] is None or (st["gen"] >= gen and st["tid"] != CONTESTED):
                 continue
             self._share_charters(w, a["proof"])
             try:
                 w.release(sigil, a["proof"])
             except Rejected:
                 pass
+
+    def represent_releases(self, tids, dossier: Dossier | None = None) -> int:
+        """Show the death proofs we kept (``abort``) to the witnesses that still hold, or lost,
+        the binding they killed, for every input in the ancestry of ``tids``; returns the
+        sigils whose members were asked.
+
+        Releases the home's standby members never saw leave a successor with the record
+        *contested* (SPEC §5.4, §5.5), and a payee that deep-confirms (SPEC §9) such a payment
+        is refused for good until someone presents the proof: only the payer holds it. Call it
+        before handing a payment over (``pay`` does), or when a payee reports a failed deep
+        confirmation. ``dossier`` is the history to look through (default ours, which may have been
+        pruned once the payment left). A witness releases only for a valid proof: this is harmless.
+        """
+        shown = 0
+        try:
+            anc = (self.dossier if dossier is None else dossier).ancestry(tids)
+        except (KeyError, TypeError, AttributeError, InvalidDossier):
+            return 0
+        for tx in anc.transitions.values():
+            for r, (s, g) in zip(tx["body"]["inputs"], tx["header"]["inputs"]):
+                if s in self.aborted:
+                    try:
+                        self._represent_release(s, anc.output(r)["home"], g)
+                    except (KeyError, TypeError, AttributeError):
+                        continue
+                    shown += 1
+        return shown
 
     def _share_charters(self, w, proof: dict) -> None:
         """Hand a witness the charter chains a death proof's evidence comes from (gossip)."""

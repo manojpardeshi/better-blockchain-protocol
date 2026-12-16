@@ -2,7 +2,7 @@
 
 ## Running the checks
 
-Python suite (needs Python 3.10 or newer and `cryptography`; takes a few minutes):
+Python suite (needs Python 3.10 or newer and `cryptography`; takes about ten minutes):
 
     pip install cryptography
     python3 -m unittest discover
@@ -30,6 +30,21 @@ Container images, compose files and systemd units (`Dockerfile*`, `docker-compos
 `containers` CI job; with Docker, `python deploy/tests/container_smoke.py image|compose` and
 `SIGIL_COMPOSE_SMOKE=1 python -m unittest -v tests.integration.test_daemon_ops.DockerComposeTests` run the same
 checks locally (`deploy/tests/systemd_smoke.sh` needs a disposable systemd host and sudo).
+
+## Formatting
+
+* **Python**: `ruff check .` is the only gate (rule set in `pyproject.toml`); there is no autoformatter.
+* **Rust**: the code is formatted with `rustfmt` at its default settings (no `rustfmt.toml`), and CI fails on
+  unformatted code. Before pushing run
+
+      cargo fmt --all --manifest-path rust/Cargo.toml
+      cargo fmt --manifest-path rust/sigil-witness/proofs/Cargo.toml
+      cargo fmt --manifest-path rust/sigil-witness/fuzz/Cargo.toml
+
+  (the proofs and fuzz crates are separate workspaces, so `--all` on `rust/` does not reach them). CI runs the
+  same commands with `-- --check` (`cargo fmt --all --check` on the workspace). A change that only reformats goes in
+  its own commit, apart from any change of behaviour, so that review and `git blame` stay readable. The
+  CI check arrives with the one-time reformat of the existing tree; until that lands, format only the lines you touch.
 
 ## Wire changes
 

@@ -182,7 +182,7 @@ class PurchaseTests(unittest.TestCase):
         q = self.w.desk.quote(self.w.new_id(), 2)
         payment = self.w.pay(q)
         _, _, b = blinded_batch(self.w.public, 2)
-        self.w.clock.advance(self.w.desk.quote_ttl + 1)
+        self.w.clock.advance(self.w.desk.quote_ttl + self.w.desk.pay_grace + 1)   # past the grace period too
         with self.assertRaises(Refused) as e:
             self.w.desk.purchase(q["purchase_id"], payment, hexes(b))
         self.assertIn("quote expired", str(e.exception))
@@ -202,6 +202,24 @@ class PurchaseTests(unittest.TestCase):
         self.addCleanup(srv.stop)
         reply = self.w.desk.purchase(q2["purchase_id"], pay2, hexes(b2))
         self.assertEqual(len(reply["signatures"]), 2)
+
+    def test_payment_for_an_expired_quote_is_honoured_within_the_grace_period(self):
+        """One payment can pay many desks and one of them can be down: a payment is honoured for ``pay_grace``
+        after its quote expired, at the quoted price (PAID_STAMPS 5, "Grace")."""
+        q = self.w.desk.quote(self.w.new_id(), 2)
+        payment = self.w.pay(q)
+        serials, rs, b = blinded_batch(self.w.public, 2)
+        self.w.clock.advance(self.w.desk.quote_ttl + self.w.desk.pay_grace)   # the last second of the grace period
+        reply = self.w.desk.purchase(q["purchase_id"], payment, hexes(b))
+        unblind_all(self.w.public, serials, rs, reply["signatures"])
+        self.assertEqual(self.w.wallet.balance(self.w.asset), q["amount"])
+
+    def test_grace_is_shorter_than_the_time_an_unpaid_quote_keeps_its_key(self):
+        from sigil.desk import Desk
+        with self.assertRaises(ValueError):
+            Desk(self.w.wallet, self.w.wallet_dir, DeskStore(":memory:"), self.w.remote_witness(), self.w.key,
+                 asset=self.w.asset, price=5, payment_home=self.w.H, public_url=self.w.public_url,
+                 pay_grace=UNPAID_RETENTION)
 
     def test_spent_parcel_is_rejected(self):
         """D9: the parcel's sigil is already consumed at its home (the desk key spent it elsewhere)."""

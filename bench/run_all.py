@@ -2,7 +2,12 @@
 """Run every benchmark and write bench/results.json (summarised in docs/BENCHMARKS.md).
 
     cargo build --release --manifest-path rust/Cargo.toml
-    python3 bench/run_all.py [--quick] [--out bench/results.json]
+    python3 bench/run_all.py [--quick] [--suite all|classic|costs] [--out bench/results.json]
+
+``classic`` is the throughput and latency suite (in-process votes, HTTP votes, payment latency, dossier
+verification); ``costs`` (bench/costs.py) adds TLS, committee sizes, the stamp and reject paths, the stamp
+desk, the stores' growth and cold start, and the auditor. The default runs both (about 20 minutes on
+the sandbox machine in docs/BENCHMARKS.md; ``--quick`` about two).
 
 Durable benchmarks are dominated by the disk's flush latency, which on a shared VM moves
 around between runs, so they are repeated (``--reps``) with Rust and Python interleaved, a
@@ -25,6 +30,7 @@ from contextlib import ExitStack, contextmanager, suppress
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from common import RUST_BIN, ROOT, Cluster  # noqa: E402
+from costs import cost_suite  # noqa: E402
 
 BENCH_BIN = os.path.join(os.path.dirname(RUST_BIN), "sigil-bench")
 PY = [sys.executable, os.path.join(ROOT, "bench", "bench_python.py")]
@@ -127,7 +133,10 @@ def write_results(output: str, results: dict) -> None:
 
 
 def sh(cmd, **kw) -> dict:
-    out = subprocess.run(cmd, capture_output=True, text=True, check=True, cwd=ROOT, **kw)
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True, cwd=ROOT, **kw)
+    except subprocess.CalledProcessError as e:
+        raise RuntimeError(f"{' '.join(map(str, e.cmd[:8]))} exited {e.returncode}: {(e.stderr or '')[-1200:]}") from e
     return json.loads(out.stdout.strip().splitlines()[-1])
 
 
@@ -172,15 +181,21 @@ def machine(cpu: str, storage_dir: str) -> dict:
     return {"cpu": cpu, "cores": os.cpu_count(), "kernel": platform.release(), "python": platform.python_version(),
             "cryptography": cryptography.__version__, "openssl": ssl.OPENSSL_VERSION, "rustc": cmd("rustc", "--version"),
             "filesystem": cmd("df", "-T", storage_dir), "virtualisation": cmd("systemd-detect-virt") or "unknown",
-            "date": time.strftime("%Y-%m-%d %H:%M:%S %Z")}
+            "commit": cmd("git", "rev-parse", "HEAD"), "date": time.strftime("%Y-%m-%d %H:%M:%S %Z")}
 
 
 @contextmanager
 def http_server(kind: str, extra: list, pin: str):
+    # `--unsafe-memory-store` has no store file and no init-store: it joins the constellation itself.
+    memory = "--unsafe-memory-store" in extra
     with tempfile.TemporaryDirectory(prefix="sigil-httpbench-") as tmp, ExitStack() as cleanup:
         c = Cluster(tmp, wrap=["taskset", "-c", pin])
         cleanup.callback(c.stop_all, signal.SIGTERM)
         c.create("bench", [kind], extra_args={kind: extra})
+        if memory:
+            c.witnesses[0]["initialised"] = True
+            if os.path.lexists(c.witnesses[0]["store"]):
+                os.unlink(c.witnesses[0]["store"])
         try:
             c.start_all()
         except Exception:
@@ -195,21 +210,7 @@ def http_server(kind: str, extra: list, pin: str):
         yield c
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--quick", action="store_true")
-    ap.add_argument("--reps", type=int, default=3)
-    ap.add_argument("--out", default=os.path.join(ROOT, "bench", "results.json"))
-    a = ap.parse_args()
-    reps = 1 if a.quick else a.reps
-    try:
-        cpu = preflight(a.reps, a.out)
-    except (RuntimeError, ValueError) as e:
-        ap.error(str(e))
-    q = (lambda full, quick: quick if a.quick else full)
-    storage_dir = tempfile.gettempdir()
-    res = {"machine": machine(cpu, storage_dir), "fsync": [rust("fsync", "--iters", "500", "--dir", storage_dir)]}
-
+def classic_suite(res, reps, q, storage_dir):
     print("in-process votes/s ...", flush=True)
     inproc = {k: [] for k in ("rust_memory_1t", "python_memory", "rust_redb_1t", "python_sqlite", "rust_redb_32t", "rust_memory_4t")}
     for _ in range(reps):
@@ -253,12 +254,37 @@ def main():
 
     print("holder-side dossier verification ...", flush=True)
     res["dossier"] = python("dossier", "--lengths", q("1,10,100,1000", "1,10,100"))
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--quick", action="store_true")
+    ap.add_argument("--reps", type=int, default=3)
+    ap.add_argument("--suite", choices=("all", "classic", "costs"), default="all")
+    ap.add_argument("--out", default=os.path.join(ROOT, "bench", "results.json"))
+    a = ap.parse_args()
+    reps = 1 if a.quick else a.reps
+    try:
+        cpu = preflight(a.reps, a.out)
+    except (RuntimeError, ValueError) as e:
+        ap.error(str(e))
+    q = (lambda full, quick: quick if a.quick else full)
+    storage_dir = tempfile.gettempdir()
+    res = {"machine": machine(cpu, storage_dir), "fsync": [rust("fsync", "--iters", "500", "--dir", storage_dir)]}
+
+    if a.suite in ("all", "classic"):
+        classic_suite(res, reps, q, storage_dir)
+    if a.suite in ("all", "costs"):
+        res["costs"] = cost_suite(a.quick, reps, storage_dir, cpu)
     res["fsync"].append(rust("fsync", "--iters", "500", "--dir", storage_dir))
 
     write_results(a.out, res)
-    print(json.dumps({"inproc": {k: round(v["median"]) for k, v in res["inproc"].items()},
-                      "http": {k: round(v["median"]) for k, v in res["http"].items()},
-                      "latency_p50_ms": {k: round(v["median"], 2) for k, v in res["latency"].items()}}, indent=1))
+    if "inproc" in res:
+        print(json.dumps({"inproc": {k: round(v["median"]) for k, v in res["inproc"].items()},
+                          "http": {k: round(v["median"]) for k, v in res["http"].items()},
+                          "latency_p50_ms": {k: round(v["median"], 2) for k, v in res["latency"].items()}}, indent=1))
+    if "costs" in res:
+        print(json.dumps({"costs_seconds": res["costs"].get("timing_seconds")}, indent=1))
     print("wrote", a.out)
 
 

@@ -269,7 +269,8 @@ succession).
 
 Each model is checked on a small instance; `*mutant*` / `*witness*` configs
 **must** report a violation (so we know the checks have teeth). State counts are
-from TLC 1.8.0 on 4 cores. All of these run from `formal/check.sh`.
+from TLC 1.8.0 on 4 cores; `formal/check.sh` and CI now pin TLC 1.7.4 (§6), so a re-run may differ in time
+but checks the same configs. All of these run from `formal/check.sh`.
 
 | Config(s) | Module | What it checks | Bound / instance | Result | Distinct states |
 |---|---|---|---|---|---|
@@ -754,7 +755,7 @@ payment (the CLI writes the payment file first) must keep the dossier (`ChaosRun
 the auditors signed leaves an unfinished claim that blocks every different claim for 12 minutes (BOND-4), which is
 by design and which the mode shortens by moving the auditors' and claimers' clocks.
 
-They found nineteen bugs (and a second round eight more, below), none of them a safety violation of the witness
+They found twenty-three bugs (and a second round eight more, below), none of them a safety violation of the witness
 protocol; each was pinned as an expected failure, shown to fail on the old
 code, and now runs as a regression test.
 
@@ -779,6 +780,10 @@ code, and now runs as a regression test.
 | chaos | a swap interrupted after its kill switches were released never settled | each party keeps the others' unlocks (`Wallet.cosign`); a kill switch already pledged to the same tid is re-signed; a settling transition is retried with the unlocks held |
 | chaos | a failed succession attempt fenced a minority and halted a live home | two-phase succession: `dead` in standby info is read first, SUCCEED sent only once a quorum agrees |
 | chaos | seed 1 often ended with `final-payment-failed`: a Python witness stopped voting for good once its write-ahead log had filled its small store volume (SQLite's 1000-page checkpoint threshold is 4 MiB; a checkpoint must grow the database file, so no space was left to ever shrink the log); a failed COMMIT could also leave the connection inside a transaction | the store checkpoints every 128 pages and rolls back whatever fails (`tests/test_store_full.py`: a full disk injected at every write point of SPEND, RELEASE, FREEZE, SETTLE and ADOPT; a 1 MiB tmpfs; `tests/integration/test_disk_full.py`: both daemons on a real tmpfs). The harness's store volumes are 8 MiB and a store that outgrew its volume is reported (`store-volume-exhausted`) |
+| chaos | seed 3 ended in about one run in seven with `payment-undelivered`, `final-payment-failed` or `pledge-unsettled`: a quorum seal that included a later-convicted member's vote lost its quorum and the payee refused it for good | `receive` asks the current members to vote the held binding again (`Wallet.reinforce_seals`; `tests/test_seal_reinforcement.py`) |
+| chaos | after a dead-man succession whose release was never mirrored, the record stayed CONTESTED and deep confirmation failed for good; the payer had dropped the death proof when it spent | the payer keeps the proof, bounded, and shows it again before paying (`Wallet.represent_releases`; `tests/test_represent_releases.py`) |
+| chaos | a contested record whose old candidate the proof had killed, with one unsealed candidate left, rejected every spend, so that payment never sealed (`pledge-unsettled`) | a witness binds to the lone survivor under the ADOPT rule (Python and Rust; SPEC §5.2; golden vectors) |
+| chaos | a wallet that had missed a rotation freed a pledge after asking only the retired members (`S6-release-despite-prior-vote`, once in about 130 runs) | `unpledge_if_unbound` learns the newest charter first (`tests/test_review_fixes.py`) |
 
 Compaction (SPEC §5.7, §6.1) added `tests/test_compaction.py` (settlement, forged and
 partial certificates, the signer rules, forged checkpoint sets at ADOPT, a lying predecessor
@@ -822,18 +827,68 @@ verified properties still cover it.
 
 ## 4d. Durability and validator-limit evidence (tests, not proofs)
 
-**Crash consistency of the Python store** (`tests/test_crash_sweep.py`, `tests/crash_sweep.py`).
-For SPEND, RELEASE, FREEZE, SETTLE and ADOPT a child process runs the operations against a SQLite
-connection that counts write statements (BEGIN, DELETE, INSERT, COMMIT) and calls `os._exit` just
-before or just after the K-th one, for every K and both phases (64 crash points: 12, 8, 4, 4, 4
-statements per scenario). The store is reopened and must be exactly the state before the interrupted
-operation (crash before COMMIT) or exactly the state after it (crash after COMMIT), compared with a
-deterministic baseline run; every answered vote must still be in STATUS and re-askable, a conflicting
-request must raise `Conflict` carrying that vote, and no `(sigil, gen)` may end with two tids. A
-torn-WAL test truncates the write-ahead log at about 100 offsets around every commit frame and checks
-each prefix opens to the state after the last commit wholly inside it. Seven in-memory mutants
-(`MUTANTS` in `crash_sweep.py`: records never persisted, answer before commit, a skipped release,
-freeze or settle write, ADOPT writing membership before records, a non-atomic batch) are each caught.
+**Crash consistency of the Python store** (`tests/test_crash_sweep.py`, `tests/crash_sweep.py`,
+`tests/test_durability_platform.py`). For SPEND, RELEASE, FREEZE, SETTLE, ADOPT and stamp redemption a
+child process runs the operations against a SQLite connection that counts write statements (BEGIN, DELETE,
+INSERT, COMMIT) and calls `os._exit` just before or just after the K-th one, for every K and both phases
+(96 crash points: 12, 8, 4, 4, 4 statements for the first five scenarios and 16 for the stamp scenario,
+times two). The store is reopened and must be exactly the state before the interrupted operation (crash
+before COMMIT) or exactly the state after it (crash after COMMIT), compared with a deterministic baseline
+run; every answered vote must still be in STATUS and re-askable, a conflicting request must raise
+`Conflict` carrying that vote, and no `(sigil, gen)` may end with two tids. The stamp scenario pays with a
+valid stamp, replays it, pays with it for a conflicting request, pays with a forged stamp and then with a
+second valid one; after every crash the burn and the vote must be both present or both absent, a stamp
+never redeems twice, and a retry with the same stamp is served when the crash came first. A torn-WAL test
+truncates the write-ahead log at about 100 offsets around every commit frame and checks each prefix opens
+to the state after the last commit wholly inside it. The SPEND, SETTLE and stamp sweeps are also run on a
+store in the `journal_mode=DELETE`, `synchronous=EXTRA` fallback (`SIGIL_CRASH_JOURNAL=delete`). Nine
+in-memory mutants (`MUTANTS` in `crash_sweep.py`: records never persisted, answer before commit, a skipped
+release, freeze or settle write, ADOPT writing membership before records, a non-atomic batch, a stamp burned
+before the vote, a stamp burn never written) are each caught.
+
+**Crash consistency of the Rust store** (`rust/sigil-witness/tests/crash_sweep.rs`, `crash_sweep_init.rs`,
+`src/failpoint.rs`). Named failpoints, compiled in only with the non-default `failpoints` Cargo feature (a
+self dev-dependency, so `cargo test` and `clippy --all-targets` have them and `cargo build` does not),
+sit at every store write and commit: before and after a batch is queued, at the start of a commit, after
+each batch is inserted, immediately before and after `txn.commit()`, after the writer publishes
+durability, after the handler's wait, when a stamp is redeemed in memory, and at each step of `init-store`,
+`keygen` and the stamp-key sidecar. The sweep re-executes the test binary as a child that runs one golden
+script from `tests/vectors.json` (rotation, compaction, succession, gossip, limits and stamps: 16
+witnesses under test, covering SPEND, RELEASE, FREEZE, SETTLE, ADOPT, rotation and succession steps,
+standby operations and stamp redemption) through the real routers and aborts the process at the N-th hit
+of a failpoint, for every point. Three crash models: **kill** (process abort; the OS keeps what was
+written), **lose** (a `StorageBackend` wrapper holds redb's writes until `sync_data`, and at the crash drops
+everything not synced: a power cut) and **random** (as lose, but a seeded, partly torn, 512-byte-granular
+subset of the unsynced writes survives; two seeds). redb 2.6 here commits in one phase: the new commit slot
+is chosen by checksum, so a crash inside the commit leaves the previous slot valid, and an `fdatasync` per
+commit (macOS: `F_FULLFSYNC` through `File::sync_data`) makes it durable; lose and random mimic exactly that
+contract, with failpoints also inside the backend (`backend:write`, `before_sync`, `after_sync`). After
+each crash the store is reopened and must (1) equal the fold of the first K whole submitted batches (no
+partial multi-row update, nothing out of order), (2) have K at least the sequence number of the last reply
+the client received (no answered vote lost, so no reply before durability), (3) accept the rest of the
+script with the reference's answers, and (4) end equal to an uninterrupted run. Result: kill 1,078 crash
+points over the 16 witnesses, lose 1,027 over 6 (one per script), random 2,054 (two seeds), all legal
+(about 300 s on one core for the three sweeps; `SIGIL_CRASH_FULL=1` runs lose and random over every
+witness). `init-store` (witness, stamps, adopt, standby, standby with wait) and `keygen` are crashed at
+103 points plus the keygen points through the real binary: the store is built in a temporary path and renamed,
+the directory is flushed, and every outcome is either no store (refused, rerun) or a complete one. Eight
+mutants are each caught: `reply_before_commit` (the handler skips the wait), `nopersist_records`,
+`none_durability` (`Durability::None`), `skip_fsync` (sync is a no-op, lose model: redb reports a corrupt file),
+`two_txns` (a batch split in two transactions), `skip_freeze_write`, `stamp_split` (burn in its own batch
+before the vote) and `stamp_not_persisted`; the init sweep catches `init_in_place` and `key_not_atomic`
+(key written in place). `release_build_has_no_failpoints` builds the daemon without the feature and
+fails if any failpoint name or `SIGIL_FP_` is in the binary. Audit result: no handler answers before the
+commit is durable (every wire handler waits for the last queued sequence); only `GET /v0/info`, `/v0/charters`
+and `/v0/proofs` read memory without waiting, and they carry no votes. The sweep found, and both
+implementations now fix, a stamp burned in a separate commit from the vote it paid for (a crash between
+them burned the stamp without serving the request), and key and sidecar files with no directory flush or
+a half-written window.
+
+**The stamp promise.** At most once: a stamp is burned in the same transaction as the vote it pays for (or
+alone when the request is refused: a refused request still pays, docs/WIRE.md), so it can never be redeemed
+twice across a crash and a crash before the commit leaves it unspent for a retry with the same stamp. It is
+not exactly once: a stamp whose reply is lost, or whose request was refused, is gone (the wallet spends
+stamps before sending).
 
 **SIGKILL bursts against the real binaries** (`tests/integration/test_crash_burst.py`). The Rust
 `sigil-witness` and the Python `witnessd` are each SIGKILLed at a random moment during eight
@@ -844,14 +899,15 @@ the chaos harness's S5 (which kills on a schedule under a wallet workload). The 
 mutant is caught by default; the Rust `nopersist` and `noawait` (reply before commit) mutants with
 `SIGIL_CHAOS_RUST_MUTANTS=1`.
 
-**What this does not establish.** A killed process leaves the operating system's page cache intact, so
-neither test shows that a commit reached the disk; that rests on SQLite's `journal_mode=WAL` with
-`synchronous=FULL` (the WAL is fsynced at every commit; `tests/test_crash_sweep.py::Pragmas` pins both
-settings) and on redb's `Durability::Immediate` (`fdatasync` per commit) being honoured by the
-filesystem and drive. The torn-WAL test emulates losing an unsynced tail, not a drive that acknowledges
-an fsync it did not perform. Only the Python store is swept statement by statement; the Rust store is
-covered by SIGKILL timing only, with no injection inside redb. Stamp redemption (stamp row written
-before the record row, by design) and multi-witness behaviour are not swept.
+**What this does not establish.** Kill sweeps leave the operating system's page cache intact; the
+lose and random models are an emulation of the storage contract, not a drive: they show that redb and
+SQLite are used correctly given honest `fsync` semantics, not that a filesystem or drive honours them.
+The Python torn-WAL test emulates losing an unsynced tail. SQLite is not run on a lossy file layer;
+its durability rests on `journal_mode=WAL` with `synchronous=FULL` (or the DELETE and EXTRA fallback),
+which `sigil/durability.py` now reads back at open and refuses to start without. macOS: the code issues
+`F_FULLFSYNC` (Python `fcntl`, redb through std) and sets `PRAGMA fullfsync`, but this was tested only
+with mocked `sys.platform` and `fcntl`, never on a Mac; production witnesses are Linux only
+(docs/OPERATOR_TESTNET.md). Multi-witness behaviour is not swept.
 
 **Validator limits** (`tests/test_validator_limits.py`, `tests/test_fuzz_validate.py`): each limit in
 docs/V1_SCOPE.md 5.1 is checked on real dossiers (and that it fires before signature work), and

@@ -417,7 +417,14 @@ async fn call(State(app): State<App>, Path(method): Path<String>, headers: Heade
         Ok(o) => o,
         Err(r) => return r,
     };
-    app.w.store.wait_async(seq).await; // persist before answering (SPEC §5)
+    #[cfg(feature = "failpoints")]
+    let skip = crate::failpoint::mutant("reply_before_commit");
+    #[cfg(not(feature = "failpoints"))]
+    let skip = false;
+    if !skip {
+        app.w.store.wait_async(seq).await; // persist before answering (SPEC §5)
+    }
+    crate::failpoint!("server:after_wait");
     result_response(result)
 }
 
@@ -538,7 +545,14 @@ async fn sb_call(State(app): State<StandbyApp>, Path(method): Path<String>, head
         Ok(o) => o,
         Err(r) => return r,
     };
-    app.s.store.wait_async(seq).await; // persist before answering (SPEC §5)
+    #[cfg(feature = "failpoints")]
+    let skip = crate::failpoint::mutant("reply_before_commit");
+    #[cfg(not(feature = "failpoints"))]
+    let skip = false;
+    if !skip {
+        app.s.store.wait_async(seq).await; // persist before answering (SPEC §5)
+    }
+    crate::failpoint!("server:after_wait");
     result_response(result)
 }
 

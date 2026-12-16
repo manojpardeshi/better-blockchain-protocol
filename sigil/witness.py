@@ -313,10 +313,43 @@ class Witness:
             raise Rejected("witness not active")
         if not isinstance(req, dict):
             raise Rejected("malformed request")
+        # A stamp is redeemed (in memory, once) before anything else is checked, so a refused request
+        # still burns it. The burn becomes durable together with the vote it paid for when there is
+        # one (a crash leaves both or neither: a stamp is never burned without its vote), and alone
+        # otherwise; either way before this call returns or raises.
+        burn: list = []
         if self.stamps is not None:
             if not self.stamps.redeem(req.get("stamp")):
                 raise Rejected("missing or spent stamp")
-            self._persist(("stamp", req["stamp"]["serial"], True))
+            burn.append(("stamp", req["stamp"]["serial"], True))
+        try:
+            out = self._spend(req, burn)
+        except Rejected:
+            self._burn(burn)  # a refused request still pays for the attention it took
+            raise
+        except BaseException:
+            self._unredeem(burn)  # a failure (a full disk, ...): nothing was answered, so the stamp is as it was
+            raise
+        self._burn(burn)  # no new vote was written with it (the sigil already held one)
+        return out
+
+    def _burn(self, burn: list) -> None:
+        """Make the burn of a stamp durable on its own (it was not written with a vote)."""
+        if burn:
+            try:
+                self._persist(*burn)
+            except BaseException:
+                self._unredeem(burn)
+                raise
+            burn.clear()
+
+    def _unredeem(self, burn: list) -> None:
+        """Forget the in-memory redemption of a stamp whose burn did not become durable."""
+        for _kind, serial, _ in burn:
+            self.stamps.unredeem(serial)
+        burn.clear()
+
+    def _spend(self, req: dict, burn: list) -> dict:
         sigil = req.get("sigil")
         if req.get("home") != self.cid:
             raise Rejected("sigil does not live here")
@@ -381,7 +414,8 @@ class Witness:
             rec.vote = self._vote(sigil, gen, tid)
             rec.votes.append(rec.vote)
         if rec != old:
-            self._persist(self._rec(sigil, rec))  # durable before the vote leaves
+            self._persist(self._rec(sigil, rec), *burn)  # durable before the vote leaves
+            burn.clear()
             self.records[sigil] = rec
         return rec.vote
 
@@ -440,6 +474,14 @@ class Witness:
             rec.log.append({"kind": "seal", "gen": g, "tid": t, "seal": proof["seal"]})
             rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
             rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
+        elif (lone := self._lone_survivor(sigil, rec)) is not None:
+            # The proofs left one live binding, the top of the evidence: exactly what ADOPT
+            # would have made of the same evidence together with these releases (SPEC §5.4),
+            # so bind to it. Otherwise a record contested by a release that was never
+            # mirrored could never be voted on again, though nothing is left to contest.
+            g, t, h = lone
+            rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
+            rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
         elif not rec.candidates:
             rec.tid = None
             if rec.votes:  # a re-used key skips every generation it voted at (abstention)
@@ -447,6 +489,26 @@ class Witness:
         self._persist(self._rec(sigil, rec))
         self.records[sigil] = rec
         return rec.gen
+
+    def _lone_survivor(self, sigil: str, rec: Record):
+        """The one live binding of a contested record, if ADOPT would have inherited it.
+
+        As ADOPT's ``lone`` rule (SPEC §5.4) on the record's own evidence: exactly one binding
+        is alive, every other one (dead or alive) is at a lower generation (at most as high if
+        a verified seal settles its generation), and our own votes are not above it.
+        """
+        if len(rec.candidates) != 1:
+            return None
+        ev = classify_evidence(sigil, rec.log, self.cid, self.registry)
+        alive = {(g, t): h for (g, t), h in ev.binds.items() if t not in ev.dead}
+        if list(alive) != [(rec.candidates[0][0], rec.candidates[0][1])]:
+            return None
+        (g, t), h = next(iter(alive.items()))
+        others = [g2 for (g2, t2) in ev.binds if (g2, t2) != (g, t)]
+        top = all(g2 <= g for g2 in others) if (g, t) in ev.sealed else all(g2 < g for g2 in others)
+        if not top or any(v["gen"] > g for v in rec.votes):
+            return None
+        return g, t, h
 
     def _sealed_candidate(self, sigil: str, rec: Record, proof: dict, killed: list):
         """The candidate ``proof`` shows sealed, if it would be the only one left.

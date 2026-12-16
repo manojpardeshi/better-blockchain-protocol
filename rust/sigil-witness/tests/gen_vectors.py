@@ -703,6 +703,14 @@ def rotation_script():
     seal_aH = model.seal_from_votes([spend(i, TaH, sH, pH) for i in range(3)])  # Ta sealed by a quorum
     spend(3, TbH, sH, pH)                                                       # Tb bound by one
     release(3, sH, {"kind": "seal", "sigil": xH, "gen": 0, "parcel": tgt(pxH), "seal": seal_yH})
+    # L: a release that never reached the evidence. The handover shows the owner's authorisation
+    # of TL0 at gen 0 and of TL1 at gen 1 but not the release between them (as a successor reading
+    # a standby committee's log that never saw it), so the adopter finds both alive: contested.
+    pL, sL = mk("ll")
+    pxL, xL = mk("lx")
+    TL0, TyL, TL1 = hdr([(sL, 0), (xL, 0)], "l1"), hdr([(xL, 0)], "l2"), hdr([(sL, 1)], "l3")
+    seal_yL = model.seal_from_votes([spend(i, TyL, xL, pxL) for i in range(4)])   # x is consumed by Ty: TL0 is dead
+    dpL = {"kind": "seal", "sigil": xL, "gen": 0, "parcel": tgt(pxL), "seal": seal_yL}
     spend(0, TF, sF, pF)                                       # F: gen skipping (bound at gen 2)
     spend(3, TG, sG, pG)                                       # G: bound by o3 alone
 
@@ -728,7 +736,11 @@ def rotation_script():
     # n1: a new key adopting every snapshot, plus junk a lying predecessor could send.
     authA = {"home": X, "lock": pA["lock"], "salt": pA["salt"], "header": TA, "unlock": 5}
     stranger = vote(kp(813), X, sA, 0, "7" * 64)
-    junk = [5, "x", {"zz": "notalist", sA: [7, "e", {"kind": "bind", "auth": authA},
+    unmirrored = {sL: [{"kind": "bind", "gen": 0, "auth": dict(
+                           {k: req(TL0, sL, pL)[k] for k in ("home", "lock", "salt", "unlock")}, header=TL0)},
+                       {"kind": "bind", "gen": 1, "auth": dict(
+                           {k: req(TL1, sL, pL)[k] for k in ("home", "lock", "salt", "unlock")}, header=TL1)}]}
+    junk = [5, "x", unmirrored, {"zz": "notalist", sA: [7, "e", {"kind": "bind", "auth": authA},
                                             {"kind": "bind", "auth": None},
                                             {"kind": "release", "tid": model.transition_id(TA), "header": TA, "proof": {}},
                                             {"kind": "vote", "vote": stranger},
@@ -760,6 +772,15 @@ def rotation_script():
     sc.run("n1", "release", 1700000326, sH, {"kind": "seal", "sigil": sH, "gen": 0, "parcel": tgt(pH), "seal": seal_aH})
     sc.run("n1", "spend", 1700000327, req(TgH, sH, pH))
     sc.run("n1", "spend", 1700000328, req(TaH, sH, pH))
+    sc.run("n1", "record", 1700000329, sL)                     # L: contested, TL0 and TL1 the candidates
+    sc.run("n1", "spend", 1700000330, req(TL1, sL, pL))         # contested: no vote
+    sc.run("n1", "release", 1700000331, sL, {"kind": "votes", "sigil": xL, "gen": 0, "parcel": tgt(pxL),
+                                              "votes": seal_yL["votes"][:1]})   # below quorum: refused
+    sc.run("n1", "release", 1700000332, sL, dpL)                # TL0 dead: the lone live binding is TL1, the top
+    sc.run("n1", "record", 1700000333, sL)                     # bound to TL1 at gen 1, as ADOPT would have it
+    sc.run("n1", "spend", 1700000334, req(TL0, sL, pL))         # never TL0
+    sc.run("n1", "spend", 1700000335, req(TL1, sL, pL))         # votes TL1
+    sc.run("n1", "release", 1700000336, sL, dpL)                # nothing left to release
 
     # r3: o3's key re-used in v1. It adopts o0..o2's snapshots and brings its own votes
     # (Network.rotate's re-used-key path), so it abstains where o3 already voted.

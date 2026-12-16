@@ -17,10 +17,11 @@ from sigil.charter import (Registry, charter_body, charter_hash, checkpoint_hash
                            constellation_id, sign_charter, successor_clause)
 from sigil.crypto import KeyPair
 from sigil.witnessd import load_registry
-from sigil.server import WitnessServer
+from sigil.server import RemoteWitness, WitnessServer
+from sigil.stampdesk_client import DeskClient, DeskRefusal
 from testnet.launcher import Testnet
 from tests.tls_pki import Pki
-from testnet.preflight import check, main
+from testnet.preflight import _report_error, check, main
 
 
 class TestnetPreflightArgumentTests(unittest.TestCase):
@@ -352,6 +353,80 @@ class StampGatePreflightTests(unittest.TestCase):
         with patch("sigil.server.RemoteWitness.sell_stamp", side_effect=Rejected("stamps are not sold here")):
             errors = check(self.directory, self.registry, allow_http=True)
         self.assertTrue(any("another reason than the token" in e for e in errors), errors)
+
+
+class DeskPreflightTests(unittest.TestCase):
+    """A witness that advertises a stamp desk: the desk must be reachable, agree and quote (docs/design/PAID_STAMPS.md)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="sigil-preflight-desks-")
+        cls.tn = Testnet(cls.tmp.name)
+        cls.tn.create(constellations=2, witnesses=1, stamps=True)   # a payment home and one stamped witness with a desk
+        cls.tn.start_all()
+        cls.registry = load_registry(cls.tn.path("registry.json"))
+        with open(cls.tn.path("directory.json")) as stream:
+            cls.directory = json.load(stream)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tn.stop_all(signal.SIGKILL)
+        cls.tmp.cleanup()
+
+    def check(self, **kw):
+        return check(self.directory, self.registry, allow_http=True, **kw)
+
+    def test_a_working_desk_passes(self):
+        self.assertEqual(self.check(), [])
+
+    def test_a_desk_that_is_down_fails(self):
+        (i,) = self.tn.desks()
+        self.tn.kill_desk(i, signal.SIGKILL)
+        try:
+            errors = self.check()
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("desk unreachable", errors[0])
+            self.assertEqual(_report_error(errors[0]), "desk_unreachable")
+        finally:
+            self.tn.start_desk(i)
+            self.tn.wait_desk_ready(i)
+        self.assertEqual(self.check(), [])
+
+    def test_a_desk_that_disagrees_with_its_witness_fails(self):
+        real = DeskClient.info
+
+        def other(client):
+            return dict(real(client), pk="00" * 32)
+        with patch.object(DeskClient, "info", other):
+            errors = self.check()
+        self.assertEqual([_report_error(e) for e in errors], ["desk_advertisement_mismatch"])
+
+    def test_a_desk_that_will_not_quote_fails_and_the_quote_can_be_skipped(self):
+        def refuse(client, method, body):
+            raise DeskRefusal(403, "rejected", "too many open quotes")
+        with patch.object(DeskClient, "call", refuse):
+            errors = self.check()
+            self.assertEqual([_report_error(e) for e in errors], ["desk_quote_failed"])
+            self.assertEqual(self.check(desk_quote=False), [])
+
+    def test_a_quote_at_another_price_fails(self):
+        real = DeskClient.call
+
+        def dear(client, method, body):
+            q = real(client, method, body)
+            return dict(q, amount=q["amount"] + 1)
+        with patch.object(DeskClient, "call", dear):
+            errors = self.check()
+        self.assertEqual([_report_error(e) for e in errors], ["desk_quote_failed"])
+
+    def test_a_malformed_advertisement_fails(self):
+        real = RemoteWitness._info
+
+        def bad(client):
+            return dict(real(client), desk={"url": 5})
+        with patch.object(RemoteWitness, "_info", bad):
+            errors = self.check()
+        self.assertEqual({_report_error(e) for e in errors}, {"desk_advertisement_malformed"})   # both witnesses are patched
 
 
 class TestnetPreflightRequireTlsTests(unittest.TestCase):

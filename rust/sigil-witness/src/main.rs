@@ -436,6 +436,7 @@ fn keygen(out: &str) -> Result<(), String> {
         .map_err(|e| format!("{pub_file}: {e}"))?;
     f.write_all(format!("{}\n", kp.pk).as_bytes()).map_err(|e| format!("{pub_file}: {e}"))?;
     f.sync_all().map_err(|e| format!("{pub_file}: {e}"))?;
+    sigil_witness::sync_parent_dir(&pub_file);
     println!("{}", kp.pk);
     Ok(())
 }
@@ -667,22 +668,28 @@ fn init_store(a: InitArgs) -> Result<(), String> {
     let join = if a.standby { if a.wait { "wait" } else { "genesis" } } else if a.adopt { "adopt" } else { "genesis" };
     let pk = kp.pk.clone();
     let existed = std::fs::symlink_metadata(&a.store).is_ok();
-    let work = if existed { a.store.clone() } else { format!("{}.init-tmp", a.store) };
-    if !existed {
+    #[cfg(feature = "failpoints")]
+    let in_place = sigil_witness::failpoint::mutant("init_in_place"); // the old order: build the store where it stays
+    #[cfg(not(feature = "failpoints"))]
+    let in_place = false;
+    let work = if existed || in_place { a.store.clone() } else { format!("{}.init-tmp", a.store) };
+    if !existed && !in_place {
         let _ = std::fs::remove_file(&work);
     }
     let done = init_store_at(&a, &work, kp, reg, role, join, &pk);
-    if !existed {
+    if in_place {
+        done?;
+    } else if !existed {
         if let Err(e) = done {
             let _ = std::fs::remove_file(&work);
             return Err(e);
         }
+        sigil_witness::failpoint!("init:store_built");
         std::fs::rename(&work, &a.store).map_err(|e| format!("{}: {e}", a.store))?;
+        sigil_witness::failpoint!("init:renamed");
         // Make the rename durable: a directory's entries are flushed through the directory itself.
-        let dir = std::path::Path::new(&a.store).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-        if let Ok(d) = std::fs::File::open(dir) {
-            let _ = d.sync_all();
-        }
+        sigil_witness::sync_parent_dir(&a.store);
+        sigil_witness::failpoint!("init:dir_synced");
     } else {
         done?;
     }
@@ -790,6 +797,15 @@ fn run(a: RunArgs) -> Result<(), String> {
         return Err("--stamps needs an admin or stamp token: stamps are sold only through the desk".into());
     }
     let (store, loaded) = if a.memory {
+        // Gates: the flag is long and says "unsafe"; it refuses a non-loopback listener and any
+        // --store that already exists, so adding it to a production unit by mistake stops the
+        // daemon instead of silently serving with no durable votes.
+        if !ratelimit::is_loopback(host) {
+            return Err("--unsafe-memory-store is for benchmarks and tests only and listens on loopback only".into());
+        }
+        if std::path::Path::new(&a.store).exists() {
+            return Err(format!("--unsafe-memory-store: {} exists; refusing to run a benchmark-only witness next to a real store", a.store));
+        }
         eprintln!("sigil-witness: WARNING --unsafe-memory-store: state is not durable (benchmarks only)");
         (Store::memory(), Default::default())
     } else {
@@ -807,7 +823,9 @@ fn run(a: RunArgs) -> Result<(), String> {
     let redeemed_stamps = !loaded.stamps.is_empty();
     // `run` never joins: init-store did (or recorded that this witness waits for ADOPT).
     let _ = (a.adopt, a.require_existing_store);
-    let mut w = Witness::open_with(kp, reg, cid, store.clone(), loaded, system_clock(), true)?;
+    // The memory store has no `init-store` marker, so it joins version 0 of the constellation given on
+    // the command line itself (it is gone at exit); every durable store waits for ADOPT only if init-store said so.
+    let mut w = Witness::open_with(kp, reg, cid, store.clone(), loaded, system_clock(), !a.memory)?;
     if a.stamps {
         // Redeemed serials come back from the witness store.
         let path = format!("{}.stamps.json", a.store);

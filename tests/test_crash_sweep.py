@@ -34,18 +34,22 @@ from sigil.charter import Registry
 from sigil.network import SimClock
 from sigil.store import WitnessStore
 from sigil.witness import SETTLED, Conflict, Rejected, Witness
-from tests.crash_sweep import CRASH_EXIT, MUTANTS, state_of
+from tests.crash_sweep import CRASH_EXIT, MUTANTS, state_of, test_mint
 
 JOBS = int(os.environ.get("SIGIL_CRASH_JOBS", "4"))
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
-def run_child(scenario: str, directory: str, crash_at=None, phase="before", mutant: str | None = None) -> int:
+def run_child(scenario: str, directory: str, crash_at=None, phase="before", mutant: str | None = None,
+              journal: str | None = None) -> int:
     cmd = [sys.executable, "-m", "tests.crash_sweep", "child", scenario, directory]
     if crash_at is not None:
         cmd += [str(crash_at), phase]
     env = dict(os.environ, PYTHONPATH=ROOT + os.pathsep + os.environ.get("PYTHONPATH", ""))
     env.pop("SIGIL_CRASH_MUTANT", None)
+    env.pop("SIGIL_CRASH_JOURNAL", None)
+    if journal:
+        env["SIGIL_CRASH_JOURNAL"] = journal
     if mutant:
         env["SIGIL_CRASH_MUTANT"] = mutant
     return subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, timeout=120).returncode
@@ -58,7 +62,9 @@ def reopen(directory: str) -> tuple[Witness, dict]:
     for cid, chain in meta["chains"].items():
         registry.add_chain(cid, chain)
     store = WitnessStore(os.path.join(directory, "w.db"))
-    return Witness(KeyPair.from_seed(bytes.fromhex(meta["seed"])), registry, SimClock(meta["clock"]), store=store), meta
+    mint = test_mint() if meta.get("mint") else None
+    return Witness(KeyPair.from_seed(bytes.fromhex(meta["seed"])), registry, SimClock(meta["clock"]), store=store,
+                   stamp_mint=mint), meta
 
 
 def read_answers(directory: str) -> list:
@@ -79,7 +85,7 @@ class Sweep:
         cls.tmp = tempfile.TemporaryDirectory()
         cls.base = os.path.join(cls.tmp.name, "base")
         os.makedirs(cls.base)
-        assert run_child(cls.scenario, cls.base) == 0, "baseline run failed"
+        assert run_child(cls.scenario, cls.base, journal=cls.journal) == 0, "baseline run failed"
         with open(os.path.join(cls.base, "trace.json")) as f:
             cls.trace = json.load(f)
 
@@ -87,6 +93,7 @@ class Sweep:
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
+    journal = None  # "delete": the fallback journal mode (tests/test_durability_platform.py)
     mutant = None  # set by MutantsAreCaught: the children run a broken witness, the trace is the honest one
 
     def crash_runs(self):
@@ -97,7 +104,7 @@ class Sweep:
             k, ph = job
             d = os.path.join(self.tmp.name, f"k{k}-{ph}")
             os.makedirs(d)
-            return job, d, run_child(self.scenario, d, k, ph, self.mutant)
+            return job, d, run_child(self.scenario, d, k, ph, self.mutant, self.journal)
 
         with ThreadPoolExecutor(JOBS) as pool:
             return list(pool.map(one, jobs))
@@ -259,12 +266,49 @@ class AdoptSweep(Sweep, unittest.TestCase):
             self.assertNotIn("ok", answers[1]["answer"])
 
 
+class StampSweep(Sweep, unittest.TestCase):
+    """Stamp redemption (docs/WIRE.md "Stamps"): a stamp is a bearer token redeemable once.
+
+    Across a crash at any write point: it is never redeemable again once a client was answered about it;
+    a stamp is burned together with the vote it paid for or not at all (so a crash never costs a payer a
+    stamp without serving the request, and a retry with the same stamp then works); and the stamps of
+    refused requests are burned (a refused request still pays) before the refusal is returned.
+    """
+
+    scenario = "stamp"
+
+    def check(self, w, meta, answers, committed):
+        reqs, stamps, sigils = meta["reqs"], meta["stamps"], meta["sigils"]
+        burned = lambda n: stamps[n]["serial"] in w.stamps._redeemed  # noqa: E731
+        voted = lambda n: bool(w.status(sigils[n])["votes"])  # noqa: E731
+        for n in ("ok1", "ok2"):
+            self.assertEqual(burned(n), voted(n), f"stamp {n}: burned without its vote, or voted without its burn")
+        done = {meta["order"][a["op"]]: a["answer"] for a in answers}
+        for n in ("ok1", "conflict", "bad", "ok2"):
+            if n in done:
+                self.assertTrue(burned(n), f"the stamp of the answered request {n} is spendable again")
+        if "ok1" in done:
+            self.assertEqual(w.status(sigils["ok1"])["votes"], [done["ok1"]["ok"]])
+        # Whatever happens next, no stamp the witness has burned is redeemable a second time.
+        for n in ("ok1", "conflict", "bad", "ok2"):
+            if burned(n):
+                with self.assertRaises(Rejected) as cm:
+                    w.spend({**reqs["reuse"], "stamp": stamps[n]})
+                self.assertEqual(str(cm.exception), "missing or spent stamp")
+        # A stamp that was not burned pays for its request on retry: the vote the baseline gave.
+        for n in ("ok1", "ok2"):
+            if not burned(n):
+                vote = w.spend(reqs[n])
+                self.assertEqual(vote["sigil"], sigils[n])
+                self.assertTrue(burned(n) and voted(n))
+
+
 class MutantsAreCaught(unittest.TestCase):
     """The sweep has teeth: each deliberately broken durability (tests/crash_sweep.py MUTANTS) fails it."""
 
     def test_each_mutant_fails_its_scenario(self):
         sweeps = {"spend": SpendSweep, "release": ReleaseSweep, "freeze": FreezeSweep, "settle": SettleSweep,
-                  "adopt": AdoptSweep}
+                  "adopt": AdoptSweep, "stamp": StampSweep}
         for name, (scenario, _mutation) in MUTANTS.items():
             with self.subTest(mutant=name):
                 cls = sweeps[scenario]

@@ -403,8 +403,17 @@ impl Witness {
         v
     }
 
-    fn persist(&self, sigil: &str, rec: &Record) -> u64 {
-        self.store.submit(vec![("record".into(), sigil.to_string(), rec.to_json())])
+    /// Queue `rec` as the sigil's record; a `stamp` redeemed by the request that made it goes in
+    /// the *same* batch, so a crash leaves both durable or neither (a stamp is never burned
+    /// without the vote it paid for, docs/WIRE.md "Stamps").
+    fn persist(&self, sigil: &str, rec: &Record, stamp: Option<String>) -> u64 {
+        let mut entries: Vec<Entry> = vec![("record".into(), sigil.to_string(), rec.to_json())];
+        #[cfg(feature = "failpoints")]
+        if crate::failpoint::mutant("nopersist_records") {
+            entries.clear(); // votes and bindings live in memory only
+        }
+        entries.extend(stamp.filter(|_| keep_stamp_burns()).map(stamp_entry));
+        self.store.submit(entries)
     }
 
     /// `StampMint.redeem` (the caller persists the serial).
@@ -433,14 +442,38 @@ impl Witness {
         if req.as_obj().is_none() {
             return rejected("malformed request");
         }
+        // A stamp is redeemed (in memory, once) before anything else is checked: a refused request
+        // still burns it. Its burn is made durable together with the vote it paid for when there
+        // is one (`persist`), and alone otherwise, below. Either way before any reply leaves.
+        let mut stamp: Option<String> = None;
         if let Some(key) = &self.stamps {
             match self.redeem(key, req.get("stamp")) {
                 Some(serial) => {
-                    self.store.submit(vec![("stamp".into(), serial, Json::Bool(true))]);
+                    crate::failpoint!("witness:stamp_redeemed");
+                    #[cfg(feature = "failpoints")]
+                    if crate::failpoint::mutant("stamp_split") {
+                        // The old order: the burn in a batch of its own, before the vote's.
+                        self.store.submit(vec![stamp_entry(serial)]);
+                    } else {
+                        stamp = Some(serial);
+                    }
+                    #[cfg(not(feature = "failpoints"))]
+                    {
+                        stamp = Some(serial);
+                    }
                 }
                 None => return rejected("missing or spent stamp"),
             }
         }
+        let out = self.spend_body(req, &cid, version, &mut stamp);
+        if let Some(serial) = stamp.filter(|_| keep_stamp_burns()) {
+            self.store.submit(vec![stamp_entry(serial)]); // no new vote: the burn stands alone
+        }
+        out
+    }
+
+    fn spend_body(&self, req: &Json, cid: &str, version: i128, stamp: &mut Option<String>) -> Result<Json, Error> {
+        let (cid, version) = (cid.to_string(), version);
         let null = Json::Null;
         let sigil_v = req.get("sigil").unwrap_or(&null);
         if req.get("home").and_then(Json::as_str) != Some(cid.as_str()) {
@@ -550,7 +583,7 @@ impl Witness {
         }
         // Past the fast path the record always changed (new binding, new generation or new vote).
         let vote = rec.vote.clone().expect("vote set");
-        self.persist(sigil, &rec); // durable before the vote leaves (the caller waits)
+        self.persist(sigil, &rec, stamp.take()); // durable before the vote leaves (the caller waits)
         st.records.insert(sigil.to_string(), rec);
         Ok(vote)
     }
@@ -643,6 +676,20 @@ impl Witness {
                 rec.tid = Some(t);
                 rec.header = Some(h);
                 rec.candidates.clear();
+            } else if let Some((g, t, h)) =
+                lone_survivor(&rec, home.as_deref(), &registry, self.batch_verify, &self.pk, sigil)
+            {
+                // The proofs left one live binding, the top of the evidence: what ADOPT would
+                // have made of the same evidence together with these releases (SPEC §5.4), so
+                // bind to it. Otherwise a record contested by a release that was never mirrored
+                // could never be voted on again, though nothing is left to contest.
+                rec.abstain = rec.votes.iter().any(|v| {
+                    v.get("gen").and_then(Json::as_int) == Some(g) && v.get("tid").and_then(Json::as_str) != Some(t.as_str())
+                });
+                rec.gen = g;
+                rec.tid = Some(t);
+                rec.header = Some(h);
+                rec.candidates.clear();
             } else if rec.candidates.is_empty() {
                 rec.tid = None;
                 // A re-used key skips every generation it voted at (abstention).
@@ -660,7 +707,7 @@ impl Witness {
             rec.abstain = false;
         }
         let gen = rec.gen;
-        self.persist(sigil, &rec);
+        self.persist(sigil, &rec, None);
         st.records.insert(sigil.to_string(), rec);
         Ok(Json::Int(gen))
     }
@@ -885,7 +932,13 @@ impl Witness {
             return rejected("already frozen for a different successor charter");
         }
         if !st.frozen {
-            self.store.submit(vec![("frozen".into(), String::new(), Json::str(&h))]);
+            #[cfg(feature = "failpoints")]
+            let write = !crate::failpoint::mutant("skip_freeze_write"); // a freeze that is never written
+            #[cfg(not(feature = "failpoints"))]
+            let write = true;
+            if write {
+                self.store.submit(vec![("frozen".into(), String::new(), Json::str(&h))]);
+            }
             st.frozen = true;
             st.frozen_for = Some(h);
         }
@@ -1180,6 +1233,27 @@ fn sealed_candidate(
     ok.then(|| left[0].clone())
 }
 
+/// The one live binding of a contested record, if ADOPT would have inherited it (witness.py
+/// `_lone_survivor`): exactly one binding of the record's own evidence is alive, every other one
+/// (dead or alive) is at a lower generation (at most as high if a verified seal settles its
+/// generation), and our own votes are not above it.
+fn lone_survivor(rec: &Record, home: Option<&str>, registry: &Registry, batch: bool, pk: &str, sigil: &str) -> Option<Candidate> {
+    let home = home?;
+    if rec.candidates.len() != 1 {
+        return None;
+    }
+    let ev = classify_evidence(sigil, rec.log.clone(), home, registry, batch, Some(pk), &HashSet::new());
+    let alive: Vec<&((i128, String), Json)> = ev.binds.items.iter().filter(|((_, t), _)| !ev.dead.contains(t)).collect();
+    if alive.len() != 1 || alive[0].0 .0 != rec.candidates[0].0 || alive[0].0 .1 != rec.candidates[0].1 {
+        return None;
+    }
+    let ((g, t), h) = alive[0];
+    let sealed_here = ev.sealed.contains(&(*g, t.clone()));
+    let top = ev.binds.items.iter().all(|((g2, t2), _)| (g2 == g && t2 == t) || *g2 < *g || (sealed_here && *g2 <= *g));
+    let own_ok = rec.votes.iter().all(|v| v.get("gen").and_then(Json::as_int).is_some_and(|vg| vg <= *g));
+    (top && own_ok).then(|| (*g, t.clone(), h.clone()))
+}
+
 fn release_entry(gen: i128, tid: &str, header: Json, proof: &Json) -> Json {
     obj([
         ("kind", "release".into()),
@@ -1368,6 +1442,19 @@ pub(crate) fn checkpoint_for(body_ck: Option<&Json>, entries: Option<&Json>) -> 
 /// Written with every settled or checkpointed record (`Witness._format_entry`): a binary from
 /// before compaction refuses the unknown entry kind instead of opening a store whose
 /// checkpointed records have no log to hand over. Retain format 3 after stamp-key pinning.
+/// Always true; the crash sweep's `stamp_not_persisted` mutant (a burn that is never written) says no.
+fn keep_stamp_burns() -> bool {
+    #[cfg(feature = "failpoints")]
+    return !crate::failpoint::mutant("stamp_not_persisted");
+    #[cfg(not(feature = "failpoints"))]
+    true
+}
+
+/// The durable fact that a stamp serial was redeemed.
+fn stamp_entry(serial: String) -> Entry {
+    ("stamp".into(), serial, Json::Bool(true))
+}
+
 fn format_entry(store_format: i128) -> Entry {
     ("format".into(), String::new(), Json::Int(2.max(store_format)))
 }

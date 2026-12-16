@@ -34,6 +34,12 @@ tokio-rustls.workspace = true
 rustls-pki-types.workspace = true
 rustls-native-certs.workspace = true
 
+[features]
+# Crash injection for tests/crash_sweep.rs (src/failpoint.rs). Never on in a shipped build: only the
+# self dev-dependency below enables it, and dev-dependencies are not built by `cargo build`.
+failpoints = []
+
 [dev-dependencies]
+sigil-witness = { path = ".", features = ["failpoints"] }
 # A throwaway CA and server certificate for tests/tls.rs.
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
