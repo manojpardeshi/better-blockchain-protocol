@@ -23,7 +23,12 @@ value and gains no validator.
 * **Redemption.** `Witness.spend` (and Rust `spend_inner`) redeems the stamp
   **before** any other validation, persists `("stamp", serial, True)` and only
   then checks home, lock and generation. A rejected SPEND therefore still
-  burns its stamp. `StampMint.redeem` rejects a missing, unverifiable or
+  burns its stamp. For a request that is served, the burn is written in the
+  **same transaction** as the vote it paid for (Python `_spend`, Rust
+  `persist`), so a crash never burns a stamp without serving the request and
+  a retry with the same stamp works; the burn alone is written when the
+  request is refused. The promise is "at most once", not "exactly once": see
+  WIRE.md. `StampMint.redeem` rejects a missing, unverifiable or
   already-redeemed serial with `Rejected("missing or spent stamp")`.
 * **Stamps are per witness.** Each witness has its own RSA key
   (`StampMint`; sidecar `<store>.stamps.json` holds `{n,e,d}`, mode 0600). The

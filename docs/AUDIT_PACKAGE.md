@@ -84,7 +84,7 @@ part of `python3 -m unittest discover` (section 7).
 | Canonical encoding, hashing, signatures | `sigil/encoding.py`, `sigil/crypto.py`, `sigil/model.py`; Rust `src/json.rs`, `crypto.rs`, `model.rs` | §2, §3.1 to §3.6 | `tests/test_payments.py`, golden vectors `rust/sigil-witness/tests/vectors.json` (`canonical`, `keys`, `ed25519_edge`) via `tests/vectors.rs` |
 | Locks | `sigil/locks.py`; Rust `src/locks.rs` | §3.5 | `tests/test_security.py`; vectors `locks`; fuzz target `locks_eval`; `proofs/tests/locks_exhaustive.rs` |
 | Witness state machine (SPEND, RELEASE, STATUS) | `sigil/witness.py`; Rust `src/witness.rs` | §5.1 to §5.3, §8 | `tests/test_conformance.py` (against the proved model), `tests/test_durability.py`, `tests/redteam/`; Rust `cargo test`; vectors `witness` |
-| Durable store | `sigil/store.py`; Rust `src/store.rs` | §5 ("durable before you answer") | `tests/test_crash_sweep.py` (`tests/crash_sweep.py`), `tests/integration/test_crash_burst.py`, `tests/integration/test_store_compat.py`; Rust `tests/durability.rs`, `legacy_store.rs` |
+| Durable store | `sigil/store.py`; Rust `src/store.rs` | §5 ("durable before you answer") | `tests/test_crash_sweep.py` (`tests/crash_sweep.py`), `tests/integration/test_crash_burst.py`, `tests/integration/test_store_compat.py`, `tests/test_durability_platform.py`; Python `sigil/durability.py`; Rust `tests/durability.rs`, `legacy_store.rs`, `crash_sweep.rs`, `crash_sweep_init.rs` |
 | Store initialisation, lost-store refusal | `sigil/witnessd.py` (`init-store`, `run`, `standby`); Rust `src/main.rs` | [WIRE.md](WIRE.md) "First start is explicit"; [OPERATOR_TESTNET.md](OPERATOR_TESTNET.md) "Lost store" | `tests/integration/test_store_init.py`; Rust `tests/init_store.rs`; `testnet/drills.py` (`lost_store_quarantine`) |
 | Proofs: seals, equivocation, death | `sigil/proofs.py`; Rust `src/proofs.rs` | §3.6, §3.8, §3.9 | `tests/test_conformance.py`, `tests/redteam/test_redteam.py`; vectors `proofs`; fuzz target `proofs_verify`; `proofs/tests/bugs.rs` |
 | Holder-side validation and limits | `sigil/validate.py` | §4, §6 | `tests/test_fuzz_validate.py`, `tests/test_validator_limits.py`, `tests/test_deep_confirmation.py`, `tests/redteam/test_redteam.py` (BUG-1) |
@@ -150,7 +150,7 @@ those documents; reproduce them with the commands in section 7.
 
 | Claim | Evidence | Does **not** establish |
 |---|---|---|
-| **C9.** A witness restarted on its store loses no vote it answered and ends in exactly the state before or after the interrupted operation. | Python store: `os._exit` before and after each write statement of SPEND, RELEASE, FREEZE, SETTLE and ADOPT (64 crash points), a torn-WAL truncation test, seven mutants caught (`tests/test_crash_sweep.py`, VERIFICATION §4d). Both daemons: SIGKILL bursts against real processes (`tests/integration/test_crash_burst.py`). | That a commit reached the disk: a killed process leaves the OS page cache intact. Durability rests on SQLite `synchronous=FULL` and redb `Durability::Immediate` being honoured by the kernel, filesystem and drive; the torn-WAL test emulates losing an unsynced tail, not a drive that lies about fsync. The Rust store has **no injection inside redb**, only SIGKILL timing. Stamp redemption and multi-witness behaviour are not swept. No power-loss test exists. |
+| **C9.** A witness restarted on its store loses no vote it answered, never has a partial multi-row update visible, and ends in exactly the state before or after the interrupted operation; a stamp is never redeemed twice across a crash and a crash never burns it without serving the request. | Python store: `os._exit` before and after each write statement of SPEND, RELEASE, FREEZE, SETTLE, ADOPT and stamp redemption (96 crash points, also in the DELETE-journal fallback), a torn-WAL truncation test, nine mutants caught (`tests/test_crash_sweep.py`, VERIFICATION §4d). Rust store: failpoints at every store write and commit, three crash models (kill 1,078 points; power-loss emulation dropping unsynced writes 1,027 points; a random torn subset 2,054 points), `init-store` and `keygen` crashed at every step, eight plus two mutants caught, release binary checked free of failpoints (`rust/sigil-witness/tests/crash_sweep*.rs`). Both daemons: SIGKILL bursts against real processes (`tests/integration/test_crash_burst.py`). SQLite journal mode and `synchronous` are read back at open and refused if weaker than WAL+FULL (or DELETE+EXTRA). | That a commit reached the disk of a real machine: the power-loss models emulate redb's storage contract, not a drive or filesystem that lies about fsync; SQLite is not run on a lossy file layer. Stamps are at most once, not exactly once: a stamp whose reply is lost or whose request was refused is gone (WIRE). macOS flushing (`F_FULLFSYNC`, `PRAGMA fullfsync`) is mocked only, never run on a Mac. Multi-witness behaviour is not swept. |
 | **C10.** Under injected faults (drops, delays, duplicates, partitions, SIGKILL, clock skew, full disks, Byzantine witnesses and standby members within `f`) the safety invariants hold: no sigil consumed twice, one sealed tid per (sigil, generation), no honest equivocation, no vote lost by a restart. | `tests/integration/chaos/` (`run.py`, `invariants.py`); about 2.1 hours of seeded runs, 1,660 SIGKILLs and 705,000 proxied requests with no safety violation (figures from VERIFICATION §4c, not re-measured here); mutated witnesses and faults beyond `f` are caught. Workflow `chaos.yml` runs nightly. | Behaviour on a real network, real disks, independent operators or independent clocks (gate A3 says a local chaos run cannot substitute). The recorded figures predate this candidate: **a chaos run on the candidate commit must be attached by the release coordinator** (the nightly workflow is the intended source; it has not been run against this tree by this package's authors). Liveness is observed, not asserted. |
 
 ### 4.6 Red team
@@ -403,6 +403,7 @@ pip-audit -r <(python -c 'import tomllib;print("\n".join(tomllib.load(open("pypr
 cargo build --release --locked --manifest-path rust/Cargo.toml
 cargo test  --release --locked --manifest-path rust/Cargo.toml
 cargo test  --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test bugs
+cargo test  --release --locked --manifest-path rust/Cargo.toml -p sigil-witness --test crash_sweep --test crash_sweep_init   # crash sweeps, about 5 min (SIGIL_CRASH_FULL=1: all targets)
 cargo clippy --locked --manifest-path rust/Cargo.toml -- -D warnings
 cargo install cargo-audit --locked && cargo audit --file rust/Cargo.lock
 PYTHONPATH=. python rust/sigil-witness/tests/gen_vectors.py | cmp - rust/sigil-witness/tests/vectors.json   # golden vectors
@@ -435,7 +436,7 @@ SIGIL_REQUIRE_RUST=1 SIGIL_SOAK_SECONDS=180 python -m unittest discover -v -s te
 SIGIL_SOAK_SECONDS=1800 python -m unittest tests.integration.test_soak                               # long soak
 python -m tests.integration.chaos.run --seeds 1-10 --minutes 60 --out chaos-stats.json               # chaos.yml's long run
 python -m tests.integration.chaos.run --seeds 1-70                                                   # a longer run
-python3 -m unittest tests.test_crash_sweep tests.test_validator_limits                               # crash sweep, validator limits
+python3 -m unittest tests.test_crash_sweep tests.test_durability_platform tests.test_validator_limits                               # crash sweep, validator limits
 SIGIL_CHAOS_RUST_MUTANTS=1 python -m unittest tests.integration.test_crash_burst                     # Rust mutants (VERIFICATION §4d)
 ```
 
@@ -537,6 +538,13 @@ not infer that it works.
   commit without this work too (one of four runs there), in runs where kills interrupted a rotation
   or succession (`rotation-incomplete`, `succession-incomplete`), and is not related to disks. Not
   investigated further here.
+* **Durability on real hardware and on macOS.** The crash sweeps (VERIFICATION §4d) show the stores are
+  used correctly under an emulated storage contract. Not done: a real power cut, a drive or filesystem
+  that acknowledges an fsync it did not perform, SQLite on a lossy file layer, network filesystems.
+  On Darwin `fsync` does not flush the drive; the code uses `F_FULLFSYNC` (Python files, directories,
+  `PRAGMA fullfsync`; redb through std's `File::sync_data`), tested only with a mocked platform. Linux
+  is the only supported platform for production witnesses (OPERATOR_TESTNET, Supported platforms).
+  Desk and auditor SQLite stores use the same journal-mode check.
 * **No outside operator has run a witness**, no independent client has verified
   a payment, and no real asset exists. Every drill so far is local and on
   loopback or a test PKI.

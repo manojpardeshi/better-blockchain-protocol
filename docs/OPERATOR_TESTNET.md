@@ -261,6 +261,28 @@ standby's private `--members` addresses differ from the directory's, call that
 standby's admin `/v0/probe` without `urls` instead; it uses the `--members`
 list and returns `answered`.
 
+## Supported platforms and storage
+
+**Production witnesses: Linux only**, on a local filesystem (ext4 or xfs) with real `fsync`. A witness
+answers a vote only after it is durable (SPEC section 5); that holds only if the operating system and
+drive honour the flush.
+
+* **macOS is for development only.** On Darwin `fsync` does not flush the drive's cache. The code uses
+  `fcntl(F_FULLFSYNC)` for every durability point (witness store, wallet files and their directories,
+  key and sidecar files, `init-store`, `restore`), sets `PRAGMA fullfsync` and `checkpoint_fullfsync` on
+  the SQLite stores, and the Rust store relies on std's `File::sync_data`, which is `F_FULLFSYNC` on Apple
+  targets (redb's Immediate durability). **This has been tested only with a mocked platform, never on a
+  Mac**, and `F_FULLFSYNC` is still slow and not honoured by every external drive.
+* **Python SQLite stores** (`witnessd`, standby, `deskd`, auditor) request `journal_mode=WAL` with
+  `synchronous=FULL` and read both back. If the filesystem refuses WAL (some network and FUSE
+  filesystems), they log a warning and use `journal_mode=DELETE` with `synchronous=EXTRA`, which also
+  flushes the directory after the journal is removed; it is slower and crash-swept the same way. Any other
+  result (`OFF`, `MEMORY`, a weaker `synchronous`, or on Darwin a missing `fullfsync`) makes the daemon
+  refuse to start with a one-line message. Do not put a store on NFS or a filesystem mounted with
+  `nobarrier`, `sync` disabled or a write cache the drive does not flush.
+* The Rust witness has no such setting: redb commits with `fdatasync` on every commit and aborts the
+  process if a commit fails.
+
 ## Disk exhaustion
 
 A witness never answers a vote it has not stored, so a full disk costs availability, not safety.

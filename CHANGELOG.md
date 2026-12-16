@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- Durability evidence: a Rust crash sweep (`rust/sigil-witness/tests/crash_sweep.rs`, `crash_sweep_init.rs`) with
+  test-only failpoints (feature `failpoints`, absent from release builds, which a test checks) at every store write
+  and commit, three crash models (process kill, power loss dropping unsynced writes, a random torn subset) and
+  mutants; stamp redemption added to the Python crash sweep; the sweep also runs the SQLite DELETE-journal fallback.
+- `sigil/durability.py`: SQLite journal mode and `synchronous` are read back at open (witness, desk, auditor
+  stores) and a store that is not WAL+FULL (or the logged DELETE+EXTRA fallback) is refused; `F_FULLFSYNC` and
+  `PRAGMA fullfsync` on macOS (mocked tests only; production witnesses are Linux only, OPERATOR_TESTNET).
 - Fuzz targets `server_router` (the real router with the admin/public listener gate, the admin and
   stamp tokens and percent-encoded paths), `store_open` (the store-open and record-restore path on
   arbitrary rows) and `bonds_body` (the `GET /v0/bonds` file read), and `rust/sigil-witness/proofs/kani.sh`.
@@ -35,6 +42,12 @@ All notable changes to this project are documented in this file. The format is b
   process serves `--bonds`.
 
 ### Fixed
+- A stamp was burned in a commit of its own before the vote it paid for, so a crash between the two lost the stamp
+  without serving the request (Python and Rust). The burn is now in the same transaction as the vote; the promise
+  is documented as at most once (WIRE). A persistence failure un-redeems the stamp in memory so a retry can pay.
+- Key files, the stamp-key sidecar and `init-store`/`restore` renames were not followed by a directory flush, and
+  key files could be left half written by a crash; they are written to a temporary file, synced, linked and the
+  directory is flushed (both implementations). The wallet's atomic write also flushes its directory.
 - The nightly fuzz and Kani workflow was written without being run. Its commands were run on the
   current tree (eight cargo-fuzz targets, no crash; the five completing Kani harnesses with Kani
   0.68.0, all successful, the dalek 3 and TLS dependencies compile unchanged) and the workflow
