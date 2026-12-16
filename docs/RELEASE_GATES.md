@@ -48,7 +48,7 @@ unexecuted items).
 | A3 | [OPERATOR_TESTNET.md acceptance drills](OPERATOR_TESTNET.md#testnet-acceptance-drills); paid-stamp purchase: `tests/integration/test_deskd.py`, `test_desk_crash.py`; bond claim: [OPERATOR_TESTNET.md bond drill](OPERATOR_TESTNET.md#witness-bonds-post-publish-roll-over-claim-drill) (not yet run against separate daemon processes) |
 | A4 | [OPERATOR_TESTNET.md lost store](OPERATOR_TESTNET.md#lost-store); `python -m testnet.drills` (`lost_store_quarantine`, `wallet_backup_restore`); `init-store` refusal tests `tests/integration/test_store_init.py` |
 | B1 | [V1_SCOPE.md](V1_SCOPE.md) (draft scope and the gate map in its section 7) |
-| B2 | [ECONOMICS.md](ECONOMICS.md); [design/PAID_STAMPS.md](design/PAID_STAMPS.md) and [design/BONDS.md](design/BONDS.md) (implemented; unmeasured and undrilled with outside parties); `research/stamp_cost_probe.py` |
+| B2 | [ECONOMICS.md](ECONOMICS.md); [design/PAID_STAMPS.md](design/PAID_STAMPS.md) (section 14: sandbox-measured cost per request class, break-even price, starter allowance, desk capacity) and [design/BONDS.md](design/BONDS.md) (section 12: worked sizing scenario) (implemented; **sandbox-measured only: not on intended hardware, and undrilled with outside parties**); `research/stamp_cost_probe.py`; [BENCHMARKS.md](BENCHMARKS.md), `bench/results.json` and `python3 bench/economics_report.py bench/results.json` (evidence pointers, not a pass of the gate) |
 | B3 | [AUDIT_PACKAGE.md](AUDIT_PACKAGE.md); [VERIFICATION.md](VERIFICATION.md); [AI_THREAT_MODEL.md](AI_THREAT_MODEL.md) section 3 and 3.1 |
 | B4 | none in the repository |
 

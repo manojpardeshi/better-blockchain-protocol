@@ -322,7 +322,12 @@ def _write_payment(path: str, payment: dict, *, replace: bool = True) -> None:
 def _hand_out_completed(w: Wallet, args) -> list:
     """Write a payment file for every transition a retry completed (Wallet.completed)."""
     done = []
+    # A payment to stamp desks stays in ``completed`` until every desk it pays has delivered
+    # (``sigil/stampdesk_client.py``): they are shown its history, so it is not handed out as a file.
+    desk_held = {o.get("payment_tid") for o in w.stamp_orders.values() if o.get("state") != "done" and "serials" in o}
     for tid in list(w.completed):
+        if tid in desk_held:
+            continue
         if tid in w.outgoing_payments:
             refs = [model.ref(tid, 0)]
         else:
@@ -348,14 +353,15 @@ def cmd_trust(args):
 
 # --- buy-stamps (stamp desks: docs/design/PAID_STAMPS.md) --------------------------------------
 def cmd_buy_stamps(args):
-    """Pay each stamp-selling witness's desk (``sigil/stampdesk_client.py`` has the logic)."""
+    """Pay every stamp-selling witness's desk with one payment (``sigil/stampdesk_client.py`` has the logic)."""
     from .stampdesk_client import buy_stamps
     if args.count <= 0:
         raise CliError("count must be positive")
     w = _load(args)
     save = lambda: wallet_store.save(w, args.wallet)  # noqa: E731
     return buy_stamps(w, save, args.cid, args.count, max_price=args.max_price, starter=args.starter,
-                      exact=args.exact, change_home=args.change_home, resume_only=args.resume)
+                      exact=args.exact, change_home=args.change_home, resume_only=args.resume,
+                      top_up=args.top_up)
 # --- end buy-stamps -----------------------------------------------------------------------------
 
 
@@ -919,6 +925,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--exact", action="store_true", help="pay with a coin of exactly the price")
     s.add_argument("--change-home", help="constellation for the change output of the payment")
     s.add_argument("--resume", action="store_true", help="finish unfinished orders only; buy nothing new")
+    s.add_argument("--top-up", action="store_true",
+                   help="COUNT is the number of stamps to hold per witness: buy only what is missing (e.g. after a desk was down)")
     s = sub.add_parser("encrypt-keys", help="encrypt a plaintext keys.json"); s.set_defaults(fn=cmd_encrypt_keys)
     s = sub.add_parser("change-passphrase", help="re-encrypt keys.json under a new passphrase")
     s.set_defaults(fn=cmd_change_passphrase)

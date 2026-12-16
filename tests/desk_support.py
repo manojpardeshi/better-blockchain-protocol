@@ -122,3 +122,119 @@ class DeskWorld:
 
 def fdh(public: dict, serial: str) -> int:
     return full_domain_hash(public["n"], serial)
+
+
+class MultiDeskWorld:
+    """A stamp-requiring constellation ``S`` of ``n`` witnesses, each with its own desk, all served over HTTP.
+
+    The payer's coins live at the unstamped home ``H`` (where the desks are paid too). ``prices`` gives the
+    price of one stamp at each desk. ``Net`` is the network a buyer wallet uses: ``S``'s witnesses are reached
+    over HTTP, everything else in process.
+    """
+
+    def __init__(self, case, n: int = 3, *, prices=None, starter_count: int = 3, **desk_kw):
+        self.case, self.n = case, n
+        self.dir = tempfile.mkdtemp(prefix="sigil-multidesk-")
+        case.addCleanup(self._rmtree)
+        self.sim = Network()
+        self.clock = self.sim.clock
+        self.H = self.sim.create_constellation("home", 4)
+        self.S = self.sim.create_constellation("stamped", n, stamps=True, stamp_bits=1024)
+        self.witnesses = self.sim.all_witnesses(self.S)
+        self.alice = Wallet("alice", self.sim, self.H, clock=self.clock)
+        self.asset = self.alice.issue("USD", 100_000)
+        self.prices = list(prices or [5] * n)
+        self.desk_kw = dict(desk_kw, starter_count=starter_count)
+        self.keys = [KeyPair.generate() for _ in range(n)]
+        self.ports = [free_port() for _ in range(n)]
+        self.wsrv, self.desks, self.servers, self.wallets = [], [], [None] * n, []
+        for i in range(n):
+            url = f"http://127.0.0.1:{self.ports[i]}"
+            advert = {"url": url, "pk": self.keys[i].pk, "asset": self.asset, "amount": self.prices[i],
+                      "max_batch": desk_kw.get("max_batch", 64)}
+            ws = WitnessServer(self.witnesses[i], stamp_token=TOKEN, admin_token=ADMIN, desk=advert).start()
+            case.addCleanup(ws.stop)
+            self.wsrv.append(ws)
+            wdir = os.path.join(self.dir, f"desk-wallet-{i}")
+            wallet = Wallet(f"desk{i}", self.sim, self.H, clock=self.clock)
+            wallet.on_pledge = lambda w, d=wdir: wallet_store.save(w, d)
+            wallet_store.save(wallet, wdir)
+            self.wallets.append(wallet)
+            self.desks.append(self._make_desk(i))
+            self.serve(i)
+        case.addCleanup(self._close)
+
+    def _rmtree(self):
+        import shutil
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _close(self):
+        for i in range(self.n):
+            self.unserve(i)
+            self.desks[i].store.close()
+
+    def advert(self, i: int) -> dict:
+        return {"url": f"http://127.0.0.1:{self.ports[i]}", "pk": self.keys[i].pk, "asset": self.asset,
+                "amount": self.prices[i], "max_batch": self.desk_kw.get("max_batch", 64)}
+
+    def _make_desk(self, i: int, wallet=None) -> Desk:
+        d = Desk(wallet or self.wallets[i], os.path.join(self.dir, f"desk-wallet-{i}"),
+                 DeskStore(os.path.join(self.dir, f"desk-{i}.db")),
+                 RemoteWitness(self.wsrv[i].url, admin_token=TOKEN), self.keys[i], asset=self.asset,
+                 price=self.prices[i], payment_home=self.H, public_url=f"http://127.0.0.1:{self.ports[i]}",
+                 clock=self.clock, **self.desk_kw)
+        d.check_witness()
+        return d
+
+    def serve(self, i: int) -> None:
+        self.servers[i] = DeskServer(self.desks[i], "127.0.0.1", self.ports[i]).start()
+
+    def unserve(self, i: int) -> None:
+        if self.servers[i] is not None:
+            self.servers[i].stop()
+            self.servers[i] = None
+
+    def kill_desk(self, i: int) -> None:
+        """The desk process dies: its listener and database go; its wallet and ``desk.db`` stay on disk."""
+        self.unserve(i)
+        self.desks[i].store.close()
+
+    def restart_desk(self, i: int) -> None:
+        """A new desk process on the same wallet directory, ``desk.db`` and port."""
+        wdir = os.path.join(self.dir, f"desk-wallet-{i}")
+        wallet = wallet_store.load(wdir, self.sim)
+        wallet.clock = self.clock
+        wallet.on_pledge = lambda w: wallet_store.save(w, wdir)
+        self.wallets[i] = wallet
+        self.desks[i] = self._make_desk(i, wallet)
+        self.desks[i].recover()
+        self.serve(i)
+
+    def remote_witnesses(self) -> list:
+        return [RemoteWitness(ws.url, admin_token=TOKEN) for ws in self.wsrv]
+
+    def buyer(self, name: str = "bob", funds: int = 1000) -> Wallet:
+        w = Wallet(name, _SNet(self), self.H, clock=self.clock)
+        self.alice.pay(w, self.asset, funds)
+        return w
+
+    def desk_balance(self, i: int) -> int:
+        return self.wallets[i].balance(self.asset)
+
+    def new_id(self) -> str:
+        return secrets.token_hex(32)
+
+
+class _SNet:
+    """The in-process network, except that the stamped constellation's witnesses are reached over HTTP."""
+
+    def __init__(self, world):
+        self._w = world
+
+    def __getattr__(self, name):
+        return getattr(self._w.sim, name)
+
+    def all_witnesses(self, cid):
+        if cid == self._w.S:
+            return self._w.remote_witnesses()
+        return self._w.sim.all_witnesses(cid)
