@@ -277,7 +277,7 @@ the net; there is no protocol guarantee of detection.
 Because a valid proof can be self-made by the witness's operator
 (section 1, property 1) and an unlock signature binds one exact transition, the
 `k` auditors do the judging. `sigil/auditor.py` (new) is a small HTTP daemon
-(`python -m sigil.auditor run --key FILE --registry FILE --policy FILE ...`),
+(`python -m sigil.auditor run --key FILE --directory FILE --policy FILE ...`),
 same envelope and rate limiter as the witness server.
 
 `GET /v0/audit/info` -> `{"pk": ..., "payout": {"beneficiary": <address>,
@@ -326,7 +326,7 @@ claim-bond --bond FILE [--proof FILE | --gossip] --auditor URL [--auditor URL ..
 ```
 
 `--bond FILE` is one entry of a bonds document (`{"ref", "dossier"}`, as served
-by `GET /v0/bonds` or produced by `cli bonds --export`).
+by `GET /v0/bonds` or produced by `cli bonds --export-dir DIR`).
 
 1. `Wallet.watch(dossier, ref)`; `bonds.parse_bond_lock` must match and its
    `witness` must equal the accused witness.

@@ -269,7 +269,8 @@ succession).
 
 Each model is checked on a small instance; `*mutant*` / `*witness*` configs
 **must** report a violation (so we know the checks have teeth). State counts are
-from TLC 1.8.0 on 4 cores. All of these run from `formal/check.sh`.
+from TLC 1.8.0 on 4 cores; `formal/check.sh` and CI now pin TLC 1.7.4 (§6), so a re-run may differ in time
+but checks the same configs. All of these run from `formal/check.sh`.
 
 | Config(s) | Module | What it checks | Bound / instance | Result | Distinct states |
 |---|---|---|---|---|---|

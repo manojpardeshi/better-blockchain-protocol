@@ -186,10 +186,16 @@ def machine(cpu: str, storage_dir: str) -> dict:
 
 @contextmanager
 def http_server(kind: str, extra: list, pin: str):
+    # `--unsafe-memory-store` has no store file and no init-store: it joins the constellation itself.
+    memory = "--unsafe-memory-store" in extra
     with tempfile.TemporaryDirectory(prefix="sigil-httpbench-") as tmp, ExitStack() as cleanup:
         c = Cluster(tmp, wrap=["taskset", "-c", pin])
         cleanup.callback(c.stop_all, signal.SIGTERM)
         c.create("bench", [kind], extra_args={kind: extra})
+        if memory:
+            c.witnesses[0]["initialised"] = True
+            if os.path.lexists(c.witnesses[0]["store"]):
+                os.unlink(c.witnesses[0]["store"])
         try:
             c.start_all()
         except Exception:
@@ -224,9 +230,7 @@ def classic_suite(res, reps, q, storage_dir):
     configs = [
         ("rust_durable", "rust", ["--threads", "1"], [("c1", "1", False), ("c16", "16", False), ("c64", "64", False), ("c16_newconn", "16", True)]),
         ("python_durable", "python", [], [("c1", "1", False), ("c16", "16", False)]),
-        # ("rust_memory", ... "--unsafe-memory-store") is not measurable at this commit: `run` no longer joins a
-        # constellation (init-store does), so a memory-store witness only waits for ADOPT (its /v0/info reports
-        # `constellation: null`) and the load generator cannot find a constellation to spend in. The in-process "rust_memory_*" runs above still measure the CPU-only rate.
+        ("rust_memory", "rust", ["--threads", "1", "--unsafe-memory-store"], [("c16", "16", False)]),
     ]
     for _ in range(reps):
         for name, kind, extra, loads in configs:

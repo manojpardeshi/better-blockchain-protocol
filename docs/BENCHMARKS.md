@@ -38,12 +38,10 @@ The previous page predated TLS, the `ed25519-dalek` 3 upgrade, single (non-batch
 by default, the validation limits, and the store-init changes, and had no number for stamps, the
 desk, the reject path or cold start. Every table below was re-measured with the current tree.
 Figures from the old page are **not** repeated as results; where a comparison is useful it names
-its origin. One old figure cannot be reproduced and is dropped: the 6 941 votes/s "memory store
-over HTTP" row. `--unsafe-memory-store` witnesses no longer join a constellation (`init-store`
-does that now and the memory store has no `init-store`), so `/v0/info` reports
-`constellation: null` and the load generator cannot address them. The in-process memory rows
-below still show the CPU-only rate. This is a pre-existing breakage of that benchmark mode, not
-of the protocol; it is listed under "Not measured".
+its origin. The old page's 6 941 votes/s "memory store over HTTP" row is re-measured (below): a
+regression had made `--unsafe-memory-store` witnesses report `constellation: null` (after
+`init-store` took over joining, the memory store, which has no marker, waited for ADOPT); it
+joins the constellation on its command line again.
 
 ## Machine
 
@@ -178,6 +176,14 @@ the witness process's microseconds per request.
 | Python | TLS | 1 | 276 [258 to 308] | 1 500 µs |
 | Python | TLS | 16 | 435 [432 to 552] | 1 400 µs |
 
+* **Memory store over HTTP** (`--unsafe-memory-store`, benchmarks only: no store file, a restart
+  forgets every vote, and the flag is refused on a non-loopback host or next to an existing
+  store): 8 162 votes/s [7 948 to 8 260], 16 clients, one pinned core, 3 runs. In the same
+  session the durable (redb) witness did 5 106 [5 065 to 5 346] on the same configuration,
+  so the flush costs about 40 percent of the HTTP rate there. This was measured separately from
+  the table above (`bench/run_all.py`'s `http_server`/`rust` helpers, configuration
+  `rust_memory`, now back in its HTTP list), on the same loaded 4-core sandbox (load average
+  about 8), so the durable figure differs from the table's 3 577; compare only the pair.
 * **TLS costs the Rust witness little on a kept-alive connection** (3 262 against 3 577 votes/s,
   inside the run-to-run spread) and **a full handshake about 0.8 ms of CPU** (1 033 against
   233 µs per request when every request opens a connection): a TLS witness takes about 0.5k
@@ -462,13 +468,13 @@ full records; rotating to the same keys would compact them.
   round trips here are about 0.1 ms.
 * A quiet machine. See the box at the top.
 * Concurrent desk orders, and a desk against several witnesses at once. The desk is measured
-  one order at a time. The multi-desk payment now being added (one payment output per desk
-  inside one transition) will change the buyer's payment figure (one `pay` for all desks
-  instead of one per desk) and the size of the desk's payment dossier; it does not change any
-  witness figure.
+  one order at a time. The multi-desk payment (one payment output per desk inside one
+  transition) is implemented but was merged after these measurements: the buyer's figures
+  here are for one desk, where it is the same single payment; with several desks it changes
+  the buyer's payment figure (one `pay` for all desks instead of one per desk) and the size of
+  the desk's payment dossier, not any witness figure (PAID_STAMPS 14.6).
 * Quote cost at 10 000 open quotes (the run stops at 2 000).
 * Committee-16 and -31 dossier verification at depth 1 000 (extrapolated).
-* The memory-store HTTP row (see the top of this page).
 * The Rust witness at 10^6 records.
 * Recursion / compaction proofs (not implemented).
 
@@ -479,7 +485,8 @@ full records; rotating to the same keys would compact them.
 * **The disk is virtual**; `fdatasync` here is 0.1 ms p50 with a 0.4 to 1.9 ms p99.
 * **Python numbers include interpreter overhead.** The reference was not written for speed.
 * **The in-memory store exists only for benchmarks** (`--unsafe-memory-store`); a witness
-  without durable state can equivocate after a restart.
+  without durable state can equivocate after a restart. The flag is refused on a non-loopback
+  host and next to an existing store file, and `witnessd` has none.
 * **The classic suite uses short runs** (hundreds to thousands of requests). CPU per request
   is the reliable column; requests per second move with the neighbours.
 

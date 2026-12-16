@@ -13,6 +13,7 @@ All notable changes to this project are documented in this file. The format is b
 - `sigil/durability.py`: SQLite journal mode and `synchronous` are read back at open (witness, desk, auditor
   stores) and a store that is not WAL+FULL (or the logged DELETE+EXTRA fallback) is refused; `F_FULLFSYNC` and
   `PRAGMA fullfsync` on macOS (mocked tests only; production witnesses are Linux only, OPERATOR_TESTNET).
+- `tests/test_docs_links.py`: every relative Markdown link and `#anchor` resolves (GitHub's slug rule), and no document repeats a section number. It found and fixed 15 dead anchors in `docs/AI_THREAT_MODEL.md`.
 - A cost suite (`python3 bench/run_all.py --suite costs`, folded into the default run; `--quick` for a
   smoke run) and `bench/economics_report.py`. It measures, on one pinned core and with machine, load and
   raw samples recorded in `bench/results.json`: SPEND over plain HTTP and TLS for both daemons (with and
@@ -66,6 +67,13 @@ All notable changes to this project are documented in this file. The format is b
 - Key files, the stamp-key sidecar and `init-store`/`restore` renames were not followed by a directory flush, and
   key files could be left half written by a crash; they are written to a temporary file, synced, linked and the
   directory is flushed (both implementations). The wallet's atomic write also flushes its directory.
+- `sigil-witness run --unsafe-memory-store` (benchmarks only) waited for ADOPT instead of joining the
+  constellation on its command line since `init-store` took over joining (the memory store has no marker
+  row), so `/v0/info` reported `constellation: null`. It joins again, and is now also refused on a
+  non-loopback `--host` and when `--store` names an existing file, so it cannot replace a real witness by
+  accident (`witnessd` has no such flag). `sigil-bench http` exits with a clear message instead of
+  panicking when the witness has no constellation. Regression test in `tests/integration/test_daemon_ops.py`;
+  the memory-store HTTP row of docs/BENCHMARKS.md is measured again.
 - The nightly fuzz and Kani workflow was written without being run. Its commands were run on the
   current tree (eight cargo-fuzz targets, no crash; the five completing Kani harnesses with Kani
   0.68.0, all successful, the dalek 3 and TLS dependencies compile unchanged) and the workflow
@@ -109,13 +117,24 @@ All notable changes to this project are documented in this file. The format is b
   applies the policy limits to bond files.
 
 ### Changed
+- Documentation facts corrected against the code and CI: the TLC version note in `docs/VERIFICATION.md` (counts recorded with 1.8.0, runner pins 1.7.4), the bug-table count in `docs/AUDIT_PACKAGE.md` (19 rows, not 18), the removed `nightly-verify.yml` pull-request trigger and its recorded GitHub run, the third red-team pass, stale "never built/never run/not yet drilled" statements (`README.md`, `PROJECT_ANALYSIS.md`, `docs/ROADMAP.md`, `docs/RELEASE_GATES.md`, `docs/design/PAID_STAMPS.md`), `cli bonds --export-dir`, the auditor's `--directory`, the `receive` size check in `docs/V1_SCOPE.md`, and the multi-desk payment note in `docs/BENCHMARKS.md`.
+- `CONTRIBUTING.md` documents the formatting policy (`cargo fmt --all --check` enforced in CI once the tree has had its one-time format pass; the CI step is not added yet).
+- The research RV32 guest (`research/rv32_cycles/guest`) moved from `ed25519-dalek` 2 / `curve25519-dalek` 4.1.3
+  (RUSTSEC-2026-0620) to `ed25519-dalek` 3 / `curve25519-dalek` 5.1: no source change was needed, all 10
+  vectors still match the Python digest, and Ed25519 verification is still 3.29 M instructions (the guest and
+  `plonky2_pcd` lockfiles also lost their yanked `serde` and vulnerable `serde_json` versions). No
+  `curve25519-dalek` 4 remains in any lockfile, and CI audits the research lockfiles too.
+  `research/results/rv32_cycles.json` was not regenerated (the counts moved by under 1 %).
+- Dependencies: the yanked `serde`, `serde_core`, `serde_derive` 1.0.229 and `pin-project-lite` 0.2.17 are
+  replaced by 1.0.228 and 0.2.19 in `rust/Cargo.lock` and in the proofs and fuzz lockfiles (all three audit
+  clean; the Rust 1.89 minimum and the Kani nightly still build). CI job `audit` now runs
+  `cargo audit --deny yanked` on all three lockfiles, so a yanked version fails it.
 - `docs/BENCHMARKS.md` was rewritten from a re-run on the current tree. It says at the top that the
   figures are noisy lower bounds from a loaded shared sandbox, reports medians with ranges, replaces
   the figures that predated TLS, `ed25519-dalek` 3, single verification by default, validation limits
   and the store-init changes, and marks the 600 s soak table stale. `bench/run_all.py` gained
-  `--suite all|classic|costs`; the memory-store HTTP configuration was removed because
-  `--unsafe-memory-store` witnesses no longer join a constellation (so the 6 941 votes/s figure of the old
-  page cannot be reproduced). `bench/economics_report.py` is the single place that turns the JSON into
+  `--suite all|classic|costs`; the memory-store HTTP configuration is back (see Fixed).
+  `bench/economics_report.py` is the single place that turns the JSON into
   dollars.
 - The Rust witness and standby verify each signature on its own by default, so they accept
   exactly the signatures the Python reference accepts. `--batch-verify` opts into Ed25519
