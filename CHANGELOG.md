@@ -53,6 +53,13 @@ All notable changes to this project are documented in this file. The format is b
   process serves `--bonds`.
 
 ### Fixed
+- `sigil-witness run --unsafe-memory-store` (benchmarks only) waited for ADOPT instead of joining the
+  constellation on its command line since `init-store` took over joining (the memory store has no marker
+  row), so `/v0/info` reported `constellation: null`. It joins again, and is now also refused on a
+  non-loopback `--host` and when `--store` names an existing file, so it cannot replace a real witness by
+  accident (`witnessd` has no such flag). `sigil-bench http` exits with a clear message instead of
+  panicking when the witness has no constellation. Regression test in `tests/integration/test_daemon_ops.py`;
+  the memory-store HTTP row of docs/BENCHMARKS.md is measured again.
 - The nightly fuzz and Kani workflow was written without being run. Its commands were run on the
   current tree (eight cargo-fuzz targets, no crash; the five completing Kani harnesses with Kani
   0.68.0, all successful, the dalek 3 and TLS dependencies compile unchanged) and the workflow
@@ -100,9 +107,8 @@ All notable changes to this project are documented in this file. The format is b
   figures are noisy lower bounds from a loaded shared sandbox, reports medians with ranges, replaces
   the figures that predated TLS, `ed25519-dalek` 3, single verification by default, validation limits
   and the store-init changes, and marks the 600 s soak table stale. `bench/run_all.py` gained
-  `--suite all|classic|costs`; the memory-store HTTP configuration was removed because
-  `--unsafe-memory-store` witnesses no longer join a constellation (so the 6 941 votes/s figure of the old
-  page cannot be reproduced). `bench/economics_report.py` is the single place that turns the JSON into
+  `--suite all|classic|costs`; the memory-store HTTP configuration is back (see Fixed).
+  `bench/economics_report.py` is the single place that turns the JSON into
   dollars.
 - The Rust witness and standby verify each signature on its own by default, so they accept
   exactly the signatures the Python reference accepts. `--batch-verify` opts into Ed25519

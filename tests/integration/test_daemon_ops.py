@@ -159,6 +159,41 @@ class DaemonLifecycleTests(unittest.TestCase):
                     self.assertNotEqual(memory.returncode, 0)
                     self.assertIn("--unsafe-memory-store", memory.stderr)
 
+    @requires_rust
+    def test_unsafe_memory_store_joins_the_constellation_and_is_gated(self):
+        """Regression: after init-store, a witness started with ``--unsafe-memory-store`` waited for ADOPT
+        (``/v0/info`` constellation null) because the memory store has no marker row. It joins version 0 of
+        the constellation on the command line, votes, and keeps nothing; it refuses a non-loopback host and
+        a --store that exists, so it cannot replace a real witness by accident."""
+        store = os.path.join(self.d, f"memory-{os.urandom(3).hex()}.redb")        # never created
+        c = new_constellation(os.path.join(self.d, "mem-c"), "mem", 4)            # no successor committee: plain spends
+        dmn = Daemon("rust", c["keys"][0], c["registry"], c["cid"], store, store + ".log", args=["--unsafe-memory-store"])
+        self.addCleanup(lambda: dmn.proc and dmn.stop(signal.SIGKILL))
+        dmn.initialised = True                                                     # no init-store, on purpose
+        dmn.start()
+        info = http(dmn.url, "/v0/info")[1]["ok"]
+        self.assertEqual(info["constellation"], c["cid"])
+        code, body, _ = http(dmn.url, "/v0/spend", {"request": Spender(c["cid"]).request("memory")})
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body["ok"]["constellation"], c["cid"])
+        with open(dmn.log) as log:
+            self.assertIn("WARNING --unsafe-memory-store", log.read())
+        self.assertEqual(dmn.stop(), 0)
+        self.assertFalse(os.path.lexists(store), "the memory store wrote a file")
+
+        base = ["run", "--key", c["keys"][0], "--registry", c["registry"],
+                "--constellation", c["cid"], "--port", str(free_port()), "--unsafe-memory-store"]
+        existing = os.path.join(self.d, "memory-existing.redb")
+        init = run_cli(daemon_cmd("rust", "init-store", "--key", c["keys"][0], "--registry", c["registry"],
+                                  "--constellation", c["cid"], "--store", existing))
+        self.assertEqual(init.returncode, 0, init.stderr)
+        r = run_cli(daemon_cmd("rust", *base, "--store", existing), timeout=15)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("refusing", r.stderr)
+        r = run_cli(daemon_cmd("rust", *base, "--store", store, "--host", "0.0.0.0"), timeout=15)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("loopback", r.stderr)
+
     def test_restart_on_the_initialised_store_resumes_votes(self):
         for kind in KINDS:
             with self.subTest(kind=kind):

@@ -790,6 +790,15 @@ fn run(a: RunArgs) -> Result<(), String> {
         return Err("--stamps needs an admin or stamp token: stamps are sold only through the desk".into());
     }
     let (store, loaded) = if a.memory {
+        // Gates: the flag is long and says "unsafe"; it refuses a non-loopback listener and any
+        // --store that already exists, so adding it to a production unit by mistake stops the
+        // daemon instead of silently serving with no durable votes.
+        if !ratelimit::is_loopback(host) {
+            return Err("--unsafe-memory-store is for benchmarks and tests only and listens on loopback only".into());
+        }
+        if std::path::Path::new(&a.store).exists() {
+            return Err(format!("--unsafe-memory-store: {} exists; refusing to run a benchmark-only witness next to a real store", a.store));
+        }
         eprintln!("sigil-witness: WARNING --unsafe-memory-store: state is not durable (benchmarks only)");
         (Store::memory(), Default::default())
     } else {
@@ -807,7 +816,9 @@ fn run(a: RunArgs) -> Result<(), String> {
     let redeemed_stamps = !loaded.stamps.is_empty();
     // `run` never joins: init-store did (or recorded that this witness waits for ADOPT).
     let _ = (a.adopt, a.require_existing_store);
-    let mut w = Witness::open_with(kp, reg, cid, store.clone(), loaded, system_clock(), true)?;
+    // The memory store has no `init-store` marker, so it joins version 0 of the constellation given on
+    // the command line itself (it is gone at exit); every durable store waits for ADOPT only if init-store said so.
+    let mut w = Witness::open_with(kp, reg, cid, store.clone(), loaded, system_clock(), !a.memory)?;
     if a.stamps {
         // Redeemed serials come back from the witness store.
         let path = format!("{}.stamps.json", a.store);

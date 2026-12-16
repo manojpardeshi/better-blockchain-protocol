@@ -529,10 +529,10 @@ not infer that it works.
   path, dossier memory, store growth and cold start; `python3 bench/run_all.py`).
   It states that the machine was shared and loaded (load average 10 to 16, all
   four CPUs 93% busy), so its throughput figures are lower bounds; its CPU per
-  request is stable to about 10%. Two things are not reproducible: the
-  memory-store HTTP row (dropped; `--unsafe-memory-store` witnesses no longer
-  join a constellation, so the load generator cannot address them) and the 600 s
-  soak table (kept, marked stale).
+  request is stable to about 10%. One thing is not reproducible: the 600 s
+  soak table (kept, marked stale). The memory-store HTTP row, briefly dropped
+  because `--unsafe-memory-store` witnesses had stopped joining a constellation,
+  is measured again.
 * **A chaos run, a full integration run and the formal run on the candidate
   commit** have to be produced by the release coordinator; the figures in
   VERIFICATION §4c are from earlier commits.

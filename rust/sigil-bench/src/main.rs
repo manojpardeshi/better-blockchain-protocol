@@ -429,7 +429,15 @@ fn http(target: &Target, n: usize, concurrency: usize, new_conn: bool, gen_threa
         let mut c = Conn::new(target.clone(), Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let (_, b) = c.send("GET", "/v0/info", b"", true).expect("GET /v0/info");
         let info = parse(&b).expect("info JSON");
-        info.get("ok").and_then(|o| o.get("constellation")).and_then(Json::as_str).unwrap().to_string()
+        match info.get("ok").and_then(|o| o.get("constellation")).and_then(Json::as_str) {
+            Some(cid) => cid.to_string(),
+            None => {
+                eprintln!("sigil-bench: /v0/info of {} reports no constellation: the witness has not joined one \
+                    (a store initialised with `init-store --adopt` waits for ADOPT). Start it on a joined store, \
+                    or with --unsafe-memory-store and --constellation, and retry.", target.addr);
+                std::process::exit(2);
+            }
+        }
     };
     let tag = format!("http-{}-{}", std::process::id(), rand::random::<u32>());
     let bodies: Vec<(Vec<u8>, String, String)> = requests(&cid, n, gen_threads, &tag)
