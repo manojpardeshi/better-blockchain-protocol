@@ -45,6 +45,7 @@ from . import locks, model
 from .bonds import DEFAULT_MIN_UNBOND, MIN_AUDITORS, MIN_K, BondError, manifest_dossier, parse_bond_lock, verify_bond
 from .charter import faults
 from .crypto import KeyPair
+from .durability import configure_sqlite
 from .proofs import verify_equivocation, verify_vote
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
                         ConnectionLimiter, RateLimiter, client_key, is_loopback)
@@ -123,8 +124,7 @@ class Auditor:
         self.wallet = Wallet("auditor", network, None, trusted=self.trusted, clock=self.clock)
         self._lock = threading.Lock()
         self._db = sqlite3.connect(db_path, check_same_thread=False)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=FULL")
+        self.journal_mode = configure_sqlite(self._db, db_path, "auditor store")
         self._db.execute("CREATE TABLE IF NOT EXISTS signed (bond_sigil TEXT PRIMARY KEY, tid TEXT NOT NULL,"
                          " expires INTEGER)")
         if "expires" not in {r[1] for r in self._db.execute("PRAGMA table_info(signed)")}:

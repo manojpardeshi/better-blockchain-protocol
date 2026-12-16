@@ -27,6 +27,7 @@ import threading
 import time
 
 from . import model, wallet_store
+from .durability import configure_sqlite
 from .crypto import KeyPair, verify
 from .encoding import MAX_DEPTH, digest, portable
 from .gossip import MAX_CHAIN
@@ -114,8 +115,7 @@ class DeskStore:
     def __init__(self, path: str):
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self._lock = threading.RLock()
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
+        self.journal_mode = configure_sqlite(self.db, path, "stamp desk database")
         self.db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS purchases (purchase_id TEXT PRIMARY KEY, client TEXT NOT NULL, "

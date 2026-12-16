@@ -313,10 +313,43 @@ class Witness:
             raise Rejected("witness not active")
         if not isinstance(req, dict):
             raise Rejected("malformed request")
+        # A stamp is redeemed (in memory, once) before anything else is checked, so a refused request
+        # still burns it. The burn becomes durable together with the vote it paid for when there is
+        # one (a crash leaves both or neither: a stamp is never burned without its vote), and alone
+        # otherwise; either way before this call returns or raises.
+        burn: list = []
         if self.stamps is not None:
             if not self.stamps.redeem(req.get("stamp")):
                 raise Rejected("missing or spent stamp")
-            self._persist(("stamp", req["stamp"]["serial"], True))
+            burn.append(("stamp", req["stamp"]["serial"], True))
+        try:
+            out = self._spend(req, burn)
+        except Rejected:
+            self._burn(burn)  # a refused request still pays for the attention it took
+            raise
+        except BaseException:
+            self._unredeem(burn)  # a failure (a full disk, ...): nothing was answered, so the stamp is as it was
+            raise
+        self._burn(burn)  # no new vote was written with it (the sigil already held one)
+        return out
+
+    def _burn(self, burn: list) -> None:
+        """Make the burn of a stamp durable on its own (it was not written with a vote)."""
+        if burn:
+            try:
+                self._persist(*burn)
+            except BaseException:
+                self._unredeem(burn)
+                raise
+            burn.clear()
+
+    def _unredeem(self, burn: list) -> None:
+        """Forget the in-memory redemption of a stamp whose burn did not become durable."""
+        for _kind, serial, _ in burn:
+            self.stamps.unredeem(serial)
+        burn.clear()
+
+    def _spend(self, req: dict, burn: list) -> dict:
         sigil = req.get("sigil")
         if req.get("home") != self.cid:
             raise Rejected("sigil does not live here")
@@ -381,7 +414,8 @@ class Witness:
             rec.vote = self._vote(sigil, gen, tid)
             rec.votes.append(rec.vote)
         if rec != old:
-            self._persist(self._rec(sigil, rec))  # durable before the vote leaves
+            self._persist(self._rec(sigil, rec), *burn)  # durable before the vote leaves
+            burn.clear()
             self.records[sigil] = rec
         return rec.vote
 

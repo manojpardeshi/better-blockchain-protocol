@@ -68,6 +68,11 @@ class StampMint:
         self._redeemed.add(stamp["serial"])
         return True
 
+    def unredeem(self, serial: str) -> None:
+        """Take back a redemption whose burn never became durable (the request failed before any
+        answer left), so the same stamp can pay for the retry."""
+        self._redeemed.discard(serial)
+
     def mark_redeemed(self, serials) -> None:
         """Restore serials redeemed before a restart (see ``sigil.store``)."""
         self._redeemed.update(serials)

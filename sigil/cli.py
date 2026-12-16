@@ -56,6 +56,7 @@ import tempfile
 import time
 
 from . import locks, model, wallet_store
+from .durability import fsync_parent
 from .network import Network
 from .validate import Dossier, InvalidDossier
 from .wallet import SealFailed, Wallet
@@ -603,6 +604,7 @@ def cmd_restore(args):
         for name, b in data.items():
             wallet_store._atomic_write(os.path.join(tmp, name), b, 0o600)
         os.rename(tmp, target)  # fails if target became a non-empty directory meanwhile
+        fsync_parent(target)
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise

@@ -87,6 +87,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from .charter import Registry, charter_body, constellation_id, successor_clause
 from .crypto import KeyPair
+from .durability import fsync_fd, fsync_parent
 from .ratelimit import DEFAULT_BURST, DEFAULT_RATE
 from .server import StandbyServer, WitnessServer, _desk_advert, require_secure_exposure
 from .stamps import StampMint
@@ -98,27 +99,46 @@ from .witness import Witness
 # ------------------------------------------------------------------- files
 
 def _write_private(path: str, obj: dict) -> None:
-    """Write JSON readable only by its owner, never briefly world-readable."""
+    """Write JSON readable only by its owner, never briefly world-readable (and durably)."""
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(obj, f)
+        f.flush()
+        fsync_fd(f.fileno())
     os.chmod(path, 0o600)  # the file may have existed with looser permissions
+    fsync_parent(path)
 
 
 def _write_new_private(path: str, obj: dict) -> None:
-    """Create a key file exclusively so keygen cannot replace an identity."""
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(obj, f)
-        f.flush()
-        os.fsync(f.fileno())
+    """Create a key file exclusively and atomically, so keygen cannot replace an identity.
+
+    The bytes are flushed under a temporary name and linked to ``path`` only when complete (a crash
+    leaves no file or the whole one, never an empty identity that blocks a retry); the directory is
+    flushed afterwards. ``FileExistsError`` if ``path`` exists.
+    """
+    tmp = f"{path}.tmp-{os.getpid()}"
+    if os.path.lexists(tmp):
+        os.unlink(tmp)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(obj, f)
+            f.flush()
+            fsync_fd(f.fileno())
+        os.link(tmp, path)  # fails if path exists: never replaces
+    finally:
+        os.unlink(tmp)
+    fsync_parent(path)
 
 
 def _write_json(path: str, obj) -> None:
     tmp = path + ".tmp"
     with open(tmp, "w") as f:
         json.dump(obj, f, indent=1)
+        f.flush()
+        fsync_fd(f.fileno())
     os.replace(tmp, path)
+    fsync_parent(path)
 
 
 def pub_path(key_path: str) -> str:
@@ -138,7 +158,8 @@ def generate_key(out: str) -> KeyPair:
     with open(pub, "x") as f:
         f.write(kp.pk + "\n")
         f.flush()
-        os.fsync(f.fileno())
+        fsync_fd(f.fileno())
+    fsync_parent(pub)
     return kp
 
 
@@ -307,11 +328,7 @@ def init_store(key: str, registry: str, cid: str, store: str, *, role: str = "wi
         _init_store_at(kp, reg, cid, store, work, role, join, adopt, wait, stamps)
         if not existed:
             os.replace(work, store)
-            dfd = os.open(os.path.dirname(os.path.abspath(store)), os.O_RDONLY)
-            try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
+            fsync_parent(store)  # make the rename durable
     except BaseException:
         if not existed:
             for suffix in ("", "-wal", "-shm"):
