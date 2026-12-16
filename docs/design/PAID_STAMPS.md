@@ -1,6 +1,6 @@
 # Design: paid stamps (the stamp desk)
 
-Status: implemented (tasks 1 to 15; task 16, measurement, is not done; the multi-desk purchase of section 9 is one payment, no longer a deviation). Section 1
+Status: implemented (tasks 1 to 15; task 16, measurement, is done in a loaded sandbox only (section 14), not on target hardware; the multi-desk purchase of section 9 is one payment, no longer a deviation). Section 1
 describes the code before this change, as it was when the design was written. Companion to [V1_SCOPE.md](../V1_SCOPE.md) and
 [BONDS.md](BONDS.md). Verified against commit `0c43c44`.
 

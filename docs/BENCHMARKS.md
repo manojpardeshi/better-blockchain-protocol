@@ -468,10 +468,11 @@ full records; rotating to the same keys would compact them.
   round trips here are about 0.1 ms.
 * A quiet machine. See the box at the top.
 * Concurrent desk orders, and a desk against several witnesses at once. The desk is measured
-  one order at a time. The multi-desk payment now being added (one payment output per desk
-  inside one transition) will change the buyer's payment figure (one `pay` for all desks
-  instead of one per desk) and the size of the desk's payment dossier; it does not change any
-  witness figure.
+  one order at a time. The multi-desk payment (one payment output per desk inside one
+  transition) is implemented but was merged after these measurements: the buyer's figures
+  here are for one desk, where it is the same single payment; with several desks it changes
+  the buyer's payment figure (one `pay` for all desks instead of one per desk) and the size of
+  the desk's payment dossier, not any witness figure (PAID_STAMPS 14.6).
 * Quote cost at 10 000 open quotes (the run stops at 2 000).
 * Committee-16 and -31 dossier verification at depth 1 000 (extrapolated).
 * The Rust witness at 10^6 records.

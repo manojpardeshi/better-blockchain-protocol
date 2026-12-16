@@ -265,7 +265,7 @@ the transport.
 
 ### 5.5 Integration and chaos findings (VERIFICATION section 4c)
 
-Eighteen rows in the first table (the prose says nineteen) and eight in the
+Nineteen rows in the first table and eight in the
 second round, none a safety violation of the witness protocol, all fixed with
 regression tests. Notable: the CLI could not spend in a home with a committee;
 a spent payment was re-credited while its home was mostly down; a malformed

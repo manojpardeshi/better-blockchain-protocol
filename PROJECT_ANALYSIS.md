@@ -54,20 +54,20 @@ This is a substantial research implementation that has a v1 candidate scope, not
 - TLA+/TLAPS proofs of the core safety theorem, also under rotation and succession, on abstract models with idealised cryptography (`formal/`), plus bounded TLC models with mutation checks
 - Python conformance tests of the real witness, wallet and standby against those models, fuzzing, and golden vectors that pin the Rust witness to the Python reference, including 70 Ed25519 edge-case signature vectors
 - Crash-consistency tests of the stores (every write point in Python, SIGKILL bursts against both daemons) and a fault-injecting chaos harness over real processes
-- Two internal red-team passes (the second found 15 issues in the stamp desk, bonds, listeners, wallet and limits); every finding is fixed with a regression test
+- Three internal red-team passes (the second found 15 issues in the stamp desk, bonds, listeners, wallet and limits; the third five more in the transport clients, directories, the desk buyer and proxies, plus one feature, `--trusted-proxy`); every finding is fixed with a regression test
 
-What changed since the first analysis: encrypted wallet keys with a lock and backup; TLS and a separate operator listener in both daemons; paid stamps through a stamp desk; witness bonds with an auditor service and claim path; validator limits; `init-store`, so a daemon refuses a missing or foreign store; single Ed25519 verification by default in Rust after an `ed25519-dalek` 3 upgrade; CI lint, dependency audit and nightly fuzz and Kani workflows. The workflow that runs the fuzz targets and Kani has never executed, and Kani was not re-run after the dalek upgrade.
+What changed since the first analysis: encrypted wallet keys with a lock and backup; TLS and a separate operator listener in both daemons; paid stamps through a stamp desk; witness bonds with an auditor service and claim path; validator limits; `init-store`, so a daemon refuses a missing or foreign store; single Ed25519 verification by default in Rust after an `ed25519-dalek` 3 upgrade; CI lint, dependency audit and nightly fuzz and Kani workflows. The workflow that runs the fuzz targets and Kani ran once on GitHub (a pull request, 60 s per fuzz target, both jobs passed), and both were re-run by hand on the dalek 3 build.
 
 Passing tests and abstract proofs do not establish production readiness. The test suite is run with `python3 -m unittest discover` (the integration suite needs the Rust binary and is run separately); this document does not quote a test count.
 
 ## Main risks and open work
 
 - It is an unaudited research prototype. No outside party has reviewed the code; the internal red-team passes are not independent.
-- Nothing has been run by outside operators. The Docker images have never been built, the systemd units have never been started on a host, and every drill so far is local.
-- The newest code has the least evidence: the stamp desk purchase state machine, the bond auditor and claim path (never drilled against separate daemon processes), wallet key handling, and the TLS name-verification edge cases. None has a formal model.
+- Nothing has been run by outside operators. The images, compose files and Rust systemd unit are exercised only by the `containers` CI job (docs/AUDIT_PACKAGE.md section 8), and every drill so far is local.
+- The newest code has the least evidence: the stamp desk purchase state machine, the bond auditor and claim path (drilled against separate daemon processes on one machine only), wallet key handling, and the TLS name-verification edge cases. None has a formal model.
 - Cross-implementation parity (OpenSSL in Python, `ed25519-dalek` in Rust) rests on golden vectors, not proof; batch verification is opt-in because it can disagree with single verification.
 - The proofs cover safety on abstract models. Liveness is unproved: a committee or home that loses its quorum stops, and succession timing is argued and tested only. The code is tied to the models by tests, and compaction rests on a written argument plus bounded model checking.
-- Stamp price, starter allowance, bond size and auditor independence are unmeasured proposals. Bonds cover equivocation only, and exposure limits are a holder-side estimate, not network enforcement.
+- Stamp price, starter allowance, bond size and auditor independence are proposals: the costs behind them are measured only in a noisy sandbox (docs/BENCHMARKS.md), not on target hardware. Bonds cover equivocation only, and exposure limits are a holder-side estimate, not network enforcement.
 - Dossiers grow with history; recursive succinct proofs are research. A coin with more un-held hops than the validator limit cannot be received.
 - Losing a wallet's dossier or keys loses the value, and restoring an old backup can make a wallet sign a conflicting transition. Passphrases cannot be recovered. A witness started on a lost store could equivocate; the daemons now refuse, but an operator running `init-store` on the lost path defeats the check.
 - Swaps between separate processes, shared-state applications, issuer redemption and sharding are excluded from the v1 scope.
@@ -75,7 +75,7 @@ Passing tests and abstract proofs do not establish production readiness. The tes
 
 ## Recommended next steps
 
-1. Freeze a candidate commit and run, on it, the full set of checks in `docs/AUDIT_PACKAGE.md` section 7 (unit, integration, chaos, the formal runs, the drills). Run the unexecuted items it lists in section 8: build the images, start the units on a host, re-run Kani and the fuzz targets on the dalek 3 build, execute the nightly workflow, and drill a bond claim against real daemon processes.
+1. Freeze a candidate commit and run, on it, the full set of checks in `docs/AUDIT_PACKAGE.md` section 7 (unit, integration, chaos, the formal runs, the drills). Produce the items its section 8 lists as unexecuted or unattached for that commit: the `containers` job result, a chaos run, a full integration run and the formal run, and the drills on an operator's own host.
 2. Commission the cryptography and protocol audit, starting with the areas ranked in `docs/AUDIT_PACKAGE.md` section 6 (signature and encoding parity, rotation and succession code against the proved models, the stamp desk, bonds and the auditor, wallet keys, store initialisation, TLS name verification).
 3. Run a protected testnet with independent operators and an independent client (gates A2 to A4), with TLS, the admin listener, backups and a lost-store drill, before any value is involved.
 4. Measure stamp cost on target hardware and set price, starter allowance and bond sizing with the economics worksheet before any economic security claim (gate B2). Continue dossier-growth and privacy research in parallel; build shared-state features only for a concrete application.

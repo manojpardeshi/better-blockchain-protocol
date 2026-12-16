@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- `tests/test_docs_links.py`: every relative Markdown link and `#anchor` resolves (GitHub's slug rule), and no document repeats a section number. It found and fixed 15 dead anchors in `docs/AI_THREAT_MODEL.md`.
 - A cost suite (`python3 bench/run_all.py --suite costs`, folded into the default run; `--quick` for a
   smoke run) and `bench/economics_report.py`. It measures, on one pinned core and with machine, load and
   raw samples recorded in `bench/results.json`: SPEND over plain HTTP and TLS for both daemons (with and
@@ -103,6 +104,8 @@ All notable changes to this project are documented in this file. The format is b
   applies the policy limits to bond files.
 
 ### Changed
+- Documentation facts corrected against the code and CI: the TLC version note in `docs/VERIFICATION.md` (counts recorded with 1.8.0, runner pins 1.7.4), the bug-table count in `docs/AUDIT_PACKAGE.md` (19 rows, not 18), the removed `nightly-verify.yml` pull-request trigger and its recorded GitHub run, the third red-team pass, stale "never built/never run/not yet drilled" statements (`README.md`, `PROJECT_ANALYSIS.md`, `docs/ROADMAP.md`, `docs/RELEASE_GATES.md`, `docs/design/PAID_STAMPS.md`), `cli bonds --export-dir`, the auditor's `--directory`, the `receive` size check in `docs/V1_SCOPE.md`, and the multi-desk payment note in `docs/BENCHMARKS.md`.
+- `CONTRIBUTING.md` documents the formatting policy (`cargo fmt --all --check` enforced in CI once the tree has had its one-time format pass; the CI step is not added yet).
 - The research RV32 guest (`research/rv32_cycles/guest`) moved from `ed25519-dalek` 2 / `curve25519-dalek` 4.1.3
   (RUSTSEC-2026-0620) to `ed25519-dalek` 3 / `curve25519-dalek` 5.1: no source change was needed, all 10
   vectors still match the Python digest, and Ed25519 verification is still 3.29 M instructions (the guest and
