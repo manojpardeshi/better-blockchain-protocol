@@ -14,7 +14,21 @@ All notable changes to this project are documented in this file. The format is b
   bonds-sign`, `sigil/bonds.py`, the auditor service, and the CLI commands `bonds`, `gossip`,
   `claim-bond` and `exposure`. Wallets now collect equivocation proofs from the votes they see.
 
+- The bond claim runs end to end with real processes: `tests/integration/test_bond_claim_daemons.py`
+  (Rust and Python daemons for the equivocator's constellation and the bond home, the chaos suite's
+  equivocating witness process, three auditor processes with the secure defaults, CLI wallets with encrypted
+  keys; forged proofs, wrong payouts, a withheld claim and a second claim are refused) and the `bond` drill
+  of `testnet.drills` (gate B2: post, publish, verify cover, equivocate, collect as a third party, JSON
+  evidence). The launcher can start auditors and per-witness extra arguments.
+- CLI: `bond-address` (an address locked as a witness bond) and `unbond` (the operator takes a bond back after
+  its unbond time; a retry after a refusal repeats the same transition). The chaos suite's Byzantine
+  process serves `--bonds`.
+
 ### Fixed
+- An auditor with the secure defaults refused every claim against a bond within 90 days of its unbond time,
+  even for an equivocation that happened while the bond had more. The horizon is now judged at the time
+  `f + 1` members other than the accused attest (`Auditor._attested_time`); an equivocation inside the last
+  90 days is still refused. BONDS.md section 11.
 - Red-team pass (docs/AI_THREAT_MODEL.md section 3.1): the desk caps concurrent quotes, no longer
   learns stranger charters, prunes unpaid quote keys, bounds in-flight purchase bytes and uses the
   validator limits; the buyer refuses to pay a quote about to expire or a history the desk does

@@ -97,7 +97,7 @@ part of `python3 -m unittest discover` (section 7).
 | Stamps (blind RSA-FDH) | `sigil/stamps.py`; Rust `src/stamps.rs` | §3.10, §5.6 | `tests/test_stamps.py`, `test_stamp_orders.py`, `test_sell_stamp_gate.py`; vectors `stamps`; `tests/integration/test_stamp_key_restart.py` |
 | Stamp desk (paid stamps) | `sigil/desk.py` (state machine, `desk.db`), `sigil/deskd.py` (daemon), `sigil/stampdesk_client.py` (buyer, `cli buy-stamps`); [design/PAID_STAMPS.md](design/PAID_STAMPS.md) | WIRE "Stamps are sold through a desk", "Stamp desk" | `tests/test_desk.py`, `test_desk_wire.py`, `test_stampdesk_client.py`, `tests/redteam/test_desk_redteam.py`; `tests/integration/test_deskd.py`, `test_desk_crash.py`, `test_stamp_desk.py` |
 | Bonds: lock, publication, verification | `sigil/locks.py` (`bond`), `sigil/bonds.py`; `GET /v0/bonds` in `sigil/server.py` and Rust `src/server.rs`; `witnessd bonds-sign`; [design/BONDS.md](design/BONDS.md) | SPEC §9; WIRE "Bonds" | `tests/test_bonds.py`, `test_bonds_wire.py`, `test_bonds_cli.py`, `tests/redteam/test_bonds_redteam.py`; Rust `tests/bonds.rs` |
-| Auditor and claim | `sigil/auditor.py`; `cli claim-bond`, `cli gossip` | WIRE "Auditors" | `tests/test_bonds.py`, `tests/integration/test_bond_claim.py` (in-process witnesses behind real HTTP; see section 8) |
+| Auditor and claim | `sigil/auditor.py`; `cli claim-bond`, `cli gossip` | WIRE "Auditors" | `tests/test_bonds.py`, `tests/integration/test_bond_claim.py` (in-process witnesses behind real HTTP), `tests/integration/test_bond_claim_daemons.py` (all real processes: Rust and Python daemons, an equivocating witness process, three auditor processes with the secure defaults, CLI wallets with encrypted keys; section 8), `testnet.drills` drill `bond` |
 | Exposure estimate and wallet cap | `sigil/exposure.py`; `Wallet.receive` (cap check); `cli exposure` | V1_SCOPE §5.2 | `tests/test_bonds_cli.py`; `tests/test_economics.py` |
 | Transport: HTTP, TLS, admin listener, admission control | `sigil/server.py`, `sigil/ratelimit.py`; Rust `src/server.rs`, `ratelimit.rs`, `probe_url.rs` | §5.6; WIRE "Transport security", "Admission control" | `tests/test_tls.py` (`tests/tls_pki.py`), `test_wire.py`, `test_limits.py`, `test_client_robustness.py`, `test_byzantine_replies.py`; `tests/integration/test_tls_interop.py`, `test_listener_redteam.py`, `test_admission*.py`; Rust `tests/tls.rs`, `listener_paths.rs`, `limits.rs`, `standby_args.rs` |
 | Offline receipt verifier | `sigil/verify_payment.py` | §6 | `tests/test_verify_payment.py` |
@@ -169,7 +169,7 @@ because they are the least exercised parts of the candidate.
 | **C12.** Wallet keys are encrypted at rest (scrypt n=2^17, r=8, p=1, then ChaCha20-Poly1305, authenticated envelope); a swapped or stale `keys.json` is refused; backups verify digests and refuse unsafe archive members; one writer at a time per wallet directory (`flock`). | `sigil/wallet_store.py`; `tests/test_wallet_encryption.py`, `test_wallet_lock.py`, `test_wallet_backup.py`; WAL-1, WAL-5, WAL-6 regressions. | Protection of a decrypted seed in process memory, swap or core dumps. Passphrase strength (the KDF cost is fixed, the floor accepted). Resistance to a malicious archive author beyond the entry checks (the digests detect corruption only). Restoring an old backup can make the wallet sign a conflicting transition: this is documented, not prevented. Wallet code is Python only, with no independent implementation. |
 | **C13.** Both daemons serve TLS (1.2 minimum), refuse a non-loopback listener without it unless `--insecure-http`, and can serve operator calls on a separate listener; clients verify certificate chain and host name with no skip option. | `sigil/server.py`, Rust `src/server.rs`; `tests/test_tls.py`, `tests/integration/test_tls_interop.py` (Python and Rust interoperate), `test_listener_redteam.py`; TLS-1 fixed. | The edge cases listed under C11 (IP SANs, wildcard, NUL). Certificate renewal (read once at start). Anything about client certificate authentication (not offered). Behaviour behind a terminating proxy. |
 | **C14.** Stamps are obtainable only by paying a Sigil asset or from a bounded starter allowance; a purchase survives a kill at any point and never charges twice; a stolen desk token cannot freeze or rotate a witness. | `sigil/desk.py` (states `quoted`, `paying`, `paid`, `delivered`, each written to `desk.db` before the next), `sigil/stampdesk_client.py`; `tests/test_desk*.py`, `tests/integration/test_desk_crash.py` (crash matrix), DESK-1 to DESK-9 regressions. | Any formal model of the purchase state machine. Economic soundness (price, starter allowance, abuse by many addresses). Refunds for a paid but undeliverable purchase (none; manual). The desk is a single process with a wallet that holds the payments received. |
-| **C15.** A bond is a parcel whose lock pays out only on an equivocation proof plus `k` independent auditor signatures; a holder can verify a published bond, and a third party can collect it. | `locks.bond`; `sigil/bonds.py`, `sigil/auditor.py`; `tests/test_bonds*.py`, `tests/integration/test_bond_claim.py`, BOND-1, BOND-3, BOND-4 regressions. | That any real bond exists, is collectible, or has independent auditors. The claim path has not been run against separate daemon processes (section 8). Bonds cover equivocation only: not halts, censorship, charter forks, or key compromise (BONDS §7). The exposure figure is a holder-side estimate, not network enforcement. |
+| **C15.** A bond is a parcel whose lock pays out only on an equivocation proof plus `k` independent auditor signatures; a holder can verify a published bond, and a third party can collect it. | `locks.bond`; `sigil/bonds.py`, `sigil/auditor.py`; `tests/test_bonds*.py`, `tests/integration/test_bond_claim.py`, `tests/integration/test_bond_claim_daemons.py` (the whole path with separate daemon, auditor and CLI processes, Rust and Python peers, a withheld claim past its expiry, forged proofs, wrong payouts, a second claim), the `bond` drill, BOND-1, BOND-3, BOND-4 regressions. | That any real bond exists, is collectible, or has independent auditors. The processes are local, on loopback, with no TLS and one operator for all of them: the drill shows the code path works, not that independent auditors will sign. The accused witness is a purpose-built process (the chaos suite's), not a faulty production daemon. The double spender is library code. Bonds cover equivocation only: not halts, censorship, charter forks, or key compromise (BONDS §7); a bond within 90 days of its unbond time is claimable only for an equivocation attested earlier (BONDS §11). Bonds cover equivocation only: not halts, censorship, charter forks, or key compromise (BONDS §7). The exposure figure is a holder-side estimate, not network enforcement. |
 
 ### 4.8 What nothing here establishes (VERIFICATION §5, restated)
 
@@ -316,16 +316,19 @@ the documents and the code, not from an outside review; the order reflects
    VERIFY_RUST §7 records that signing is not constant time (Python `pow`,
    Rust `num-bigint-dig` `modpow`) and argues that only the client's own
    blinded value is involved; no independent review of that argument exists.
-4. **Bond claim and auditor logic.** The least tested against real daemons:
-   the end-to-end claim test uses in-process witnesses behind real HTTP, the
-   equivocator must be a test double, and no claim has been drilled against
-   separate processes, real auditors or a real bond home. The auditor signs
+4. **Bond claim and auditor logic.** Now run end to end against real
+   processes on one machine (`tests/integration/test_bond_claim_daemons.py`, the
+   `bond` drill), but never with independent operators, TLS or real value. The
+   auditor signs
    money-moving transitions on its own state (`auditor.db`); BOND-4 changed
    that state machine (signed rows now carry `expires`, a second claim is
    signed after `expires + 120 s`). Review `sigil/auditor.py` `_sign`,
    `sigil/bonds.py` `verify_bond`, `locks.bond`, and the safety argument in
    AI_THREAT_MODEL §3.1 BOND-4 (clock lag larger than the skew only costs
-   liveness).
+   liveness). Also review `Auditor._attested_time` and the horizon rule built on
+   it (BONDS §11): the unbond horizon is judged at the earliest vote time that
+   `f + 1` members other than the accused attest, never at a time in the
+   accused's own votes.
 5. **Wallet key handling and backup.** Wallet keys are the money. New since the
    last review: encrypted `keys.json`, the lock, backup and restore, and the
    keys-swap check. Review `sigil/wallet_store.py` (envelope, atomic replace,
@@ -447,8 +450,10 @@ python3 research/stamp_cost_probe.py --count 100 --stamp-bits 2048              
 python3 research/economics.py scenario.json
 ```
 
-The bond claim drill is a manual procedure ([OPERATOR_TESTNET.md](OPERATOR_TESTNET.md)
-"Witness bonds") and is not in `testnet.drills`. Benchmarks: BENCHMARKS.md "How
+The bond claim drill is `python -m testnet.drills --out FILE --only bond` (its
+commands are listed in [OPERATOR_TESTNET.md](OPERATOR_TESTNET.md) "Witness bonds" and a test
+keeps the two equal); `tests/integration/test_bond_claim_daemons.py` runs the same flow with Rust and Python
+daemons. Benchmarks: BENCHMARKS.md "How
 to reproduce". CONTRIBUTING.md lists the day-to-day subset.
 
 ## 8. Known unexecuted items
@@ -469,12 +474,16 @@ not infer that it works.
 * **The nightly fuzz and Kani workflow (`nightly-verify.yml`) has never
   executed.** Its harness list is hand-selected because three harnesses do not
   complete.
-* **The bond claim drill has not been run against real daemon processes.** The
-  only end-to-end claim test (`tests/integration/test_bond_claim.py`) uses
-  in-process witnesses behind the Python `WitnessServer`, an equivocator that
-  is a test double, and auditors started by the test; there is no claim against
-  `witnessd`/`sigil-witness` processes, no real bond home, no independent
-  auditor.
+* **The bond claim has been run against real processes, on one machine only.**
+  `tests/integration/test_bond_claim_daemons.py` and the `bond` drill run it
+  with `witnessd` and `sigil-witness` daemons (a bond home of its own), an
+  equivocating witness process, three `sigil.auditor` processes with the
+  secure defaults and CLI wallets with encrypted keys. Not done: independent
+  auditors or operators, TLS or non-loopback addressing, a faulty production
+  daemon as the equivocator (the process is the chaos suite's), a double spender
+  other than library code, equivocation seen by victims who never compare
+  notes (detection needs one wallet to see both votes: BONDS §5.1), and a drill
+  by the external parties gate B2 asks for.
 * **Stamp cost and economics have not been measured on target hardware.**
   `research/stamp_cost_probe.py` and `rust_stamp_cost_probe.py` exist and are
   unit-tested; no pilot-hardware numbers exist. The published benchmarks
