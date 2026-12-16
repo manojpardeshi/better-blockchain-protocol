@@ -357,8 +357,8 @@ the documents and the code, not from an outside review; the order reflects
    store". More than `n - q` lost stores has no protocol recovery.
 7. **TLS name verification and listener separation.** Red-teamed in
    AI_THREAT_MODEL §3.2 with throwaway CAs (51 hostile-certificate cases run
-   against every Python client and the Rust prober, one shared table; three
-   benign, fail-closed differences are listed there; CN-only acceptance in the
+   against every Python client and the Rust prober, one shared table; two
+   benign, fail-closed differences are listed there (the Python context sets the 3.13-only strict and no-partial-chain defaults explicitly, so verdicts do not depend on the interpreter); CN-only acceptance in the
    Python clients was found and fixed). Not covered: SHA-1 and MD5 certificates,
    revocation. The operator listener split is a
    gate on method names; review `gate_operator_calls` and `plain_method_path`

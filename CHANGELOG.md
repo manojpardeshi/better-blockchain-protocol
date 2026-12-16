@@ -32,6 +32,7 @@ All notable changes to this project are documented in this file. The format is b
   process serves `--bonds`.
 
 ### Fixed
+- The Python TLS client context sets `VERIFY_X509_STRICT` and clears `VERIFY_X509_PARTIAL_CHAIN` explicitly (both were defaults only from Python 3.13): a lone leaf in the CA file is no longer a trust anchor on any supported Python, as in the Rust prober.
 - An auditor with the secure defaults refused every claim against a bond within 90 days of its unbond time,
   even for an equivocation that happened while the bond had more. The horizon is now judged at the time
   `f + 1` members other than the accused attest (`Auditor._attested_time`); an equivocation inside the last

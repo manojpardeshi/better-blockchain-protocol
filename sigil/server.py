@@ -88,6 +88,11 @@ def tls_client_context(cafile: str | None = None) -> ssl.SSLContext:
         # The host name must be in a subjectAltName: the legacy fallback to the subject's common
         # name (a certificate with no SAN) is off, as it is in the Rust prober (rustls/webpki).
         ctx.hostname_checks_common_name = False
+        # Python 3.13 changed two defaults of ssl.create_default_context(); fix both so that every
+        # supported Python behaves alike (and like rustls): X.509 strict checks on, and a certificate
+        # in the CA file is an anchor only if it is a root, never a lone leaf (no partial chains).
+        ctx.verify_flags |= getattr(ssl, "VERIFY_X509_STRICT", 0)
+        ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
         _client_contexts[cafile] = ctx
     return ctx
 

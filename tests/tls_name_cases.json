@@ -579,8 +579,7 @@
     ],
     "chain": "trust_leaf"
    },
-   "note": "the CA file holds the leaf; the server presents it with the real root missing; Python (VERIFY_X509_PARTIAL_CHAIN) pins any certificate listed in the CA file",
-   "expect_py": "accept"
+   "note": "the CA file holds the leaf; the server presents it with the real root missing; a lone leaf is not a trust anchor in either stack (Python: VERIFY_X509_PARTIAL_CHAIN is cleared)"
   }
  ]
 }
