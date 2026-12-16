@@ -147,7 +147,9 @@ python -m sigil.witnessd run --key /private/w1.json \
 (`sigil-witness init-store` and `sigil-witness run` take the same flags.) Loopback-only deployments behind
 your own TLS front end use `--host 127.0.0.1` instead of the TLS flags.
 [`deploy/`](../deploy/README.md) has hardened systemd units and a compose file
-for exactly this layout, with the token and TLS key as credential files.
+for exactly this layout, with the token and TLS key as credential files. Its steps (secrets, `init-store`, start,
+restart, kill, lost store, preflight) are run end to end by the `containers` CI job, with throwaway
+credentials; follow the same order on your host.
 
 **`run` never creates a store.** It starts only from a store that `init-store`
 initialised and, before opening a listener, refuses a missing, empty or foreign
