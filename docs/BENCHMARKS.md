@@ -4,7 +4,7 @@ This page reports what it costs to run a witness, a stamp desk and a wallet, and
 numbers were measured. It covers the Rust witness (`rust/sigil-witness`) against the Python
 reference, plain HTTP and TLS, the stamp desk, the reject path, the holder-side dossier check,
 store growth, cold start and the auditor. The economics that follow from it are in
-[design/PAID_STAMPS.md](design/PAID_STAMPS.md) section 13 and [design/BONDS.md](design/BONDS.md)
+[design/PAID_STAMPS.md](design/PAID_STAMPS.md) section 14 and [design/BONDS.md](design/BONDS.md)
 section 12.
 
 > **Read this first. These are noisy lower bounds from a shared sandbox, not target-hardware
@@ -63,7 +63,7 @@ python3 bench/run_all.py                    # about 15 min on this machine; writ
 python3 bench/run_all.py --quick            # about 1 min, every section at toy sizes
 python3 bench/run_all.py --suite costs      # only the cost suite (about 9 min)
 python3 bench/run_all.py --suite classic    # only the throughput and latency suite (about 6 min)
-python3 bench/economics_report.py bench/results.json     # the economics of section 13 / section 12
+python3 bench/economics_report.py bench/results.json     # the economics of section 14 / section 12
 python3 bench/interop.py                    # wire-compatibility check (not a benchmark)
 ```
 
@@ -283,7 +283,7 @@ RSA-FDH, microseconds. Signing is plain `pow(m, d, n)` without CRT.
 | Full-domain hash | 1.6 | 3.2 |
 
 A stamp is 566 bytes of JSON (32 hex serial plus 512 hex signature). **Selling a stamp costs
-the witness 13x (Rust) to 18x (Python) the CPU of honouring one**; see section 13 of
+the witness 13x (Rust) to 18x (Python) the CPU of honouring one**; see section 14 of
 PAID_STAMPS.md for what that means for price and capacity.
 
 ### The reject path: what an attacker's request costs the witness
@@ -378,7 +378,7 @@ witness" name the stamp witness the desk sells for.
   (`MAX_OPEN_TOTAL`), so at the cap the file is about 2.7 MB and a quote takes tens of
   milliseconds (extrapolated, not measured: the largest run was 2 000). The per-client cap of
   8 stops one address from getting there; many addresses (an IPv6 /48 has 65 536 /64s) can.
-  See section 13.4 of PAID_STAMPS.md.
+  See section 14.5 of PAID_STAMPS.md.
 
 ### Storage: growth per payment and cold start
 

@@ -22,6 +22,11 @@ would run it. The drills, in order (later ones reuse the funds and witnesses of 
                            and a bond home Y, plus three auditor processes with the secure defaults) post and
                            publish a bond for every witness of S, verify the cover as a holder, make one witness
                            equivocate, collect its bond as a third party, and record before/after cover.
+``paid_stamps``            (gate B2, on a third testnet of its own, started with ``python -m testnet.up --stamps``: a
+                           payment home H and a stamp-requiring constellation S with a ``sigil.deskd`` process per
+                           witness) a wallet with no stamps takes the free starter allowance, then buys stamps from
+                           every desk of S with ONE payment, spends with them, and survives a desk that is killed
+                           mid-purchase (resumed with ``buy-stamps --resume``, charged once).
 
 The result is JSON on ``--out`` (schema_version 1): per drill ``passed``, the gate it evidences,
 step-by-step observations and, where a drill found something an operator must know, ``findings``.
@@ -91,11 +96,12 @@ class Drills:
         return os.path.join(self.work, "wallets", name)
 
     def cli(self, wallet: str, *args: str, offline: bool = False, expect_error: str | bool | None = None,
-            passphrase: bool = True, wallet_path: str | None = None, timeout: float = 90, record: bool = True):
+            passphrase: bool = True, wallet_path: str | None = None, timeout: float = 90, record: bool = True,
+            passphrase_file: str | None = None):
         """One ``sigil.cli`` process. Returns its JSON result, or the error object when ``expect_error``."""
         cmd = [sys.executable, "-m", "sigil.cli", "--wallet", wallet_path or self.wallet_dir(wallet)]
         if passphrase:
-            cmd += ["--passphrase-file", self.passphrase_file]
+            cmd += ["--passphrase-file", passphrase_file or self.passphrase_file]
         if not offline:
             cmd += ["--directory", self.directory_file]
         cmd += list(args)
@@ -555,6 +561,159 @@ class Drills:
         unlocks = dossier["transitions"][tid]["unlocks"]
         return dict(next(iter(unlocks.values()))["sigs"])
 
+    # ------------------------------------------------------------ paid stamps
+
+    STAMP_PRICE = 5
+
+    def tool(self, module: str, *args: str, timeout: float = 120) -> subprocess.CompletedProcess:
+        """``python -m module args`` (recorded like a CLI command); the caller reads the result."""
+        if self._commands is not None:
+            self._commands.append(self.render(["python", "-m", module, *args]))
+        return subprocess.run([sys.executable, "-m", module, *args], cwd=ROOT, env=_env(), capture_output=True,
+                              text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
+    def drill_paid_stamps(self):
+        """Gate B2 (payment-gate proof): stamps are sold only through desks, and one payment pays every desk.
+
+        A third testnet of its own, started the way an operator does (``testnet.up --stamps``): H, the unstamped
+        payment home, and S, four witnesses that require a stamp per spend, each with a ``sigil.deskd`` process.
+        Every wallet action is a ``sigil.cli`` process with encrypted keys; the only other things done by hand are
+        killing and restarting one desk (the library, not a command). The commands run are recorded in the result.
+        """
+        net_dir = os.path.join(self.work, "stamps-net")
+        commands: list = []
+        self._commands = commands
+        directory = os.path.join(net_dir, "directory.json")
+        saved = (self.tn, self.directory_file, self.cids)
+        try:
+            self._subst = {self.passphrase_file: "$PASSFILE", directory: "$DIR", net_dir + "/desks/passphrase": "$DESKPASS",
+                           net_dir + "/desks/treasury": "$TREASURY", net_dir: "$NET",
+                           self.work + "/wallets/": "$WALLETS/", self.work + "/": "$WORK/"}
+            up = self.tool("testnet.up", "--dir", net_dir, "--constellations", "2", "--witnesses", "4", "--stamps")
+            expect(up.returncode == 0, f"testnet.up failed: {(up.stderr or up.stdout)[-500:]}")
+            net = Testnet(net_dir)   # ``testnet.up`` made it; this object reads its state and controls the desks
+            try:
+                self.tn, self.directory_file, self.cids = net, directory, list(net.directory())
+                detail = self._paid_stamps_drill(net, commands)
+            except BaseException:
+                self.tool("testnet.down", "--dir", net_dir)
+                net.stop_all(signal.SIGKILL)
+                raise
+            down = self.tool("testnet.down", "--dir", net_dir)
+            expect(down.returncode == 0 and "stopped 8 witnesses and 4 desks" in down.stdout, f"testnet.down: {down.stdout}{down.stderr}")
+            self.note("testnet.down stopped every witness and desk")
+            detail["commands"] = list(dict.fromkeys(commands))
+            return detail
+        finally:
+            self._commands = None
+            self.tn, self.directory_file, self.cids = saved
+
+    def _paid_stamps_drill(self, net, commands):
+        H, S = list(net.directory())
+        s_idx = [i for i, w in enumerate(net.witnesses) if w["cid"] == S]
+        ds = net.desk_state
+        asset, price = ds["asset"], ds["price"]
+        directory = self.directory_file
+        self._subst.update({H: "$H", S: "$S", asset: "$ASSET"})
+        expect(len(net.desks()) == 4 and net.desks() == s_idx, "a desk per stamped witness was not started")
+        self.note("stamp-requiring constellation S: a witness and a desk process each; H, the payment home, needs no stamps",
+                  desks=[net.witnesses[i]["desk"]["url"] for i in s_idx], price=price, asset=asset)
+        # 1. The preflight reaches every desk, compares it with its witness's advertisement and obtains a quote.
+        pre = self.tool("testnet.preflight", "--registry", net.path("registry.json"), "--directory", directory, "--allow-http")
+        expect(pre.returncode == 0, f"preflight: {pre.stdout[-600:]}{pre.stderr[-300:]}")
+        self.note("preflight passed: every witness refuses tokenless sell_stamp; every desk is reachable, agrees with its "
+                  "witness and quoted the advertised price")
+        # 2. A wallet whose coins live at S has no stamps, and spending needs one from every witness.
+        for who in ("ps-alice", "ps-bob"):
+            self.cli(who, "init", "--home", S)
+            self.cli(who, "trust", H)
+        address = os.path.join(self.work, "ps-alice-address.json")
+        with open(address, "w") as f:
+            json.dump(self.cli("ps-alice", "address"), f)
+        funding = os.path.join(self.work, "ps-funding.json")
+        self.cli("treasury", "pay", address, asset, "1000", "--out", funding, wallet_path=ds["treasury"],
+                 passphrase_file=ds["passphrase"])
+        got = self.cli("ps-alice", "receive", funding, "--deep")
+        expect([(r["asset"], r["amount"]) for r in got["received"]] == [(asset, 1000)], f"funding: {got}")
+        self.note("the treasury (a funded wallet at H) paid a wallet at S 1000 of the price asset", alice=1000)
+        # 3. The starter allowance: free, bounded stamps, to make the first payment.
+        starter = self.cli("ps-alice", "buy-stamps", S, "3", "--starter")
+        expect(starter["errors"] == [] and sorted(starter["stamps"].values()) == [3] * 4 and starter["spent"] == {},
+               f"starter: {starter}")
+        self.note("starter allowance: 3 stamps from each of the four desks, nothing paid", stamps=sorted(starter["stamps"].values()))
+        again = self.cli("ps-alice", "buy-stamps", S, "1", "--starter")
+        expect(again["errors"] and {e["status"] for e in again["errors"]} == {403}, f"a second starter was not refused: {again}")
+        self.note("a second request in the same window is refused by every desk (403, with retry_after)")
+        # 4. ONE payment pays the four desks.
+        bought = self.cli("ps-alice", "buy-stamps", S, "2")
+        expect(bought["errors"] == [], f"purchase: {bought['errors']}")
+        (payment,) = bought["payments"]
+        expect(payment["outputs"] == 4 and payment["amount"] == 4 * 2 * price, f"payment: {payment}")
+        expect({o["payment_tid"] for o in bought["orders"]} == {payment["tid"]}, "orders were paid by different transitions")
+        expect(sorted(bought["stamps"].values()) == [4] * 4, f"stamps after the purchase: {bought['stamps']}")
+        expect(self.balance_of("ps-alice", asset) == 1000 - 4 * 2 * price, "alice's balance after the purchase")
+        desk_balances = self.desk_balances(net, s_idx, asset)
+        expect(desk_balances == [2 * price] * 4, f"desk balances: {desk_balances}")
+        self.note("ONE payment transition with one output per desk bought 2 stamps at each of the four witnesses",
+                  payment_tid=payment["tid"], outputs=payment["outputs"], paid=payment["amount"], desk_balances=desk_balances)
+        # 5. Spend with the stamps: each witness redeems one.
+        bob = os.path.join(self.work, "ps-bob-address.json")
+        with open(bob, "w") as f:
+            json.dump(self.cli("ps-bob", "address"), f)
+        out = os.path.join(self.work, "ps-payment.json")
+        self.cli("ps-alice", "pay", bob, asset, "10", "--out", out)
+        self.cli("ps-bob", "receive", out, "--deep")
+        left = self.cli("ps-alice", "buy-stamps", S, "1", "--resume")
+        expect(sorted(left["stamps"].values()) == [3] * 4, f"stamps left after one payment: {left['stamps']}")
+        self.note("a payment at S spent one stamp at each witness; bob verified and received it", alice_stamps_left=3, bob=10)
+        # 6. A desk is killed mid-purchase: the others deliver, the order resumes, the charge is once.
+        victim = s_idx[0]
+        d = net.witnesses[victim]["desk"]
+        net.kill_desk(victim, signal.SIGKILL)
+        net.start_desk(victim, detach=True, env={"SIGIL_DESK_CRASH_AT": "after_receive_save"})
+        net.wait_desk_ready(victim)
+        self.note("one desk restarted with its crash hook: it kills itself after taking a payment, before signing",
+                  desk=d["name"])
+        paid_before = self.balance_of("ps-alice", asset)
+        hurt = self.cli("ps-alice", "buy-stamps", S, "2")
+        expect(len(hurt["payments"]) == 1 and hurt["payments"][0]["outputs"] == 4, f"payments: {hurt['payments']}")
+        expect({e["witness"] for e in hurt["errors"]} == {load_key(net.witnesses[victim]["key"]).pk}
+               and all(e["paid"] for e in hurt["errors"]), f"errors: {hurt['errors']}")
+        expect(sorted(hurt["stamps"].values()) == [2, 4, 4, 4], f"stamps with a desk down: {hurt['stamps']}")
+        expect(self.balance_of("ps-alice", asset) == paid_before - 4 * 2 * price, "all four desks were paid, once")
+        self.note("the desk died mid-purchase: three desks delivered, the fourth's order is paid and unfinished",
+                  payment_tid=hurt["payments"][0]["tid"], stamps=sorted(hurt["stamps"].values()))
+        net.kill_desk(victim, signal.SIGKILL)   # (it is already dead; this reaps its pid)
+        net.start_desk(victim, detach=True)
+        net.wait_desk_ready(victim)
+        resumed = self.cli("ps-alice", "buy-stamps", S, "2", "--resume")
+        expect(resumed["errors"] == [] and resumed["payments"] == [], f"resume: {resumed['errors']} {resumed['payments']}")
+        expect(sorted(resumed["stamps"].values()) == [4] * 4, f"stamps after the resume: {resumed['stamps']}")
+        expect(self.balance_of("ps-alice", asset) == paid_before - 4 * 2 * price, "the resume paid again")
+        final = self.desk_balances(net, s_idx, asset)
+        expect(final == [4 * price] * 4, f"desk balances after the resume: {final}")
+        self.note("the desk restarted on its own state recovered the purchase and signed; no second charge",
+                  desk_balances=final, stamps=sorted(resumed["stamps"].values()))
+        pre = self.tool("testnet.preflight", "--registry", net.path("registry.json"), "--directory", directory,
+                        "--allow-http")
+        expect(pre.returncode == 0, f"preflight after the restart: {pre.stdout[-600:]}")
+        proc = net.desk_procs.get(victim)   # (this process started it: stop it here so that it is reaped)
+        net.kill_desk(victim, signal.SIGTERM)
+        expect(proc is not None and proc.returncode == 0, "a desk did not stop cleanly on SIGTERM")
+        self.note("a desk stops cleanly on SIGTERM", desk=d["name"])
+        return {"constellations": {"home": H, "stamped": S}, "price_asset": asset, "price": price,
+                "payment_tid": payment["tid"], "payment_outputs": payment["outputs"], "paid": payment["amount"],
+                "desk_balances_after_first_purchase": desk_balances, "desk_balances_final": final,
+                "starter": sorted(starter["stamps"].values()), "killed_desk": d["name"],
+                "second_payment_tid": hurt["payments"][0]["tid"], "commands": list(dict.fromkeys(commands))}
+
+    def desk_balances(self, net, s_idx, asset) -> list:
+        """What each desk's wallet holds of the price asset (read from its directory: the desk keeps running)."""
+        with open(net.passphrase_file()) as f:
+            pw = f.read().strip()
+        from sigil.network import Network
+        return [wallet_store.load(net.witnesses[i]["desk"]["wallet"], Network(), pw, keys=False).balance(asset) for i in s_idx]
+
     # ------------------------------------------------------------------ runner
 
     DRILLS = [
@@ -564,6 +723,7 @@ class Drills:
         ("wallet_backup_restore", "A4", drill_wallet_backup_restore),
         ("lost_store_quarantine", "A4", drill_lost_store_quarantine),
         ("bond", "B2", drill_bond),
+        ("paid_stamps", "B2", drill_paid_stamps),
     ]
 
     def run(self, only: set | None = None) -> dict:

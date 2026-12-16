@@ -32,6 +32,7 @@ class DrillTests(unittest.TestCase):
         quarantine = next(x for x in record["drills"] if x["name"] == "lost_store_quarantine")["observations"]
         self.assertTrue(any("refused by default" in o["step"] for o in quarantine), quarantine)
         self.assert_bond_drill(next(x for x in record["drills"] if x["name"] == "bond"))
+        self.assert_paid_stamps_drill(next(x for x in record["drills"] if x["name"] == "paid_stamps"))
 
     def assert_bond_drill(self, drill):
         """The claim drill's evidence, and that the runbook lists exactly the commands it ran."""
@@ -47,6 +48,27 @@ class DrillTests(unittest.TestCase):
         with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "OPERATOR_TESTNET.md")) as f:
             text = f.read()
         block = text.split("<!-- bond-drill:begin -->")[1].split("<!-- bond-drill:end -->")[0]
+        lines = [ln.split(" > ")[0] for ln in block.strip().splitlines() if ln and not ln.startswith("```")]
+        self.assertEqual(lines, [c.split(" > ")[0] for c in ev["commands"]], "docs/OPERATOR_TESTNET.md is not the drill")
+
+    def assert_paid_stamps_drill(self, drill):
+        """The paid-stamps drill's evidence, and that the runbook lists exactly the commands it ran."""
+        ev = drill["detail"]
+        price = ev["price"]
+        self.assertEqual(len(ev["payment_tid"]), 64)
+        self.assertEqual((ev["payment_outputs"], ev["paid"]), (4, 4 * 2 * price), "one payment, one output per desk")
+        self.assertEqual(ev["desk_balances_after_first_purchase"], [2 * price] * 4)
+        self.assertEqual(ev["desk_balances_final"], [4 * price] * 4, "the resumed desk was not paid twice")
+        self.assertEqual(ev["starter"], [3] * 4)
+        self.assertNotEqual(ev["payment_tid"], ev["second_payment_tid"])
+        steps = " ".join(o["step"] for o in drill["observations"])
+        for what in ("ONE payment transition", "the desk died mid-purchase", "no second charge", "stops cleanly on SIGTERM",
+                     "preflight passed"):
+            self.assertIn(what, steps)
+        self.assertFalse(any("--no-desk-quote" in c or "--insecure" in c for c in ev["commands"]))
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "OPERATOR_TESTNET.md")) as f:
+            text = f.read()
+        block = text.split("<!-- stamps-drill:begin -->")[1].split("<!-- stamps-drill:end -->")[0]
         lines = [ln.split(" > ")[0] for ln in block.strip().splitlines() if ln and not ln.startswith("```")]
         self.assertEqual(lines, [c.split(" > ")[0] for c in ev["commands"]], "docs/OPERATOR_TESTNET.md is not the drill")
 

@@ -23,7 +23,7 @@ import sys
 import time
 
 from . import cli, wallet_store
-from .desk import Desk, DeskConfigError, DeskServer, DeskStore
+from .desk import PAY_GRACE, Desk, DeskConfigError, DeskServer, DeskStore
 from .ratelimit import DEFAULT_BURST
 from .server import RemoteWitness, require_secure_exposure
 from .witnessd import _proxy_cidr, _rate, generate_key, load_key
@@ -84,7 +84,8 @@ def build_desk(args) -> tuple[Desk, str]:
                             admin_url=args.witness_admin_url)
     desk = Desk(wallet, args.wallet, DeskStore(args.db), witness, load_key(args.key), asset=asset, price=amount,
                 payment_home=args.payment_home or wallet.home, public_url=args.public_url, max_batch=args.max_batch,
-                quote_ttl=args.quote_ttl, starter_count=args.starter_count, starter_window=args.starter_window)
+                quote_ttl=args.quote_ttl, pay_grace=args.pay_grace, starter_count=args.starter_count,
+                starter_window=args.starter_window)
     desk.check_witness()
     return desk, args.wallet
 
@@ -152,6 +153,8 @@ def main(argv=None) -> None:
                    help="also accept payments made of coins of this constellation (repeatable); a desk must "
                         "trust the constellations its buyers pay from, e.g. its witness's own")
     r.add_argument("--quote-ttl", type=int, default=900)
+    r.add_argument("--pay-grace", type=int, default=PAY_GRACE,
+                   help="seconds after a quote expired during which a payment for it is still honoured (default 12 h)")
     r.add_argument("--starter-count", type=int, default=3, help="free stamps per client per window (0: none)")
     r.add_argument("--starter-window", type=int, default=86_400)
     r.add_argument("--host", default="127.0.0.1")
