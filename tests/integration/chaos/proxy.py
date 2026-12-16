@@ -26,6 +26,7 @@ import http.client
 import json
 import random
 import socket
+import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -58,10 +59,31 @@ class _Server(ThreadingHTTPServer):
     request_queue_size = 256
 
 
+class _TlsServer(_Server):
+    """A server whose connections speak TLS with the proxy's *current* certificate.
+
+    The handshake is done by the handler thread (a client that stalls it cannot block ``accept``), and the
+    certificate in force at accept time is remembered on the connection (``cert_label``), so a request is
+    attributed to the certificate its client actually verified."""
+
+    proxy = None
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        ctx, label = self.proxy.server_context()
+        tls = ctx.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        tls.cert_label = label
+        return tls, addr
+
+
 class FaultProxy:
     """Forward ``127.0.0.1:<port>`` to ``backend`` (``(host, port)``) with ``faults``."""
 
-    def __init__(self, name: str, backend: tuple, observer, seed: int, *, client_timeout: float = 2.0):
+    def __init__(self, name: str, backend: tuple, observer, seed: int, *, client_timeout: float = 2.0,
+                 tls: dict | None = None):
+        """``tls``: ``{"cert", "key", "label", "upstream_ca"}`` makes both hops HTTPS: clients see ``cert`` (what
+        the process behind the proxy presents), the proxy reaches the process with ``upstream_ca`` (a bundle of
+        every CA the process may be given a certificate by; the host name is not checked on this local hop)."""
         self.name = name
         self.backend = backend
         self.observer = observer
@@ -75,6 +97,14 @@ class FaultProxy:
         self._held_lock = threading.Lock()
         self.stats: dict = {}
         self._stats_lock = threading.Lock()
+        self.served_by_cert: dict = {}         # certificate label -> requests served over connections that verified it
+        self._tls = dict(tls) if tls else None
+        self._ctx = None
+        self._ctx_lock = threading.Lock()
+        self.upstream_ctx = None
+        if self._tls:
+            self.upstream_ctx = ssl.create_default_context(cafile=self._tls["upstream_ca"])
+            self.upstream_ctx.check_hostname = False
         proxy = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -83,6 +113,15 @@ class FaultProxy:
 
             def log_message(self, *args):
                 pass
+
+            def handle(self):
+                if isinstance(self.connection, ssl.SSLSocket):
+                    try:
+                        self.connection.do_handshake()
+                    except (OSError, ssl.SSLError):
+                        proxy._count("handshake-failed")
+                        return
+                super().handle()
 
             def do_GET(self):
                 proxy._handle(self, "GET", b"")
@@ -95,10 +134,31 @@ class FaultProxy:
                 body = self.rfile.read(n) if n > 0 else b""
                 proxy._handle(self, "POST", body)
 
-        self.httpd = _Server(("127.0.0.1", 0), Handler)
+        self.httpd = (_TlsServer if self._tls else _Server)(("127.0.0.1", 0), Handler)
+        self.httpd.proxy = self
         self.port = self.httpd.server_address[1]
-        self.url = f"http://127.0.0.1:{self.port}"
+        self.url = f"{'https' if self._tls else 'http'}://127.0.0.1:{self.port}"
         threading.Thread(target=self.httpd.serve_forever, daemon=True, name=f"proxy-{name}").start()
+
+    # ------------------------------------------------------------ TLS
+
+    def set_cert(self, cert: str, key: str, label: str) -> None:
+        """From now on new connections are offered ``cert`` (the certificate of the process behind the proxy)."""
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(cert, key)
+        with self._ctx_lock:
+            self._tls.update(cert=cert, key=key, label=label)
+            self._ctx = (ctx, label)
+
+    def server_context(self):
+        with self._ctx_lock:
+            if self._ctx is None:
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.load_cert_chain(self._tls["cert"], self._tls["key"])
+                self._ctx = (ctx, self._tls["label"])
+            return self._ctx
 
     # ------------------------------------------------------------ helpers
 
@@ -118,7 +178,10 @@ class FaultProxy:
 
     def _forward(self, verb: str, path: str, headers: dict, body: bytes, timeout: float = 30.0):
         """One request to the backend: ``(status, reply headers, reply body)`` or None."""
-        conn = http.client.HTTPConnection(*self.backend, timeout=timeout)
+        if self._tls:
+            conn = http.client.HTTPSConnection(*self.backend, timeout=timeout, context=self.upstream_ctx)
+        else:
+            conn = http.client.HTTPConnection(*self.backend, timeout=timeout)
         try:
             conn.request(verb, path, body=body if verb == "POST" else None, headers=headers)
             r = conn.getresponse()
@@ -174,6 +237,10 @@ class FaultProxy:
         method = path.removeprefix("/v0/")
         headers = {k: v for k, v in handler.headers.items() if k.lower() in ("content-type", "authorization")}
         self._count("requests")
+        label = getattr(handler.connection, "cert_label", None)
+        if label is not None:
+            with self._stats_lock:
+                self.served_by_cert[label] = self.served_by_cert.get(label, 0) + 1
         f = self.faults
         if f.partition is not None:
             self._count(f"partition-{f.partition}")

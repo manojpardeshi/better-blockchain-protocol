@@ -731,6 +731,59 @@ wallets over HTTP. They are not part of the default `unittest discover`; CI's
   persisting before answering, not checking expiry) and Byzantine faults
   beyond *f* are caught, which shows the invariants are not vacuous.
 
+**Opt-in chaos modes** (`chaos/mode_tls.py`, `mode_stamps.py`, `mode_bonds.py`; `--tls`, `--stamps`, `--bonds`,
+combinable, default off so every seed of a plain run keeps its meaning; none is drawn by `Config.random`, and each mode
+has its own seeded RNG so enabling one does not reshuffle the faults of the others). They add what the plain runs left
+out: HTTPS between every process, paid stamps and witness bonds. Every fault and invariant above applies unchanged.
+
+| Mode | Injected | Checked (violation kinds) |
+|---|---|---|
+| `--tls` | the whole cluster (both daemon kinds, standbys, desks and auditors, wallets and harness clients) on HTTPS under a throwaway CA, with a separate operator listener per process (its own fault proxy); a witness, desk or auditor restarted with a certificate from a second, untrusted CA for a few seconds, then with the good one | `TLS-untrusted-certificate-accepted` (a proxy served a request over the rogue certificate, or a verifying client completed one: the rogue process must look down, payments complete with the rest, and it rejoins: liveness `tls-rogue-did-not-rejoin`); `TLS-operator-call-served-publicly` (an operator call with a valid token on a public listener is never accepted) |
+| `--stamps` | the last constellation requires stamps; each of its Rust and Python members has a real `python -m sigil.deskd` process; wallets (in process) and two CLI buyers (`sigil.cli buy-stamps`, SIGKILLed at a random time or when their wallet file shows the order as quoted or paid) buy starter and paid stamps while desks are SIGKILLed at random and on proxy hooks before/during/after `quote`, `purchase`, `starter` (after the quote, after the payment arrived, after the blind signatures were issued but before they were received), desks restarted with `SIGIL_DESK_CRASH_AT` at each of their crash points, stamped witnesses killed on `sell_stamp`, drops, lost replies, delays, duplicates and partitions of the desk proxies | `STAMPS-buyer-charged-wrongly`, `STAMPS-desk-income-mismatch`, `STAMPS-unknown-purchase` (a buyer is charged once per order; desk income equals the buyer's recorded paid orders); `STAMPS-paid-order-lost` (every paid order completes: liveness after the faults stop, all orders are resumed), `STAMPS-desk-lost-payment`; `STAMPS-desk-over-issued` (blind signatures a witness made never exceed paid stamps plus starter allowance granted); `STAMPS-starter-exceeded` (per desk, across restarts); `STAMPS-stamp-redeemed-twice`, `STAMPS-duplicate-stamp-in-wallet` |
+| `--bonds` | constellation 0 gets one Byzantine witness (`equivocate,always`) and every member publishes a bond (k = 2 of three real `sigil.auditor` processes with the secure defaults, 100 days) homed at an extra constellation; an adversary double-spends at the bonded constellation, victims (CLI) receive, scan and gossip, third-party claimers (CLI `claim-bond --gossip`) are SIGKILLed at a random time or the moment an auditor answered `audit/sign` and then resumed (`recover-payment`, else a new claim), auditors SIGKILLed at random and on `audit/sign` hooks, delayed, dropped and partitioned; a claim blocked by an unfinished one (BOND-4) is released by moving only the auditors' and claimers' clocks past its expiry plus 120 s (at most three times); forged proofs against honest witnesses, wrong payouts and the operator's early `unbond` are attempted all the time | `BOND-honest-witness-convicted` (no auditor signs a claim, and no wallet keeps a proof, against an honest witness); `BOND-wrong-payout` (every signed claim and receipt pays the policy's split to the policy's beneficiary); `BOND-auditor-second-claim` (by the auditor's own clock, restarts included); `BOND-paid-twice`; `BOND-early-unbond`; `BOND-honest-bond-spent`; `BOND-claim-not-visible` (after a claim every holder sees the bond spent and zero cover for that witness); liveness `bond-unclaimed` (an equivocation an honest wallet observed is claimed once the faults stop) |
+
+Include a mode in a seed sweep by passing its flag (`--tls --stamps --bonds --seeds 1-10`; the nightly's
+`--minutes` form takes them too), or `--set tls=true` etc. A mode never ends a run on its own: after the faults
+stop it resumes every unfinished purchase and claim (up to a few minutes) and then checks.
+
+Each new invariant has a mutation test in `chaos/test_chaos.py` (classes `TlsMode`, `StampsMode`, `BondsMode`; a
+deliberately broken component the invariant must catch, and a control where the real component is not reported):
+
+| Invariant | Mutant (what is broken) | Test |
+|---|---|---|
+| `TLS-untrusted-certificate-accepted` | a client that skips certificate verification (`tls_client_context` unverified) | `test_mutant_client_that_skips_certificate_verification_is_caught` |
+| `TLS-operator-call-served-publicly` | a witness without its operator listener | `test_mutant_operator_calls_on_the_public_listener_are_caught` |
+| `STAMPS-starter-exceeded` | desk that never uses up the starter allowance (`desk_mutant.py nostarterquota`) | `test_mutant_desk_without_starter_quota_is_caught` |
+| `STAMPS-desk-over-issued` | desk that has the witness sign one more value than paid (`freesign`) | `test_mutant_desk_that_signs_more_than_was_paid_for_is_caught` |
+| `STAMPS-paid-order-lost` | desk that forgets a paid order after a crash (`forgetpaid`) | `test_mutant_desk_that_forgets_a_paid_order_is_caught` |
+| `STAMPS-desk-lost-payment` | desk that marks paid before keeping the payment (`nowalletsave`) | `test_mutant_desk_that_marks_paid_before_keeping_the_payment_is_caught` |
+| `STAMPS-buyer-charged-wrongly` | client that decides its payment died and pays again | `test_mutant_client_that_decides_its_payment_died_pays_twice_and_is_caught` |
+| `STAMPS-duplicate-stamp-in-wallet` | client that keeps delivered stamps twice | `test_mutant_client_that_keeps_stamps_twice_is_caught` |
+| `STAMPS-stamp-redeemed-twice` | witness that forgets a redeemed stamp (`mutant.py nostampmemory`) | `test_mutant_witness_that_forgets_redeemed_stamps_is_caught` |
+| `BOND-auditor-second-claim` | auditor that signs a second claim (`auditor_mutant.py secondclaim`); auditor whose signed table is lost on restart (`forget`) | `test_mutant_auditor_that_signs_a_second_claim_is_caught`, `test_mutant_auditor_that_loses_its_state_on_restart_is_caught` |
+| `BOND-honest-witness-convicted` | auditor that accepts any proof (`anyproof`); wallet that does not verify a proof | `test_mutant_auditor_that_accepts_any_proof_is_caught`, `test_mutant_wallet_that_accepts_a_forged_proof_is_caught` |
+| `BOND-wrong-payout` | auditor that ignores the payout policy (`nopolicy`) | `test_mutant_auditor_that_ignores_the_payout_policy_is_caught` |
+| `BOND-early-unbond` | bond-home witnesses that ignore the unbond time (`mutant.py noafter`) | `test_mutant_bond_home_that_ignores_the_unbond_time_is_caught` |
+| `BOND-paid-twice` | two completed claims injected into the ledger (the Y witnesses' own double vote is S1) | `test_two_completed_claims_are_reported_as_paid_twice` |
+
+Each mode also has a deterministic smoke test (`test_smoke_*`, under a minute of fault-free driving plus the
+crash points or kills the test names).
+
+Finding of the new modes (fixed, regression test `tests/test_bonds_cli.py::BondCliTlsAuditorTests`): with HTTPS
+auditors under a private CA, `claim-bond` built its auditor clients without the directory's CA and reported "no
+reachable auditor of this bond", so no bond could be claimed over TLS; it now passes the wallet network's CA. No
+other product defect was found by the modes.
+
+Observations of the modes that are not defects of the code under test (kept so they are not rediscovered):
+a wallet in a stamped constellation spends a stamp on every request to a witness, re-seals of a pending payment
+(the wallet's recovery) included, so a wallet whose pool ran dry cannot settle its pledges until it buys more
+(`pledge-unsettled` and `final-payment-failed` in stamps runs with an empty pool; the mode now tops the workload
+wallets up when the faults stop, as a user would, and reports the lowest pool as `pool-min-at-heal`); the
+client's `buy_stamps` prunes the wallet's history of spent payments, so a library user that still owes a payee a
+payment (the CLI writes the payment file first) must keep the dossier (`ChaosRun.kept`); a claimer killed after
+the auditors signed leaves an unfinished claim that blocks every different claim for 12 minutes (BOND-4), which is
+by design and which the mode shortens by moving the auditors' and claimers' clocks.
+
 They found twenty-three bugs (and a second round eight more, below), none of them a safety violation of the witness
 protocol; each was pinned as an expected failure, shown to fail on the old
 code, and now runs as a regression test.

@@ -1,0 +1,653 @@
+"""Paid-stamp mode of the chaos harness (``--stamps``): a stamped constellation, stamp desks, purchases under faults.
+
+Setup
+    The last constellation of the run is *stamped*: its Rust and Python members run ``--stamps`` with a scoped
+    ``--stamp-token`` and advertise a desk (``--desk-config``); each of them has its own stamp desk, a real
+    ``python -m sigil.deskd`` process behind fault proxies, paid in an asset (DESKCOIN, price 1) at an extra,
+    unstamped *desk home* constellation (4 members, Rust and Python). The workload's wallets fund themselves with
+    DESKCOIN from a treasury and buy stamps through the real client (``sigil.stampdesk_client.buy_stamps``: starter
+    allowance and paid) whenever their pool is low, before they spend at the stamped constellation. Two further
+    buyers are real ``python -m sigil.cli buy-stamps`` processes with their own encrypted wallet directories.
+    The stamped constellation is never rotated (its members' stamp keys cannot be handed over).
+
+Injected (all from the mode's own RNG; the faults of ``run.py`` also hit the witnesses, the desk home, and, through
+the proxies, the desks)
+    SIGKILL of a desk at a random moment or on a proxy hook before, during or after a ``quote`` / ``purchase`` /
+    ``starter`` call (so: after the quote, after the payment arrived, after the blind signatures were issued but before
+    the buyer received them); a desk restarted with ``SIGIL_DESK_CRASH_AT`` naming one of its own crash points; kills of
+    a stamped witness on a hook at ``sell_stamp``; drops, lost replies, delays, duplicates and partitions of the desk
+    proxies; and the CLI buyers SIGKILLed at a random time or the moment their wallet file records an order as quoted
+    or as paid, then simply run again.
+
+Checked after the faults stopped and every order was resumed (``check``)
+    * ``STAMPS-buyer-charged-wrongly``: the DESKCOIN a buyer lost equals the prices of the orders it recorded as paid;
+    * ``STAMPS-desk-income-mismatch``: per buyer and desk, what the desk recorded as paid equals what the buyer recorded;
+      ``STAMPS-desk-lost-payment``: every paid purchase's parcel is in the desk's wallet; ``STAMPS-unknown-purchase``;
+    * ``STAMPS-paid-order-lost``: every order the buyer paid completed (never "paid, lost");
+    * ``STAMPS-desk-over-issued``: the blind signatures a witness made for its desk (distinct blinded values) never
+      exceed the stamps paid for plus the starter allowance the desk granted;
+    * ``STAMPS-starter-exceeded``: starter stamps granted per desk never exceed the allowance of one client (all buyers
+      are one client to a desk: the proxy is the peer), across any number of desk restarts;
+    * ``STAMPS-stamp-redeemed-twice``: no stamp serial gets two answers from one witness that were not "missing or
+      spent stamp"; ``STAMPS-duplicate-stamp-in-wallet``.
+"""
+
+import json
+import os
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from collections import defaultdict
+
+from sigil import cli, wallet_store
+from sigil.charter import quorum
+from sigil.server import RemoteNetwork
+from sigil.stampdesk_client import buy_stamps
+from sigil.wallet import Wallet
+
+from .cluster import ROOT, TOKEN  # noqa: F401
+from .modes import Mode
+
+PASSPHRASE = "chaos stamps passphrase"
+PRICE = 1
+LOW, TARGET = 5, 16                 # a wallet tops its pool up when a witness's stamps fall below LOW, to about TARGET
+STARTER = 3
+RECOVERY_POOL = 64                  # stamps per witness a wallet is given once the faults stop
+FUND = 4000                         # DESKCOIN each workload wallet starts with
+CLI_COINS = (700, 700, 700)         # one coin each per CLI buyer, so purchases do not wait for each other's change
+CRASH_POINTS = ("after_quote_address", "after_quote_insert", "after_bind", "after_receive_save", "after_paid",
+                "after_deliver_commit", "starter_after_commit")
+
+
+def _env() -> dict:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = ROOT + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    return env
+
+
+class StampsLedger:
+    """What the proxies saw of stamps: redemptions, blind signatures made, starter grants."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.redeemed: dict = defaultdict(int)       # (witness, serial) -> answers that were not "missing or spent stamp"
+        self.signed: dict = defaultdict(set)         # witness -> blinded values it signed (distinct, on 200)
+        self.starter_ok: dict = defaultdict(int)     # desk proxy name -> starter stamps granted
+        self.starter_refused: dict = defaultdict(int)
+        self.quotes: dict = defaultdict(int)
+        self.purchases_ok: dict = defaultdict(int)
+
+    def tap(self, source: str, method: str, req, status, rep) -> None:
+        name = source.removesuffix("/admin")
+        if method == "spend" and isinstance(req, dict):
+            r = req.get("request")
+            stamp = r.get("stamp") if isinstance(r, dict) else None
+            if isinstance(stamp, dict) and isinstance(stamp.get("serial"), str) and status is not None:
+                msg = rep.get("message") if isinstance(rep, dict) else None
+                if not (status == 403 and isinstance(msg, str) and "stamp" in msg):
+                    with self.lock:
+                        self.redeemed[(name, stamp["serial"])] += 1
+        elif method == "sell_stamp" and isinstance(req, dict) and status == 200:
+            with self.lock:
+                self.signed[name].add(req.get("blinded"))
+        elif method == "desk/starter" and isinstance(req, dict):
+            n = len(req.get("blinded") or [])
+            with self.lock:
+                if status == 200:
+                    self.starter_ok[name] += n
+                else:
+                    self.starter_refused[name] += 1
+        elif method == "desk/quote":
+            with self.lock:
+                self.quotes[name] += 1
+        elif method == "desk/purchase" and status == 200:
+            with self.lock:
+                self.purchases_ok[name] += 1
+
+
+class Buyer:
+    """A wallet directory the mode runs ``sigil.cli buy-stamps`` against, as its own process."""
+
+    def __init__(self, mode, name: str):
+        self.mode, self.name = mode, name
+        self.dir = os.path.join(mode.dir, "buyers", name)
+        self.proc = None
+        self.runs = 0
+        self.kills = 0
+        self.funded = 0
+        self.thread = None
+        self.rng = mode.rng
+
+    def argv(self, *argv) -> list:
+        m = self.mode
+        return [sys.executable, "-m", "sigil.cli", "--wallet", self.dir, "--passphrase-file", m.pass_file,
+                "--directory", m.dir_all, *map(str, argv)]
+
+    def state(self) -> dict:
+        try:
+            with open(os.path.join(self.dir, "state.json")) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def orders(self) -> dict:
+        return self.state().get("stamp_orders") or {}
+
+    def run_once(self, count: int, *, starter: bool = False, resume: bool = False, kill: str | None = None,
+                 timeout: float = 120.0) -> int | None:
+        """One ``buy-stamps``; ``kill`` is ``"random"``, ``"quoted"`` or ``"paid"`` (SIGKILL at that moment)."""
+        m = self.mode
+        argv = ["buy-stamps", m.S, str(count), "--change-home", m.D]
+        if starter:
+            argv.append("--starter")
+        if resume:
+            argv.append("--resume")
+        self.runs += 1
+        with open(os.path.join(m.dir, f"{self.name}.log"), "ab") as log:   # what the client said, for a failed run
+            log.write(f"--- {time.strftime('%H:%M:%S')} {' '.join(argv)}\n".encode())
+            log.flush()
+            self.proc = subprocess.Popen(self.argv(*argv), cwd=ROOT, env=_env(), stdout=log,
+                                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        deadline = time.monotonic() + timeout
+        kill_at = time.monotonic() + self.rng.uniform(0.4, 8.0) if kill == "random" else None
+        while self.proc.poll() is None:
+            now = time.monotonic()
+            if now > deadline:
+                self.proc.kill()
+                break
+            if kill_at is not None and now >= kill_at:
+                self.proc.kill()
+                self.kills += 1
+                break
+            if kill in ("quoted", "paid"):
+                states = [o.get("state") for o in self.orders().values() if o.get("state") != "done"]
+                if kill in states:
+                    time.sleep(self.rng.uniform(0, 0.05))
+                    self.proc.kill()
+                    self.kills += 1
+                    m.count(f"buyer-killed-after-{kill}")
+                    break
+            time.sleep(0.02)
+        self.proc.wait()
+        rc, self.proc = self.proc.returncode, None
+        return rc
+
+    def loop(self) -> None:
+        m, r = self.mode, self.rng
+        while not m.stop.is_set():
+            kill = r.choice([None, "random", "quoted", "paid", "paid"])
+            starter = r.random() < 0.2
+            self.run_once(r.choice([2, 4, 8]), starter=starter, kill=kill)
+            m.stop.wait(r.uniform(0.2, 2.0))
+
+    def unfinished(self) -> list:
+        return [o for o in self.orders().values() if o.get("state") != "done"]
+
+
+class StampsMode(Mode):
+    name = "stamps"
+
+    def __init__(self, run):
+        super().__init__(run)
+        self.stop = threading.Event()
+        self.ledger = StampsLedger()
+        run.obs.taps.append(self.ledger.tap)
+        self.dir = os.path.join(run.tmp, "stamps")
+        os.makedirs(os.path.join(self.dir, "buyers"), exist_ok=True)
+        self.pass_file = os.path.join(self.dir, "passphrase")
+        with open(self.pass_file, "w") as f:
+            f.write(PASSPHRASE + "\n")
+        os.chmod(self.pass_file, 0o600)
+        self.token_file = os.path.join(self.dir, "stamp.token")
+        with open(self.token_file, "w") as f:
+            f.write("chaos-stamp-token\n")
+        self.S = self.D = self.dc = None
+        self.dir_all = os.path.join(self.dir, "directory.json")
+        self.desks: list = []           # indices into c.witnesses
+        self.stamped: list = []         # indices of the stamped witnesses that have a desk
+        self.treasury = None
+        self.funded: dict = {}          # workload wallet name -> DESKCOIN it was given
+        self.buyers: list = []
+        self.next_fault = time.monotonic() + 1.0
+        self.episodes: list = []
+        self.last_chaos = 0.0
+        self.mutant = getattr(run.cfg, "stamps_mutant", None)
+        self.pre_orders: dict = {}      # workload wallet -> orders it ended with
+        self.in_buy = threading.Lock()
+
+    # ------------------------------------------------------------------ setup
+
+    def configure(self) -> None:
+        run, c = self.run, self.c
+        self.S = run.cids[-1]
+        run.no_rotate.add(self.S)
+        for i in c.indices(self.S):
+            w = c.witnesses[i]
+            if w["kind"] in ("rust", "python") or w["kind"].startswith(("rustm:", "mutant:")):
+                if getattr(self.cfg, "stamps_witness_mutant", None) and w["kind"] == "python":
+                    w["kind"] = "mutant:" + self.cfg.stamps_witness_mutant
+                w["args"] += ["--stamps"]
+                w["deferred"] = True        # started once its desk exists (``started``)
+                self.stamped.append(i)
+        self.D = c.create("zeta", run._kinds(4))
+
+    def _directory(self, *cids) -> dict:
+        d = {cid: [self.c.url(i) for i in self.c.indices(cid)] for cid in cids}
+        if self.c.tls is not None:
+            d["ca"] = self.c.tls.ca_file
+        return d
+
+    def _write(self, path: str, obj) -> str:
+        with open(path, "w") as f:
+            json.dump(obj, f)
+        return path
+
+    def started(self) -> None:
+        """The desk home runs: issue DESKCOIN, create every desk, give its witness the desk's advertisement, start
+        the stamped witnesses, then the desks."""
+        run, c = self.run, self.c
+        urls = [c.url(i) for i in c.indices(self.D)]
+        run.directory[self.D] = urls
+        net = RemoteNetwork({self.D: urls}, timeout=run.cfg.client_timeout, **run._tls_kw())
+        self.treasury = Wallet("treasury", net, self.D, pledge_ttl=run.cfg.pledge_ttl, max_skew=run.cfg.max_skew)
+        total = FUND * 8 + sum(CLI_COINS) * 4
+        self.dc = self.treasury.issue("DESKCOIN", total, home=self.D)
+        dir_d = self._write(os.path.join(self.dir, "directory-home.json"), self._directory(self.D))
+        self._write(self.dir_all, self._directory(self.D, self.S))
+        for j in self.stamped:
+            wj = c.witnesses[j]
+            i = len(c.witnesses)
+            name = f"desk-{wj['name']}"
+            entry = {"name": name, "cid": self.S, "kind": "desk", "role": "desk", "args": [], "initialised": True,
+                     "ready_path": "/v0/desk/info", "witness": j, "env": {},
+                     "key": os.path.join(self.dir, f"{name}.key"), "db": os.path.join(self.dir, f"{name}.db"),
+                     "wallet": os.path.join(self.dir, name),
+                     "store": os.path.join(self.dir, f"{name}.db"),
+                     "log": os.path.join(c.dir, "logs", f"{name}.log"), "port": c._port()}
+            entry["cmd"] = lambda i=i: self._desk_cmd(i)
+            c.witnesses.append(entry)
+            c._fix_ports()
+            c._ensure_proxies(i)
+            out = subprocess.run(
+                [sys.executable, "-m", "sigil.deskd", "init", "--wallet", entry["wallet"], "--directory", dir_d,
+                 "--home", self.D, "--key", entry["key"], "--db", entry["db"], "--public-url", c.url(i),
+                 "--price", f"{self.dc}:{PRICE}", "--passphrase-file", self.pass_file],
+                cwd=ROOT, env=_env(), capture_output=True, text=True, check=True, timeout=120)
+            cfg = json.loads(out.stdout)["desk"]
+            wj["args"] += ["--stamp-token", self.token_file,
+                           "--desk-config", self._write(os.path.join(self.dir, f"{name}.json"), cfg)]
+            self.desks.append(i)
+        if self.mutant:
+            from . import desk_mutant
+            for i in self.desks:
+                c.witnesses[i]["cmd"] = lambda i=i: desk_mutant.command(self.mutant, self._desk_cmd(i))
+        c.start_all(only=[i for i in self.stamped])
+        for i in self.desks:
+            run._register_pk(i)
+            c.start(i)
+        for i in self.desks:
+            c.wait_ready(i)
+
+    def _desk_cmd(self, i: int) -> list:
+        c = self.c
+        d = c.witnesses[i]
+        j = d["witness"]
+        cmd = [sys.executable, "-m", "sigil.deskd", "run", "--wallet", d["wallet"], "--directory", self.dir_all,
+               "--key", d["key"], "--db", d["db"], "--public-url", c.url(i), "--price", f"{self.dc}:{PRICE}",
+               "--passphrase-file", self.pass_file, "--witness", c.url(j), "--witness-token", self.token_file,
+               "--port", str(d["port"]), "--starter-count", str(STARTER), "--trust", self.S]
+        if c.tls is not None:
+            cert, key, _label = c.tls.cert_of(d)
+            cmd += ["--witness-admin-url", c.admin_url_of(c.url(j)), "--tls-cert", cert, "--tls-key", key,
+                    "--ca-file", c.tls.ca_file]
+        return cmd
+
+    def setup(self) -> None:
+        run = self.run
+        for name, w in run.wallets.items():
+            self.treasury.pay(w, self.dc, FUND, home=self.D)
+            self.funded[name] = FUND
+        pw = PASSPHRASE
+        for k in range(2):
+            b = Buyer(self, f"buyer-{k}")
+            subprocess.run(b.argv("init", "--home", self.D, "--name", b.name), cwd=ROOT, env=_env(), check=True,
+                           capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            w = wallet_store.load(b.dir, cli._network(self.dir_all), pw)
+            for amount in CLI_COINS:
+                self.treasury.pay(w, self.dc, amount, home=self.D)
+                b.funded += amount
+            wallet_store.save(w, b.dir)
+            self.buyers.append(b)
+        # Stamps to start with, before any fault: a starter allowance first (it is the only free stamps).
+        for name, w in run.wallets.items():
+            self._buy(w, 4, starter=True)
+            self._buy(w, TARGET)
+        for b in self.buyers if not self.cfg.manual else ():
+            b.thread = threading.Thread(target=b.loop, daemon=True, name=f"stamps-{b.name}")
+            b.thread.start()
+
+    # --------------------------------------------------------------- buying
+
+    def _buy(self, wallet, count: int, *, starter: bool = False, resume: bool = False) -> dict | None:
+        """The real client, in process (the workload wallets). Errors the client reports are counted, anything else
+        is an anomaly of the run."""
+        # The client prunes the wallet's history of spent payments once an order completes; the harness may still
+        # owe a payee one of them (a payment CLI users hand over as a file first): keep what it owes.
+        owed = [t for p, _q, t, _r in list(self.run.undelivered) if p == wallet.name] + list(wallet.completed)
+        for tid in owed:
+            if tid not in self.run.kept and tid in wallet.dossier.transitions:
+                self.run.kept[tid] = wallet.dossier.ancestry([tid])
+        out = self.run._safe("stamps-buy", lambda: buy_stamps(
+            wallet, lambda: None, self.S, count, starter=starter, resume_only=resume, change_home=self.D, timeout=8.0))
+        if out is not None:
+            self.count("buy-starter" if starter else "buy-paid")
+            self.count("buy-errors", len(out["errors"]))
+            self.count("stamps-bought", sum(out["bought"].values()))
+        return out
+
+    def before_spend(self, wallet) -> None:
+        if wallet.name not in self.run.wallets or self.stop.is_set():
+            return
+        ws = [w for w in wallet.network.all_witnesses(self.S) if w.stamps is not None]
+        if not ws:
+            return
+        have = [len(wallet.stamps.get(w.pk, ())) for w in ws]
+        if sum(1 for h in have if h >= LOW) >= quorum(len(self.c.indices(self.S))) and min(have) >= 1:
+            return
+        self.count("topup")
+        self._buy(wallet, max(1, TARGET - min(have)))
+
+    # ---------------------------------------------------------------- faults
+
+    def _alive_desks(self) -> list:
+        c = self.c
+        return [i for i in self.desks if c.alive(i) and i not in c.down]
+
+    def kill_desk(self, i: int, downtime: float) -> None:
+        c = self.c
+        if not c.alive(i):
+            return
+        c.kill(i)
+        self.run.faults["desk-sigkill"] += 1
+        t = threading.Timer(downtime, self.restart_desk, args=(i,))
+        t.daemon = True
+        self.run.restart_timers.append(t)
+        t.start()
+
+    def restart_desk(self, i: int, env: dict | None = None) -> None:
+        """A desk refuses to start while its witness is unreachable: try again, as a supervisor would."""
+        c = self.c
+        c.witnesses[i]["env"] = dict(env or {})
+        for _ in range(40):
+            if self.stop.is_set() or c.alive(i):
+                return
+            if c.restart(i):
+                self.count("desk-restarted")
+                return
+            time.sleep(0.5)
+        self.run.faults["desk-restart-failed"] += 1
+
+    def _arm_desk(self, i: int) -> None:
+        r, run = self.rng, self.run
+        method = r.choice(["desk/quote", "desk/purchase", "desk/purchase", "desk/starter"])
+        phase = r.choice(["before", "during", "after", "after"])
+        delay = r.choice([0.0, 0.003, 0.02, 0.1])
+        downtime = r.uniform(0.2, 2.5)
+        fired = []
+
+        def hook(proxy, m, body):
+            if m != method or fired:
+                return None
+            fired.append(1)
+            run.faults[f"desk-kill-{phase}-{method.split('/')[1]}"] += 1
+            return (phase, delay, lambda: self.kill_desk(i, downtime))
+
+        self.c.proxies[i].kill_hook = hook
+
+    def _arm_witness_sell(self, j: int) -> None:
+        r, run = self.rng, self.run
+        phase = r.choice(["during", "after", "after"])
+        fired = []
+        downtime = r.uniform(0.2, 2.0)
+
+        def hook(proxy, m, body):
+            if m != "sell_stamp" or fired:
+                return None
+            fired.append(1)
+            run.faults[f"witness-kill-{phase}-sell_stamp"] += 1
+            return (phase, r.choice([0.0, 0.003, 0.02]), lambda: run._crash(j, downtime))
+
+        p = self.c.admin_proxies.get(j) or self.c.proxies[j]
+        p.kill_hook = hook
+
+    def chaos_tick(self, now: float) -> None:
+        c, r, run = self.c, self.rng, self.run
+        for e in [e for e in self.episodes if e[0] <= now]:
+            self.episodes.remove(e)
+            e[1]()
+        # A desk that killed itself at one of its crash points: restart it, as a supervisor would.
+        for i in self.desks:
+            p = c.procs.get(i)
+            if p is not None and p.poll() is not None and i not in c.down:
+                c.down.add(i)
+                run.faults["desk-self-crash"] += 1
+                threading.Thread(target=self.restart_desk, args=(i,), daemon=True).start()
+        if now < self.next_fault:
+            return
+        self.next_fault = now + r.uniform(0.3, 1.6)
+        alive = self._alive_desks()
+        if not alive:
+            return
+        i = r.choice(alive)
+        roll = r.random()
+        f = c.proxies[i].faults
+        if roll < 0.14:
+            self.kill_desk(i, r.uniform(0.1, 3.0))
+        elif roll < 0.34:
+            self._arm_desk(i)
+        elif roll < 0.42:
+            j = c.witnesses[i]["witness"]
+            if c.alive(j) and j not in c.retired:
+                self._arm_witness_sell(j)
+        elif roll < 0.52:
+            point = r.choice(CRASH_POINTS)
+            self.kill_desk(i, 0.1)
+            self.run.faults[f"desk-crash-point-{point}"] += 1
+            t = threading.Timer(0.3, lambda: threading.Thread(
+                target=self.restart_desk, args=(i, {"SIGIL_DESK_CRASH_AT": point}), daemon=True).start())
+            t.daemon = True
+            t.start()
+        elif roll < 0.72:
+            f.p_drop = r.choice([0, 0.1, 0.3])
+            f.p_lose_reply = r.choice([0, 0.1, 0.3])
+            f.p_delay = r.choice([0, 0.3, 0.6])
+            f.delay = (0.01, r.choice([0.2, 1.0, run.cfg.client_timeout * 2]))
+            f.p_dup = r.choice([0, 0.2, 0.5])
+            run.faults["desk-net-fault-episode"] += 1
+            self.episodes.append((now + r.uniform(1, 5), f.clear))
+        elif roll < 0.84:
+            f.partition = r.choice(["refuse", "blackhole"])
+            run.faults["desk-partition"] += 1
+            self.episodes.append((now + r.uniform(0.5, 4), lambda f=f: setattr(f, "partition", None)))
+
+    # ------------------------------------------------------------- healing
+
+    def heal_begin(self) -> None:
+        self.stop.set()
+        for b in self.buyers:
+            if b.proc is not None and b.proc.poll() is None:
+                b.proc.kill()
+        for b in self.buyers:
+            if b.thread is not None:
+                b.thread.join(30)
+        for i in self.desks:
+            self.c.witnesses[i]["env"] = {}
+
+    def heal_end(self) -> None:
+        """A user keeps stamps: every witness request costs one, and so does each re-seal a wallet's recovery makes of
+        a pending payment, so a wallet that ran its pool dry cannot settle its pledges until it buys more. Top the
+        workload wallets up before the settle phase; the lowest pool found is reported (``pool-min-at-heal``)."""
+        run = self.run
+        low = None
+        for name, w in run.wallets.items():
+            ws = [x for x in w.network.all_witnesses(self.S) if x.stamps is not None]
+            have = min((len(w.stamps.get(x.pk, ())) for x in ws), default=0)
+            low = have if low is None else min(low, have)
+            with run._locked(name):
+                for _ in range(2):
+                    out = self._buy(w, RECOVERY_POOL)
+                    if out is not None and not out["errors"]:
+                        break
+        if low is not None:
+            self.stats["pool-min-at-heal"] = low
+
+    def settle(self, deadline: float) -> None:
+        """Every order a buyer paid completes: resume them all, in process and through the CLI, until none is left."""
+        run = self.run
+        end = max(deadline, time.monotonic()) + 60
+        while time.monotonic() < end:
+            left = 0
+            for name, w in run.wallets.items():
+                with run._locked(name):
+                    self._buy(w, 1, resume=True)
+                    left += sum(1 for o in w.stamp_orders.values() if o.get("state") != "done" and "serials" in o)
+            for b in self.buyers:
+                if b.unfinished():
+                    b.run_once(1, resume=True, timeout=150)
+                left += len(b.unfinished())
+            if not left:
+                break
+            time.sleep(1.0)
+        self.count("settle-left", left)
+
+    # ---------------------------------------------------------------- checks
+
+    def _rows(self, d: dict) -> list:
+        db = sqlite3.connect(f"file:{d['db']}?mode=ro", uri=True)
+        try:
+            return [dict(zip(("purchase_id", "client", "count", "amount", "state", "sigil", "address"), r))
+                    for r in db.execute("SELECT purchase_id, client, count, amount, state, sigil, address FROM purchases")]
+        finally:
+            db.close()
+
+    def _starter_used(self, d: dict) -> int:
+        db = sqlite3.connect(f"file:{d['db']}?mode=ro", uri=True)
+        try:
+            return sum(r[0] for r in db.execute("SELECT used FROM starter"))
+        finally:
+            db.close()
+
+    def _dc_balance(self, w) -> int:
+        return w.balance(self.dc)
+
+    def check(self) -> list:
+        run, c = self.run, self.c
+        out: list = self.tap_failures()
+        for i in self.desks:   # stop the desks: their files are read, not shared
+            if c.alive(i):
+                c.kill(i, signal.SIGTERM)
+        net = cli._network(self.dir_all)
+        # -- every buyer: its orders and its DESKCOIN
+        buyers: dict = {}
+        for name, w in run.wallets.items():
+            buyers[name] = {"orders": dict(w.stamp_orders), "funded": self.funded.get(name, 0),
+                            "balance": self._dc_balance(w), "wallet": w}
+        for b in self.buyers:
+            wl = wallet_store.load(b.dir, net, PASSPHRASE)
+            buyers[b.name] = {"orders": dict(wl.stamp_orders), "funded": b.funded, "balance": self._dc_balance(wl),
+                              "wallet": wl}
+        order_of: dict = {}
+        for name, info in buyers.items():
+            for pid, o in info["orders"].items():
+                order_of[pid] = (name, o)
+        recorded: dict = defaultdict(int)         # (buyer, desk witness pk) -> price of orders it recorded as paid
+        total_recorded: dict = defaultdict(int)
+        for name, info in buyers.items():
+            for pid, o in info["orders"].items():
+                paid = o.get("payment_tid") is not None and not o.get("starter")
+                if paid:
+                    amount = PRICE * o["count"]
+                    recorded[(name, o["witness"])] += amount
+                    total_recorded[name] += amount
+                if o.get("state") != "done" and "serials" in o and paid:
+                    tail = ""
+                    try:
+                        with open(os.path.join(self.dir, f"{name}.log"), "rb") as f:   # the CLI buyers' own log
+                            tail = f.read()[-700:].decode("utf-8", "replace")
+                    except OSError:
+                        pass
+                    out.append({"kind": "STAMPS-paid-order-lost", "buyer": name, "purchase_id": pid[:16],
+                                "state": o.get("state"), "witness": o["witness"][:12], "client_log_tail": tail})
+        for name, info in buyers.items():
+            lost = info["funded"] - info["balance"]
+            if lost != total_recorded[name]:
+                out.append({"kind": "STAMPS-buyer-charged-wrongly", "buyer": name, "funded": info["funded"],
+                            "balance": info["balance"], "charged": lost, "recorded_paid_orders": total_recorded[name]})
+            pools: dict = defaultdict(set)
+            for pk, stamps in info["wallet"].stamps.items():
+                serials = [s["serial"] for s in stamps]
+                if len(serials) != len(set(serials)):
+                    out.append({"kind": "STAMPS-duplicate-stamp-in-wallet", "buyer": name, "witness": pk[:12]})
+                pools[pk].update(serials)
+        # -- every desk
+        for i in self.desks:
+            d = c.witnesses[i]
+            wj = c.witnesses[d["witness"]]
+            wpk = wj.get("pk")
+            rows = self._rows(d)
+            income: dict = defaultdict(int)
+            held = set()
+            try:
+                dw = wallet_store.load(d["wallet"], net, PASSPHRASE, keys=False)
+                held = {h["sigil"] for h in dw.holdings.values() if h["parcel"]["asset"] == self.dc}
+            except Exception as e:  # noqa: BLE001
+                out.append({"kind": "STAMPS-desk-wallet-unreadable", "desk": d["name"], "error": repr(e)[:200]})
+            paid_count = 0
+            for row in rows:
+                if row["state"] not in ("paid", "delivered"):
+                    continue
+                paid_count += row["count"]
+                who = order_of.get(row["purchase_id"])
+                if who is None:
+                    out.append({"kind": "STAMPS-unknown-purchase", "desk": d["name"], "purchase_id": row["purchase_id"][:16]})
+                else:
+                    income[(who[0], wpk)] += row["amount"]
+                if row["sigil"] not in held:
+                    out.append({"kind": "STAMPS-desk-lost-payment", "desk": d["name"], "purchase_id": row["purchase_id"][:16],
+                                "state": row["state"], "amount": row["amount"]})
+            for key in set(income) | {k for k in recorded if k[1] == wpk}:
+                if income[key] != recorded[key]:
+                    out.append({"kind": "STAMPS-desk-income-mismatch", "desk": d["name"], "buyer": key[0],
+                                "desk_income": income[key], "buyer_recorded": recorded[key]})
+            used = self._starter_used(d)
+            signed = len(self.ledger.signed.get(wj["name"], ()))
+            if signed > paid_count + used:
+                out.append({"kind": "STAMPS-desk-over-issued", "desk": d["name"], "witness_signed": signed,
+                            "paid_for": paid_count, "starter_allowance_used": used})
+            granted = self.ledger.starter_ok.get(d["name"], 0)
+            if used > STARTER or granted > STARTER:
+                out.append({"kind": "STAMPS-starter-exceeded", "desk": d["name"], "allowance": STARTER,
+                            "desk_says_used": used, "granted_by_proxy_count": granted})
+        for (witness, serial), n in self.ledger.redeemed.items():
+            if n > 1:
+                out.append({"kind": "STAMPS-stamp-redeemed-twice", "witness": witness, "serial": serial[:16], "answers": n})
+        return out
+
+    # ----------------------------------------------------------------- end
+
+    def finish(self) -> None:
+        self.stop.set()
+        for b in self.buyers:
+            if b.proc is not None and b.proc.poll() is None:
+                b.proc.kill()
+
+    def summary(self) -> dict:
+        lg = self.ledger
+        return {**self.stats, "quotes": sum(lg.quotes.values()), "purchases_ok": sum(lg.purchases_ok.values()),
+                "starter_granted": sum(lg.starter_ok.values()), "starter_refused": sum(lg.starter_refused.values()),
+                "stamps_signed": sum(len(v) for v in lg.signed.values()),
+                "stamps_redeemed": len(lg.redeemed), "cli_runs": sum(b.runs for b in self.buyers),
+                "cli_kills": sum(b.kills for b in self.buyers)}

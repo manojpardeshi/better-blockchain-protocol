@@ -137,7 +137,7 @@ def read_bonds(path: str | None):
         return None
 
 
-def serve(b: Byzantine, host: str, port: int, bonds_file: str | None = None) -> None:
+def serve(b: Byzantine, host: str, port: int, bonds_file: str | None = None, tls: tuple | None = None) -> None:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.0"
 
@@ -222,7 +222,11 @@ def serve(b: Byzantine, host: str, port: int, bonds_file: str | None = None) -> 
         daemon_threads = True
         allow_reuse_address = True
 
-    Server((host, port), Handler).serve_forever()
+    srv = Server((host, port), Handler)
+    if tls:
+        from .tlsutil import serve_tls
+        serve_tls(srv, *tls)
+    srv.serve_forever()
 
 
 def main(argv=None) -> None:
@@ -236,11 +240,13 @@ def main(argv=None) -> None:
     p.add_argument("--oversize", type=int, default=24 << 20)
     p.add_argument("--admin-token")
     p.add_argument("--bonds", metavar="FILE", help="serve this signed bonds document at GET /v0/bonds")
+    p.add_argument("--tls-cert", metavar="FILE")
+    p.add_argument("--tls-key", metavar="FILE")
     args, _unknown = p.parse_known_args(argv)
     b = Byzantine(load_key(args.key), load_registry(args.registry), args.constellation,
                   set(filter(None, args.modes.split(","))), args.seed, args.oversize)
     print(f"byzantine {b.w.pk[:12]} modes={sorted(b.modes)} on {args.host}:{args.port}", flush=True)
-    serve(b, args.host, args.port, args.bonds)
+    serve(b, args.host, args.port, args.bonds, (args.tls_cert, args.tls_key) if args.tls_cert else None)
 
 
 if __name__ == "__main__":

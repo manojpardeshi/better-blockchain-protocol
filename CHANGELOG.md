@@ -60,6 +60,21 @@ All notable changes to this project are documented in this file. The format is b
   its unbond time; a retry after a refusal repeats the same transition). The chaos suite's Byzantine
   process serves `--bonds`.
 
+- Chaos harness: three opt-in modes, `--tls`, `--stamps` and `--bonds` on `python -m tests.integration.chaos.run`
+  (combinable; off by default, so the seeds of a plain run keep their meaning; pass the flags to include them in a
+  seed sweep). `--tls`: the whole cluster over HTTPS under a throwaway CA with separate operator listeners, a
+  witness, desk or auditor restarted with a certificate from an untrusted CA (clients must treat it as down; it
+  rejoins), operator calls on the public listener never accepted. `--stamps`: a stamped constellation, real
+  `sigil.deskd` processes, wallets and CLI buyers killed mid-purchase (after the quote, after the payment, after the
+  blind signatures), desks killed at their crash points: no double charge, no paid order lost, no over-issue, no
+  stamp redeemed twice, the starter allowance never exceeded across restarts. `--bonds`: bonded witnesses (bond
+  parcels homed elsewhere, three auditor processes, secure defaults), an equivocator, claimers and auditors killed
+  mid-claim: a bond never paid out twice or to other shares, never claimable against an honest witness, never
+  unbonded early, gone from every holder's view after a claim, and an observed equivocation is claimed once the
+  faults stop. Every invariant has a mutation test in `chaos/test_chaos.py` (`TlsMode`, `StampsMode`,
+  `BondsMode`: desk, client, witness and auditor mutants) and each mode a smoke test; VERIFICATION section 4c has
+  the tables and AUDIT_PACKAGE section 8 the limits.
+
 ### Fixed
 - **A payee accepted a seal for another transition.** `Verifier._check_spend` did not check `seal.sigil` and
   `seal.tid` against the spend it validated, so a valid seal of T2 filed under `(s, T')` made a never-sealed `T'`
@@ -71,6 +86,9 @@ All notable changes to this project are documented in this file. The format is b
 - The rotation and succession TLA+ specs and TLAPS proofs contain the lone-survivor binding (SPEC §5.2), with a
   reachability probe and three mutants (`formal/MC_rotp_lone_*`); golden vector scenario M pins that an unsealed
   same-generation sibling stays contested.
+- `claim-bond` did not pass the directory's CA to the auditors it contacts, so with HTTPS auditors under a
+  private CA it reported "no reachable auditor of this bond" and no bond could be claimed over TLS (found by
+  the chaos harness's `--tls --bonds` run; regression test `BondCliTlsAuditorTests`).
 - `Wallet.unpledge_if_unbound` learns the newest charter (`refresh_charters`) before its all-member STATUS sweep: a wallet that had missed a rotation freed a pledge after asking only the retired members (chaos `S6-release-despite-prior-vote`, once in about 130 runs; `tests/test_review_fixes.py`).
 - **Three wallet and witness liveness gaps behind the chaos seed-3 failures** (`payment-undelivered`, `final-payment-failed`,
   `pledge-unsettled`; about one run in seven before; none in 34 runs afterwards, ten of them consecutive on the final code, and seeds 1-10 clean; no safety violation in either case). The
