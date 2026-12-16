@@ -643,6 +643,20 @@ impl Witness {
                 rec.tid = Some(t);
                 rec.header = Some(h);
                 rec.candidates.clear();
+            } else if let Some((g, t, h)) =
+                lone_survivor(&rec, home.as_deref(), &registry, self.batch_verify, &self.pk, sigil)
+            {
+                // The proofs left one live binding, the top of the evidence: what ADOPT would
+                // have made of the same evidence together with these releases (SPEC §5.4), so
+                // bind to it. Otherwise a record contested by a release that was never mirrored
+                // could never be voted on again, though nothing is left to contest.
+                rec.abstain = rec.votes.iter().any(|v| {
+                    v.get("gen").and_then(Json::as_int) == Some(g) && v.get("tid").and_then(Json::as_str) != Some(t.as_str())
+                });
+                rec.gen = g;
+                rec.tid = Some(t);
+                rec.header = Some(h);
+                rec.candidates.clear();
             } else if rec.candidates.is_empty() {
                 rec.tid = None;
                 // A re-used key skips every generation it voted at (abstention).
@@ -1178,6 +1192,27 @@ fn sealed_candidate(
         && rec.votes.iter().all(|v| v.get("gen").and_then(Json::as_int).is_some_and(|vg| vg <= *g))
         && verify_seal(seal, registry, &HashSet::new(), batch);
     ok.then(|| left[0].clone())
+}
+
+/// The one live binding of a contested record, if ADOPT would have inherited it (witness.py
+/// `_lone_survivor`): exactly one binding of the record's own evidence is alive, every other one
+/// (dead or alive) is at a lower generation (at most as high if a verified seal settles its
+/// generation), and our own votes are not above it.
+fn lone_survivor(rec: &Record, home: Option<&str>, registry: &Registry, batch: bool, pk: &str, sigil: &str) -> Option<Candidate> {
+    let home = home?;
+    if rec.candidates.len() != 1 {
+        return None;
+    }
+    let ev = classify_evidence(sigil, rec.log.clone(), home, registry, batch, Some(pk), &HashSet::new());
+    let alive: Vec<&((i128, String), Json)> = ev.binds.items.iter().filter(|((_, t), _)| !ev.dead.contains(t)).collect();
+    if alive.len() != 1 || alive[0].0 .0 != rec.candidates[0].0 || alive[0].0 .1 != rec.candidates[0].1 {
+        return None;
+    }
+    let ((g, t), h) = alive[0];
+    let sealed_here = ev.sealed.contains(&(*g, t.clone()));
+    let top = ev.binds.items.iter().all(|((g2, t2), _)| (g2 == g && t2 == t) || *g2 < *g || (sealed_here && *g2 <= *g));
+    let own_ok = rec.votes.iter().all(|v| v.get("gen").and_then(Json::as_int).is_some_and(|vg| vg <= *g));
+    (top && own_ok).then(|| (*g, t.clone(), h.clone()))
 }
 
 fn release_entry(gen: i128, tid: &str, header: Json, proof: &Json) -> Json {

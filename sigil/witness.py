@@ -440,6 +440,14 @@ class Witness:
             rec.log.append({"kind": "seal", "gen": g, "tid": t, "seal": proof["seal"]})
             rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
             rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
+        elif (lone := self._lone_survivor(sigil, rec)) is not None:
+            # The proofs left one live binding, the top of the evidence: exactly what ADOPT
+            # would have made of the same evidence together with these releases (SPEC §5.4),
+            # so bind to it. Otherwise a record contested by a release that was never
+            # mirrored could never be voted on again, though nothing is left to contest.
+            g, t, h = lone
+            rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
+            rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
         elif not rec.candidates:
             rec.tid = None
             if rec.votes:  # a re-used key skips every generation it voted at (abstention)
@@ -447,6 +455,26 @@ class Witness:
         self._persist(self._rec(sigil, rec))
         self.records[sigil] = rec
         return rec.gen
+
+    def _lone_survivor(self, sigil: str, rec: Record):
+        """The one live binding of a contested record, if ADOPT would have inherited it.
+
+        As ADOPT's ``lone`` rule (SPEC §5.4) on the record's own evidence: exactly one binding
+        is alive, every other one (dead or alive) is at a lower generation (at most as high if
+        a verified seal settles its generation), and our own votes are not above it.
+        """
+        if len(rec.candidates) != 1:
+            return None
+        ev = classify_evidence(sigil, rec.log, self.cid, self.registry)
+        alive = {(g, t): h for (g, t), h in ev.binds.items() if t not in ev.dead}
+        if list(alive) != [(rec.candidates[0][0], rec.candidates[0][1])]:
+            return None
+        (g, t), h = next(iter(alive.items()))
+        others = [g2 for (g2, t2) in ev.binds if (g2, t2) != (g, t)]
+        top = all(g2 <= g for g2 in others) if (g, t) in ev.sealed else all(g2 < g for g2 in others)
+        if not top or any(v["gen"] > g for v in rec.votes):
+            return None
+        return g, t, h
 
     def _sealed_candidate(self, sigil: str, rec: Record, proof: dict, killed: list):
         """The candidate ``proof`` shows sealed, if it would be the only one left.

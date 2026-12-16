@@ -280,6 +280,28 @@ A witness never answers a vote it has not stored, so a full disk costs availabil
   members of a constellation that remain answer meanwhile: with `n` witnesses a payment needs a
   quorum, so a full disk on one member is invisible to wallets and several full disks are an outage.
 
+## A payment the payee keeps refusing
+
+Two refusals used to be permanent; the reference wallet now clears both by itself, and this is
+what it does and what an operator can do when it cannot.
+
+- **"seal lacks a quorum of valid votes"** for a payment whose seal looked fine to the payer. The
+  seal counted the vote of a witness that the payee knows to be an equivocator (an equivocation
+  proof, `gossip`), and the seal had no spare vote. `receive` asks the home's *current* members to
+  vote again for the binding they hold and uses the fresh seal; it needs the home's members
+  reachable and at least a quorum of them to hold the binding. It cannot be done when the seal's
+  version never rotated and the members that missed the vote are past the authorisation's expiry
+  (they cannot bind any more): the home has to rotate to a new version first (`rotate`, members
+  adopt the binding), then the payee retries `receive`. A payer or payee that does not know the
+  proof is not affected.
+- **"deep confirmation failed"** after a dead-man takeover of the payer's home. If a coin's release
+  never reached the standby committee, the successor holds the record contested. Only the payer
+  has the death proof; its wallet keeps it after spending and shows it again before handing a
+  payment over (`pay`), and `Wallet.represent_releases(tids, dossier)` does it on demand. A payee
+  whose deep confirmation fails asks the payer to show it again; the payment's seal then settles
+  the record. A payer that lost its wallet (and the proof) cannot help; anyone else needs the dead
+  transition's header and the votes that kill it (`find_death_proof`) to rebuild one.
+
 ## Testnet acceptance drills
 
 Record the results and the charter/daemon version used:

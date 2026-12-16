@@ -45,10 +45,11 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 
 from sigil import Wallet, locks, model
-from sigil.charter import Registry, charter_hash, faults
+from sigil.charter import Registry, charter_hash, faults, quorum
+from sigil.proofs import verify_vote
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
 from sigil.swap import _pays, propose_swap
-from sigil.validate import InvalidDossier, TrustPolicy, Verifier
+from sigil.validate import Dossier, InvalidDossier, TrustPolicy, Verifier
 from sigil.wallet import SealFailed, mirror_acks
 from sigil.witness import Rejected
 
@@ -400,7 +401,14 @@ class ChaosRun:
 
     def _deliver(self, payer: Wallet, payee: Wallet, tid: str, refs: list) -> bool:
         try:
-            payee.receive(payer.dossier.ancestry([tid]), refs)
+            try:
+                payee.receive(payer.dossier.ancestry([tid]), refs)
+            except InvalidDossier as e:
+                if "deep confirmation failed" not in str(e):
+                    raise
+                # Only the payer holds the death proofs of coins it aborted: show them again.
+                self.ops["releases-represented"] += payer.represent_releases([tid])
+                payee.receive(payer.dossier.ancestry([tid]), refs)
             return True
         except (TypeError, KeyError, AttributeError, IndexError) as e:
             self.anomaly("receive", e)
@@ -1205,7 +1213,9 @@ class ChaosRun:
                                       **self._diagnose(w, s, g, tid)})
         for payer, payee, tid, refs in self.undelivered:
             self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid,
-                                  "last_error": self.why_undelivered.get(tid)})
+                                  "last_error": self.why_undelivered.get(tid),
+                                  "registry": self._registry_view(payer, payee),
+                                  "seals": self._seal_view(payer, payee, tid)})
         return deadline
 
     def _check_final_payments(self, deadline: float) -> None:
@@ -1245,7 +1255,77 @@ class ChaosRun:
         todo, self.undelivered = self.undelivered, []
         for payer, payee, tid, refs in todo:
             if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
-                self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid})
+                self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid,
+                                      "last_error": self.why_undelivered.get(tid),
+                                      "registry": self._registry_view(payer, payee),
+                                      "seals": self._seal_view(payer, payee, tid)})
+
+    def _registry_view(self, *names: str) -> dict:
+        """Charter-chain lengths per wallet against the operator's registry file (diagnosis)."""
+        with open(self.c.registry) as f:
+            ops = {cid[:8]: len(ch) for cid, ch in json.load(f).items()}
+        return {"operator": ops, **{n: {cid[:8]: len(self.wallets[n].network.registry.chain(cid))
+                                        for cid in self.wallets[n].network.registry.ids()} for n in names}}
+
+    @staticmethod
+    def _safe_status(w, sigil: str) -> bool:
+        try:
+            w.status(sigil)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _seal_view(self, payer: str, payee: str, tid: str) -> list:
+        """Per seal of the payment's ancestry: how many votes the payee's policy counts (diagnosis)."""
+        out = []
+        pw, rw = self.wallets[payer], self.wallets[payee]
+        reg, conv = rw.network.registry, rw.policy.convicted
+        try:
+            # What ``Wallet.receive`` verifies: the union, the payee's own entries winning.
+            merged = Dossier().merge(rw.dossier).merge(pw.dossier.ancestry([tid]))
+            seals = [sl for k, sl in merged.seals.items() if k in pw.dossier.ancestry([tid]).seals]
+            ours = {k for k, sl in merged.seals.items() if sl is rw.dossier.seals.get(k)}
+        except Exception as e:  # noqa: BLE001
+            return [repr(e)]
+        # The deep-confirmation view: what the home's current members say of every consumed input.
+        try:
+            anc = pw.dossier.ancestry([tid])
+            for t, tx in anc.transitions.items():
+                for r, (sg, g) in zip(tx["body"]["inputs"], tx["header"]["inputs"]):
+                    home = anc.output(r)["home"]
+                    said = []
+                    for w in rw.network.all_witnesses(home):
+                        try:
+                            st = w.status(sg)
+                            said.append([w.pk[:6], st.get("gen"), (st.get("tid") or "")[:6], w.pk in
+                                         set((rw.network.registry.latest(home) or {}).get("witnesses", ()))])
+                        except Exception as e:  # noqa: BLE001
+                            said.append([w.pk[:6], repr(e)[:50]])
+                    ok = sum(1 for x in said if len(x) == 4 and x[1] == g and x[2] == t[:6] and x[3])
+                    if ok <= faults(len(rw.network.registry.latest(home)["witnesses"])):
+                        out.append({"deep": sg[:8], "tx": t[:8], "home": home[:8], "gen": g, "said": said,
+                                    "confirmed": (sg, g, t) in rw._confirmed,
+                                    "taken_over": rw.sealed_by_succeeded_version(anc, [t])})
+        except Exception as e:  # noqa: BLE001
+            out.append(repr(e))
+        for seal in seals:
+            votes = model.votes_of_seal(seal)
+            ch = reg.charter(seal["constellation"], seal["version"])
+            members = set(ch["witnesses"]) if ch else set()
+            good = {v["witness"] for v in votes if v["witness"] in members and verify_vote(v)}
+            row = {"payee_own": model.seal_key(seal["sigil"], seal["tid"]) in ours,
+                   "cid": seal["constellation"][:8], "version": seal["version"], "votes": len(votes),
+                   "valid_members": len(good), "convicted_among": len(good & set(conv)),
+                   "members": len(members), "known_charter": ch is not None}
+            if ch is not None and len(good - set(conv)) < quorum(len(members)):
+                # Short of a quorum for the payee: what the home's current members hold of it.
+                row["short"] = {"sigil": seal["sigil"][:8], "gen": seal["gen"], "tid": seal["tid"][:8],
+                                "now": [[w.pk[:6], (st := w.status(seal["sigil"])).get("gen"),
+                                         (st.get("tid") or "")[:8]]
+                                        for w in rw.network.all_witnesses(seal["constellation"])
+                                        if self._safe_status(w, seal["sigil"])]}
+            out.append(row)
+        return out
 
     def _resurrected(self, w: Wallet) -> list:
         """Coins of ``w`` whose released pledge the home's current members are bound to again

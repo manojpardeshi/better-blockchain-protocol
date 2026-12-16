@@ -701,7 +701,7 @@ wallets over HTTP. They are not part of the default `unittest discover`; CI's
   persisting before answering, not checking expiry) and Byzantine faults
   beyond *f* are caught, which shows the invariants are not vacuous.
 
-They found nineteen bugs (and a second round eight more, below), none of them a safety violation of the witness
+They found twenty-three bugs (and a second round eight more, below), none of them a safety violation of the witness
 protocol; each was pinned as an expected failure, shown to fail on the old
 code, and now runs as a regression test.
 
@@ -726,6 +726,10 @@ code, and now runs as a regression test.
 | chaos | a swap interrupted after its kill switches were released never settled | each party keeps the others' unlocks (`Wallet.cosign`); a kill switch already pledged to the same tid is re-signed; a settling transition is retried with the unlocks held |
 | chaos | a failed succession attempt fenced a minority and halted a live home | two-phase succession: `dead` in standby info is read first, SUCCEED sent only once a quorum agrees |
 | chaos | seed 1 often ended with `final-payment-failed`: a Python witness stopped voting for good once its write-ahead log had filled its small store volume (SQLite's 1000-page checkpoint threshold is 4 MiB; a checkpoint must grow the database file, so no space was left to ever shrink the log); a failed COMMIT could also leave the connection inside a transaction | the store checkpoints every 128 pages and rolls back whatever fails (`tests/test_store_full.py`: a full disk injected at every write point of SPEND, RELEASE, FREEZE, SETTLE and ADOPT; a 1 MiB tmpfs; `tests/integration/test_disk_full.py`: both daemons on a real tmpfs). The harness's store volumes are 8 MiB and a store that outgrew its volume is reported (`store-volume-exhausted`) |
+| chaos | seed 3 ended in about one run in seven with `payment-undelivered`, `final-payment-failed` or `pledge-unsettled`: a quorum seal that included a later-convicted member's vote lost its quorum and the payee refused it for good | `receive` asks the current members to vote the held binding again (`Wallet.reinforce_seals`; `tests/test_seal_reinforcement.py`) |
+| chaos | after a dead-man succession whose release was never mirrored, the record stayed CONTESTED and deep confirmation failed for good; the payer had dropped the death proof when it spent | the payer keeps the proof, bounded, and shows it again before paying (`Wallet.represent_releases`; `tests/test_represent_releases.py`) |
+| chaos | a contested record whose old candidate the proof had killed, with one unsealed candidate left, rejected every spend, so that payment never sealed (`pledge-unsettled`) | a witness binds to the lone survivor under the ADOPT rule (Python and Rust; SPEC §5.2; golden vectors) |
+| chaos | a wallet that had missed a rotation freed a pledge after asking only the retired members (`S6-release-despite-prior-vote`, once in about 130 runs) | `unpledge_if_unbound` learns the newest charter first (`tests/test_review_fixes.py`) |
 
 Compaction (SPEC §5.7, §6.1) added `tests/test_compaction.py` (settlement, forged and
 partial certificates, the signer rules, forged checkpoint sets at ADOPT, a lying predecessor

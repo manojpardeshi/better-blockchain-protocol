@@ -35,6 +35,30 @@ All notable changes to this project are documented in this file. The format is b
   process serves `--bonds`.
 
 ### Fixed
+- `Wallet.unpledge_if_unbound` learns the newest charter (`refresh_charters`) before its all-member STATUS sweep: a wallet that had missed a rotation freed a pledge after asking only the retired members (chaos `S6-release-despite-prior-vote`, once in about 130 runs; `tests/test_review_fixes.py`).
+- **Three wallet and witness liveness gaps behind the chaos seed-3 failures** (`payment-undelivered`, `final-payment-failed`,
+  `pledge-unsettled`; about one run in seven before; none in 34 runs afterwards, ten of them consecutive on the final code, and seeds 1-10 clean; no safety violation in either case). The
+  harness's `last_error` field and a new per-payment seal/registry diagnosis found them:
+  1. *A seal that lost its quorum to a conviction.* A payer seals while one honest member is away: exactly a quorum, one vote
+     a Byzantine member's. When a holder later learns that member equivocated, its votes stop counting (SPEC §3.6), the seal
+     has no quorum for that holder and the payee refused the payment ("seal lacks a quorum of valid votes") for ever.
+     `Wallet.receive` now asks the home's current members for a fresh seal before refusing (`Wallet.reinforce_seals`: they hold
+     the binding, a successor's members adopted it, and an expired authorisation does not matter for a binding already held),
+     keeps it only if it verifies under its own policy, and lets it replace a weak seal it already held (`Dossier.merge` keeps
+     our own entries); a wallet that knows a proof no longer seals through the convicted vote. Only a seal that is valid without
+     the exclusion triggers a request, at most 32 per receipt.
+  2. *A contested record nobody could heal.* After a dead-man takeover the new members found a coin contested whenever its
+     release had never reached the standby committee, and a payee that deep-confirms the payment was refused for ever, because
+     only the payer holds the death proof and the wallet forgot it when it spent the coin. The wallet now keeps the proof of a
+     spent sigil (bounded, `ABORTED_KEPT`, saved with the wallet), `Wallet.represent_releases` shows it again (`pay` does before
+     it hands a payment over; the chaos harness does when a payee reports a failed deep confirmation) and the existing
+     re-presentation also reaches contested records.
+  3. *A contested record that stayed contested after its last rival died.* When the proof killed the old candidate and the
+     payment at the next generation was still unsealed, the record stayed contested and rejected every spend, so the payment
+     could never be sealed. RELEASE of a contested record now binds to the one live binding left when ADOPT would have inherited
+     it from the same evidence (the top of the evidence, no vote of our own above it; SPEC §5.2), in the Python and the Rust
+     witness (new golden-vector steps, `rotation` script, sigil L). The TLA+ models were not changed or re-run for this rule.
+  New tests: `tests/test_seal_reinforcement.py`, `tests/test_represent_releases.py`, the `rotation` golden vectors.
 - The nightly fuzz and Kani workflow was written without being run. Its commands were run on the
   current tree (eight cargo-fuzz targets, no crash; the five completing Kani harnesses with Kani
   0.68.0, all successful, the dalek 3 and TLS dependencies compile unchanged) and the workflow

@@ -529,14 +529,26 @@ not infer that it works.
   consecutive seed-1 chaos runs with no `final-payment-failed`, violation or anomaly (only the
   known `swap-unfinishable` entries in two of them). Residual: a store that legitimately outgrows
   its volume still needs more space, and a Rust witness is down until restarted.
-* **An open liveness observation after an interrupted rotation or succession (seed 3).** Seeds
-  1-10 once each: no safety violation and no failure on nine seeds; seed 3, the constellation
-  set-up with a committee, a Byzantine member and a succession, ends in about half of its runs with
-  `payment-undelivered` entries (the payee's `receive` keeps being refused) and sometimes
-  `final-payment-failed` or a `pledge-unsettled` pledge on a contested sigil. It happens on the base
-  commit without this work too (one of four runs there), in runs where kills interrupted a rotation
-  or succession (`rotation-incomplete`, `succession-incomplete`), and is not related to disks. Not
-  investigated further here.
+* **Payments that stayed refused after an interrupted rotation or succession (seed 3): fixed.**
+  Before: about one seed-3 run in seven ended with `payment-undelivered` (the payee's `receive`
+  refused hundreds of times), `final-payment-failed` or `pledge-unsettled`, with no safety
+  violation; it also happened on the base commit and is not related to disks. Three causes, each
+  pinned by a deterministic test: (1) a seal with exactly a quorum, one vote of it from a member
+  later convicted of equivocation, loses its quorum (SPEC §3.6), and the payee refused for good;
+  the payee now asks the home's current members to vote the binding they hold again
+  (`Wallet.reinforce_seals`, `tests/test_seal_reinforcement.py`); (2) after a dead-man
+  succession whose release was never mirrored, the record was CONTESTED and deep confirmation
+  failed for good, because the payer dropped the death proof when it spent; the payer now keeps
+  it (bounded) and shows it again (`Wallet.represent_releases`, `tests/test_represent_releases.py`);
+  (3) once the proof had killed the old candidate, the one remaining unsealed candidate was
+  still contested and never sealed; a witness now binds to the lone survivor under the ADOPT
+  rule (Python and Rust, SPEC §5.2; golden vectors extended). Residual: a home that never
+  rotated whose missing honest member is past its authorisation expiry stays refused until a
+  rotation (OPERATOR_TESTNET, "A payment the payee keeps refusing"); the TLA+ models do not
+  contain the lone-survivor rule and were not re-run. A fourth, rare finding of the same
+  runs (one in about 130): a wallet that had missed a rotation freed a pledge after asking only
+  the retired members (`S6-release-despite-prior-vote`); `unpledge_if_unbound` now learns the
+  newest charter first (`tests/test_review_fixes.py`).
 * **No outside operator has run a witness**, no independent client has verified
   a payment, and no real asset exists. Every drill so far is local and on
   loopback or a test PKI.
