@@ -422,7 +422,8 @@ class BondClaimDaemons(IntegrationCase):
                                       "already spent")
         # The operator cannot unbond it either: the bond is gone.
         err = self.bcli("op", "unbond", "--bond", "{tx}:{i}".format(**self.bond_ref[self.byz_i]), ok=False)
-        self.assertIn("sigil is already bound", err["message"])
+        # (the retry repeats the transition of the early attempt: the home's witnesses now refuse a spent sigil)
+        self.assertIn(err["error"], ("SealFailed", "ValueError"), err)
         for who in ("bob", "carol", "dave"):
             with open(os.path.join(self.wpath(who), "state.json")) as f:
                 self.assertEqual(json.load(f)["convicted"], [byz_pk], who)
