@@ -31,6 +31,7 @@ from sigil.charter import MAX_WITNESSES
 from sigil.witnessd import load_key
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BYZANTINE_MODULE = "tests.integration.chaos.byzantine"
 NAMES = ["orion", "lyra", "vega", "draco", "cygnus", "hydra", "pyxis", "lupus"]
 
 
@@ -154,6 +155,11 @@ class Testnet:
             cmd += ["--stamps", "--stamp-token", self.stamp_token_file()]
         if self.host not in ("127.0.0.1", "::1", "localhost"):
             cmd.append("--insecure-http")  # a non-loopback testnet is plain HTTP by explicit choice
+        if w.get("byzantine"):
+            # The chaos suite's equivocating witness process, holding this member's real key (drills only): it
+            # answers every authorised SPEND, whatever it voted before. Its arguments are the ones of ``run``.
+            cmd = [sys.executable, "-m", BYZANTINE_MODULE, *cmd[4:], "--modes", "equivocate,always", "--seed", "1"]
+        cmd += w.get("args", [])  # per-witness extras, e.g. ["--bonds", FILE]
         with open(w["log"], "a") as log:
             p = subprocess.Popen(cmd, env=_env(), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                  stdin=subprocess.DEVNULL, start_new_session=detach)
@@ -277,6 +283,60 @@ class Testnet:
     def stop_all(self, sig: int = signal.SIGTERM) -> None:
         for i in range(len(self.witnesses)):
             self.kill(i, sig)
+        self.stop_auditors(sig)
+
+    # ------------------------------------------------------------- auditors
+
+    def start_auditors(self, count: int, policy: dict, *, timeout: float = 30) -> list:
+        """Start ``count`` bond auditors (``python -m sigil.auditor run``) on this testnet's directory.
+
+        They run with the secure defaults (90 day horizon, 3 auditors with k >= 2, deep confirmation): no
+        opt-out flag is passed. Returns ``[{"pk", "url", "key", "db", "log"}, ...]``; the processes are
+        stopped by ``stop_all`` / ``stop_auditors``."""
+        self.auditors: list = getattr(self, "auditors", [])
+        procs = getattr(self, "auditor_procs", [])
+        self.auditor_procs = procs
+        for n in range(count):
+            key = self.path("keys", f"auditor-{n}.json")
+            _witnessd("keygen", "--out", key)
+            a = {"key": key, "db": self.path("data", f"auditor-{n}.db"), "log": self.path("logs", f"auditor-{n}.log"),
+                 "port": free_port(self.host, exclude={x["port"] for x in [*self.witnesses, *self.auditors]}),
+                 "pk": load_key(key).pk}
+            a["url"] = f"http://{self.host}:{a['port']}"
+            policy_file = self.path("policy.json")
+            wallet_store._atomic_write(policy_file, json.dumps(policy))
+            with open(a["log"], "a") as log:
+                procs.append(subprocess.Popen(
+                    [sys.executable, "-m", "sigil.auditor", "run", "--key", key, "--directory", self.path("directory.json"),
+                     "--policy", policy_file, "--db", a["db"], "--host", self.host, "--port", str(a["port"])],
+                    env=_env(), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL))
+            self.auditors.append(a)
+        deadline = time.monotonic() + timeout
+        for a, p in zip(self.auditors, procs):
+            while True:
+                if p.poll() is not None:
+                    raise RuntimeError(f"auditor {a['url']} exited with {p.returncode}; log: {a['log']}")
+                try:
+                    with urllib.request.urlopen(a["url"] + "/v0/audit/info", timeout=1) as r:
+                        if json.loads(r.read())["ok"]["pk"] == a["pk"]:
+                            break
+                except (OSError, ValueError, KeyError):
+                    pass
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"auditor {a['url']} did not come up")
+                time.sleep(0.05)
+        return self.auditors
+
+    def stop_auditors(self, sig: int = signal.SIGTERM) -> None:
+        for p in getattr(self, "auditor_procs", []):
+            if p.poll() is None:
+                p.send_signal(sig)
+                try:
+                    p.wait(10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+        self.auditor_procs = []
 
 
 def _runs(pid: int, store: str) -> bool:
@@ -299,7 +359,7 @@ def _runs(pid: int, store: str) -> bool:
         return cmd.split(" --store ", 1)[1].split(" --host ", 1)[0] == store
     except OSError:
         return False
-    if len(argv) < 6 or argv[1:4] != ["-m", "sigil.witnessd", "run"]:
+    if len(argv) < 6 or not (argv[1:4] == ["-m", "sigil.witnessd", "run"] or argv[1:3] == ["-m", BYZANTINE_MODULE]):
         return False
     if argv.count("--store") != 1:
         return False

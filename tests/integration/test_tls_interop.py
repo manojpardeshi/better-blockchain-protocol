@@ -118,6 +118,28 @@ class TlsInteropTests(IntegrationCase):
                 RemoteWitness(self.c.url(idx2[0]), timeout=1, cafile=self.pki.ca_file)
             self.assertIn("mismatch", str(e.exception), kind)
 
+    def test_both_daemons_refuse_a_client_that_offers_only_tls_1_0_or_1_1(self):
+        import ssl
+        import warnings
+        cid, idx = self.start(kinds=["rust", "python"])
+        for i, kind in zip(idx, ("rust", "python")):
+            port = self.c.witnesses[i]["port"]
+            for lo, hi in (("TLSv1", "TLSv1"), ("TLSv1_1", "TLSv1_1")):
+                with self.subTest(kind=kind, offered=lo):
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", DeprecationWarning)
+                        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                        ctx.set_ciphers("ALL:@SECLEVEL=0")
+                        ctx.minimum_version = getattr(ssl.TLSVersion, lo)
+                        ctx.maximum_version = getattr(ssl.TLSVersion, hi)
+                    ctx.load_verify_locations(self.pki.ca_file)
+                    with self.assertRaises((ssl.SSLError, ConnectionError, TimeoutError)):
+                        with ctx.wrap_socket(socket.create_connection(("127.0.0.1", port), timeout=5),
+                                             server_hostname="127.0.0.1"):
+                            pass
+            # ... and a modern client still works
+            self.assertEqual(RemoteWitness(self.c.url(i), cafile=self.pki.ca_file).cid, cid)
+
     def test_rust_daemon_stalled_or_plain_clients_do_not_block_tls_clients(self):
         cid, idx = self.start(kinds=["rust"])
         port = self.c.witnesses[idx[0]]["port"]

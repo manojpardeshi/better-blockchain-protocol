@@ -23,14 +23,32 @@ class DrillTests(unittest.TestCase):
         self.assertTrue(record["success"])
         self.assertEqual(record["schema_version"], 1)
         self.assertEqual([x["name"] for x in record["drills"]], [name for name, _, _ in Drills.DRILLS])
-        self.assertEqual({x["gate"] for x in record["drills"]}, {"A1", "A4"})
+        self.assertEqual({x["gate"] for x in record["drills"]}, {"A1", "A4", "B2"})
         for x in record["drills"]:
             self.assertTrue(x["observations"], x["name"])
         # The finding: an explicit init-store on a lost store gives the old key an empty store.
         self.assertEqual([f["id"] for f in record["findings"]], ["lost-store-explicit-reinit"])
         self.assertTrue(record["findings"][0]["observed_forgot_vote"])
-        quarantine = record["drills"][-1]["observations"]
+        quarantine = next(x for x in record["drills"] if x["name"] == "lost_store_quarantine")["observations"]
         self.assertTrue(any("refused by default" in o["step"] for o in quarantine), quarantine)
+        self.assert_bond_drill(next(x for x in record["drills"] if x["name"] == "bond"))
+
+    def assert_bond_drill(self, drill):
+        """The claim drill's evidence, and that the runbook lists exactly the commands it ran."""
+        ev = drill["detail"]
+        self.assertEqual(len(ev["bond_ids"]), 4)
+        self.assertIn(ev["equivocator_bond"], ev["bond_ids"])
+        self.assertEqual(len(ev["proof_sha256"]), 64)
+        self.assertEqual(len(ev["claim_tid"]), 64)
+        self.assertGreaterEqual(len(ev["auditor_signatures"]), 2)
+        (asset, before), = ev["cover_before"].items()
+        self.assertEqual((before, ev["cover_after"][asset]), (2000, 1000))   # 2q - n = 2 smallest, one bond gone
+        self.assertFalse(any("--allow" in c or "--no-deep" in c for c in ev["commands"]))
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "OPERATOR_TESTNET.md")) as f:
+            text = f.read()
+        block = text.split("<!-- bond-drill:begin -->")[1].split("<!-- bond-drill:end -->")[0]
+        lines = [ln.split(" > ")[0] for ln in block.strip().splitlines() if ln and not ln.startswith("```")]
+        self.assertEqual(lines, [c.split(" > ")[0] for c in ev["commands"]], "docs/OPERATOR_TESTNET.md is not the drill")
 
     def test_a_record_is_never_overwritten_and_names_are_checked(self):
         with tempfile.TemporaryDirectory(prefix="sigil-drills-test-") as d:

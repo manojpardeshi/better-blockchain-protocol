@@ -9,6 +9,13 @@ All notable changes to this project are documented in this file. The format is b
 - Fuzz targets `server_router` (the real router with the admin/public listener gate, the admin and
   stamp tokens and percent-encoded paths), `store_open` (the store-open and record-restore path on
   arbitrary rows) and `bonds_body` (the `GET /v0/bonds` file read), and `rust/sigil-witness/proofs/kani.sh`.
+- `--trusted-proxy CIDR` (repeatable) on `witnessd run|standby`, `sigil-witness run|standby` and `sigil.deskd`: behind a proxy you operate, the client for the rate limit and the starter allowance is read from `X-Forwarded-For` (docs/WIRE.md, admission control).
+- Shared TLS name-case table run against both stacks, a dossier cost benchmark, and tests for hostile certificates, directories and a malicious stamp desk.
+- `containers` CI job: builds both Dockerfiles, runs the four-witness compose lifecycle (now also a deleted
+  data volume that is refused and not re-created, with quorum intact), the Rust image and the one-operator
+  compose template (TLS, admin listener, healthcheck, restart, SIGKILL, lost volume), and the Rust systemd unit
+  on a runner (`init-store`, start, restart, SIGKILL, lost store, preflight). Scripts in `deploy/tests/`
+  (`container_smoke.py`, `systemd_smoke.sh`, `https_smoke.py`, `fixture.py`).
 - Lint (ruff, clippy), dependency audit (pip-audit, cargo-audit) and nightly fuzz and Kani
   workflows.
 - `SECURITY.md`, `CONTRIBUTING.md` and this changelog.
@@ -16,6 +23,16 @@ All notable changes to this project are documented in this file. The format is b
 - Witness bonds (docs/design/BONDS.md): `GET /v0/bonds` and `--bonds` in both daemons, `witnessd
   bonds-sign`, `sigil/bonds.py`, the auditor service, and the CLI commands `bonds`, `gossip`,
   `claim-bond` and `exposure`. Wallets now collect equivocation proofs from the votes they see.
+
+- The bond claim runs end to end with real processes: `tests/integration/test_bond_claim_daemons.py`
+  (Rust and Python daemons for the equivocator's constellation and the bond home, the chaos suite's
+  equivocating witness process, three auditor processes with the secure defaults, CLI wallets with encrypted
+  keys; forged proofs, wrong payouts, a withheld claim and a second claim are refused) and the `bond` drill
+  of `testnet.drills` (gate B2: post, publish, verify cover, equivocate, collect as a third party, JSON
+  evidence). The launcher can start auditors and per-witness extra arguments.
+- CLI: `bond-address` (an address locked as a witness bond) and `unbond` (the operator takes a bond back after
+  its unbond time; a retry after a refusal repeats the same transition). The chaos suite's Byzantine
+  process serves `--bonds`.
 
 ### Fixed
 - The nightly fuzz and Kani workflow was written without being run. Its commands were run on the
@@ -27,6 +44,18 @@ All notable changes to this project are documented in this file. The format is b
   its first green run). `docs/VERIFY_RUST.md` records the measured Kani results (the harness
   `quorum_of_empty_charter_is_one` was misnamed in the table; the `votes_of_seal`, lock and parser
   harnesses still do not complete) and the fuzz results.
+- The Python TLS client context sets `VERIFY_X509_STRICT` and clears `VERIFY_X509_PARTIAL_CHAIN` explicitly (both were defaults only from Python 3.13): a lone leaf in the CA file is no longer a trust anchor on any supported Python, as in the Rust prober.
+- An auditor with the secure defaults refused every claim against a bond within 90 days of its unbond time,
+  even for an equivocation that happened while the bond had more. The horizon is now judged at the time
+  `f + 1` members other than the accused attest (`Auditor._attested_time`); an equivocation inside the last
+  90 days is still refused. BONDS.md section 11.
+- Red-team pass (docs/AI_THREAT_MODEL.md section 3.2): the buyer delivers a resumed paid order only to the desk whose key signed its quote (DESK-10); the Python clients no longer accept a certificate with only a common name (TLS-2); member URLs with user info, backslashes, whitespace, zone ids, empty ports, queries or fragments are refused in the Python clients and the Rust prober (NET-1); a directory refuses an `admin` entry that names no member, duplicates, or a plain-http admin URL for an https member, and an unusable `ca` (NET-2, NET-3). Regression tests for the first pass's fixes were strengthened where a mutation survived, and `tests/test_mutants.py` keeps the check.
+- `deploy/README.md`: the documented first start did not work as written (`/etc/sigil-witness` was 0750 root so
+  the service could not read `registry.json`; `init-store` ran as a user that cannot create `/var/lib/sigil-witness`
+  or read the root-only credentials). Steps corrected: the directory is 0755, the credentials directory 0700, and
+  `init-store` runs as root followed by a `chown` to the service account.
+- `deploy/compose/docker-compose.witness.yml`: the secrets and config directories are `SIGIL_SECRETS_DIR` /
+  `SIGIL_CONFIG_DIR` (defaults unchanged).
 - Red-team pass (docs/AI_THREAT_MODEL.md section 3.1): the desk caps concurrent quotes, no longer
   learns stranger charters, prunes unpaid quote keys, bounds in-flight purchase bytes and uses the
   validator limits; the buyer refuses to pay a quote about to expire or a history the desk does

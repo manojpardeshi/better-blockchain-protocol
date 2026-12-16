@@ -79,6 +79,8 @@ $S --wallet bob   trust <other-cid>               # accept parcels homed there t
                                                    # trusts only its home and the directory's constellations)
 $S --wallet alice buy-stamps <cid> 10             # pay each stamp desk of a home whose witnesses require stamps
 $S --wallet alice buy-stamps <cid> 3 --starter    # the desk's free starter allowance (bootstraps a new wallet)
+$S --wallet op    bond-address --witness PK --auditor PK --auditor PK --auditor PK -k 2 --unbond-days 100   # an address locked as a bond; `pay` it
+$S --wallet op    unbond --bond TID:I              # the operator takes a bond back (only after its unbond time)
 $S --wallet bob   bonds <cid>                     # verify the bonds a constellation's witnesses publish; bond cover
 $S --wallet bob   gossip [--scan 20]              # exchange charters and equivocation proofs; --scan looks for conflicting votes
 $S --wallet dave  claim-bond --bond bond.json --gossip --auditor URL --auditor URL --out receipt.json

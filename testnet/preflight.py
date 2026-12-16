@@ -28,7 +28,7 @@ from urllib.parse import urlsplit
 
 from sigil.charter import Registry
 from sigil.encoding import load_unique_json
-from sigil.server import RemoteStandby, RemoteWitness, Unreachable, tls_client_context
+from sigil.server import RemoteStandby, RemoteWitness, Unreachable, split_member_url, tls_client_context
 from sigil.witness import Rejected
 
 
@@ -43,6 +43,10 @@ def _url_error(url, allow_http: bool) -> str | None:
     if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
             or parsed.password is not None or parsed.path not in ("", "/") or parsed.query or parsed.fragment
             or port == 0):
+        return "expected a root http(s) URL without credentials, path, query or fragment"
+    try:
+        split_member_url(url)  # the clients' own parser: backslash, zone id, whitespace, empty port
+    except ValueError:
         return "expected a root http(s) URL without credentials, path, query or fragment"
     if parsed.scheme == "http" and not allow_http:
         return "public directory URL must use HTTPS (use --allow-http for a local or protected testnet)"

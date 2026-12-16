@@ -59,6 +59,75 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+MAX_FORWARDED = 32            # entries of X-Forwarded-For read; a longer chain is not trusted at all
+FORWARDED_HEADER = "X-Forwarded-For"
+
+
+def _ip(text: str):
+    """An IP address from ``text`` (an IPv6 one may be bracketed), IPv4-mapped IPv6 as IPv4; else None."""
+    text = text.strip()
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    return ip.ipv4_mapped if ip.version == 6 and ip.ipv4_mapped is not None else ip
+
+
+class TrustedProxies:
+    """Reverse proxies whose ``X-Forwarded-For`` the daemon believes (``--trusted-proxy CIDR``, docs/WIRE.md).
+
+    Behind a proxy every request arrives from the proxy's address, so without this all clients share one
+    rate-limit bucket (and one starter allowance at the stamp desk). The header is read **only** when the
+    connection's peer is inside a listed network; from any other peer it is ignored, so a client that
+    reaches the daemon directly cannot choose its own identity. Of a trusted peer's header the entries are
+    taken from the right, skipping trusted proxies; the first address outside them is the client (what
+    a proxy appended is trustworthy, what the client wrote to its left is not). A header that is absent,
+    longer than ``MAX_FORWARDED`` entries or has an entry that is not an IP address is not guessed at: the
+    client is the proxy itself. A network of every address (``/0``) is refused: it would trust everyone.
+    """
+
+    def __init__(self, cidrs=()):
+        nets = []
+        for c in cidrs:
+            try:
+                net = ipaddress.ip_network(c, strict=True)
+            except ValueError as e:
+                raise ValueError(f"--trusted-proxy {c!r}: {e}") from None
+            if net.prefixlen == 0:
+                raise ValueError(f"--trusted-proxy {c!r}: a network of every address would let any client "
+                                 "choose its identity")
+            nets.append(net)
+        self.nets = tuple(nets)
+
+    def __bool__(self) -> bool:
+        return bool(self.nets)
+
+    def _trusted(self, ip) -> bool:
+        return any(ip.version == n.version and ip in n for n in self.nets)
+
+    def is_proxy(self, host: str) -> bool:
+        ip = _ip(host)
+        return ip is not None and self._trusted(ip)
+
+    def client(self, peer: str, forwarded=()) -> str:
+        """The host a request from ``peer`` is counted against; ``forwarded`` are its header values."""
+        ip = _ip(peer)
+        if ip is None or not self._trusted(ip):
+            return peer
+        entries = [e for value in forwarded for e in value.split(",")]
+        if not entries or len(entries) > MAX_FORWARDED:
+            return peer
+        for entry in reversed(entries):
+            hop = _ip(entry)
+            if hop is None:
+                return peer
+            if not self._trusted(hop):
+                return str(hop)
+        return peer
+
+
 class RateLimiter:
     """A token bucket per client key.
 
@@ -108,9 +177,12 @@ class ConnectionLimiter:
         self._n = 0
         self._lock = threading.Lock()
 
-    def acquire(self, key: str) -> bool:
+    def acquire(self, key: str, capped: bool = True) -> bool:
+        """A slot for ``key``; ``capped=False`` (a trusted proxy: all its clients share its address)
+        skips the per-client cap, never the total."""
         with self._lock:
-            if self._n >= self.total or (self.per_client is not None and self._open.get(key, 0) >= self.per_client):
+            if self._n >= self.total or (capped and self.per_client is not None
+                                         and self._open.get(key, 0) >= self.per_client):
                 return False
             self._n += 1
             self._open[key] = self._open.get(key, 0) + 1

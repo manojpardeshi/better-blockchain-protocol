@@ -612,11 +612,11 @@ Implemented as `sigil/bonds.py` (B1), `Wallet.confirm_unspent` / `Wallet.authori
   configured weaker is refused at start unless the explicit opt-out is given: `--allow-short-horizon`
   (`allow_short_horizon=True`; without `--min-unbond-days` it means no horizon at all, so a late claim
   is still a claim), `--allow-few-auditors` and `--no-deep-confirm` (`allow_shallow=True`), each meant
-  for tests and local testnets and each logged as a warning. **Consequence of the default horizon:**
-  an auditor now refuses a claim against a bond that is already within 90 days of its unbond time,
-  although the equivocation may have happened while the bond still backed the witness; a deployment
-  that wants late claims signed must say so with `--allow-short-horizon` (and `--min-unbond-days` set
-  to the time a claim needs to seal, at least the one-hour expiry window).
+  for tests and local testnets and each logged as a warning. **Consequence of the default horizon, resolved
+  below ("A claim inside the last 90 days"):** an auditor that judged the horizon only at claim time refused a
+  claim against a bond within 90 days of its unbond time although the equivocation may have happened while
+  the bond still backed the witness; it now judges the horizon at the time `f + 1` other members attest, so
+  `--allow-short-horizon` is not the answer to a late claim.
   The auditor's trusted set is its configured directory unless the policy file lists others.
 * **`claim-bond` does not refuse a proof about an unknown constellation itself**; the auditors
   judge (so an operator-made proof fails with the auditors' reasons). It does refuse a proof that
@@ -635,5 +635,59 @@ Implemented as `sigil/bonds.py` (B1), `Wallet.confirm_unspent` / `Wallet.authori
   conversion, not per asset.
 * **Rust.** The Rust daemon implements `GET /v0/bonds` and `--bonds` only (it does not parse the
   document); `tests/test_bonds_wire.py::RustBondsTests` checks the bytes against the Python daemon.
-* **End to end.** The witnesses of X and Y are the in-process witnesses behind the Python
-  `WitnessServer` on loopback (X's equivocator must be a test double); no subprocess daemons.
+* **End to end, in process (B10 and B11 as first written).** `tests/integration/test_bond_claim.py` runs the
+  witnesses of X and Y as in-process witnesses behind the Python `WitnessServer` on loopback (X's equivocator a
+  test double). It stays as the fast regression; it is not the drill.
+* **End to end, real processes (B10 done).** `tests/integration/test_bond_claim_daemons.py` runs the whole path
+  with nothing in process but the double spender: constellation S (n = 4: three honest `sigil-witness` /
+  `witnessd` daemons, `init-store` then `run --bonds`, and one equivocating witness process, the chaos
+  suite's `byzantine.py`, which holds a real member key and now serves `--bonds`), a different constellation Y
+  that homes the four bonds (Rust and Python daemons), three `python -m sigil.auditor run` processes with
+  the secure defaults (no opt-out flag appears in the test), and CLI wallets with encrypted keys. The
+  operator posts with `bond-address`, `pay` and `witnessd bonds-sign`; a holder runs `bonds` (cover 2000 of
+  four 1000 bonds; `needed = 2q - n = 2`); the operator's `unbond` before `T` is refused by Y's witnesses;
+  a payer's `gossip --scan` forms the proof from the votes the equivocator and its honest peers hold, `gossip`
+  spreads it through the Rust and Python daemons' proof stores, and a bystander's `claim-bond` collects the bond
+  (10 % to the claimer, 90 % to the beneficiary, signatures of two of the three auditors). Afterwards
+  `bonds` reports the bond spent with value 0 for every holder (cover falls to 1000), a second claim is
+  refused (`bond already spent`) by `claim-bond` and by every auditor, and the operator's `unbond` fails. Refused,
+  with the same processes: proofs signed by a key that is not in the charter, by another key under the bond's
+  witness, over different sigils or generations or an invented constellation (by `claim-bond` and every
+  auditor); claims paying the claimer everything, a 50/50 split or the claimer as beneficiary (every auditor);
+  and a different claim of a bond while the first claim two auditors signed and nobody submitted is still
+  inside its expiry plus the 120 s margin (BOND-4). The test moves every process's clock with the chaos
+  harness's `skewclock` shim: no sleeping, and no `--allow-short-horizon`. It runs three times, with the
+  equivocator's honest peers Rust and Python, all Rust (home all Python) and all Python (home all Rust).
+  `testnet.drills` has the same flow as drill `bond` (gate B2) and OPERATOR_TESTNET.md lists its commands.
+* **Operator commands added by the real-process run.** The first real-process attempt could not express two
+  steps: there was no way to make an address locked as a bond (`Wallet.address(lock=)` existed, the CLI had
+  no door to it) and no way for the operator to spend a bond it holds (`Wallet.select` only picks `sig`
+  locks, and `pay` never will). `cli bond-address --witness PK --auditor PK ... -k K --unbond-days D` and
+  `cli unbond --bond TID:I` are the two doors. A refused `unbond` leaves its pledge standing (the wallet
+  never signs two spends of a sigil) and the retry repeats the same transition rather than a new one,
+  otherwise the operator is locked out of its own bond for `pledge_ttl + max_skew`.
+* **A claim inside the last 90 days: decided (this was the consequence above).** The unbond horizon is a
+  holder's rule for relying on a bond, and an auditor that applied it at claim time refused every honest
+  claim that arrived late (the real-process test: all three auditors refused with "unbond horizon is shorter
+  than the minimum", the claim a bond holder most wants honoured). Dropping the check would also let a
+  witness that equivocates in the last 90 days be slashed, which is wrong in neither direction for safety,
+  but the horizon then means nothing for the auditor. The rule implemented keeps it where it matters:
+  `Auditor._attested_time` takes the votes that at least `f + 1` members of the constellation *other than the
+  accused* hold for the conflicting sigil at that generation (their own signed votes, read from STATUS) and
+  uses the earliest `time` among them. If the bond is inside the horizon *now* and that time is earlier
+  than now, the horizon is judged at that time: a claim for an equivocation that happened while the bond had
+  90 days or more left is signed even if it is made at 85 days. The accused's own votes are never used for
+  the time (it signs both and can write any `time`; trusting it would let it dodge, by stamping its votes
+  late, or help an operator-made proof); the minimum over `f + 1` reporters includes an honest one, so `f`
+  Byzantine members can only make the time earlier, which helps a true claim and cannot manufacture one
+  (the votes are still a real conflict the constellation's members saw, and `require_real_conflict` still
+  applies). An equivocation made inside the last 90 days, a proof about a sigil nobody else saw, and a claim
+  with fewer than `f + 1` attesting members are all judged at claim time and refused as before.
+  `tests/test_bonds.py::AuditorDefaultsTests` and the real-process test (a late equivocation refused, an early
+  one honoured, at the same bond and clock) cover it. A claim after `T` for an equivocation before it works the
+  same way, while the bond is still unspent.
+* **Deviations found by the real-process run and left as they are.** Detection still needs one wallet that
+  sees both votes: the equivocator's own STATUS shows both, so the payer found the proof by scanning; victims
+  who never compare notes find nothing (§5.1). The test's wallets spread the proof by `gossip` to the honest
+  peers (Rust and Python) and a third party pulled it from them, which shows the daemons accept each other's
+  proofs; a restarted daemon still forgets them (§5.1). No wire format changed.
