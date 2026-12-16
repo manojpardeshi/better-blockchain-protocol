@@ -81,8 +81,9 @@ module is non-vacuous and that its invariant holds on reachable states.
 
 `SigilRotProofs.tla` proves the same safety theorems **under charter rotation**,
 for any number of charter versions (keys may be re-used across versions),
-witnesses per version, sigils, transitions and generations: **3,467 proof
-obligations, all checked by tlapm 1.6.0-pre with `--strict`**, none omitted.
+witnesses per version, sigils, transitions and generations: **3,771 proof
+obligations, checked by tlapm 1.6.0-pre with `--strict`** (see the tlapm build
+note below), none omitted.
 Run it with `SIGIL_ROT_PROOF=1 formal/check.sh`, which also runs its TLC
 instances (CI job `rotation-proof`); it takes tens of minutes, so the default
 run skips both.
@@ -99,8 +100,13 @@ moves forward; it may stay unfrozen in an old version (an ex-member that keeps
 voting), FREEZE there, and ADOPT any later version it is a member of. Per sigil
 it keeps the record of `sigil/witness.py` (gen, tid or NoTid or Contested,
 candidates, abstain, the log of bind/release/seal entries) and performs SPEND,
-RELEASE, the contested RELEASE, the seal-settled contested RELEASE (W9), FREEZE
-and ADOPT with own-vote abstention. ADOPT reads the union of the snapshots of
+RELEASE, the contested RELEASE, the seal-settled contested RELEASE (W9), the
+lone-survivor binding (`LoneSurvivor`: a contested record whose releases left one
+candidate binds to it when the record's own log, read as ADOPT reads it, has it
+as the one live binding at the top, SPEC §5.2 step 2), FREEZE and ADOPT with
+own-vote abstention. `LoneInv` proves the step preserves the invariant (all
+obligations of the lemma proved); it uses the same local test `LoneLocal` as
+the ADOPT rule and adds nothing to the evidence. ADOPT reads the union of the snapshots of
 the honest members of a freezing quorum of the previous version, plus what its
 Byzantine members may add (bind entries for any transition, release entries
 only with a valid death proof, seal entries only with a valid seal). Quorum
@@ -129,7 +135,27 @@ the Bugs 3/4 instance, is opt-in via `SIGIL_TLC_EXTRA` as it takes over 20 minut
 (recovery after rotation, abstention, contested release, lone inheritance and
 seal settlement are all reachable) and that each condition of the rule is
 needed: removing the own-vote condition, the seal-settlement condition or the
-`top <= g + 1` guard, or using the first sibling rule, is caught.
+`top <= g + 1` guard, or using the first sibling rule, is caught. The lone-survivor
+step has its own probe (`MC_rotp_witness_lonesurv`: reached, 66,601 states) and three
+mutants, each caught: without the top-of-evidence condition
+(`MC_rotp_lone_notop_mutant`, `OneSealAcrossVersions` violated, 39,382 states), binding
+next to a dead sibling of its own generation with no seal
+(`MC_rotp_lone_samegen_mutant`, `OneSealAcrossVersions`, 38,705 states) and without the
+own-vote condition (`MC_rotp_lone_noown_mutant`, `HonestNoEquiv`, 153,908 states). The
+proved spec with the new step holds on `MC_rotp.cfg` (192,080 distinct states, depth 21).
+
+**tlapm build.** The `tlapm-1.6.0-pre` tarball is a rolling release and upstream rebuilt it
+after the pin in `formal/check.sh` was taken (its SHA-256 is now `a4805d30cfee…`, the pin is
+`99db29f119cb…`). With the rebuilt tarball, run locally, `SigilRotProofs.tla` checks
+except for **three type-preservation steps** (`TypeOK'` conjuncts of `<1>T`, in the proofs of
+the `Resolve`/`Release`-style lemmas, lines 1284, 1577 and 1724) that time out in Zenon,
+Isabelle and Z3 with the default 5 s limit, and **the same steps fail on the commit before
+the lone-survivor change** (5 timeouts there, 6 with it at the default limit, 3 with `--stretch
+5`): this is the prover build, not the rule. None of the lemma `LoneInv`'s obligations fails.
+The pinned build is no longer downloadable, so these proofs were **not re-checked with it**;
+CI works from its cache of the pinned build. A cold cache fails the hash check by design.
+Before the pin or the cache keys are changed, the three steps need a build-independent proof
+(VERIFICATION §6, `formal/check.sh` header).
 
 ### 1c. Safety under constellation succession, unbounded (`formal/SigilSuccProofs.tla`)
 
@@ -137,9 +163,12 @@ needed: removing the own-vote condition, the seal-settlement condition or the
 constellation succession** (dead-man takeover, [SPEC §5.5](SPEC.md)), for any
 number of charter versions, witnesses per version, successor-committee members,
 sigils, transitions and generations, with keys re-used across versions and
-committees: **4,208 proof obligations, all checked by tlapm 1.6.0-pre with
-`--strict`**, none omitted, in about 16 minutes (970–994 s) from an empty
-fingerprint cache on 4 cores; the whole `SIGIL_SUCC_PROOF=1 formal/check.sh`
+committees: **4,525 proof obligations (4,208 before the lone-survivor step), checked by
+tlapm 1.6.0-pre with `--strict`**, none omitted. The 970–994 s timing (about 16 minutes, from
+an empty fingerprint cache on 4 cores) is for the pinned build and the 4,208-obligation proof;
+with the rebuilt tarball the same proof takes about 7 minutes and **8 type-preservation
+obligations time out, exactly the same 8 on the commit before the lone-survivor step** (§1b,
+"tlapm build"), none in `LoneInv`; the whole `SIGIL_SUCC_PROOF=1 formal/check.sh`
 run, with the base proof and the TLC instances, takes about 19 minutes.
 Run it with `SIGIL_SUCC_PROOF=1 formal/check.sh` (CI job `succession-proof`),
 which also runs its TLC instances.
@@ -730,7 +759,8 @@ code, and now runs as a regression test.
 | chaos | seed 3 ended in about one run in seven with `payment-undelivered`, `final-payment-failed` or `pledge-unsettled`: a quorum seal that included a later-convicted member's vote lost its quorum and the payee refused it for good | `receive` asks the current members to vote the held binding again (`Wallet.reinforce_seals`; `tests/test_seal_reinforcement.py`) |
 | chaos | after a dead-man succession whose release was never mirrored, the record stayed CONTESTED and deep confirmation failed for good; the payer had dropped the death proof when it spent | the payer keeps the proof, bounded, and shows it again before paying (`Wallet.represent_releases`; `tests/test_represent_releases.py`) |
 | chaos | a contested record whose old candidate the proof had killed, with one unsealed candidate left, rejected every spend, so that payment never sealed (`pledge-unsettled`) | a witness binds to the lone survivor under the ADOPT rule (Python and Rust; SPEC §5.2; golden vectors) |
-| chaos | a wallet that had missed a rotation freed a pledge after asking only the retired members (`S6-release-despite-prior-vote`, once in about 130 runs) | `unpledge_if_unbound` learns the newest charter first (`tests/test_review_fixes.py`) |
+| chaos | `S6-release-despite-prior-vote` (once in about 130 runs): a wallet freed a pledge although an honest witness had voted for the transition at a later charter version than the one the wallet used. **Pre-existing** (the deterministic stale-view test fails on be10176) and **the first fix was incomplete**: the charter refresh closed only the plain stale-registry case. Open until now: a refresh that fails, raises or is a no-op (it was swallowed); a rotation completing between the refresh and the sweep; a succession (the members are not frozen and the committee is fenced, so nothing showed the version was over); a record held CONTESTED (STATUS shows the candidate as `tid = contested` and no vote, so the pledge was freed under a candidate that could later be bound and voted). The original run's evidence was lost, so which path it took is **not proven**; the stale-charter and the contested path both fit | `unpledge_if_unbound` fails closed: the refresh must succeed or it errors out; every member and standby is asked `/v0/info` (`frozen`, `fenced`, already on the wire) and any that is retired, or that cannot say, keeps the pledge; a contested STATUS keeps it (`tests/test_pledge_release_currency.py`, 14 tests, 9 fail on be10176). A forged or older charter never changes the registry, and a lying member can only keep a pledge |
+| red team | a payee accepted a never-sealed transition: `Verifier._check_spend` did not require `seal.tid = tid` and `seal.sigil = s`, so a valid seal of T2 filed under the key `(s, T')` made `T'` acceptable (`tests/test_seal_redteam.py`; SPEC §6 rule 4). A payer double-spend against payees that do not deep-confirm (the default) | the validator refuses a seal for another sigil or transition. Python only: the Rust code has no holder verifier |
 
 Compaction (SPEC §5.7, §6.1) added `tests/test_compaction.py` (settlement, forged and
 partial certificates, the signer rules, forged checkpoint sets at ADOPT, a lying predecessor

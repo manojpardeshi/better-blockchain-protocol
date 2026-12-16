@@ -341,6 +341,32 @@ ResolveContested(w, s, b) ==
     /\ ld'   = [ld   EXCEPT ![w][s] = @ \cup { c[2] : c \in cand[w][s] \ {b} }]
     /\ UNCHANGED <<votes, act, kv, adv, frz, lg, fr, sb, sd, hev, mir, fz, sa>>
 
+(* SPEC 5.2 step 2, last sentence (witness.py Witness._lone_survivor,      *)
+(* witness.rs lone_survivor): once the releases left ONE candidate, and the *)
+(* record's own log, read as ADOPT reads it (releases included), has that   *)
+(* candidate as its one live binding at the top of the evidence, the record *)
+(* is bound to it: the record ADOPT would have made of the same evidence.   *)
+(* "Top" is LoneOK's: every other logged bind (dead or alive) is at a lower *)
+(* generation, or at b's when a seal for b exists.  A seal "in the log" of  *)
+(* the code is modelled by the weaker "a seal for b exists" (a superset of  *)
+(* behaviours), and the code's record keeps no seal entry that did not      *)
+(* verify.  The own votes of the key must be at most at b's generation.     *)
+LoneLocal(w, s, b) ==
+    /\ Alive(lg[w][s], ld[w][s]) = {b}
+    /\ \A b2 \in lg[w][s] : b2 # b => (b2[1] < b[1] \/ (Sealed(s, b[1], b[2]) /\ b2[1] = b[1]))
+    /\ \A o \in Own(w, s) : o[1] <= b[1]
+
+LoneSurvivor(w, s, b) ==
+    /\ act[w] /\ ~frz[w]
+    /\ bnd[w][s] = Contested
+    /\ cand[w][s] = {b}
+    /\ LoneLocal(w, s, b)
+    /\ gen'  = [gen  EXCEPT ![w][s] = b[1]]
+    /\ bnd'  = [bnd  EXCEPT ![w][s] = b[2]]
+    /\ cand' = [cand EXCEPT ![w][s] = {}]
+    /\ abst' = [abst EXCEPT ![w][s] = \E o \in Own(w, s) : o[1] = b[1] /\ o[2] # b[2]]
+    /\ UNCHANGED <<votes, act, kv, adv, frz, lg, ld, fr, sb, sd, hev, mir, fz, sa>>
+
 (* SPEC 5.4 FREEZE: stop voting and releasing in this version; hand over   *)
 (* the log.                                                                 *)
 Freeze(w) ==
@@ -465,6 +491,7 @@ HonestNext ==
     \/ \E w \in Honest, s \in Sigils : Release(w, s)
     \/ \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
     \/ \E w \in Honest, s \in Sigils, b \in Nat \X Tids : ResolveContested(w, s, b)
+    \/ \E w \in Honest, s \in Sigils, b \in Nat \X Tids : LoneSurvivor(w, s, b)
     \/ \E w \in Honest : Freeze(w)
     \/ \E w \in Honest, v \in Vers, F \in SUBSET Witnesses,
           XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
@@ -2286,6 +2313,157 @@ LEMMA ResolveInv ==
             <1>SD, <1>VL, <1>FA, <1>FS, <1>SV, <1>EL, <1>SE, <1>LI, <1>VJ, <1>SN,
             <1>FN, <1>MV, <1>SY DEF Inv
 
+(* ------------------------ the lone survivor of a contested record (SPEC 5.2) *)
+LEMMA LoneInv ==
+    ASSUME Inv, NEW w0 \in Honest, NEW s0 \in Sigils, NEW b, LoneSurvivor(w0, s0, b)
+    PROVE  Inv'
+<1> DEFINE ab == \E o \in Own(w0, s0) : o[1] = b[1] /\ o[2] # b[2]
+<1>i. /\ TypeOK /\ VotesShape /\ AdvShape /\ NoEquiv /\ ContestedSilent /\ AbstBound
+      /\ OldVotes /\ CurVote /\ RelDisc /\ LogOK /\ LogDead /\ SnapDead /\ VoteLogged
+      /\ FrozenAdv /\ FrozenStays /\ SnapVotes /\ EvLogged /\ SnapEv /\ Lineage
+      /\ VoteJust /\ SealedNormal
+      /\ FenceShape /\ MirVotes /\ StandbyLin
+    BY DEF Inv
+<1>a. /\ act[w0] /\ ~frz[w0] /\ bnd[w0][s0] = Contested /\ cand[w0][s0] = {b}
+      /\ Alive(lg[w0][s0], ld[w0][s0]) = {b}
+      /\ \A b2 \in lg[w0][s0] :
+            b2 # b => (b2[1] < b[1] \/ (Sealed(s0, b[1], b[2]) /\ b2[1] = b[1]))
+      /\ \A o \in Own(w0, s0) : o[1] <= b[1]
+    BY DEF LoneSurvivor, LoneLocal
+<1>post. /\ gen'  = [gen  EXCEPT ![w0][s0] = b[1]]
+         /\ bnd'  = [bnd  EXCEPT ![w0][s0] = b[2]]
+         /\ cand' = [cand EXCEPT ![w0][s0] = {}]
+         /\ abst' = [abst EXCEPT ![w0][s0] = ab]
+         /\ UNCHANGED <<votes, act, kv, adv, frz, lg, ld, fr, sb, sd, hev, mir, fz, sa>>
+    BY DEF LoneSurvivor
+<1>b. b \in Nat \X Tids /\ b[1] \in Nat /\ b[2] \in Tids BY <1>a, <1>i DEF TypeOK
+<1>gn. gen[w0][s0] \in Nat BY <1>i DEF TypeOK
+<1>gen. \A w \in Honest, s \in Sigils : gen'[w][s] = IF w = w0 /\ s = s0 THEN b[1] ELSE gen[w][s]
+    BY <1>i, <1>post DEF TypeOK
+<1>bnd. \A w \in Honest, s \in Sigils : bnd'[w][s] = IF w = w0 /\ s = s0 THEN b[2] ELSE bnd[w][s]
+    BY <1>i, <1>post DEF TypeOK
+<1>cand. \A w \in Honest, s \in Sigils : cand'[w][s] = IF w = w0 /\ s = s0 THEN {} ELSE cand[w][s]
+    BY <1>i, <1>post DEF TypeOK
+<1>abst. \A w \in Honest, s \in Sigils : abst'[w][s] = IF w = w0 /\ s = s0 THEN ab ELSE abst[w][s]
+    BY <1>i, <1>post DEF TypeOK
+<1>dp. \A t : DeathProof(t)' <=> DeathProof(t) BY <1>post DEF DeathProof
+<1>hv. \A v, w, s, g, t : HV(v, w, s, g, t)' <=> HV(v, w, s, g, t) BY <1>post DEF HV
+<1>ns. \A s, g, t : NSealed(s, g, t)' <=> NSealed(s, g, t) BY <1>post DEF NSealed
+<1>nm. \A v, w, s, g, t : NormalVote(v, w, s, g, t)' <=> NormalVote(v, w, s, g, t)
+    BY <1>post DEF NormalVote
+<1>sl. \A s, g, t : Sealed(s, g, t)' <=> Sealed(s, g, t) BY <1>post DEF Sealed
+<1>T. TypeOK'
+    <2>1. gen' \in [Honest -> [Sigils -> Nat]] BY <1>i, <1>post, <1>b DEF TypeOK
+    <2>2. bnd' \in [Honest -> [Sigils -> Tids \cup {NoTid, Contested}]] BY <1>i, <1>post, <1>b DEF TypeOK
+    <2>3. cand' \in [Honest -> [Sigils -> SUBSET (Nat \X Tids)]] BY <1>i, <1>post DEF TypeOK
+    <2>4. abst' \in [Honest -> [Sigils -> BOOLEAN]] BY <1>i, <1>post DEF TypeOK
+    <2>. QED BY <2>1, <2>2, <2>3, <2>4, <1>i, <1>post DEF TypeOK
+<1>VS. VotesShape' BY <1>i, <1>post DEF VotesShape
+<1>AS. AdvShape' BY <1>i, <1>post DEF AdvShape
+<1>NE. NoEquiv' BY <1>i, <1>hv DEF NoEquiv, HonestNoEquiv
+<1>CS. ContestedSilent'
+    <2> SUFFICES ASSUME NEW w \in Honest, NEW s \in Sigils, act'[w], bnd'[w][s] = Contested
+                 PROVE  \A g \in Nat, t \in Tids : ~HV(kv[w], w, s, g, t)'
+        BY DEF ContestedSilent
+    <2>1. ~(w = w0 /\ s = s0) BY <1>bnd, <1>b, ContestedFresh
+    <2>. QED BY <2>1, <1>bnd, <1>hv, <1>i, <1>post DEF ContestedSilent
+<1>AB. AbstBound'
+    <2> SUFFICES ASSUME NEW w \in Honest, NEW s \in Sigils, act'[w], abst'[w][s]
+                 PROVE  bnd'[w][s] \in Tids
+        BY DEF AbstBound
+    <2>1. CASE w = w0 /\ s = s0 BY <2>1, <1>bnd, <1>b
+    <2>2. CASE ~(w = w0 /\ s = s0) BY <2>2, <1>abst, <1>bnd, <1>i, <1>post DEF AbstBound
+    <2>. QED BY <2>1, <2>2
+<1>OV. OldVotes'
+    <2> SUFFICES ASSUME NEW w \in Honest, NEW s \in Sigils, NEW v \in Vers, NEW g \in Nat,
+                        NEW t \in Tids, act'[w], HV(v, w, s, g, t)', v < kv'[w]
+                 PROVE  \/ bnd'[w][s] = Contested
+                        \/ g < gen'[w][s]
+                        \/ g = gen'[w][s] /\ bnd'[w][s] \in Tids /\ (bnd'[w][s] = t \/ abst'[w][s])
+        BY DEF OldVotes
+    <2>0. HV(v, w, s, g, t) /\ act[w] /\ v < kv[w] BY <1>hv, <1>post
+    <2>1. CASE w = w0 /\ s = s0
+        <3>1. <<g, t>> \in Own(w0, s0) BY <2>0, <2>1, OwnHV DEF HV
+        <3>2. g <= b[1] BY <3>1, <1>a
+        <3>3. CASE g < b[1] BY <3>3, <2>1, <1>gen
+        <3>4. CASE g = b[1] /\ t = b[2] BY <3>4, <2>1, <1>gen, <1>bnd, <1>b
+        <3>5. CASE g = b[1] /\ t # b[2]
+            <4>1. ab BY <3>1, <3>5
+            <4>. QED BY <4>1, <3>5, <2>1, <1>gen, <1>bnd, <1>abst, <1>b
+        <3>. QED BY <3>2, <3>3, <3>4, <3>5, <1>b
+    <2>2. CASE ~(w = w0 /\ s = s0) BY <2>0, <2>2, <1>gen, <1>bnd, <1>abst, <1>i DEF OldVotes
+    <2>. QED BY <2>1, <2>2
+<1>CV. CurVote'
+    <2> SUFFICES ASSUME NEW w \in Honest, NEW s \in Sigils, NEW g \in Nat, NEW t \in Tids,
+                        act'[w], HV(kv[w], w, s, g, t)'
+                 PROVE  \/ g < gen'[w][s] /\ DeathProof(t)'
+                        \/ g = gen'[w][s] /\ bnd'[w][s] = t
+        BY DEF CurVote
+    <2>0. act[w] /\ HV(kv[w], w, s, g, t) BY <1>hv, <1>post
+    <2>1. ~(w = w0 /\ s = s0) BY <2>0, <1>a, <1>i DEF ContestedSilent
+    <2>2. \/ g < gen[w][s] /\ DeathProof(t)
+          \/ g = gen[w][s] /\ bnd[w][s] = t
+        BY <2>0, <1>i DEF CurVote
+    <2>. QED BY <2>1, <2>2, <1>gen, <1>bnd, <1>dp
+<1>RD. RelDisc' BY <1>i, <1>hv, <1>dp DEF RelDisc
+<1>LO. LogOK'
+    <2> SUFFICES ASSUME NEW w \in Honest, NEW s \in Sigils, act'[w], NEW b2 \in lg'[w][s]
+                 PROVE  \/ DeathProof(b2[2])' /\ b2[1] < gen'[w][s]
+                        \/ b2[1] = gen'[w][s] /\ bnd'[w][s] = b2[2]
+                        \/ bnd'[w][s] = Contested /\ b2 \in cand'[w][s] /\ b2[1] <= gen'[w][s]
+                        \/ /\ b2[1] = gen'[w][s] /\ bnd'[w][s] \in Tids /\ DeathProof(b2[2])'
+                           /\ NSealed(s, gen[w][s], bnd[w][s])'
+        BY DEF LogOK
+    <2>0. b2 \in lg[w][s] /\ act[w] BY <1>post
+    <2>t. b2[1] \in Nat /\ b2[2] \in Tids /\ b2 = <<b2[1], b2[2]>> BY <2>0, <1>i DEF TypeOK
+    <2>1. CASE w = w0 /\ s = s0
+        <3>g. gen'[w0][s0] = b[1] /\ bnd'[w0][s0] = b[2] BY <1>gen, <1>bnd
+        (* Every logged bind other than b is dead (it is not alive) and below *)
+        (* b's generation, or at it with a seal for b.                        *)
+        <3>1. b2 # b => DeathProof(b2[2])
+            <4>1. SUFFICES ASSUME b2 # b PROVE DeathProof(b2[2]) OBVIOUS
+            <4>2. b2[2] \in ld[w0][s0] BY <4>1, <2>0, <2>1, <1>a DEF Alive
+            <4>. QED BY <4>2, <2>0, <2>1, <1>i DEF LogDead
+        <3>2. CASE b2 = b BY <3>2, <3>g, <2>1
+        <3>3. CASE b2 # b /\ b2[1] < b[1] BY <3>1, <3>3, <3>g, <1>dp, <2>1
+        <3>4. CASE b2 # b /\ b2[1] = b[1]
+            <4>1. Sealed(s0, b[1], b[2]) BY <3>4, <2>0, <2>1, <1>a
+            <4>2. NSealed(s0, b[1], b[2]) BY <4>1, <1>b, <1>i DEF SealedNormal
+            <4>3. NSealed(s0, b[1], b[2])' BY <4>2, <1>ns
+            <4>4. b2[2] # b[2] BY <3>4, <2>t, <1>b
+            <4>. QED BY <3>1, <3>4, <4>3, <3>g, <1>dp, <1>b, <2>1
+        <3>5. CASE b2 # b /\ b2[1] > b[1]
+            BY <3>5, <2>0, <2>1, <2>t, <1>a, <1>b
+        <3>. QED BY <3>2, <3>3, <3>4, <3>5, <2>t, <1>b
+    <2>2. CASE ~(w = w0 /\ s = s0)
+        <3>1. \/ DeathProof(b2[2]) /\ b2[1] < gen[w][s]
+              \/ b2[1] = gen[w][s] /\ bnd[w][s] = b2[2]
+              \/ bnd[w][s] = Contested /\ b2 \in cand[w][s] /\ b2[1] <= gen[w][s]
+              \/ /\ b2[1] = gen[w][s] /\ bnd[w][s] \in Tids /\ DeathProof(b2[2])
+                 /\ NSealed(s, gen[w][s], bnd[w][s])
+            BY <2>0, <1>i DEF LogOK
+        <3>2. gen'[w][s] = gen[w][s] /\ bnd'[w][s] = bnd[w][s] /\ cand'[w][s] = cand[w][s]
+            BY <2>2, <1>gen, <1>bnd, <1>cand
+        <3>. QED BY <3>1, <3>2, <1>dp, <1>ns
+    <2>. QED BY <2>1, <2>2
+<1>LD. LogDead' BY <1>i, <1>post, <1>dp DEF LogDead
+<1>SD. SnapDead' BY <1>i, <1>post, <1>dp DEF SnapDead
+<1>VL. VoteLogged' BY <1>i, <1>post, <1>hv DEF VoteLogged
+<1>FA. FrozenAdv' BY <1>i, <1>post DEF FrozenAdv
+<1>FS. FrozenStays' BY <1>i, <1>post DEF FrozenStays
+<1>SV. SnapVotes' BY <1>i, <1>post, <1>hv DEF SnapVotes
+<1>EL. EvLogged' BY <1>i, <1>post DEF EvLogged
+<1>SE. SnapEv' BY <1>i, <1>post DEF SnapEv
+<1>LI. Lineage' BY <1>i, <1>post DEF Lineage, Covers
+<1>VJ. VoteJust' BY <1>i, <1>hv, <1>nm, <1>ns DEF VoteJust
+<1>SN. SealedNormal' BY <1>i, <1>sl, <1>ns DEF SealedNormal
+<1>FN. FenceShape' BY <1>i, <1>post DEF FenceShape
+<1>MV. MirVotes' BY <1>i, <1>hv, <1>post DEF MirVotes, MirQ
+<1>SY. StandbyLin' BY <1>i, <1>post DEF StandbyLin, Covers
+<1>. QED BY <1>T, <1>VS, <1>AS, <1>NE, <1>CS, <1>AB, <1>OV, <1>CV, <1>RD, <1>LO, <1>LD,
+            <1>SD, <1>VL, <1>FA, <1>FS, <1>SV, <1>EL, <1>SE, <1>LI, <1>VJ, <1>SN,
+            <1>FN, <1>MV, <1>SY DEF Inv
+
 (* --------------------------------------------------------------- Freeze  *)
 LEMMA FreezeInv ==
     ASSUME Inv, NEW w0 \in Honest, Freeze(w0)
@@ -3311,8 +3489,10 @@ LEMMA NextInv == Inv /\ [Next]_vars => Inv'
     BY <1>13, ByzVoteInv
 <1>14. CASE UNCHANGED vars
     BY <1>14, StutterInv
+<1>15. CASE \E w \in Honest, s \in Sigils, b \in Nat \X Tids : LoneSurvivor(w, s, b)
+    BY <1>15, LoneInv
 <1>. QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9, <1>10, <1>11, <1>12,
-            <1>13, <1>14 DEF Next, HonestNext
+            <1>13, <1>14, <1>15 DEF Next, HonestNext
 
 -----------------------------------------------------------------------------
 (* =====================  PART D: MAIN THEOREMS (unbounded)  =============== *)

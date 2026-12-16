@@ -61,6 +61,16 @@ All notable changes to this project are documented in this file. The format is b
   process serves `--bonds`.
 
 ### Fixed
+- **A payee accepted a seal for another transition.** `Verifier._check_spend` did not check `seal.sigil` and
+  `seal.tid` against the spend it validated, so a valid seal of T2 filed under `(s, T')` made a never-sealed `T'`
+  acceptable to a payee that does not deep-confirm. It now refuses (SPEC §6 rule 4; `tests/test_seal_redteam.py`).
+- **Pledge release (SPEC §4 rule 3) fails closed** (`S6-release-despite-prior-vote`, pre-existing; the charter refresh
+  closed only the plain case): `unpledge_if_unbound` keeps the pledge when the refresh fails, when a member or
+  standby reports it is retired (`frozen` / `fenced` in `/v0/info`, new `retired()` on the member clients), and when a
+  record is contested (`tests/test_pledge_release_currency.py`).
+- The rotation and succession TLA+ specs and TLAPS proofs contain the lone-survivor binding (SPEC §5.2), with a
+  reachability probe and three mutants (`formal/MC_rotp_lone_*`); golden vector scenario M pins that an unsealed
+  same-generation sibling stays contested.
 - `Wallet.unpledge_if_unbound` learns the newest charter (`refresh_charters`) before its all-member STATUS sweep: a wallet that had missed a rotation freed a pledge after asking only the retired members (chaos `S6-release-despite-prior-vote`, once in about 130 runs; `tests/test_review_fixes.py`).
 - **Three wallet and witness liveness gaps behind the chaos seed-3 failures** (`payment-undelivered`, `final-payment-failed`,
   `pledge-unsettled`; about one run in seven before; none in 34 runs afterwards, ten of them consecutive on the final code, and seeds 1-10 clean; no safety violation in either case). The
