@@ -461,14 +461,15 @@ to reproduce". CONTRIBUTING.md lists the day-to-day subset.
 Each of these is a statement that the project has **not** done something. Do
 not infer that it works.
 
-* **Docker images were never built.** `Dockerfile`, `Dockerfile.rust` and the
-  compose files are checked by `docker compose config` only (deploy/README
-  "What was and was not tested"). The compose smoke test is opt-in
-  (`SIGIL_COMPOSE_SMOKE=1`) and has not been run by the authors of this package
-  for this candidate.
-* **systemd units were not verified on a host.** `systemd-analyze verify` and
-  `security --offline` only. No unit has been started on a live host; the
-  hardening options may break a daemon on some kernel or library combinations.
+* **Images, compose files and systemd units are executed only by the `containers` CI job.**
+  That job (`.github/workflows/test.yml`; scripts in `deploy/tests/`, summary in deploy/README
+  "What is tested") builds `Dockerfile` and `Dockerfile.rust`, runs the four-witness compose
+  lifecycle (payment, SIGKILL, down and up, a deleted data volume is refused and not re-created),
+  the Rust image with TLS and an admin listener, `deploy/compose/docker-compose.witness.yml`, and
+  the Rust systemd unit on a hosted runner (`init-store`, start, restart, SIGKILL, lost store). Until
+  that job has passed on the candidate commit, treat all of it as unexecuted. Even then the
+  Python unit is verified statically only, and nothing was run on an operator's own host, kernel,
+  certificate authority or monitoring: the hardening options may still break a daemon there.
 * **Kani was not re-run after the `ed25519-dalek` 3 upgrade**, and the Kani and
   fuzz results quoted in VERIFY_RUST predate it.
 * **The nightly fuzz and Kani workflow (`nightly-verify.yml`) has never

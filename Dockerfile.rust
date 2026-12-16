@@ -5,6 +5,7 @@
 # Build stage: the pinned dependency set (--locked) compiled in release mode. The runtime image
 # keeps only the binary, CA certificates (for system trust when a standby probes https:// members)
 # and curl (for the healthcheck); it runs as an unprivileged user with its state in /data.
+# rust:1 is the current stable toolchain (the workspace needs 1.89, rust/Cargo.toml; cargo refuses an older one).
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY rust/ rust/

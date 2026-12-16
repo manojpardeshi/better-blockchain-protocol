@@ -4,7 +4,8 @@
 # a constellation. See deploy/README.md.
 #
 #   cp .env.example .env && $EDITOR .env          # SIGIL_CONSTELLATION, SIGIL_PUBLIC_HOST
-#   (create ./secrets/*, ./config/registry.json)
+#   (create ./secrets/{witness-key.json,tls.crt,tls.key,admin-token} and ./config/registry.json; both
+#    directories can be elsewhere: SIGIL_SECRETS_DIR / SIGIL_CONFIG_DIR in .env)
 #   docker compose -f docker-compose.witness.yml run --rm --no-deps witness init-store \
 #       --key=/run/secrets/witness_key --registry=/config/registry.json \
 #       --constellation=$SIGIL_CONSTELLATION --store=/data/witness.redb     # ONCE, first start only
@@ -49,7 +50,7 @@ services:
       - "127.0.0.1:7900:7900"                # operator listener: this host's loopback only
     volumes:
       - witness-data:/data
-      - ./config:/config:ro
+      - ${SIGIL_CONFIG_DIR:-./config}:/config:ro
     secrets: [witness_key, tls_cert, tls_key, admin_token]
     environment:
       # The healthcheck below verifies the certificate clients see. Without a public CA, point this at
@@ -66,13 +67,13 @@ services:
 # container user (uid 10001): `chown 10001 secrets/* && chmod 0400 secrets/*`.
 secrets:
   witness_key:
-    file: ./secrets/witness-key.json
+    file: ${SIGIL_SECRETS_DIR:-./secrets}/witness-key.json
   tls_cert:
-    file: ./secrets/tls.crt
+    file: ${SIGIL_SECRETS_DIR:-./secrets}/tls.crt
   tls_key:
-    file: ./secrets/tls.key
+    file: ${SIGIL_SECRETS_DIR:-./secrets}/tls.key
   admin_token:
-    file: ./secrets/admin-token
+    file: ${SIGIL_SECRETS_DIR:-./secrets}/admin-token
 
 volumes:
   witness-data:

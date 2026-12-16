@@ -188,3 +188,73 @@ jobs:
             soak.json
             wire.json
           if-no-files-found: ignore
+
+  # Executes what the repository ships for deployment, which nothing else does: the two Dockerfiles, the
+  # four-witness docker-compose.yml, the one-operator compose template and the systemd units (deploy/README.md,
+  # "What is tested"). The logic lives in scripts that also run locally (deploy/tests/); each step is independent
+  # (a failing step does not hide the next) and prints container logs / the journal when it fails.
+  containers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - uses: docker/setup-buildx-action@v3
+      # Dockerfile.rust: `cargo build --release --locked` (MSRV 1.89, rust/Cargo.toml; the rust:1 base is the
+      # current stable). Layers are cached in the GitHub Actions cache; the image is loaded into the local
+      # daemon as sigil-witness-rust, which the smoke tests and docker-compose.witness.yml use.
+      - name: Build Dockerfile.rust
+        id: rustimage
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.rust
+          load: true
+          push: false
+          tags: sigil-witness-rust
+          cache-from: type=gha,scope=rust-witness
+          cache-to: type=gha,scope=rust-witness,mode=max
+      - name: Rust image - init-store, TLS, admin listener, healthcheck, restart, lost volume
+        if: ${{ !cancelled() && steps.rustimage.outcome == 'success' }}
+        run: python deploy/tests/container_smoke.py image
+      - name: Compose template (deploy/compose/docker-compose.witness.yml) - the same, through the file
+        if: ${{ !cancelled() && steps.rustimage.outcome == 'success' }}
+        run: python deploy/tests/container_smoke.py compose
+      # Dockerfile (Python witness) and the 4-witness docker-compose.yml: build, payment end to end, SIGKILL and
+      # restart on the same volume, down + up, a lost data volume is not re-created (witness refuses, quorum holds).
+      - name: Four-witness compose lifecycle (Python image)
+        if: ${{ !cancelled() }}
+        run: python -m unittest -v tests.integration.test_daemon_ops.DockerComposeTests
+        env:
+          SIGIL_COMPOSE_SMOKE: "1"
+      - name: Static checks of the compose files
+        if: ${{ !cancelled() }}
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          printf 'SIGIL_CONSTELLATION=x\nSIGIL_PUBLIC_HOST=localhost\n' > "$RUNNER_TEMP/compose.env"
+          docker compose --env-file "$RUNNER_TEMP/compose.env" -f deploy/compose/docker-compose.witness.yml config --quiet
+      - name: systemd units - systemd-analyze verify, security report
+        if: ${{ !cancelled() }}
+        run: deploy/tests/systemd_smoke.sh verify
+      - name: Take the binary out of the image
+        id: binary
+        if: ${{ !cancelled() && steps.rustimage.outcome == 'success' }}
+        run: |
+          docker create --name sigil-extract sigil-witness-rust
+          docker cp sigil-extract:/usr/local/bin/sigil-witness "$RUNNER_TEMP/sigil-witness"
+          docker rm sigil-extract
+          "$RUNNER_TEMP/sigil-witness" --help | head -n 3
+      # deploy/README.md "First start", literally, for the Rust unit: credentials, init-store, systemctl start,
+      # HTTPS and admin checks, restart, SIGKILL, preflight, then a deleted store must be refused.
+      - name: systemd service - first start, restart, kill, lost store
+        if: ${{ !cancelled() && steps.binary.outcome == 'success' }}
+        run: deploy/tests/systemd_smoke.sh service "$RUNNER_TEMP/sigil-witness"
+      - name: Docker state on failure
+        if: failure()
+        run: |
+          docker ps -a
+          docker volume ls
+          docker images

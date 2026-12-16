@@ -112,7 +112,7 @@ the witness from its store and serves until SIGTERM/SIGINT; it refuses a missing
 
 ```bash
 docker compose up -d --build
-docker compose run --rm --entrypoint cat init /net/directory.json > directory.json   # host URLs 127.0.0.1:7001-7004
+docker compose run --rm -T --entrypoint cat init /net/directory.json > directory.json   # host URLs 127.0.0.1:7001-7004
 docker compose kill -s SIGKILL witness2 && docker compose start witness2           # crash + restart
 docker compose down            # keeps keys and stores; `down -v` wipes them
 ```
