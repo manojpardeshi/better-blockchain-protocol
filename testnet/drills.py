@@ -18,6 +18,10 @@ would run it. The drills, in order (later ones reuse the funds and witnesses of 
 ``lost_store_quarantine``  a witness whose store is gone: refused by default (``run`` needs the store
                            ``init-store`` made, with or without the legacy flag); and, recorded as a
                            FINDING, what an operator's explicit ``init-store`` on the lost path does.
+``bond``                   (gate B2, on a second testnet of its own: the bonded witnesses' constellation S
+                           and a bond home Y, plus three auditor processes with the secure defaults) post and
+                           publish a bond for every witness of S, verify the cover as a holder, make one witness
+                           equivocate, collect its bond as a third party, and record before/after cover.
 
 The result is JSON on ``--out`` (schema_version 1): per drill ``passed``, the gate it evidences,
 step-by-step observations and, where a drill found something an operator must know, ``findings``.
@@ -26,9 +30,11 @@ substitute for the external, independently operated parts of gates A2 to A4 (doc
 """
 
 import argparse
+import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -38,11 +44,14 @@ import time
 import urllib.request
 from datetime import datetime, timezone
 
-from sigil import wallet_store
-from sigil.server import RemoteWitness
+from bench.common import manual_spend
+from sigil import KeyPair, Wallet, locks, model, wallet_store
+from sigil.server import RemoteNetwork, RemoteWitness
+from sigil.wallet import request_seal
 from sigil.witness import Rejected
+from sigil.witnessd import load_key
 
-from .launcher import ROOT, Testnet, _env
+from .launcher import ROOT, Testnet, _env, _witnessd
 
 SCHEMA_VERSION = 1
 PASSPHRASE = "drill passphrase, not a secret"
@@ -70,6 +79,8 @@ class Drills:
             f.write(PASSPHRASE + "\n")
         self.asset = None
         self.log: list = []  # the current drill's observations
+        self._commands: list | None = None  # while set, every command run is recorded here (bond drill)
+        self._subst: dict = {}
 
     # ----------------------------------------------------------------- helpers
 
@@ -80,7 +91,7 @@ class Drills:
         return os.path.join(self.work, "wallets", name)
 
     def cli(self, wallet: str, *args: str, offline: bool = False, expect_error: str | bool | None = None,
-            passphrase: bool = True, wallet_path: str | None = None, timeout: float = 90):
+            passphrase: bool = True, wallet_path: str | None = None, timeout: float = 90, record: bool = True):
         """One ``sigil.cli`` process. Returns its JSON result, or the error object when ``expect_error``."""
         cmd = [sys.executable, "-m", "sigil.cli", "--wallet", wallet_path or self.wallet_dir(wallet)]
         if passphrase:
@@ -88,6 +99,8 @@ class Drills:
         if not offline:
             cmd += ["--directory", self.directory_file]
         cmd += list(args)
+        if self._commands is not None and record:
+            self._commands.append(self.render(["python", "-m", "sigil.cli", *cmd[3:]]))
         r = subprocess.run(cmd, cwd=ROOT, env=_env(), capture_output=True, text=True, timeout=timeout,
                            stdin=subprocess.DEVNULL)
         if expect_error is not None:
@@ -102,6 +115,16 @@ class Drills:
             return error
         expect(r.returncode == 0, f"{args[0]} failed: {(r.stderr or r.stdout)[:400]}")
         return json.loads(r.stdout)
+
+    def render(self, argv: list) -> str:
+        """A command line for the record, with this run's paths, keys and ids replaced by the names the
+        runbook (docs/OPERATOR_TESTNET.md) uses."""
+        text = " ".join(argv)
+        for value, name in sorted(self._subst.items(), key=lambda kv: -len(kv[0])):
+            text = text.replace(value, name)
+        # The four witnesses and bonds are done one after the other by the same command: one line for all.
+        text = re.sub(r"\$(WITNESS|BOND)\d", r"$\1", text)
+        return re.sub(r"(bond-address|bond-payment|bonds)-\d\.json", r"\1.json", text)
 
     def address_file(self, wallet: str, label: str) -> str:
         path = os.path.join(self.work, f"{wallet}-address-{label}.json")
@@ -346,6 +369,192 @@ class Drills:
         self.tn.wait_ready(victim)
         expect(RemoteWitness(self.tn.url(victim), timeout=3).status(sigil)["votes"], "the original store did not come back")
 
+    # ------------------------------------------------------------------- bonds
+
+    BOND_AMOUNT = 1000
+    BOND_DAYS = 100
+
+    def drill_bond(self):
+        """Gate B2: post, publish, verify and COLLECT a witness bond, the claim drill of docs/OPERATOR_TESTNET.md.
+
+        A second testnet of its own (so the drills above keep their one constellation): S, four witnesses of
+        which the last is the chaos suite's equivocating witness process holding a real member key, and Y, the
+        bond home, with no member in common. Three auditor processes run with the secure defaults. Every wallet
+        action is a ``sigil.cli`` process with encrypted keys; the only library code is the double spender
+        (the CLI never signs two spends of one coin). The commands run are recorded in the result.
+        """
+        net = Testnet(os.path.join(self.work, "bond-net"))
+        S, Y = net.create(constellations=2, witnesses=4)
+        s_idx = [i for i, w in enumerate(net.witnesses) if w["cid"] == S]
+        byz = s_idx[3]
+        net.witnesses[byz]["byzantine"] = True
+        bond_files = {i: os.path.join(self.work, f"bonds-{n}.json") for n, i in enumerate(s_idx)}
+        for i in s_idx:
+            net.witnesses[i]["args"] = ["--bonds", bond_files[i]]
+        net._save()
+        saved = (self.tn, self.directory_file, self.cids)
+        self.tn, self.directory_file, self.cids = net, net.path("directory.json"), [S, Y]
+        commands: list = []
+        self._commands = commands
+        try:
+            net.start_all()
+            return self._bond_drill(net, S, Y, s_idx, byz, bond_files, commands)
+        finally:
+            self._commands = None
+            net.stop_all(signal.SIGKILL)
+            self.tn, self.directory_file, self.cids = saved
+
+    def _bond_drill(self, net, S, Y, s_idx, byz, bond_files, commands):
+        pk = {i: load_key(net.witnesses[i]["key"]).pk for i in s_idx}
+        self._subst = {self.passphrase_file: "$PASSFILE", self.directory_file: "$DIR",
+                       self.work + "/wallets/": "$WALLETS/", self.work + "/": "$WORK/", S: "$S", Y: "$Y",
+                       **{pk[i]: f"$WITNESS{n}_PK" for n, i in enumerate(s_idx)},
+                       **{net.witnesses[i]["key"]: f"$WITNESS{n}_KEY" for n, i in enumerate(s_idx)}}
+        for who, home, other in (("b-op", Y, S), ("b-bob", S, Y), ("b-carol", S, Y), ("b-dave", Y, S)):
+            self.cli(who, "init", "--home", home)
+            self.cli(who, "trust", other)
+        self.note("wallets of the operator, two payers and a third party initialised (encrypted keys)",
+                  operator_home="Y", payers_home="S", third_party_home="Y")
+        auditors = net.start_auditors(3, {"beneficiary": {"home": Y, "lock": locks.sig(KeyPair.generate().pk)},
+                                          "claimer_bps": 1000, "require_real_conflict": True})
+        urls = [a["url"] for a in auditors]
+        self._subst.update({a["pk"]: f"$AUDITOR{n}_PK" for n, a in enumerate(auditors)})
+        self._subst.update({a["url"]: f"$AUDITOR{n}_URL" for n, a in enumerate(auditors)})
+        self.note("three auditors running with the secure defaults (no opt-out flag)", auditors=[a["pk"] for a in auditors])
+        # 1. Post: one bond per witness of S, at Y, by the operator's CLI wallet.
+        asset = self.cli("b-op", "issue", "STAKE", str(self.BOND_AMOUNT * 4), "--home", Y)["asset"]
+        self._subst[asset] = "$ASSET"
+        refs = {}
+        for i in s_idx:
+            args = ["--witness", pk[i], "-k", "2", "--unbond-days", str(self.BOND_DAYS)]
+            for a in auditors:
+                args += ["--auditor", a["pk"]]
+            addr = os.path.join(self.work, f"bond-address-{i}.json")
+            with open(addr, "w") as f:
+                json.dump(self.cli("b-op", "bond-address", *args), f)
+            out = os.path.join(self.work, f"bond-payment-{i}.json")
+            self.cli("b-op", "pay", addr, asset, str(self.BOND_AMOUNT), "--out", out)
+            with open(out) as f:
+                refs[i] = json.load(f)["refs"][0]
+        self._subst.update({f"{r['tx']}:{r['i']}": f"$BOND{n}" for n, r in enumerate(refs.values())})
+        self.note("bonds posted at Y: one per witness of S, 100 days to the unbond time, 3 auditors, k = 2",
+                  bonds=[f"{r['tx']}:{r['i']}" for r in refs.values()])
+        # 2. Publish: bonds-sign, which the daemons serve from --bonds (re-read on each request, no restart).
+        dossier = os.path.join(self.work, "operator-dossier.json")
+        with open(dossier, "w") as f:
+            json.dump(self.cli("b-op", "export-dossier", passphrase=False), f)
+        for i in s_idx:
+            ref = refs[i]
+            cmd = ["bonds-sign", "--key", net.witnesses[i]["key"], "--constellation", S, "--bond", f"{ref['tx']}:{ref['i']}",
+                   "--dossier", dossier, "--out", bond_files[i]]
+            commands.append(self.render(["python", "-m", "sigil.witnessd", *cmd]))
+            _witnessd(*cmd)
+        # 3. Verify as a holder: cover before.
+        export = os.path.join(self.work, "bonds")
+        before = self.cli("b-dave", "bonds", S, "--export-dir", export)
+        expect(all(w["bonds"] and w["bonds"][0]["ok"] for w in before["witnesses"]), f"a bond does not verify: {before}")
+        expect(sum(before["cover"].values()) == 2 * self.BOND_AMOUNT and before["unbonded"] == [],
+               f"unexpected cover before: {before['cover']}")
+        bond_file = os.path.join(export, next(n for n in os.listdir(export) if n.startswith(pk[byz][:12])))
+        self._subst[bond_file] = "$BOND_FILE"
+        self.note("holder verified all four bonds", cover=before["cover"], needed=before["needed"], n=before["n"])
+        # 4. The operator cannot unbond early: the bond home's witnesses refuse.
+        r = refs[byz]
+        self.cli("b-op", "unbond", "--bond", f"{r['tx']}:{r['i']}", expect_error="SealFailed")
+        self.note("the operator's early unbond was refused by the bond home (SealFailed), the bond is untouched")
+        # 5. One witness equivocates (the process votes for both of two conflicting spends).
+        payment, proof_tids = self._double_spend(net, S, byz, pk[byz])
+        self.cli("b-bob", "receive", payment)
+        found = self.cli("b-bob", "gossip", "--scan", "10")
+        expect(found["new_proofs"] == [pk[byz]], f"the payer found no proof: {found}")
+        expect(self.cli("b-carol", "gossip")["new_proofs"] == [pk[byz]], "gossip did not spread the proof")
+        proofs = os.path.join(self.work, "proofs.json")
+        self.cli("b-bob", "gossip", "--out", proofs)
+        with open(proofs) as f:
+            proof = json.load(f)["proofs"][0]
+        proof_hash = hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.note("conflicting votes found by a payer, spread by gossip", proof_sha256=proof_hash, tids=sorted(proof_tids))
+        # 6. A single auditor cannot sign; a proof on an invented constellation is refused by every auditor.
+        receipt = os.path.join(self.work, "receipt.json")
+        err = self.cli("b-dave", "claim-bond", "--bond", bond_file, "--gossip", "--out", receipt, "--auditor", urls[0],
+                       expect_error="CliError")
+        expect("only 1 of the 2" in err["message"], f"one auditor alone: {err['message']}")
+        invented = os.path.join(self.work, "invented-proof.json")
+        with open(invented, "w") as f:
+            json.dump(self._invented_proof(net.witnesses[byz]["key"], pk[byz]), f)
+        err = self.cli("b-dave", "claim-bond", "--bond", bond_file, "--proof", invented, "--out", receipt,
+                       *sum((["--auditor", u] for u in urls), []), expect_error="CliError")
+        expect("only 0 of the 2" in err["message"] and "known charter" in err["message"],
+               f"an invented constellation: {err['message']}")
+        self.note("one auditor alone refused (nothing spent); a proof on an invented constellation refused by every auditor")
+        # 7. Collect as a third party.
+        claim = self.cli("b-dave", "claim-bond", "--bond", bond_file, "--gossip", "--out", receipt,
+                         *sum((["--auditor", u] for u in urls), []))
+        expect((claim["claimer"]["amount"], claim["beneficiary"]["amount"]) == (100, 900), f"shares: {claim}")
+        expect(self.balance_of("b-dave", asset) == 100, "the claimer was not paid its share")
+        sigs = self._claim_signatures(claim["tid"])
+        expect(set(sigs) == set(claim["auditors"]) and len(sigs) >= 2, f"auditor signatures: {sigs}")
+        self.note("bond collected by a third party", claim_tid=claim["tid"], claimer=claim["claimer"],
+                  beneficiary={k: claim["beneficiary"][k] for k in ("ref", "amount")}, auditors=sorted(sigs))
+        # 8. After: spent for every holder, cover down, a second claim refused.
+        after = {}
+        for who in ("b-bob", "b-carol", "b-dave", "b-op"):
+            rep = self.cli(who, "bonds", S, "--min-unbond-days", "90")
+            spent = next(w for w in rep["witnesses"] if w["witness"] == pk[byz])["bonds"][0]
+            expect((spent["unspent"], spent["value"]) == (False, 0), f"{who} still sees the bond: {spent}")
+            expect(rep["unbonded"] == [pk[byz]], f"{who}: unbonded {rep['unbonded']}")
+            after[who] = rep["cover"]
+        expect(len({json.dumps(c, sort_keys=True) for c in after.values()}) == 1
+               and sum(after["b-dave"].values()) == self.BOND_AMOUNT, f"cover after: {after}")
+        err = self.cli("b-carol", "claim-bond", "--bond", bond_file, "--gossip", "--out", receipt + ".again",
+                       *sum((["--auditor", u] for u in urls), []), expect_error="CliError")
+        expect("bond already spent" in err["message"], f"second claim: {err['message']}")
+        self.note("every holder sees the bond spent (value 0); a second claim is refused", cover_after=after["b-dave"])
+        return {"bond_ids": [f"{r['tx']}:{r['i']}" for r in refs.values()],
+                "equivocator_bond": f"{refs[byz]['tx']}:{refs[byz]['i']}", "accused": pk[byz], "proof_sha256": proof_hash,
+                "claim_tid": claim["tid"], "auditor_signatures": sigs, "cover_before": before["cover"],
+                "cover_after": after["b-dave"], "commands": list(dict.fromkeys(commands))}
+
+    def _double_spend(self, net, S, byz, byz_pk) -> tuple:
+        """Mallory (library code: the CLI wallet never signs two spends of one coin) pays Bob; the equivocating
+        witness is also asked to vote for a payment to Carol. Returns Bob's payment file and the two tids."""
+        rn = RemoteNetwork(net.directory())
+        mallory = Wallet("mallory", rn, S)
+        usd = mallory.issue("USD", 100)
+        refs, _ = mallory.select(usd, 100)
+        bob = self.cli("b-bob", "address", "--home", S, record=False)
+        carol = self.cli("b-carol", "address", "--home", S, record=False)
+        h1, b1, u1, r1 = manual_spend(mallory, refs, [model.parcel(S, usd, 100, bob["lock"], bob["salt"])])
+        h2, _b2, _u2, r2 = manual_spend(mallory, refs, [model.parcel(S, usd, 100, carol["lock"], carol["salt"])])
+        mallory.dossier.add_seal(request_seal(rn, r1[0]))
+        mallory.dossier.add_transition(h1, b1, u1)
+        v2 = RemoteWitness(net.url(byz)).spend(r2[0])
+        expect(v2["witness"] == byz_pk and v2["tid"] == model.transition_id(h2), "the equivocator did not vote twice")
+        tid1 = model.transition_id(h1)
+        path = os.path.join(self.work, "payment-to-bob.json")
+        with open(path, "w") as f:
+            json.dump({"dossier": json.loads(mallory.dossier.ancestry([tid1]).to_json()), "refs": [model.ref(tid1, 0)]}, f)
+        return path, (tid1, model.transition_id(h2))
+
+    def _invented_proof(self, key_file, byz_pk) -> dict:
+        """What the witness's operator can sign: two conflicting votes for a constellation that does not exist."""
+        kp, votes = load_key(key_file), []
+        for tid in ("11" * 32, "22" * 32):
+            v = {"constellation": "ff" * 32, "version": 0, "witness": byz_pk, "sigil": "ab" * 32, "gen": 0, "tid": tid,
+                 "time": int(time.time())}
+            v["sig"] = kp.sign("vote", model.vote_payload(v))
+            votes.append(v)
+        return {"a": votes[0], "b": votes[1]}
+
+    def balance_of(self, wallet: str, asset: str) -> int:
+        return self.cli(wallet, "balance", asset, offline=True, passphrase=False, record=False).get(asset, 0)
+
+    def _claim_signatures(self, tid: str) -> dict:
+        """``{auditor pk: signature}`` in the claim transition's unlock, from the claimer's dossier."""
+        dossier = self.cli("b-dave", "export-dossier", passphrase=False, record=False)
+        unlocks = dossier["transitions"][tid]["unlocks"]
+        return dict(next(iter(unlocks.values()))["sigs"])
+
     # ------------------------------------------------------------------ runner
 
     DRILLS = [
@@ -354,6 +563,7 @@ class Drills:
         ("lost_quorum", "A1", drill_lost_quorum),
         ("wallet_backup_restore", "A4", drill_wallet_backup_restore),
         ("lost_store_quarantine", "A4", drill_lost_store_quarantine),
+        ("bond", "B2", drill_bond),
     ]
 
     def run(self, only: set | None = None) -> dict:
