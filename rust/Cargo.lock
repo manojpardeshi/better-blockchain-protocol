@@ -978,6 +978,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
+ "sigil-witness",
  "tokio",
  "tokio-rustls",
  "tower-service",
