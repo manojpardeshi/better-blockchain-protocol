@@ -103,6 +103,10 @@ All notable changes to this project are documented in this file. The format is b
   applies the policy limits to bond files.
 
 ### Changed
+- Dependencies: the yanked `serde`, `serde_core`, `serde_derive` 1.0.229 and `pin-project-lite` 0.2.17 are
+  replaced by 1.0.228 and 0.2.19 in `rust/Cargo.lock` and in the proofs and fuzz lockfiles (all three audit
+  clean; the Rust 1.89 minimum and the Kani nightly still build). CI job `audit` now runs
+  `cargo audit --deny yanked` on all three lockfiles, so a yanked version fails it.
 - `docs/BENCHMARKS.md` was rewritten from a re-run on the current tree. It says at the top that the
   figures are noisy lower bounds from a loaded shared sandbox, reports medians with ranges, replaces
   the figures that predated TLS, `ed25519-dalek` 3, single verification by default, validation limits

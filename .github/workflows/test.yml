@@ -51,10 +51,14 @@ jobs:
           pip install pip-audit
           pip-audit -r <(python -c 'import tomllib;print("\n".join(tomllib.load(open("pyproject.toml","rb"))["project"]["dependencies"]))')
       - uses: dtolnay/rust-toolchain@stable
-      - name: cargo audit (rust/Cargo.lock)
+      # --deny yanked: a yanked crate version fails the job (it is only a warning by default). The
+      # proofs and fuzz crates have lockfiles of their own, built by Kani and cargo-fuzz.
+      - name: cargo audit (rust/Cargo.lock and the proofs and fuzz lockfiles)
         run: |
           cargo install cargo-audit --locked
-          cargo audit --file rust/Cargo.lock
+          for lock in rust/Cargo.lock rust/sigil-witness/proofs/Cargo.lock rust/sigil-witness/fuzz/Cargo.lock; do
+            cargo audit --deny yanked --file "$lock"
+          done
 
   test:
     runs-on: ubuntu-latest

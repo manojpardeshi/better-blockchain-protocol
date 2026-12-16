@@ -42,7 +42,7 @@ produce this table.
 | HTTP, Rust | `axum` 0.7.9, `hyper` 1.12.0, `tokio` 1.54.1 | `rust/Cargo.lock` |
 | Formal tools | tla2tools (TLC) 1.7.4, SHA-256 pinned; tlapm 1.6.0-pre, SHA-256 `99db29f1...` (a rolling build, pinned by hash); Java 21 (Temurin) in CI | `formal/check.sh`; `.github/workflows/test.yml` |
 | Fuzz and bounded proofs | cargo-fuzz 0.13.2 (libFuzzer); Kani 0.68.0 with CBMC 6.11.0 | [VERIFY_RUST.md](VERIFY_RUST.md) section 2, 4 and the tool table; `nightly-verify.yml` |
-| Dependency audit | `pip-audit` on `pyproject.toml` dependencies and `cargo audit --file rust/Cargo.lock`, both in CI job `audit` | `.github/workflows/test.yml` |
+| Dependency audit | `pip-audit` on `pyproject.toml` dependencies and `cargo audit --deny yanked` on `rust/Cargo.lock` and on the proofs and fuzz lockfiles, both in CI job `audit` (a yanked crate version fails it) | `.github/workflows/test.yml` |
 
 `ed25519-dalek` 2 to 3 removed RUSTSEC-2026-0620 and the `cargo audit --ignore`
 for it (CHANGELOG). Rust verification is by single signature by default; batch
@@ -415,7 +415,7 @@ cargo build --release --locked --manifest-path rust/Cargo.toml
 cargo test  --release --locked --manifest-path rust/Cargo.toml
 cargo test  --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test bugs
 cargo clippy --locked --manifest-path rust/Cargo.toml -- -D warnings
-cargo install cargo-audit --locked && cargo audit --file rust/Cargo.lock
+cargo install cargo-audit --locked && cargo audit --deny yanked --file rust/Cargo.lock   # and rust/sigil-witness/{proofs,fuzz}/Cargo.lock
 PYTHONPATH=. python rust/sigil-witness/tests/gen_vectors.py | cmp - rust/sigil-witness/tests/vectors.json   # golden vectors
 python3 bench/interop.py                                                                                      # Python wallet against Rust processes
 ```
