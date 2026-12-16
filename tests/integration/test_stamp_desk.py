@@ -29,6 +29,8 @@ class StampDeskTests(DeskCase):
         self.assertEqual(out["errors"], [], out)
         self.assertEqual(sorted(out["stamps"].values()), [2, 2, 2, 2])
         self.assertEqual(out["spent"], {self.usd: 4 * 2 * self.PRICE})
+        (payment,) = out["payments"]   # one transition pays the four desks (PAID_STAMPS section 9)
+        self.assertEqual((payment["outputs"], payment["amount"]), (4, 4 * 2 * self.PRICE))
         self.assertEqual(self.cli("alice", "balance", self.usd)[self.usd], 1000 - 40)
         # The desks were paid: each holds its price (read the desk wallets read-only).
         for d in self.fleet.desks.values():
