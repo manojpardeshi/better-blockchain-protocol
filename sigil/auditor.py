@@ -45,7 +45,7 @@ from . import locks, model
 from .bonds import DEFAULT_MIN_UNBOND, MIN_AUDITORS, MIN_K, BondError, manifest_dossier, parse_bond_lock, verify_bond
 from .charter import faults
 from .crypto import KeyPair
-from .proofs import verify_equivocation
+from .proofs import verify_equivocation, verify_vote
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
                         ConnectionLimiter, RateLimiter, client_key, is_loopback)
 from .server import MAX_BODY, RemoteWitness, Unreachable, _HTTPServer, tls_server_context
@@ -178,6 +178,35 @@ class Auditor:
         if len(seen) < faults(len(members)) + 1:
             self._refuse("too few members of the constellation confirm the sigil was used")
 
+    def _attested_time(self, proof: dict) -> int | None:
+        """When the conflicting sigil was bound, as attested by members of the constellation other than the
+        accused: the earliest ``time`` among the valid votes at least ``f + 1`` of them hold for one of the
+        two transitions at that generation. None if fewer than ``f + 1`` attest it.
+
+        The accused signs both of its own votes and can put any ``time`` in them, so their time proves
+        nothing; one honest member of ``f + 1`` is always among these, so the earliest time they report is
+        never later than when an honest member voted, and the accused cannot push it past the horizon."""
+        a, b = proof["a"], proof["b"]
+        charter = self.network.registry.latest(a["constellation"])
+        members = set(charter["witnesses"]) - {a["witness"]} if charter else set()
+        times: dict = {}
+        for w in self.network.witnesses(a["constellation"]):
+            if w.pk not in members or w.pk in times:
+                continue
+            try:
+                st = w.status(a["sigil"])
+                votes = [v for v in st.get("votes", []) if isinstance(v, dict) and v.get("witness") == w.pk
+                         and v.get("sigil") == a["sigil"] and v.get("gen") == a["gen"]
+                         and v.get("constellation") == a["constellation"] and v.get("tid") in (a["tid"], b["tid"])
+                         and type(v.get("time")) is int and verify_vote(v)]
+            except (Rejected, Unreachable, AttributeError, TypeError):
+                continue
+            if votes:
+                times[w.pk] = min(v["time"] for v in votes)
+        if len(times) < faults(len(charter["witnesses"])) + 1:
+            return None
+        return min(times.values())
+
     def _check_claim(self, bond: dict, header: dict, body: dict, info: dict, parcel: dict, ref: dict) -> tuple:
         sigil = model.sigil_of(parcel)
         ok_body = (isinstance(body, dict) and set(body) == {"inputs", "outputs", "genesis", "memo"}
@@ -241,8 +270,17 @@ class Auditor:
             self._proof_is_real(proof, info)
             # The bond verifies and is unspent now (the independence rule is relative to the
             # constellation the witness served: the proof's).
+            # The unbond horizon (a holder's rule for relying on a bond) is judged at the time of the equivocation
+            # when f + 1 other members attest it happened earlier than now: a claim that is signed late, inside
+            # the last ``min_unbond`` before the unbond time, still honours an equivocation that happened while
+            # the bond backed the witness (BONDS.md 11). Otherwise it is judged at the time of the claim.
+            horizon_at = now
+            if info["unbond_time"] - now < self.min_unbond:
+                attested = self._attested_time(proof)
+                if attested is not None and attested < now:
+                    horizon_at = attested
             rep = verify_bond(self.wallet, {"ref": ref}, dossier, witness_pk=info["witness"],
-                              serving_cid=proof["a"]["constellation"], now=now, min_unbond=self.min_unbond,
+                              serving_cid=proof["a"]["constellation"], now=horizon_at, min_unbond=self.min_unbond,
                               min_auditors=self.min_auditors, min_k=self.min_k, deep=self.deep)
             if not rep.ok:
                 self._refuse("the bond does not verify: " + "; ".join(rep.reasons))

@@ -394,6 +394,39 @@ class AuditorDefaultsTests(unittest.TestCase):
         self.assertIn("unbond horizon", str(ctx.exception))
         self.assertIn("sig", self.auditor(w, **self.WEAK).sign(req))
 
+    def test_a_late_claim_for_an_equivocation_inside_the_horizon_is_honoured(self):
+        """BONDS.md 11: a bond now within 90 days of its unbond time is still claimable for an equivocation that
+        happened while it had more than 90 days left, on the attested vote times of f + 1 other members."""
+        w = BondWorld(unbond_in=100 * DAY)
+        self.addCleanup(w.close)
+        w.double_spend()
+        hunter = w.holder("hunter")
+        w.net.clock.advance(20 * DAY)                      # 80 days left now, 100 when the votes were cast
+        req = w.claim_request(hunter, w.proof)[0]
+        self.assertIn("sig", self.auditor(w).sign(req))
+
+    def test_a_claim_for_an_equivocation_made_inside_the_horizon_is_refused(self):
+        w = BondWorld(unbond_in=100 * DAY)
+        self.addCleanup(w.close)
+        w.net.clock.advance(20 * DAY)
+        w.double_spend()                                   # votes cast with 80 days left
+        req = w.claim_request(w.holder("hunter"), w.proof)[0]
+        with self.assertRaises(AuditRefused) as ctx:
+            self.auditor(w).sign(req)
+        self.assertIn("unbond horizon", str(ctx.exception))
+
+    def test_the_accused_cannot_backdate_its_votes_into_the_horizon_either_way(self):
+        """The accused's own vote times are never used: a proof whose votes claim an early time, made after the
+        horizon began, is judged on what f + 1 other members attest (nothing: they never saw this sigil)."""
+        w = BondWorld(unbond_in=100 * DAY)
+        self.addCleanup(w.close)
+        w.net.clock.advance(20 * DAY)
+        votes = fake_votes(w.byz, w.X)                     # signed now by the real key, time stamped in 2023
+        req = w.claim_request(w.holder("hunter"), {"a": votes[0], "b": votes[1]})[0]
+        with self.assertRaises(AuditRefused) as ctx:
+            self.auditor(w).sign(req)
+        self.assertIn("unbond horizon", str(ctx.exception))
+
     def test_a_bond_with_few_auditors_is_refused_by_default(self):
         w, hunter = self.world(n_auditors=2, k=1)
         req = w.claim_request(hunter, w.proof)[0]

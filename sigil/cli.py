@@ -6,6 +6,9 @@ Commands (all print JSON on stdout):
 
     init --home CID [--name N] [--deep-threshold X]   create a wallet
     address [--home CID]                 a fresh receiving address (give it to a payer)
+    bond-address --witness PK --auditor PK ... -k K --unbond-days D
+                                         an address locked as a witness bond (pay it, then receive)
+    unbond --bond TID:I                  the operator takes its bond back (only after the unbond time)
     issue NAME SUPPLY [--home CID] [--mint-cap N]
                                          create an asset and optional predeclared mint right
     mint ASSET AMOUNT                    spend part of the issuer's mint right
@@ -191,6 +194,78 @@ def cmd_address(args):
     a = w.address(args.home)
     wallet_store.save(w, args.wallet)  # the key must be stored before the address leaves
     return a
+
+
+def cmd_bond_address(args):
+    """An address whose lock is a witness bond (``locks.bond``): the operator's key may unbond after the
+    unbond time, ``k`` of the auditors plus an equivocation proof against the witness may claim it. Pay
+    the bond asset to it with ``pay`` and ``receive`` the payment file in this wallet (BONDS.md 4)."""
+    w = _load(args)
+    home = args.home or w.home
+    if not w.policy.trusts(home):
+        raise CliError("this wallet does not trust that constellation (see the trust command)")
+    if (args.unbond_time is None) == (args.unbond_days is None):
+        raise CliError("give exactly one of --unbond-time and --unbond-days")
+    t = args.unbond_time if args.unbond_time is not None else int(w.clock()) + int(args.unbond_days * 86400)
+    try:
+        lock = locks.bond(w.fresh_key().pk, t, args.witness, args.auditor, args.k)
+    except ValueError as e:
+        raise CliError(f"not a valid bond: {e}") from e
+    a = w.address(home, lock)
+    wallet_store.save(w, args.wallet)  # the operator key is stored before the address leaves
+    return {**a, "unbond_time": t}
+
+
+def cmd_unbond(args):
+    """The operator takes a bond back: spend the bond parcel this wallet holds into an address of its own.
+
+    The bond's home witnesses accept it only after the unbond time (``after(T)``) and while the bond is
+    unspent; before that they refuse and nothing is spent (BONDS.md 2)."""
+    from . import bonds
+    w = _load(args)
+    tx, _, i = args.bond.partition(":")
+    try:
+        ref = model.ref(tx, int(i))
+    except ValueError as e:
+        raise CliError("--bond must be TID:I") from e
+    h = w.holdings.get(model.parcel_id(ref))
+    if h is None:
+        raise CliError("this wallet does not hold that bond (post it with bond-address, pay and receive)")
+    parcel = h["parcel"]
+    info = bonds.parse_bond_lock(parcel["lock"])
+    if info is None:
+        raise CliError("that parcel is not a witness bond")
+    if info["operator"] not in w.keys:
+        raise CliError("this wallet does not hold the bond's operator key")
+    # A refused attempt leaves its pledge standing until it expires (the wallet never signs two spends of one
+    # sigil), so a retry repeats the very same transition instead of making a new one.
+    prior = w.pledged.get(h["sigil"])
+    again = w.pending.get(prior[1]) if prior else None
+    if again is not None and again["body"].get("inputs") == [ref] and again["body"].get("memo") == "unbond":
+        header, body, tid = again["header"], again["body"], prior[1]
+    else:
+        if args.payout:
+            with open(args.payout) as f:
+                addr = json.load(f)
+            if not isinstance(addr, dict) or not {"home", "lock", "salt"} <= set(addr):
+                raise CliError("payout file must hold {home, lock, salt}")
+        else:
+            addr = w.address(parcel["home"])
+        out = [model.parcel(addr["home"], parcel["asset"], parcel["amount"], addr["lock"], addr["salt"])]
+        header, body, tid = w.prepare([ref], out, memo="unbond")
+    wallet_store.save(w, args.wallet)  # the new address key is stored before anything is signed
+    unlocks = w.authorise(header, body)  # the pledge is saved before any witness sees it (on_pledge)
+    try:
+        w.seal(header, body, unlocks)
+    except SealFailed:
+        for s, _g in header["inputs"]:
+            w.unpledge_if_unbound(s)
+        wallet_store.save(w, args.wallet)
+        raise
+    w.finalise(header, body, unlocks)
+    wallet_store.save(w, args.wallet)
+    return {"tid": tid, "bond": ref, "asset": parcel["asset"], "amount": parcel["amount"],
+            "unbond_time": info["unbond_time"]}
 
 
 def cmd_issue(args):
@@ -786,7 +861,7 @@ def cmd_exposure(args):
     return out
 
 
-STATE_CHANGING = {"address", "issue", "mint", "pay", "recover-payment", "receive", "trust", "buy-stamps",
+STATE_CHANGING = {"address", "bond-address", "unbond", "issue", "mint", "pay", "recover-payment", "receive", "trust", "buy-stamps",
                   "encrypt-keys", "change-passphrase", "backup", "gossip", "bonds", "claim-bond", "exposure"}
 
 
@@ -804,6 +879,17 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--home", required=True); s.add_argument("--name", default="wallet")
     s.add_argument("--deep-threshold", type=int, default=None)
     s = sub.add_parser("address"); s.set_defaults(fn=cmd_address); s.add_argument("--home")
+    s = sub.add_parser("bond-address", help="an address locked as a bond on a witness key (pay it, then receive)")
+    s.set_defaults(fn=cmd_bond_address)
+    s.add_argument("--witness", required=True, metavar="PK", help="the witness key the bond backs")
+    s.add_argument("--auditor", action="append", required=True, metavar="PK", help="an auditor key (repeat; at least 3)")
+    s.add_argument("-k", type=int, required=True, help="auditor signatures needed to claim (at least 2)")
+    s.add_argument("--home", help="the bond home (default: the wallet's home)")
+    s.add_argument("--unbond-days", type=float, metavar="D", help="the operator may unbond D days from now")
+    s.add_argument("--unbond-time", type=int, metavar="T", help="the operator may unbond at this unix time")
+    s = sub.add_parser("unbond", help="the operator takes a bond back (accepted only after its unbond time)")
+    s.set_defaults(fn=cmd_unbond)
+    s.add_argument("--bond", required=True, metavar="TID:I"); s.add_argument("--payout", metavar="ADDRESS_FILE")
     s = sub.add_parser("issue"); s.set_defaults(fn=cmd_issue)
     s.add_argument("name"); s.add_argument("supply", type=int); s.add_argument("--home")
     s.add_argument("--mint-cap", type=int, default=0, help="predeclare additional supply the issuer can mint later")
