@@ -735,7 +735,7 @@ def cmd_claim_bond(args):
     auditors, infos = [], []
     for url in args.auditor:
         try:
-            a = RemoteAuditor(url)
+            a = RemoteAuditor(url, cafile=getattr(w.network, "cafile", None))  # an https auditor is verified with the directory's CA
         except Rejected:
             continue
         if a.pk in info["auditors"] and all(a.pk != b.pk for b in auditors):

@@ -235,5 +235,38 @@ class BondCliTests(BondCliCase):
         self.assertEqual(w.cli("bob", "exposure")["wallet_caps"], {})
 
 
+class BondCliTlsAuditorTests(BondCliCase):
+    """Found by the chaos harness's ``--tls --bonds`` run: ``claim-bond`` did not pass the directory's CA to the
+    auditors, so with HTTPS auditors under a private CA it reported "no reachable auditor of this bond"."""
+
+    def test_claim_bond_reaches_https_auditors_with_the_directory_ca(self):
+        import tempfile
+
+        from sigil.auditor import Auditor, AuditorServer
+        from tests.tls_pki import Pki
+        w = self.w
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        pki = Pki(d.name, "good")
+        cert, key = pki.issue()
+        with open(w.directory) as f:
+            directory = json.load(f)
+        directory["ca"] = pki.ca_file
+        with open(w.directory, "w") as f:
+            json.dump(directory, f)
+        urls = []
+        for i, kp in enumerate(w.auditor_keys[:2]):
+            a = Auditor(kp, self.remote, w.policy(), os.path.join(w.dir, f"tls-auditor{i}.db"))
+            srv = AuditorServer(a, tls_cert=cert, tls_key=key).start()
+            w.auditors.append(a)
+            w.aud_servers.append(srv)
+            urls.append(srv.url)
+        self.assertTrue(all(u.startswith("https://") for u in urls), urls)
+        self.equivocate()
+        receipt = self.claim("--gossip", urls=urls)
+        self.assertEqual(receipt["accused"], w.byz.pk)
+        self.assertEqual(len(receipt["auditors"]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
