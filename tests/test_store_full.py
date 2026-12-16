@@ -83,6 +83,7 @@ class FullDiskSweep(unittest.TestCase):
         os.makedirs(d)
         w = SCENARIOS[scenario](d)
         w.store.db = w.fc = FullDiskConnection(w.store.db.real, fail_at, after)
+        self.addCleanup(w.store.db.real.close)
         return w
 
     def run_scenario(self, scenario: str, fail_at=None, after=False, name="x"):
@@ -119,8 +120,6 @@ class FullDiskSweep(unittest.TestCase):
                         self.assertIsNotNone(failed, "the injected fault never fired")
                         self.assertEqual(answers, base_answers, "the retry answered differently")
                         self.assertEqual(state_of(w.store), final)
-                        w.store.close()
-            base.store.close()
 
 
 def can_mount(path: str) -> bool:
@@ -173,7 +172,9 @@ class RealSmallFilesystem(unittest.TestCase):
         store.append([("record", "after", {"n": 1})])
         self.assertIn("after", store.load()["records"])
         store.close()
-        self.assertEqual(json.loads(json.dumps(WitnessStore(os.path.join(self.mnt, "w.db")).load()["records"]["after"])), {"n": 1})
+        again = WitnessStore(os.path.join(self.mnt, "w.db"))
+        self.assertEqual(again.load()["records"]["after"], {"n": 1})
+        again.close()
 
 
 if __name__ == "__main__":
