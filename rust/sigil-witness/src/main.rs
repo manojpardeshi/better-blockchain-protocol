@@ -563,6 +563,7 @@ fn shutdown_fanout() -> (impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<
 
 /// Serve `public` on `listener`, and `admin` (the operator-call router) on the admin listener
 /// if there is one, until a termination signal.
+#[allow(clippy::too_many_arguments)]
 async fn serve_all(
     listener: tokio::net::TcpListener,
     public: axum::Router,
