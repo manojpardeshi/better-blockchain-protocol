@@ -34,7 +34,25 @@ All notable changes to this project are documented in this file. The format is b
   its unbond time; a retry after a refusal repeats the same transition). The chaos suite's Byzantine
   process serves `--bonds`.
 
+- Chaos harness: three opt-in modes, `--tls`, `--stamps` and `--bonds` on `python -m tests.integration.chaos.run`
+  (combinable; off by default, so the seeds of a plain run keep their meaning; pass the flags to include them in a
+  seed sweep). `--tls`: the whole cluster over HTTPS under a throwaway CA with separate operator listeners, a
+  witness, desk or auditor restarted with a certificate from an untrusted CA (clients must treat it as down; it
+  rejoins), operator calls on the public listener never accepted. `--stamps`: a stamped constellation, real
+  `sigil.deskd` processes, wallets and CLI buyers killed mid-purchase (after the quote, after the payment, after the
+  blind signatures), desks killed at their crash points: no double charge, no paid order lost, no over-issue, no
+  stamp redeemed twice, the starter allowance never exceeded across restarts. `--bonds`: bonded witnesses (bond
+  parcels homed elsewhere, three auditor processes, secure defaults), an equivocator, claimers and auditors killed
+  mid-claim: a bond never paid out twice or to other shares, never claimable against an honest witness, never
+  unbonded early, gone from every holder's view after a claim, and an observed equivocation is claimed once the
+  faults stop. Every invariant has a mutation test in `chaos/test_chaos.py` (`TlsMode`, `StampsMode`,
+  `BondsMode`: desk, client, witness and auditor mutants) and each mode a smoke test; VERIFICATION section 4c has
+  the tables and AUDIT_PACKAGE section 8 the limits.
+
 ### Fixed
+- `claim-bond` did not pass the directory's CA to the auditors it contacts, so with HTTPS auditors under a
+  private CA it reported "no reachable auditor of this bond" and no bond could be claimed over TLS (found by
+  the chaos harness's `--tls --bonds` run; regression test `BondCliTlsAuditorTests`).
 - The nightly fuzz and Kani workflow was written without being run. Its commands were run on the
   current tree (eight cargo-fuzz targets, no crash; the five completing Kani harnesses with Kani
   0.68.0, all successful, the dalek 3 and TLS dependencies compile unchanged) and the workflow

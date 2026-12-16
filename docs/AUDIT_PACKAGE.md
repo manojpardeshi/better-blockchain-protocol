@@ -161,7 +161,7 @@ those documents; reproduce them with the commands in section 7.
 
 ### 4.7 Claims about the newer, less-tested features
 
-These have tests but **no formal model and no chaos coverage**. They are listed
+These have tests but **no formal model**; TLS, stamps and bonds have opt-in chaos modes (§8, VERIFICATION §4c), the rest of the list has no chaos coverage. They are listed
 because they are the least exercised parts of the candidate.
 
 | Claim | Evidence | Does **not** establish |
@@ -435,6 +435,11 @@ SIGIL_REQUIRE_RUST=1 SIGIL_SOAK_SECONDS=180 python -m unittest discover -v -s te
 SIGIL_SOAK_SECONDS=1800 python -m unittest tests.integration.test_soak                               # long soak
 python -m tests.integration.chaos.run --seeds 1-10 --minutes 60 --out chaos-stats.json               # chaos.yml's long run
 python -m tests.integration.chaos.run --seeds 1-70                                                   # a longer run
+python -m tests.integration.chaos.run --seeds 1-5 --tls --out chaos-tls.json                          # opt-in modes: HTTPS everywhere, rogue certificate
+python -m tests.integration.chaos.run --seeds 1-5 --stamps --out chaos-stamps.json                    #   stamp desks, purchases under kills
+python -m tests.integration.chaos.run --seeds 1-5 --bonds --out chaos-bonds.json                      #   bonded witnesses, auditors, an equivocator, claims
+python -m tests.integration.chaos.run --seeds 1-3 --tls --stamps --bonds --out chaos-all.json         #   all three together
+python -m unittest tests.integration.chaos.test_chaos.TlsMode tests.integration.chaos.test_chaos.StampsMode tests.integration.chaos.test_chaos.BondsMode   # the modes' smoke and mutation tests
 python3 -m unittest tests.test_crash_sweep tests.test_validator_limits                               # crash sweep, validator limits
 SIGIL_CHAOS_RUST_MUTANTS=1 python -m unittest tests.integration.test_crash_burst                     # Rust mutants (VERIFICATION §4d)
 ```
@@ -502,6 +507,18 @@ not infer that it works.
   other than library code, equivocation seen by victims who never compare
   notes (detection needs one wallet to see both votes: BONDS §5.1), and a drill
   by the external parties gate B2 asks for.
+* **Chaos coverage of TLS, paid stamps and bonds is local and opt-in.** The fault-injection harness
+  has three opt-in modes (`--tls`, `--stamps`, `--bonds`, combinable; VERIFICATION §4c): the whole cluster over
+  HTTPS under a throwaway CA with separate operator listeners and a witness answering with an untrusted
+  certificate; stamp desks (real `sigil.deskd` processes) and buyers killed and restarted mid-purchase; bonded
+  witnesses, three auditor processes, an equivocator and claimers killed mid-claim. Each invariant has a
+  mutation test showing it fires. What this does not establish: the faults are injected by proxies and
+  signals on one machine, not by a network, an operator or a certificate authority; the equivocator and the
+  double spender are the harness's; a claim blocked by an earlier unfinished one (BOND-4) is released by moving
+  only the auditors' and claimers' clocks (the real wait is 12 minutes); liveness after the faults stop is
+  observed with bounded waits, not asserted. Reproduce: see "Integration, soak, chaos, crash" below. The runs
+  recorded for this candidate are in CHANGELOG ("Added", chaos modes) and are not a substitute for the
+  nightly run on the candidate commit.
 * **Stamp cost and economics have not been measured on target hardware.**
   `research/stamp_cost_probe.py` and `rust_stamp_cost_probe.py` exist and are
   unit-tested; no pilot-hardware numbers exist. The published benchmarks
