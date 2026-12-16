@@ -57,6 +57,11 @@ from .payment_recovery import RecoverySealTrace
 from .status_trace import ReleaseTraceNetwork
 from .cluster import RUST_BIN, TOKEN, ChaosCluster, build_skew_shim, tmpfs_available
 
+# A store on its own tmpfs (full-disk faults) must have room for the whole run's data: the filler,
+# not the workload, has to be what fills it. 2 MiB held a Python witness's log for only ~40 payments.
+STORE_VOLUME_KIB = 8192
+STORE_VOLUME_MIN_FREE = 256 * 1024
+
 EXPECTED = (SealFailed, ValueError, InvalidDossier, Rejected, RotationIncomplete, RuntimeError)
 
 
@@ -150,6 +155,7 @@ class ChaosRun:
         self.payee_of: dict = {}          # tid -> (payer, payee, [ref])
         self.recovery_seals = RecoverySealTrace()
         self.undelivered: list = []       # (payer, payee, tid, refs)
+        self.why_undelivered: dict = {}   # tid -> why the last delivery attempt failed
         self.swaps: list = []             # (a, b, header, body, tid)
         self.wallet_locks: dict = {}
         self.op_lock = threading.Lock()   # operator: one rotation/succession at a time
@@ -237,7 +243,7 @@ class ChaosRun:
         if cfg.disk and tmpfs_available(os.path.join(self.tmp, "probe-mnt")):
             for i in self._honest_witnesses():
                 if self.rng.random() < 0.3:
-                    if c.put_on_tmpfs(i, 2048):
+                    if c.put_on_tmpfs(i, STORE_VOLUME_KIB):
                         self.faults["tmpfs-store"] += 1
         for i in range(len(c.witnesses)):
             self._register_pk(i)
@@ -405,9 +411,11 @@ class ChaosRun:
                 return True
             self.undelivered.append((payer.name, payee.name, tid, refs))
             self.ops["receive-deferred"] += 1
+            self.why_undelivered[tid] = f"InvalidDossier: {e}"[:300]
             return False
-        except Rejected:
+        except Rejected as e:
             self.undelivered.append((payer.name, payee.name, tid, refs))
+            self.why_undelivered[tid] = f"Rejected: {e}"[:300]
             self.ops["receive-deferred"] += 1
             return False
 
@@ -1130,6 +1138,13 @@ class ChaosRun:
             p.kill_hook = None
         for i in list(c.disk_full):
             c.free_disk(i)
+        for i, w in enumerate(c.witnesses):
+            if w.get("tmpfs"):   # a store that outgrew its volume can never vote again: not a fault to heal
+                st = os.statvfs(w["tmpfs"])
+                free = st.f_bavail * st.f_frsize
+                if free < STORE_VOLUME_MIN_FREE:
+                    self.log(f"store volume of {w['name']} has {free} bytes free after the disk was freed")
+                    self.liveness.append({"kind": "store-volume-exhausted", "process": w["name"], "free": free})
         for i, pid, lim in c.fsize_limited():
             self.log(f"LEAKED file size limit {lim} on {c.witnesses[i]['name']} pid {pid}")
             self.faults["fsize-limit-leaked"] += 1
@@ -1189,7 +1204,8 @@ class ChaosRun:
                 self.liveness.append({"kind": kind, "wallet": name, "sigil": s, "gen": g, "tid": tid,
                                       **self._diagnose(w, s, g, tid)})
         for payer, payee, tid, refs in self.undelivered:
-            self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid})
+            self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid,
+                                  "last_error": self.why_undelivered.get(tid)})
         return deadline
 
     def _check_final_payments(self, deadline: float) -> None:

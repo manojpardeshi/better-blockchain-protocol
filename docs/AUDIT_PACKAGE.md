@@ -510,15 +510,33 @@ not infer that it works.
 * **A chaos run, a full integration run and the formal run on the candidate
   commit** have to be produced by the release coordinator; the figures in
   VERIFICATION §4c are from earlier commits.
-* **An open liveness observation under disk exhaustion.** A local 56-minute
-  chaos run (`--seeds 1-10 --minutes 60`, 47 seeds, 667 kills) on the branch
-  recorded no safety violation, but seed 1 often ends with `final-payment-failed`:
-  in the five-witness constellation the two members whose stores are on the
-  harness's full-disk tmpfs hold no vote for the last payments, which stay one
-  vote short of quorum. The same seed fails the same way on the base commit
-  (two of four runs), so it predates this work. Whether a witness needs a
-  restart to recover after its disk is freed, or the harness frees it too late,
-  has not been established.
+* **Disk exhaustion (found by chaos, fixed; no longer open).** A local 56-minute chaos run
+  recorded no safety violation, but seed 1 often ended with `final-payment-failed`: two Python
+  members of the five-witness constellation held no vote for the last payments. Root cause: their
+  stores sat on the harness's 2 MiB tmpfs, and SQLite's write-ahead log, which only shrinks at a
+  checkpoint (after 1000 pages, 4 MiB by default), filled the volume after about 40 payments; a
+  checkpoint has to grow the database file, so no write could ever succeed again and the witness
+  refused every vote (HTTP 500, nothing stored, so safe) even after the injected filler was
+  removed. It was not a harness timing error, not a wallet release bug and not specific to the
+  fault: the same witness on any volume smaller than its log would stop for good. Fix: the Python
+  store checkpoints every 128 pages and rolls back whatever fails (a failed COMMIT previously left
+  the connection inside a transaction); the harness volumes are now 8 MiB and a store that outgrew
+  its volume is reported. The Rust witness (redb) was tested too: it aborts on a failed commit and
+  serves again after a restart on the same store, and its file grows only with data. Evidence:
+  `tests/test_store_full.py` (a full disk injected before and after every write statement of
+  SPEND, RELEASE, FREEZE, SETTLE and ADOPT, same open store, no restart; it fails on the previous
+  store code), `tests/integration/test_disk_full.py` (both daemons on a real tmpfs), ten
+  consecutive seed-1 chaos runs with no `final-payment-failed`, violation or anomaly (only the
+  known `swap-unfinishable` entries in two of them). Residual: a store that legitimately outgrows
+  its volume still needs more space, and a Rust witness is down until restarted.
+* **An open liveness observation after an interrupted rotation or succession (seed 3).** Seeds
+  1-10 once each: no safety violation and no failure on nine seeds; seed 3, the constellation
+  set-up with a committee, a Byzantine member and a succession, ends in about half of its runs with
+  `payment-undelivered` entries (the payee's `receive` keeps being refused) and sometimes
+  `final-payment-failed` or a `pledge-unsettled` pledge on a contested sigil. It happens on the base
+  commit without this work too (one of four runs there), in runs where kills interrupted a rotation
+  or succession (`rotation-incomplete`, `succession-incomplete`), and is not related to disks. Not
+  investigated further here.
 * **No outside operator has run a witness**, no independent client has verified
   a payment, and no real asset exists. Every drill so far is local and on
   loopback or a test PKI.

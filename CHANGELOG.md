@@ -45,6 +45,19 @@ All notable changes to this project are documented in this file. The format is b
   `quorum_of_empty_charter_is_one` was misnamed in the table; the `votes_of_seal`, lock and parser
   harnesses still do not complete) and the fuzz results.
 - The Python TLS client context sets `VERIFY_X509_STRICT` and clears `VERIFY_X509_PARTIAL_CHAIN` explicitly (both were defaults only from Python 3.13): a lone leaf in the CA file is no longer a trust anchor on any supported Python, as in the Rust prober.
+- **A Python witness could stop voting for good on a small volume.** SQLite checkpoints its
+  write-ahead log after 1000 pages (4 MiB) and a checkpoint has to grow the database file, so a
+  store on a volume smaller than the log refused every write ("database or disk is full") for
+  ever, even after space was freed elsewhere, until restarted on a bigger disk. This was the
+  cause of the chaos harness's `final-payment-failed` liveness entries (two Python members of
+  the constellation on 2 MiB tmpfs stores held no vote for the last payments). The store now
+  checkpoints every 128 pages and rolls back whatever fails, including a failed COMMIT, which
+  could leave the connection inside a transaction. New `tests/test_store_full.py` (a full disk
+  injected at every write point of SPEND, RELEASE, FREEZE, SETTLE, ADOPT, and a 1 MiB tmpfs) and
+  `tests/integration/test_disk_full.py` (both daemons on a real tmpfs); the Rust witness already
+  aborted on a failed commit and starts again on the same store. The chaos harness gives its
+  store volumes 8 MiB and reports a store that outgrew its volume (`store-volume-exhausted`).
+  `docs/OPERATOR_TESTNET.md` has a disk-exhaustion section.
 - An auditor with the secure defaults refused every claim against a bond within 90 days of its unbond time,
   even for an equivocation that happened while the bond had more. The horizon is now judged at the time
   `f + 1` members other than the accused attest (`Auditor._attested_time`); an equivocation inside the last

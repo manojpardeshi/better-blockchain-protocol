@@ -40,6 +40,9 @@ import sqlite3
 from .encoding import canonical
 
 
+WAL_AUTOCHECKPOINT_PAGES = 128
+
+
 class WitnessStore:
     def __init__(self, path: str):
         # Callers serialise access (WitnessServer holds one lock per witness),
@@ -47,6 +50,12 @@ class WitnessStore:
         self.db = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
+        # SQLite's default (1000 pages, 4 MiB) lets the log fill a small volume: a checkpoint
+        # has to *grow* the database file, so once the log used the last free byte no write could
+        # ever succeed again, and the witness refused every vote until restarted on a larger
+        # disk (found by the chaos harness's 2 MiB store tmpfs). A short log keeps the footprint
+        # at a few hundred KiB over the data, for an extra fsync every few spends.
+        self.db.execute(f"PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}")
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS log ("
             "seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL)"
@@ -61,14 +70,22 @@ class WitnessStore:
         one made a sigil's record cost the sum of all its past sizes.
         """
         rows = [(kind, key, canonical(value).decode()) for kind, key, value in entries]
-        self.db.execute("BEGIN IMMEDIATE")
+        self._write(rows)
+
+    def _write(self, rows: list) -> None:
+        """One transaction. Whatever fails, it ends rolled back, so the connection stays usable."""
         try:
+            self.db.execute("BEGIN IMMEDIATE")
             self.db.executemany("DELETE FROM log WHERE kind = ? AND key = ?", [r[:2] for r in rows])
             self.db.executemany("INSERT INTO log (kind, key, value) VALUES (?, ?, ?)", rows)
+            self.db.execute("COMMIT")
         except BaseException:
-            self.db.execute("ROLLBACK")
+            try:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
             raise
-        self.db.execute("COMMIT")
 
     def load(self) -> dict:
         """Replay the log into the witness state, including its pinned stamp key."""
