@@ -53,10 +53,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # --deny yanked: a yanked crate version fails the job (it is only a warning by default). The
       # proofs and fuzz crates have lockfiles of their own, built by Kani and cargo-fuzz.
-      - name: cargo audit (rust/Cargo.lock and the proofs and fuzz lockfiles)
+      - name: cargo audit (every Rust lockfile)
         run: |
           cargo install cargo-audit --locked
-          for lock in rust/Cargo.lock rust/sigil-witness/proofs/Cargo.lock rust/sigil-witness/fuzz/Cargo.lock; do
+          for lock in rust/Cargo.lock rust/sigil-witness/proofs/Cargo.lock rust/sigil-witness/fuzz/Cargo.lock \
+                      research/rv32_cycles/guest/Cargo.lock research/plonky2_pcd/Cargo.lock; do
             cargo audit --deny yanked --file "$lock"
           done
 

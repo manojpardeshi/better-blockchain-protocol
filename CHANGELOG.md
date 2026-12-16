@@ -103,6 +103,12 @@ All notable changes to this project are documented in this file. The format is b
   applies the policy limits to bond files.
 
 ### Changed
+- The research RV32 guest (`research/rv32_cycles/guest`) moved from `ed25519-dalek` 2 / `curve25519-dalek` 4.1.3
+  (RUSTSEC-2026-0620) to `ed25519-dalek` 3 / `curve25519-dalek` 5.1: no source change was needed, all 10
+  vectors still match the Python digest, and Ed25519 verification is still 3.29 M instructions (the guest and
+  `plonky2_pcd` lockfiles also lost their yanked `serde` and vulnerable `serde_json` versions). No
+  `curve25519-dalek` 4 remains in any lockfile, and CI audits the research lockfiles too.
+  `research/results/rv32_cycles.json` was not regenerated (the counts moved by under 1 %).
 - Dependencies: the yanked `serde`, `serde_core`, `serde_derive` 1.0.229 and `pin-project-lite` 0.2.17 are
   replaced by 1.0.228 and 0.2.19 in `rust/Cargo.lock` and in the proofs and fuzz lockfiles (all three audit
   clean; the Rust 1.89 minimum and the Kani nightly still build). CI job `audit` now runs
