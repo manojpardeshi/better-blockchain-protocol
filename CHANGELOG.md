@@ -15,6 +15,19 @@ All notable changes to this project are documented in this file. The format is b
   `claim-bond` and `exposure`. Wallets now collect equivocation proofs from the votes they see.
 
 ### Fixed
+- **A Python witness could stop voting for good on a small volume.** SQLite checkpoints its
+  write-ahead log after 1000 pages (4 MiB) and a checkpoint has to grow the database file, so a
+  store on a volume smaller than the log refused every write ("database or disk is full") for
+  ever, even after space was freed elsewhere, until restarted on a bigger disk. This was the
+  cause of the chaos harness's `final-payment-failed` liveness entries (two Python members of
+  the constellation on 2 MiB tmpfs stores held no vote for the last payments). The store now
+  checkpoints every 128 pages and rolls back whatever fails, including a failed COMMIT, which
+  could leave the connection inside a transaction. New `tests/test_store_full.py` (a full disk
+  injected at every write point of SPEND, RELEASE, FREEZE, SETTLE, ADOPT, and a 1 MiB tmpfs) and
+  `tests/integration/test_disk_full.py` (both daemons on a real tmpfs); the Rust witness already
+  aborted on a failed commit and starts again on the same store. The chaos harness gives its
+  store volumes 8 MiB and reports a store that outgrew its volume (`store-volume-exhausted`).
+  `docs/OPERATOR_TESTNET.md` has a disk-exhaustion section.
 - Red-team pass (docs/AI_THREAT_MODEL.md section 3.1): the desk caps concurrent quotes, no longer
   learns stranger charters, prunes unpaid quote keys, bounds in-flight purchase bytes and uses the
   validator limits; the buyer refuses to pay a quote about to expire or a history the desk does

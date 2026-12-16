@@ -254,6 +254,25 @@ standby's private `--members` addresses differ from the directory's, call that
 standby's admin `/v0/probe` without `urls` instead; it uses the `--members`
 list and returns `answered`.
 
+## Disk exhaustion
+
+A witness never answers a vote it has not stored, so a full disk costs availability, not safety.
+
+- **Python daemon.** A write that fails (`database or disk is full`, an I/O error) is rolled back and
+  the request is answered `internal` (HTTP 500); nothing was stored or sent. The next request is
+  served as soon as the write succeeds, with no restart. The write-ahead log is checkpointed every
+  128 pages (about 512 KiB), so it needs a few hundred KiB beyond the data (about 4 KiB per payment
+  seen); with SQLite's default of 1000 pages the log alone could fill a small volume, and a
+  checkpoint then could not grow the database file, so the witness never voted again.
+- **Rust daemon.** A failed commit aborts the process (exit by SIGABRT, a message on stderr).
+  Run it under a supervisor that restarts it (`Restart=always` or similar); it starts on the same
+  store once space is back, and a restart on a still-full disk exits again, so alert on a witness
+  that is restarting repeatedly.
+- **Either daemon.** Alert on free space of the store's volume well before it is full; a witness
+  whose store has outgrown its volume cannot be revived by a restart, only by more space. The
+  members of a constellation that remain answer meanwhile: with `n` witnesses a payment needs a
+  quorum, so a full disk on one member is invisible to wallets and several full disks are an outage.
+
 ## Testnet acceptance drills
 
 Record the results and the charter/daemon version used:
