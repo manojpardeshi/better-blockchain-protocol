@@ -27,7 +27,7 @@ with open(os.path.join(HERE, "tls_name_cases.json")) as _f:
     CASES = json.load(_f)["cases"]
 
 VERIFY_WORDS = ("certificate", "hostname", "ip address mismatch", "null", "verify", "not valid", "name",
-                "control characters", "idna", "invalid", "label empty")
+                "control characters", "idna", "invalid", "label empty", "plain http(s) url")
 
 
 def redirected(port: int):
