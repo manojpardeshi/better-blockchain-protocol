@@ -44,7 +44,7 @@ checks locally (`deploy/tests/systemd_smoke.sh` needs a disposable systemd host 
   (the proofs and fuzz crates are separate workspaces, so `--all` on `rust/` does not reach them). CI runs the
   same commands with `-- --check` (`cargo fmt --all --check` on the workspace). A change that only reformats goes in
   its own commit, apart from any change of behaviour, so that review and `git blame` stay readable. The
-  CI check arrives with the one-time reformat of the existing tree; until that lands, format only the lines you touch.
+  CI check runs in the `lint` job.
 
 ## Wire changes
 
