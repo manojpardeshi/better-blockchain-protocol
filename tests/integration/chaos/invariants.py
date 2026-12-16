@@ -69,6 +69,7 @@ class Observer:
         self.replies: dict[str, int] = defaultdict(int)
         self._checked: dict[str, bool] = {}         # sig -> verified?
         self.notes: list = []
+        self.taps: list = []                        # callables(source, method, req, status, rep): the modes' ledgers
 
     # ------------------------------------------------------------ collection
 
@@ -135,6 +136,11 @@ class Observer:
         with self.lock:
             self.methods[method] += 1
             self.replies[f"{method}:{status}"] += 1
+        for tap in self.taps:
+            try:
+                tap(source, method, req, status, rep)
+            except Exception as e:  # noqa: BLE001 - a ledger must never break the traffic
+                self.notes.append(f"tap {tap!r} failed: {e!r}")
         if isinstance(req, dict):
             r = req.get("request")
             if isinstance(r, dict) and "header" in r:

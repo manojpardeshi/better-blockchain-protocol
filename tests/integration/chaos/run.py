@@ -1,6 +1,7 @@
 """One seeded chaos run: a multi-process constellation, wallets at work, faults everywhere.
 
     python -m tests.integration.chaos.run --seeds 1-20 [--ops 60] [--minutes 60] [--out stats.json]
+    ... [--tls] [--stamps] [--bonds]      opt-in modes (combinable, default off; see modes.py and mode_*.py)
 
 A run (``ChaosRun``):
 
@@ -52,7 +53,7 @@ from sigil.validate import InvalidDossier, TrustPolicy, Verifier
 from sigil.wallet import SealFailed, mirror_acks
 from sigil.witness import Rejected
 
-from . import invariants
+from . import invariants, modes
 from .payment_recovery import RecoverySealTrace
 from .status_trace import ReleaseTraceNetwork
 from .cluster import RUST_BIN, TOKEN, ChaosCluster, build_skew_shim, tmpfs_available
@@ -103,6 +104,14 @@ class Config:
     liveness_bound: float = 150.0
     deep_threshold: int = 200
     chaos_rate: float = 1.0         # scales how often the chaos thread acts
+    # Opt-in modes (never drawn by Config.random, so the seeds of a plain run keep their meaning):
+    tls: bool = False               # mode_tls.py: HTTPS everywhere, admin listeners, a rogue-CA witness
+    stamps: bool = False            # mode_stamps.py: a stamped constellation, stamp desks, purchases
+    bonds: bool = False             # mode_bonds.py: bonded witnesses, auditors, an equivocator, claims
+    manual: bool = False            # tests only: the modes start no driver threads of their own (the test drives them)
+    stamps_mutant: str | None = None   # desk_mutant.py name: every stamp desk runs this mutant (non-vacuity tests)
+    stamps_witness_mutant: str | None = None   # mutant.py name: the stamped constellation's Python members run it
+    bonds_mutant: str | None = None    # auditor_mutant.py name: every auditor runs this mutant (non-vacuity tests)
 
     @classmethod
     def random(cls, seed: int, **over) -> "Config":
@@ -141,6 +150,10 @@ class ChaosRun:
         self.skew_so = build_skew_shim(self.tmp) if cfg.skew != "none" else None
         self.c = ChaosCluster(os.path.join(self.tmp, "cluster"), self.obs, cfg.seed, skew_so=self.skew_so,
                               client_timeout=cfg.client_timeout + 0.5)
+        self.no_rotate: set = set()      # constellations the modes keep out of rotations (their processes are not replaceable)
+        self.extra_ops: dict = {}         # op name -> fn(random.Random) -> outcome, added by the modes
+        self.modes: list = []             # modes.Mode objects (--tls, --stamps, --bonds), in that order
+        modes.attach(self)
         self.stop = threading.Event()
         self.ops = Counter()
         self.faults = Counter()
@@ -155,6 +168,7 @@ class ChaosRun:
         self.payee_of: dict = {}          # tid -> (payer, payee, [ref])
         self.recovery_seals = RecoverySealTrace()
         self.undelivered: list = []       # (payer, payee, tid, refs)
+        self.kept: dict = {}              # tid -> the payment's dossier, kept by a mode before a client call prunes the wallet
         self.why_undelivered: dict = {}   # tid -> why the last delivery attempt failed
         self.swaps: list = []             # (a, b, header, body, tid)
         self.wallet_locks: dict = {}
@@ -171,6 +185,16 @@ class ChaosRun:
         self.restart_timers: list = []
         self.started = time.monotonic()
         self.result: dict = {}
+
+    def _tls_kw(self, url: str | None = None, admin: bool = False) -> dict:
+        """Client settings for ``RemoteWitness`` / ``RemoteStandby``: the CA (TLS mode) and, for an operator call
+        to the member at ``url``, its operator listener."""
+        if getattr(self, "c", None) is None or self.c.tls is None:   # (a bare ChaosRun built by a unit test has no cluster)
+            return {}
+        kw = {"cafile": self.c.tls.ca_file}
+        if admin and url is not None and self.c.admin_url_of(url):
+            kw["admin_url"] = self.c.admin_url_of(url)
+        return kw
 
     # ------------------------------------------------------------ logging
 
@@ -240,6 +264,8 @@ class ChaosRun:
                 members = [c.probe_url(i) for i in c.indices(cid)]
                 for i in c.indices(cid, role="standby"):
                     c.witnesses[i]["args"] += ["--members", *members, "--probe-every", str(cfg.probe_every)]
+        for m in self.modes:
+            m.configure()
         if cfg.disk and tmpfs_available(os.path.join(self.tmp, "probe-mnt")):
             for i in self._honest_witnesses():
                 if self.rng.random() < 0.3:
@@ -247,7 +273,9 @@ class ChaosRun:
                         self.faults["tmpfs-store"] += 1
         for i in range(len(c.witnesses)):
             self._register_pk(i)
-        c.start_all()
+        c.start_all(only=[i for i, w in enumerate(c.witnesses) if not w.get("deferred")])
+        for m in self.modes:
+            m.started()
         for cid in self.cids:
             self.directory[cid] = [c.url(i) for i in c.indices(cid)]
             ks = c.indices(cid, role="standby")
@@ -269,6 +297,8 @@ class ChaosRun:
         self._safe("setup", self._split_mallory)
         self.log(f"setup: sizes={cfg.sizes} kinds={[w['kind'] for w in c.witnesses]} "
                  f"committee={bool(self.committees)} byz={len(self.byz_idx)}")
+        for m in self.modes:
+            m.setup()
 
     def _register_pk(self, i: int) -> None:
         w = self.c.witnesses[i]
@@ -279,14 +309,18 @@ class ChaosRun:
         self.obs.pk_of[self.c.proxies[i].name] = pk
         if i in self.c.probes:
             self.obs.pk_of[self.c.probes[i].name] = pk
+        if i in self.c.admin_proxies:
+            self.obs.pk_of[self.c.admin_proxies[i].name] = pk
 
     def _honest_witnesses(self, cid=None) -> list:
         return [i for i, w in enumerate(self.c.witnesses)
-                if w.get("role") != "standby" and i not in self.byz_idx and (cid is None or w["cid"] == cid)]
+                if w.get("role") not in ("standby", "desk", "auditor") and i not in self.byz_idx
+                and (cid is None or w["cid"] == cid)]
 
     def _wallet(self, name: str, home: str, honest: bool = True) -> Wallet:
         network_type = ReleaseTraceNetwork if honest else RemoteNetwork
-        net = network_type(dict(self.directory), committees=dict(self.committees), timeout=self.cfg.client_timeout)
+        net = network_type(dict(self.directory), committees=dict(self.committees), timeout=self.cfg.client_timeout,
+                           **self._tls_kw())
         w = Wallet(name, net, home, pledge_ttl=self.cfg.pledge_ttl, max_skew=self.cfg.max_skew,
                    deep_threshold=self.cfg.deep_threshold if honest else None)
         self.wallet_locks[name] = threading.Lock()
@@ -400,7 +434,7 @@ class ChaosRun:
 
     def _deliver(self, payer: Wallet, payee: Wallet, tid: str, refs: list) -> bool:
         try:
-            payee.receive(payer.dossier.ancestry([tid]), refs)
+            payee.receive(self.kept.get(tid) or payer.dossier.ancestry([tid]), refs)
             return True
         except (TypeError, KeyError, AttributeError, IndexError) as e:
             self.anomaly("receive", e)
@@ -420,6 +454,8 @@ class ChaosRun:
             return False
 
     def _transact(self, payer: Wallet, refs: list, outputs: list, payee: Wallet | None):
+        for m in self.modes:
+            m.before_spend(payer)
         header, body, tid = payer.prepare(refs, outputs)
         if payee is not None:
             self.payee_of[tid] = (payer.name, payee.name, [model.ref(tid, 0)])
@@ -467,6 +503,9 @@ class ChaosRun:
                 return "no-funds"
             x, y = r.choice(sorted(aa)), r.choice(sorted(ba))
             ax, by = r.randint(1, min(aa[x], 30)), r.randint(1, min(ba[y], 30))
+            for m in self.modes:
+                m.before_spend(a)
+                m.before_spend(b)
             header, body, terms = propose_swap(a, x, ax, b, y, by)
             tid = model.transition_id(header)
             self.swaps.append((a_name, b_name, header, body, tid))
@@ -657,7 +696,7 @@ class ChaosRun:
             if i in self.c.retired or not self.c.alive(i):
                 continue
             try:
-                RemoteWitness(self.c.real_url(i), 5).gossip({"charters": chains})
+                RemoteWitness(self.c.real_url(i), 5, **self._tls_kw()).gossip({"charters": chains})
             except Rejected:
                 pass
 
@@ -692,7 +731,7 @@ class ChaosRun:
 
     def op_rotate(self, r: random.Random) -> str:
         with self.op_lock:
-            plain = [cid for cid in self.cids if cid not in self.committees]
+            plain = [cid for cid in self.cids if cid not in self.committees and cid not in self.no_rotate]
             if not plain:
                 return "no-target"
             cid = r.choice(plain)
@@ -714,7 +753,7 @@ class ChaosRun:
             registry = Registry()
             registry.add_chain(cid, chain)
             net = RemoteNetwork({cid: list(self.directory[cid])}, timeout=self.cfg.client_timeout + 2,
-                                registry=registry)
+                                registry=registry, **self.c.net_kwargs())
             for attempt in range(12):
                 try:
                     v = net.rotate(cid, new_urls, TOKEN)
@@ -785,14 +824,14 @@ class ChaosRun:
             snaps, still = [], []
             for url in self.directory[cid]:
                 try:
-                    sig, snap = RemoteWitness(url, 5, admin_token=TOKEN).freeze(nxt, checkpoint)
+                    sig, snap = RemoteWitness(url, 5, admin_token=TOKEN, **self._tls_kw(url, True)).freeze(nxt, checkpoint)
                 except Rejected:
                     continue
                 snaps.append(snap)
             for url in pending:
                 try:
-                    RemoteWitness(url, 5).gossip({"charters": {cid: chain}})
-                    w = RemoteWitness(url, 5, admin_token=TOKEN)
+                    RemoteWitness(url, 5, **self._tls_kw()).gossip({"charters": {cid: chain}})
+                    w = RemoteWitness(url, 5, admin_token=TOKEN, **self._tls_kw(url, True))
                     if w.cid is None:
                         w.adopt(cid, nxt["version"], snaps, checkpoint)
                 except Rejected:
@@ -831,7 +870,7 @@ class ChaosRun:
                     self._arm(i, "adopt", r)
             time.sleep(self.cfg.dead_man + 1.5)
             net = RemoteNetwork({cid: list(self.directory[cid])}, committees={cid: list(self.committees[cid])},
-                                timeout=self.cfg.client_timeout + 2)
+                                timeout=self.cfg.client_timeout + 2, **self.c.net_kwargs())
             v = None
             try:
                 for attempt in range(15):
@@ -853,7 +892,7 @@ class ChaosRun:
                 fenced = []
                 for u in self.committees[cid]:
                     try:
-                        fenced.append(RemoteStandby(u, 5).info().get("fenced"))
+                        fenced.append(RemoteStandby(u, 5, **self._tls_kw()).info().get("fenced"))
                     except Rejected:
                         pass
                 if any(fenced):
@@ -900,25 +939,25 @@ class ChaosRun:
             snaps, still = [], []
             for url in self.committees[cid]:
                 try:
-                    sig, snap = RemoteStandby(url, 5, admin_token=TOKEN).succeed(nxt, checkpoint=checkpoint)
+                    sig, snap = RemoteStandby(url, 5, admin_token=TOKEN, **self._tls_kw(url, True)).succeed(nxt, checkpoint=checkpoint)
                 except Rejected:
                     continue
                 snaps.append(snap)
             for url in self.directory[cid]:   # a cooperative completion also hands over the members' evidence
                 try:
-                    snaps.append(RemoteWitness(url, 5, admin_token=TOKEN).freeze(nxt, checkpoint)[1])
+                    snaps.append(RemoteWitness(url, 5, admin_token=TOKEN, **self._tls_kw(url, True)).freeze(nxt, checkpoint)[1])
                 except Rejected:
                     continue
             for url in pending:
                 try:
-                    RemoteWitness(url, 5).gossip({"charters": {cid: chain}})
-                    info = RemoteStandby(url, 5).info()
+                    RemoteWitness(url, 5, **self._tls_kw()).gossip({"charters": {cid: chain}})
+                    info = RemoteStandby(url, 5, **self._tls_kw()).info()
                     if info.get("role") == "standby":
-                        m = RemoteStandby(url, 5, admin_token=TOKEN)
+                        m = RemoteStandby(url, 5, admin_token=TOKEN, **self._tls_kw(url, True))
                         if m.version != nxt["version"]:
                             m.enter(cid, nxt["version"], snaps, checkpoint)
                     else:
-                        w = RemoteWitness(url, 5, admin_token=TOKEN)
+                        w = RemoteWitness(url, 5, admin_token=TOKEN, **self._tls_kw(url, True))
                         if w.cid is None:
                             w.adopt(cid, nxt["version"], snaps, checkpoint)
                 except Rejected:
@@ -972,6 +1011,8 @@ class ChaosRun:
 
         self.c._ensure_proxies(i)
         self.c.proxies[i].kill_hook = hook
+        if i in self.c.admin_proxies:   # TLS mode: the operator calls (freeze, adopt, succeed, standby) arrive here
+            self.c.admin_proxies[i].kill_hook = hook
 
     def chaos_loop(self) -> None:
         cfg, c = self.cfg, self.c
@@ -988,9 +1029,15 @@ class ChaosRun:
                     e[1]()
                 except Exception as ex:  # noqa: BLE001
                     self.log(f"undo failed: {ex!r}")
+            for m in self.modes:
+                try:
+                    m.chaos_tick(now)
+                except Exception as ex:  # noqa: BLE001 - a broken fault injector invalidates the run
+                    self.anomaly(f"{m.name}-chaos", ex)
             with c.lock:
                 procs = [i for i in range(len(c.witnesses))
-                         if i not in c.retired and not c.witnesses[i].get("pending")]
+                         if i not in c.retired and not c.witnesses[i].get("pending")
+                         and c.witnesses[i].get("role") not in ("desk", "auditor")]   # a mode's own processes: the mode faults them
             if not procs:
                 continue
             roll = r.random()
@@ -1067,7 +1114,7 @@ class ChaosRun:
         for op in plan:
             if self.stop.is_set():
                 return
-            fn = getattr(self, "op_" + op)
+            fn = getattr(self, "op_" + op, None) or self.extra_ops[op]
             try:
                 outcome = fn(r)
                 self.ops[f"{op}:{outcome}"] += 1
@@ -1092,6 +1139,10 @@ class ChaosRun:
             specials.append("succession")
         for s in specials:
             ops.insert(r.randrange(len(ops) + 1), s)
+        for m in self.modes:   # a mode's own operations, placed with the mode's own RNG
+            for op, n in m.ops().items():
+                for _ in range(n):
+                    ops.insert(m.rng.randrange(len(ops) + 1), op)
         per = [[] for _ in range(max(1, cfg.workers))]
         for j, op in enumerate(ops):
             per[j % len(per)].append(op)
@@ -1133,6 +1184,8 @@ class ChaosRun:
         c = self.c
         for t in self.restart_timers:
             t.cancel()
+        for m in self.modes:
+            m.heal_begin()
         for p in c.all_proxies():
             p.faults.clear()
             p.kill_hook = None
@@ -1165,6 +1218,8 @@ class ChaosRun:
         self.faults["held-delivered-at-heal"] += n
         self._gossip_registry()
         self._complete_deferred_rotations()
+        for m in self.modes:
+            m.heal_end()
         self.log("healed")
 
     def settle(self) -> None:
@@ -1174,6 +1229,8 @@ class ChaosRun:
                     observers.enter_context(self.recovery_seals.observe_wallet(wallet, self.payee_of))
             deadline = self._settle_pledges()
         self._check_final_payments(deadline)
+        for m in self.modes:
+            m.settle(deadline)
 
     def _settle_pledges(self) -> float:
         deadline = time.monotonic() + self.cfg.liveness_bound
@@ -1333,7 +1390,7 @@ class ChaosRun:
             name = self.c.proxies[i].name
             res = {}
             try:
-                rw = RemoteWitness(self.c.real_url(i), 10)
+                rw = RemoteWitness(self.c.real_url(i), 10, **self._tls_kw())
                 for s in sigils:
                     st = rw.status(s)
                     res[s] = st
@@ -1376,6 +1433,8 @@ class ChaosRun:
                                             extra_seals=extra_seals, extra_headers=extra_headers,
                                             uncertain=self.uncertain)
         self._check_wallets(registry)
+        for m in self.modes:
+            self.violations += m.check()
 
     def _check_wallets(self, registry) -> None:
         # S3: supply conserved per honest asset; nothing credited twice.
@@ -1393,7 +1452,7 @@ class ChaosRun:
         in_transit = Counter()
         for payer, payee, tid, refs in self.undelivered:
             for r in refs:
-                p = self.wallets[payer].dossier.output(r)
+                p = (self.kept.get(tid) or self.wallets[payer].dossier).output(r)
                 in_transit[p["asset"]] += p["amount"]
         for asset, supply in self.assets.items():
             got = totals[asset] + in_transit[asset]
@@ -1428,6 +1487,11 @@ class ChaosRun:
                                             "sigil": h["sigil"], "by": consumed[h["sigil"]]})
 
     def finish(self) -> None:
+        for m in self.modes:
+            try:
+                m.finish()
+            except Exception as e:  # noqa: BLE001
+                self.log(f"{m.name} finish: {e!r}")
         stats: Counter = Counter()
         for p in self.c.all_proxies():
             stats.update(p.stats)
@@ -1441,6 +1505,7 @@ class ChaosRun:
             "kills": self.c.kills,
             "votes_observed": len(self.obs.votes),
             "transitions_observed": len(self.obs.headers),
+            "modes": {m.name: m.summary() for m in self.modes},
             "violations": self.violations,
             "uncertain": self.uncertain,
             "liveness": self.liveness,
@@ -1514,6 +1579,9 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=None)
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--set", action="append", default=[], help="config override key=json")
+    ap.add_argument("--tls", action="store_true", help="HTTPS everywhere, admin listeners, a rogue-CA witness (mode_tls.py)")
+    ap.add_argument("--stamps", action="store_true", help="a stamped constellation, stamp desks, purchases (mode_stamps.py)")
+    ap.add_argument("--bonds", action="store_true", help="bonded witnesses, auditors, an equivocator, claims (mode_bonds.py)")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args(argv)
     if not rust_available():
@@ -1525,6 +1593,9 @@ def main(argv=None) -> int:
         over[k] = json.loads(v)
     if a.ops is not None:
         over["ops"] = a.ops
+    for mode in ("tls", "stamps", "bonds"):
+        if getattr(a, mode):
+            over[mode] = True
     seeds = _seeds(a.seeds)
     t0 = time.monotonic()
     results = []
