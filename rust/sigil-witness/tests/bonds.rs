@@ -5,7 +5,11 @@
 use sigil_witness::server::{bonds_body, MAX_BONDS_FILE};
 
 fn tmp(name: &str) -> String {
-    let dir = std::env::temp_dir().join(format!("sigil-bonds-{}-{}", std::process::id(), rand::random::<u64>()));
+    let dir = std::env::temp_dir().join(format!(
+        "sigil-bonds-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir.join(name).to_string_lossy().into_owned()
 }
@@ -14,10 +18,16 @@ fn tmp(name: &str) -> String {
 fn serves_the_file_byte_for_byte_inside_ok() {
     let path = tmp("bonds.json");
     std::fs::write(&path, "  {\"manifest\": {\"seq\": 1},\n \"sig\": \"ab\"}\n").unwrap();
-    assert_eq!(bonds_body(Some(&path)), b"{\"ok\":{\"manifest\": {\"seq\": 1},\n \"sig\": \"ab\"}}".to_vec());
+    assert_eq!(
+        bonds_body(Some(&path)),
+        b"{\"ok\":{\"manifest\": {\"seq\": 1},\n \"sig\": \"ab\"}}".to_vec()
+    );
     // The file is re-read on every call.
     std::fs::write(&path, "{\"manifest\":{\"seq\":2},\"sig\":\"cd\"}").unwrap();
-    assert_eq!(bonds_body(Some(&path)), b"{\"ok\":{\"manifest\":{\"seq\":2},\"sig\":\"cd\"}}".to_vec());
+    assert_eq!(
+        bonds_body(Some(&path)),
+        b"{\"ok\":{\"manifest\":{\"seq\":2},\"sig\":\"cd\"}}".to_vec()
+    );
 }
 
 #[test]
@@ -30,6 +40,10 @@ fn serves_null_without_a_usable_file() {
         std::fs::write(&path, junk).unwrap();
         assert_eq!(bonds_body(Some(&path)), null, "{junk:?}");
     }
-    std::fs::write(&path, format!("{{\"pad\":\"{}\"}}", "x".repeat(MAX_BONDS_FILE))).unwrap();
+    std::fs::write(
+        &path,
+        format!("{{\"pad\":\"{}\"}}", "x".repeat(MAX_BONDS_FILE)),
+    )
+    .unwrap();
     assert_eq!(bonds_body(Some(&path)), null, "over the size cap");
 }

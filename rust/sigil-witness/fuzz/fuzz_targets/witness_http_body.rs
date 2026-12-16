@@ -16,8 +16,12 @@ fuzz_target!(|data: &[u8]| {
     let mut c = Checker::new(world);
     c.check_completeness = false;
     for msg in data.split(|b| *b == 0).take(8) {
-        let Some((&method, body)) = msg.split_first() else { continue };
-        if cfg!(feature = "skip_known_bugs") && sigil_witness_proofs::fuzzgen::hits_known_parser_panic(body) {
+        let Some((&method, body)) = msg.split_first() else {
+            continue;
+        };
+        if cfg!(feature = "skip_known_bugs")
+            && sigil_witness_proofs::fuzzgen::hits_known_parser_panic(body)
+        {
             continue;
         }
         let body = if body.is_empty() {
@@ -34,7 +38,11 @@ fuzz_target!(|data: &[u8]| {
         match method % 4 {
             0 => {
                 if let Some(req) = body.get("request") {
-                    let sigil = req.get("sigil").and_then(Json::as_str).unwrap_or("").to_string();
+                    let sigil = req
+                        .get("sigil")
+                        .and_then(Json::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     c.do_spend(&sigil, req, None);
                 }
             }

@@ -88,23 +88,37 @@ impl StampKey {
                 continue;
             }
             let l = (&p - 1u32).lcm(&(&q - 1u32));
-            let Some(d) = (&e).mod_inverse(&l).and_then(|d| d.to_biguint()) else { continue };
+            let Some(d) = (&e).mod_inverse(&l).and_then(|d| d.to_biguint()) else {
+                continue;
+            };
             return StampKey { n, e, d };
         }
     }
 
     /// `{n, e}` as served on `/v0/info` (hex strings).
     pub fn public_json(&self) -> Json {
-        obj([("n", Json::str(to_hex(&self.n))), ("e", Json::str(to_hex(&self.e)))])
+        obj([
+            ("n", Json::str(to_hex(&self.n))),
+            ("e", Json::str(to_hex(&self.e))),
+        ])
     }
 
     /// The private key file contents `{n, e, d}` (keep it secret).
     pub fn numbers_json(&self) -> Json {
-        obj([("n", Json::str(to_hex(&self.n))), ("e", Json::str(to_hex(&self.e))), ("d", Json::str(to_hex(&self.d)))])
+        obj([
+            ("n", Json::str(to_hex(&self.n))),
+            ("e", Json::str(to_hex(&self.e))),
+            ("d", Json::str(to_hex(&self.d))),
+        ])
     }
 
     pub fn from_json(v: &Json) -> Result<StampKey, String> {
-        let num = |k: &str| v.get(k).and_then(Json::as_str).and_then(parse_hex).ok_or_else(|| format!("stamp key: bad {k}"));
+        let num = |k: &str| {
+            v.get(k)
+                .and_then(Json::as_str)
+                .and_then(parse_hex)
+                .ok_or_else(|| format!("stamp key: bad {k}"))
+        };
         StampKey::from_numbers(num("n")?, num("e")?, num("d")?)
     }
 
@@ -118,11 +132,18 @@ impl StampKey {
 
     /// `verify_stamp`: `0 < sig < n` and `sigᵉ ≡ FDH(serial) (mod n)`.
     pub fn verify(&self, stamp: &Json) -> bool {
-        let (Some(serial), Some(sig)) = (stamp.get("serial").and_then(Json::as_str), stamp.get("sig").and_then(Json::as_str)) else {
+        let (Some(serial), Some(sig)) = (
+            stamp.get("serial").and_then(Json::as_str),
+            stamp.get("sig").and_then(Json::as_str),
+        ) else {
             return false;
         };
-        let Some(sig) = parse_hex(sig) else { return false };
-        !sig.is_zero() && sig < self.n && sig.modpow(&self.e, &self.n) == full_domain_hash(&self.n, serial)
+        let Some(sig) = parse_hex(sig) else {
+            return false;
+        };
+        !sig.is_zero()
+            && sig < self.n
+            && sig.modpow(&self.e, &self.n) == full_domain_hash(&self.n, serial)
     }
 }
 
@@ -151,9 +172,13 @@ pub fn load_mint_checked(path: &str, bits: usize, create: bool) -> Result<StampK
             let key = StampKey::from_json(&v).map_err(|e| format!("{path}: {e}"))?;
             for x in [2u32, 3] {
                 let probe = BigUint::from(x);
-                let sig = key.sign_blinded(&probe).map_err(|e| format!("{path}: {e}"))?;
+                let sig = key
+                    .sign_blinded(&probe)
+                    .map_err(|e| format!("{path}: {e}"))?;
                 if sig.modpow(&key.e, &key.n) != probe {
-                    return Err(format!("{path}: stamp private exponent does not match public key"));
+                    return Err(format!(
+                        "{path}: stamp private exponent does not match public key"
+                    ));
                 }
             }
             Ok(key)
@@ -161,7 +186,8 @@ pub fn load_mint_checked(path: &str, bits: usize, create: bool) -> Result<StampK
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
             let key = StampKey::generate(bits);
             crate::failpoint!("init:before_sidecar");
-            crate::write_private_new(path, &key.numbers_json().canonical()).map_err(|e| format!("{path}: {e}"))?;
+            crate::write_private_new(path, &key.numbers_json().canonical())
+                .map_err(|e| format!("{path}: {e}"))?;
             crate::failpoint!("init:sidecar_written");
             Ok(key)
         }
@@ -179,9 +205,15 @@ mod tests {
         let r = BigUint::from(123_456_789u64);
         let b = blind(&key.n, &key.e, "00ff", &r);
         let s = unblind(&key.n, &key.sign_blinded(&b).unwrap(), &r).unwrap();
-        let stamp = obj([("serial", Json::str("00ff")), ("sig", Json::str(to_hex(&s)))]);
+        let stamp = obj([
+            ("serial", Json::str("00ff")),
+            ("sig", Json::str(to_hex(&s))),
+        ]);
         assert!(key.verify(&stamp));
-        let other = obj([("serial", Json::str("00fe")), ("sig", Json::str(to_hex(&s)))]);
+        let other = obj([
+            ("serial", Json::str("00fe")),
+            ("sig", Json::str(to_hex(&s))),
+        ]);
         assert!(!key.verify(&other));
         assert!(key.sign_blinded(&BigUint::zero()).is_err());
         assert!(key.sign_blinded(&key.n).is_err());

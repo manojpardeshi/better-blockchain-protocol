@@ -24,10 +24,22 @@ async fn status(addr: std::net::SocketAddr, method: &str, path: &str, auth: &str
 }
 
 fn witness() -> Arc<Witness> {
-    let keys: Vec<KeyPair> = (0..1).map(|i| KeyPair::from_py_seed(format!("lp{i}").as_bytes())).collect();
+    let keys: Vec<KeyPair> = (0..1)
+        .map(|i| KeyPair::from_py_seed(format!("lp{i}").as_bytes()))
+        .collect();
     let (cid, regj) = genesis("lp", &keys.iter().collect::<Vec<_>>());
     let reg = sigil_witness::charter::Registry::from_json(&regj).unwrap();
-    Arc::new(Witness::open(KeyPair::from_py_seed(b"lp0"), reg, &cid, Store::memory(), Default::default(), system_clock()).unwrap())
+    Arc::new(
+        Witness::open(
+            KeyPair::from_py_seed(b"lp0"),
+            reg,
+            &cid,
+            Store::memory(),
+            Default::default(),
+            system_clock(),
+        )
+        .unwrap(),
+    )
 }
 
 async fn serve(app: axum::Router) -> std::net::SocketAddr {
@@ -53,7 +65,11 @@ async fn a_percent_encoded_method_is_an_unknown_path_not_an_operator_call() {
     let (public, admin) = (serve(public).await, serve(admin).await);
     for m in ["settled", "freeze", "adopt", "sell_stamp"] {
         let enc: String = m.bytes().map(|b| format!("%{b:02x}")).collect();
-        for path in [format!("/v0/{enc}"), format!("/v0/%{:02x}{}", m.as_bytes()[0], &m[1..]), format!("/v0/{}%2f", m)] {
+        for path in [
+            format!("/v0/{enc}"),
+            format!("/v0/%{:02x}{}", m.as_bytes()[0], &m[1..]),
+            format!("/v0/{}%2f", m),
+        ] {
             for tok in ["Bearer adm", "Bearer stp"] {
                 for addr in [public, admin] {
                     let c = status(addr, "POST", &path, tok).await;
@@ -63,14 +79,29 @@ async fn a_percent_encoded_method_is_an_unknown_path_not_an_operator_call() {
         }
     }
     // The plain spelling still works where it should: on the admin listener, with the right token.
-    assert_eq!(status(admin, "POST", "/v0/settled", "Bearer adm").await, 200);
-    assert_eq!(status(public, "POST", "/v0/settled", "Bearer adm").await, 403);
+    assert_eq!(
+        status(admin, "POST", "/v0/settled", "Bearer adm").await,
+        200
+    );
+    assert_eq!(
+        status(public, "POST", "/v0/settled", "Bearer adm").await,
+        403
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_encoded_method_is_refused_without_an_admin_listener_too() {
     let w = witness();
-    let addr = serve(server::router_with_tokens(w, Some("adm".into()), None, None)).await;
+    let addr = serve(server::router_with_tokens(
+        w,
+        Some("adm".into()),
+        None,
+        None,
+    ))
+    .await;
     assert_eq!(status(addr, "POST", "/v0/settled", "Bearer adm").await, 200);
-    assert_eq!(status(addr, "POST", "/v0/%73ettled", "Bearer adm").await, 404);
+    assert_eq!(
+        status(addr, "POST", "/v0/%73ettled", "Bearer adm").await,
+        404
+    );
 }

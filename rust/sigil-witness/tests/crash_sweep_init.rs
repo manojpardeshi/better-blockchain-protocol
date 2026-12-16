@@ -25,12 +25,18 @@ use sigil_witness::store::{dump_state, Store};
 const BIN: &str = env!("CARGO_BIN_EXE_sigil-witness");
 
 fn jobs() -> usize {
-    std::env::var("SIGIL_CRASH_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
+    std::env::var("SIGIL_CRASH_JOBS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
 }
 
 fn run(args: &[&str], env: &[(&str, String)]) -> Output {
     let mut c = Command::new(BIN);
-    c.args(args).env_remove("SIGIL_FP_AT").env_remove("SIGIL_FP_TRACE").env_remove("SIGIL_FP_MUTANT");
+    c.args(args)
+        .env_remove("SIGIL_FP_AT")
+        .env_remove("SIGIL_FP_TRACE")
+        .env_remove("SIGIL_FP_MUTANT");
     for (k, v) in env {
         c.env(k, v);
     }
@@ -45,28 +51,60 @@ struct Fixture {
 }
 
 fn fixture(tag: &str) -> Fixture {
-    let root = std::env::temp_dir().join(format!("sigil-initsweep-{tag}-{}-{}", std::process::id(), rand::random::<u32>()));
+    let root = std::env::temp_dir().join(format!(
+        "sigil-initsweep-{tag}-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
     std::fs::create_dir_all(&root).unwrap();
     let mut keys = vec![];
     for i in 0..4 {
         let k = root.join(format!("k{i}.json"));
-        assert!(run(&["keygen", "--out", k.to_str().unwrap()], &[]).status.success());
+        assert!(run(&["keygen", "--out", k.to_str().unwrap()], &[])
+            .status
+            .success());
         keys.push(k.to_str().unwrap().to_string());
     }
     let reg = root.join("registry.json");
-    let pubs: Vec<String> = (0..4).map(|i| root.join(format!("k{i}.pub")).to_str().unwrap().to_string()).collect();
-    let mut args = vec!["genesis", "--name", "init", "--out", reg.to_str().unwrap(), "--dead-man", "100", "--keys"];
+    let pubs: Vec<String> = (0..4)
+        .map(|i| root.join(format!("k{i}.pub")).to_str().unwrap().to_string())
+        .collect();
+    let mut args = vec![
+        "genesis",
+        "--name",
+        "init",
+        "--out",
+        reg.to_str().unwrap(),
+        "--dead-man",
+        "100",
+        "--keys",
+    ];
     args.extend(pubs.iter().map(String::as_str));
     args.push("--committee");
     args.extend(pubs.iter().map(String::as_str));
     let g = run(&args, &[]);
     assert!(g.status.success());
-    Fixture { root, keys, registry: reg.to_str().unwrap().to_string(), cid: String::from_utf8(g.stdout).unwrap().trim().to_string() }
+    Fixture {
+        root,
+        keys,
+        registry: reg.to_str().unwrap().to_string(),
+        cid: String::from_utf8(g.stdout).unwrap().trim().to_string(),
+    }
 }
 
 /// `init-store` arguments for variant `v` with the store at `store`.
 fn init_args<'a>(f: &'a Fixture, v: &str, store: &'a str) -> Vec<&'a str> {
-    let mut a = vec!["init-store", "--key", &f.keys[0], "--registry", &f.registry, "--constellation", &f.cid, "--store", store];
+    let mut a = vec![
+        "init-store",
+        "--key",
+        &f.keys[0],
+        "--registry",
+        &f.registry,
+        "--constellation",
+        &f.cid,
+        "--store",
+        store,
+    ];
     match v {
         "stamps" => a.push("--stamps"),
         "adopt" => a.push("--adopt"),
@@ -110,17 +148,30 @@ fn sidecar_matches_pin(store: &Path) -> Result<(), String> {
     let state = dump_state(store).map_err(|e| e.to_string())?;
     let pinned = state.get("stamp_key\0").ok_or("no pinned stamp key")?;
     let pinned = parse(pinned).map_err(|e| e.to_string())?;
-    let file = parse(&std::fs::read(&side).map_err(|e| format!("{}: {e}", side.display()))?).map_err(|e| e.to_string())?;
+    let file = parse(&std::fs::read(&side).map_err(|e| format!("{}: {e}", side.display()))?)
+        .map_err(|e| e.to_string())?;
     for k in ["n", "e"] {
         if pinned.get(k) != file.get(k) {
-            return Err(format!("the pinned stamp key differs from {} in {k}", side.display()));
+            return Err(format!(
+                "the pinned stamp key differs from {} in {k}",
+                side.display()
+            ));
         }
     }
     Ok(())
 }
 
-fn check_crash(f: &Fixture, v: &str, name: &str, k: u64, baseline: &BTreeMap<String, String>, mutant: Option<&str>) -> Vec<String> {
-    let dir = f.root.join(format!("run-{v}-{}-{k}", name.replace(':', "_")));
+fn check_crash(
+    f: &Fixture,
+    v: &str,
+    name: &str,
+    k: u64,
+    baseline: &BTreeMap<String, String>,
+    mutant: Option<&str>,
+) -> Vec<String> {
+    let dir = f
+        .root
+        .join(format!("run-{v}-{}-{k}", name.replace(':', "_")));
     std::fs::create_dir_all(&dir).unwrap();
     let store = dir.join("w.redb");
     let s = store.to_str().unwrap();
@@ -131,7 +182,11 @@ fn check_crash(f: &Fixture, v: &str, name: &str, k: u64, baseline: &BTreeMap<Str
     let o = run(&args, &env);
     use std::os::unix::process::ExitStatusExt;
     if o.status.signal() != Some(6) && !o.status.success() {
-        bad.push(format!("neither crashed at the point nor finished: {:?} {}", o.status, String::from_utf8_lossy(&o.stderr)));
+        bad.push(format!(
+            "neither crashed at the point nor finished: {:?} {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr)
+        ));
     }
     // 1. the store path holds nothing or a complete store.
     if store.exists() {
@@ -142,11 +197,27 @@ fn check_crash(f: &Fixture, v: &str, name: &str, k: u64, baseline: &BTreeMap<Str
                 }
                 st.close();
             }
-            Err(e) => bad.push(format!("a store that cannot be opened was left behind: {e}")),
+            Err(e) => bad.push(format!(
+                "a store that cannot be opened was left behind: {e}"
+            )),
         }
     } else {
-        let role = if v.starts_with("standby") { "standby" } else { "run" };
-        let mut a = vec![role, "--key", &f.keys[0], "--registry", &f.registry, "--constellation", &f.cid, "--store", s];
+        let role = if v.starts_with("standby") {
+            "standby"
+        } else {
+            "run"
+        };
+        let mut a = vec![
+            role,
+            "--key",
+            &f.keys[0],
+            "--registry",
+            &f.registry,
+            "--constellation",
+            &f.cid,
+            "--store",
+            s,
+        ];
         a.extend(["--insecure-http", "--port", "0"]);
         let r = run(&a, &[]);
         if r.status.success() || store.exists() {
@@ -156,7 +227,10 @@ fn check_crash(f: &Fixture, v: &str, name: &str, k: u64, baseline: &BTreeMap<Str
     // 2. init-store again finishes the job.
     let r = run(&args, &[]);
     if !r.status.success() {
-        bad.push(format!("init-store cannot be retried: {}", String::from_utf8_lossy(&r.stderr)));
+        bad.push(format!(
+            "init-store cannot be retried: {}",
+            String::from_utf8_lossy(&r.stderr)
+        ));
         return bad;
     }
     if &comparable(&store) != baseline {
@@ -168,7 +242,9 @@ fn check_crash(f: &Fixture, v: &str, name: &str, k: u64, baseline: &BTreeMap<Str
         }
     }
     let again = run(&args, &[]);
-    if !again.status.success() || !String::from_utf8_lossy(&again.stdout).contains("\"created\":false") {
+    if !again.status.success()
+        || !String::from_utf8_lossy(&again.stdout).contains("\"created\":false")
+    {
         bad.push("init-store is not idempotent after the retry".into());
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -188,17 +264,29 @@ fn sweep_init(v: &str, mutant: Option<&str>) -> (Vec<String>, usize) {
     let o = run(&init_args(&f, v, store.to_str().unwrap()), &benv);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let baseline = comparable(&store);
-    let pts: Vec<(String, u64)> = points(&trace).into_iter().flat_map(|(n, c)| (1..=c).map(move |k| (n.clone(), k))).collect();
-    assert!((mutant.is_some() || pts.iter().any(|(n, _)| n == "init:renamed")) && pts.iter().any(|(n, _)| n.starts_with("commit:")), "{pts:?}");
+    let pts: Vec<(String, u64)> = points(&trace)
+        .into_iter()
+        .flat_map(|(n, c)| (1..=c).map(move |k| (n.clone(), k)))
+        .collect();
+    assert!(
+        (mutant.is_some() || pts.iter().any(|(n, _)| n == "init:renamed"))
+            && pts.iter().any(|(n, _)| n.starts_with("commit:")),
+        "{pts:?}"
+    );
     let queue = Mutex::new(pts.clone());
     let failures = Mutex::new(vec![]);
     std::thread::scope(|sc| {
         for _ in 0..jobs() {
             sc.spawn(|| loop {
-                let Some((n, k)) = queue.lock().unwrap().pop() else { break };
+                let Some((n, k)) = queue.lock().unwrap().pop() else {
+                    break;
+                };
                 let bad = check_crash(&f, v, &n, k, &baseline, mutant);
                 if !bad.is_empty() {
-                    failures.lock().unwrap().push(format!("{v} at {n}:{k}: {}", bad.join(" | ")));
+                    failures
+                        .lock()
+                        .unwrap()
+                        .push(format!("{v} at {n}:{k}: {}", bad.join(" | ")));
                 }
             });
         }
@@ -216,7 +304,11 @@ fn init_store_survives_a_crash_at_every_point() {
         for x in failures.iter().take(8) {
             eprintln!("VIOLATION {x}");
         }
-        assert!(failures.is_empty(), "init-store {v}: {} of {n} crash points violate the contract", failures.len());
+        assert!(
+            failures.is_empty(),
+            "init-store {v}: {} of {n} crash points violate the contract",
+            failures.len()
+        );
         eprintln!("init-store [{v}]: {n} crash points, all legal");
         total += n;
     }
@@ -229,7 +321,10 @@ fn building_the_store_in_place_is_caught() {
     // The mutant `init_in_place` builds the store where it stays (no temporary name, no rename): a
     // crash leaves a store path with no marker, which the sweep must report.
     let (failures, _) = sweep_init("witness", Some("init_in_place"));
-    assert!(!failures.is_empty(), "the in-place init-store mutant was not caught");
+    assert!(
+        !failures.is_empty(),
+        "the in-place init-store mutant was not caught"
+    );
     eprintln!("mutant init_in_place: caught ({})", failures[0]);
 }
 
@@ -242,8 +337,13 @@ fn keygen_sweep(mutant: Option<&str>) -> Vec<String> {
     let kf = base.join("k.json");
     let mut benv = vec![("SIGIL_FP_TRACE", trace.to_str().unwrap().to_string())];
     benv.extend(mutant.map(|m| ("SIGIL_FP_MUTANT", m.to_string())));
-    assert!(run(&["keygen", "--out", kf.to_str().unwrap()], &benv).status.success());
-    let pts: Vec<(String, u64)> = points(&trace).into_iter().flat_map(|(n, c)| (1..=c).map(move |k| (n.clone(), k))).collect();
+    assert!(run(&["keygen", "--out", kf.to_str().unwrap()], &benv)
+        .status
+        .success());
+    let pts: Vec<(String, u64)> = points(&trace)
+        .into_iter()
+        .flat_map(|(n, c)| (1..=c).map(move |k| (n.clone(), k)))
+        .collect();
     assert!(pts.iter().any(|(n, _)| n.starts_with("file:")), "{pts:?}");
     let mut bad = vec![];
     for (n, k) in &pts {
@@ -259,12 +359,19 @@ fn keygen_sweep(mutant: Option<&str>) -> Vec<String> {
         }
         if out.exists() {
             match parse(&std::fs::read(&out).unwrap()) {
-                Ok(v) if v.get("seed").is_some() && v.get("pk").and_then(Json::as_str).map(str::len) == Some(64) => {}
+                Ok(v)
+                    if v.get("seed").is_some()
+                        && v.get("pk").and_then(Json::as_str).map(str::len) == Some(64) => {}
                 _ => bad.push(format!("{n}:{k}: a key file was left half written")),
             }
         }
         // The key can be made again, unless a whole key is there (which keygen refuses to replace).
-        if !out.exists() && !dir.join("k.pub").exists() && !run(&["keygen", "--out", out.to_str().unwrap()], &[]).status.success() {
+        if !out.exists()
+            && !dir.join("k.pub").exists()
+            && !run(&["keygen", "--out", out.to_str().unwrap()], &[])
+                .status
+                .success()
+        {
             bad.push(format!("{n}:{k}: keygen cannot be retried"));
         }
     }
@@ -279,5 +386,8 @@ fn keygen_leaves_no_half_written_key() {
 
 #[test]
 fn writing_a_key_in_place_is_caught() {
-    assert!(!keygen_sweep(Some("key_not_atomic")).is_empty(), "the non-atomic key file mutant was not caught");
+    assert!(
+        !keygen_sweep(Some("key_not_atomic")).is_empty(),
+        "the non-atomic key file mutant was not caught"
+    );
 }

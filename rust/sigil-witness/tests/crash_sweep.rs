@@ -92,23 +92,80 @@ const TARGETS: [(&str, &str); 16] = [
 ];
 
 /// Per script, the target whose power-loss sweeps run by default (all of them with SIGIL_CRASH_FULL=1).
-const POWER_TARGETS: [(&str, &str); 6] =
-    [("rotation", "o0"), ("compaction", "a0"), ("succession", "k0"), ("gossip", "g0"), ("limits", "l3"), ("stamps", "s0")];
+const POWER_TARGETS: [(&str, &str); 6] = [
+    ("rotation", "o0"),
+    ("compaction", "a0"),
+    ("succession", "k0"),
+    ("gossip", "g0"),
+    ("limits", "l3"),
+    ("stamps", "s0"),
+];
 
 /// `(mutant, script, witness, model, what it breaks)`.
 const MUTANTS: [(&str, &str, &str, &str, &str); 8] = [
-    ("reply_before_commit", "stamps", "s0", "kill", "the handler answers without waiting for the commit"),
-    ("nopersist_records", "stamps", "s0", "kill", "records are never written"),
-    ("none_durability", "stamps", "s0", "kill", "commits with Durability::None"),
-    ("skip_fsync", "stamps", "s0", "lose", "a drive that acknowledges a flush it did not do"),
-    ("two_txns", "rotation", "o0", "kill", "one atomic batch written as several transactions"),
-    ("skip_freeze_write", "rotation", "o0", "kill", "a freeze that is never written"),
-    ("stamp_split", "stamps", "s0", "kill", "a stamp burned in a batch of its own, before the vote"),
-    ("stamp_not_persisted", "stamps", "s0", "kill", "a stamp burn that is never written"),
+    (
+        "reply_before_commit",
+        "stamps",
+        "s0",
+        "kill",
+        "the handler answers without waiting for the commit",
+    ),
+    (
+        "nopersist_records",
+        "stamps",
+        "s0",
+        "kill",
+        "records are never written",
+    ),
+    (
+        "none_durability",
+        "stamps",
+        "s0",
+        "kill",
+        "commits with Durability::None",
+    ),
+    (
+        "skip_fsync",
+        "stamps",
+        "s0",
+        "lose",
+        "a drive that acknowledges a flush it did not do",
+    ),
+    (
+        "two_txns",
+        "rotation",
+        "o0",
+        "kill",
+        "one atomic batch written as several transactions",
+    ),
+    (
+        "skip_freeze_write",
+        "rotation",
+        "o0",
+        "kill",
+        "a freeze that is never written",
+    ),
+    (
+        "stamp_split",
+        "stamps",
+        "s0",
+        "kill",
+        "a stamp burned in a batch of its own, before the vote",
+    ),
+    (
+        "stamp_not_persisted",
+        "stamps",
+        "s0",
+        "kill",
+        "a stamp burn that is never written",
+    ),
 ];
 
 fn jobs() -> usize {
-    std::env::var("SIGIL_CRASH_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(3)
+    std::env::var("SIGIL_CRASH_JOBS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(3)
 }
 
 fn full() -> bool {
@@ -118,7 +175,8 @@ fn full() -> bool {
 // ------------------------------------------------------------------------------ scripts
 
 fn vectors() -> Json {
-    let text = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors.json")).expect("vectors.json");
+    let text = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors.json"))
+        .expect("vectors.json");
     parse(&text).expect("vectors parse")
 }
 
@@ -129,17 +187,30 @@ fn script_of(name: &str) -> (Json, Option<Json>) {
         let st = v.get("stamps").unwrap();
         (st.get("script").unwrap().clone(), st.get("key").cloned())
     } else {
-        (v.get(name).unwrap_or_else(|| panic!("no script {name}")).clone(), None)
+        (
+            v.get(name)
+                .unwrap_or_else(|| panic!("no script {name}"))
+                .clone(),
+            None,
+        )
     }
 }
 
 fn s<'a>(v: &'a Json, k: &str) -> &'a str {
-    v.get(k).and_then(Json::as_str).unwrap_or_else(|| panic!("missing string {k}"))
+    v.get(k)
+        .and_then(Json::as_str)
+        .unwrap_or_else(|| panic!("missing string {k}"))
 }
 
 /// The steps of `wut`, with their index in the script.
 fn steps_of<'a>(script: &'a Json, wut: &str) -> Vec<&'a Json> {
-    script.get("steps").and_then(Json::as_arr).unwrap().iter().filter(|st| s(st, "who") == wut).collect()
+    script
+        .get("steps")
+        .and_then(Json::as_arr)
+        .unwrap()
+        .iter()
+        .filter(|st| s(st, "who") == wut)
+        .collect()
 }
 
 // ------------------------------------------------------------------------------ the member under test
@@ -156,7 +227,12 @@ struct Who {
     cid: String,
 }
 
-fn open_who(script: &Json, wut: &str, stamp_key: Option<&Json>, path: &Path) -> Result<Who, String> {
+fn open_who(
+    script: &Json,
+    wut: &str,
+    stamp_key: Option<&Json>,
+    path: &Path,
+) -> Result<Who, String> {
     let regs = script.get("registries").unwrap();
     let cid = s(script, "cid").to_string();
     let spec = script.get("witnesses").and_then(|w| w.get(wut)).unwrap();
@@ -168,12 +244,30 @@ fn open_who(script: &Json, wut: &str, stamp_key: Option<&Json>, path: &Path) -> 
     let (store, loaded) = Store::open(path)?;
     // A restarted member is told the constellation its store belongs to (a standby may have been
     // handed a later one than the script's first).
-    let bound = loaded.standby.as_ref().and_then(|x| x.get("constellation")).and_then(Json::as_str).map(str::to_string);
-    let cid = bound.or_else(|| loaded.member.as_ref().map(|(c, _)| c.clone())).unwrap_or(cid);
+    let bound = loaded
+        .standby
+        .as_ref()
+        .and_then(|x| x.get("constellation"))
+        .and_then(Json::as_str)
+        .map(str::to_string);
+    let cid = bound
+        .or_else(|| loaded.member.as_ref().map(|(c, _)| c.clone()))
+        .unwrap_or(cid);
     let m = if spec.get("standby") == Some(&Json::Bool(true)) {
-        now.store(spec.get("now").and_then(Json::as_int).unwrap() as i64, Ordering::SeqCst);
+        now.store(
+            spec.get("now").and_then(Json::as_int).unwrap() as i64,
+            Ordering::SeqCst,
+        );
         let wait = spec.get("wait") == Some(&Json::Bool(true));
-        Member::S(Arc::new(Standby::open(kp, reg, &cid, store.clone(), loaded, clock, wait)?))
+        Member::S(Arc::new(Standby::open(
+            kp,
+            reg,
+            &cid,
+            store.clone(),
+            loaded,
+            clock,
+            wait,
+        )?))
     } else {
         let adopt = spec.get("adopt") == Some(&Json::Bool(true));
         let mut w = Witness::open_with(kp, reg, &cid, store.clone(), loaded, clock, adopt)?;
@@ -188,8 +282,12 @@ fn open_who(script: &Json, wut: &str, stamp_key: Option<&Json>, path: &Path) -> 
 impl Who {
     fn router(&self) -> Router {
         match &self.m {
-            Member::W(w) => sigil_witness::server::router_with_tokens(w.clone(), Some("adm".into()), None, None),
-            Member::S(sb) => sigil_witness::server::standby_router(sb.clone(), Some("adm".into()), None, vec![]),
+            Member::W(w) => {
+                sigil_witness::server::router_with_tokens(w.clone(), Some("adm".into()), None, None)
+            }
+            Member::S(sb) => {
+                sigil_witness::server::standby_router(sb.clone(), Some("adm".into()), None, vec![])
+            }
         }
     }
 
@@ -205,7 +303,14 @@ impl Who {
                 "adopt" => w.adopt_with(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3)),
                 "settle" => w.settle(&a[0]),
                 "settled_records" => (Ok(w.settled_records()), 0),
-                "record" => (Ok(a[0].as_str().and_then(|x| w.record(x)).map(|r| r.to_json()).unwrap_or(Json::Null)), 0),
+                "record" => (
+                    Ok(a[0]
+                        .as_str()
+                        .and_then(|x| w.record(x))
+                        .map(|r| r.to_json())
+                        .unwrap_or(Json::Null)),
+                    0,
+                ),
                 "sell_stamp" => w.sell_stamp(&a[0]),
                 "gossip" => w.gossip(&a[0]),
                 "proofs" => (Ok(w.proofs()), 0),
@@ -232,7 +337,9 @@ impl Who {
 
     /// The HTTP call (`method`, body) of a step, or `None` if the step is no wire call.
     fn wire(&self, op: &str, a: &[Json]) -> Option<(&'static str, Json)> {
-        let o = |kv: Vec<(&str, Json)>| Json::Obj(kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
+        let o = |kv: Vec<(&str, Json)>| {
+            Json::Obj(kv.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        };
         let opt = |mut kv: Vec<(&'static str, Json)>, name: &'static str, v: Option<&Json>| {
             if let Some(v) = v {
                 kv.push((name, v.clone()));
@@ -241,24 +348,43 @@ impl Who {
         };
         Some(match (&self.m, op) {
             (Member::W(_), "spend") => ("spend", o(vec![("request", a[0].clone())])),
-            (Member::W(_), "release") => ("release", o(vec![("sigil", a[0].clone()), ("proof", a[1].clone())])),
+            (Member::W(_), "release") => (
+                "release",
+                o(vec![("sigil", a[0].clone()), ("proof", a[1].clone())]),
+            ),
             (Member::W(_), "status") => ("status", o(vec![("sigil", a[0].clone())])),
             (Member::W(_), "heartbeat") => ("heartbeat", o(vec![("challenge", a[0].clone())])),
-            (Member::W(_), "freeze") => ("freeze", o(opt(vec![("charter", a[0].clone())], "checkpoint", a.get(1)))),
+            (Member::W(_), "freeze") => (
+                "freeze",
+                o(opt(vec![("charter", a[0].clone())], "checkpoint", a.get(1))),
+            ),
             (Member::W(_), "adopt") => {
-                let kv = vec![("constellation", a[0].clone()), ("version", a[1].clone()), ("snapshots", a[2].clone())];
+                let kv = vec![
+                    ("constellation", a[0].clone()),
+                    ("version", a[1].clone()),
+                    ("snapshots", a[2].clone()),
+                ];
                 ("adopt", o(opt(kv, "checkpoint", a.get(3))))
             }
             (Member::W(_), "settle") => ("settle", o(vec![("settlement", a[0].clone())])),
-            (Member::W(_), "settled_records") | (Member::S(_), "settled_records") => ("settled", o(vec![])),
+            (Member::W(_), "settled_records") | (Member::S(_), "settled_records") => {
+                ("settled", o(vec![]))
+            }
             (Member::W(_), "sell_stamp") => ("sell_stamp", o(vec![("blinded", a[0].clone())])),
             (Member::W(_), "gossip") | (Member::S(_), "gossip") => ("gossip", a[0].clone()),
             (Member::S(_), "enter") => {
-                let kv = vec![("constellation", a[0].clone()), ("version", a[1].clone()), ("snapshots", a[2].clone())];
+                let kv = vec![
+                    ("constellation", a[0].clone()),
+                    ("version", a[1].clone()),
+                    ("snapshots", a[2].clone()),
+                ];
                 ("standby", o(opt(kv, "checkpoint", a.get(3))))
             }
             (Member::S(_), "mirror") => ("mirror", o(vec![("request", a[0].clone())])),
-            (Member::S(_), "note_release") => ("note_release", o(vec![("sigil", a[0].clone()), ("entry", a[1].clone())])),
+            (Member::S(_), "note_release") => (
+                "note_release",
+                o(vec![("sigil", a[0].clone()), ("entry", a[1].clone())]),
+            ),
             (Member::S(_), "succeed") => {
                 let mut kv = vec![("charter", a[0].clone())];
                 if let Some(x) = a.get(1) {
@@ -274,7 +400,18 @@ impl Who {
 /// Steps that change nothing durable: after a restart they only have to be run again to rebuild
 /// what a member keeps in memory (heartbeat observations, ...).
 fn is_pure(op: &str) -> bool {
-    matches!(op, "observe" | "dead" | "snapshot" | "record" | "charters" | "proofs" | "status" | "settled_records" | "heartbeat")
+    matches!(
+        op,
+        "observe"
+            | "dead"
+            | "snapshot"
+            | "record"
+            | "charters"
+            | "proofs"
+            | "status"
+            | "settled_records"
+            | "heartbeat"
+    )
 }
 
 /// One HTTP call through the real router: `(status code, body)`.
@@ -297,7 +434,9 @@ fn decode(body: &str) -> Result<Json, Error> {
     let v = parse(body.as_bytes()).expect("reply is JSON");
     match v.get("error").and_then(Json::as_str) {
         None => Ok(v.get("ok").cloned().unwrap_or(Json::Null)),
-        Some("conflict") => Err(Error::Conflict(v.get("vote").filter(|x| **x != Json::Null).cloned())),
+        Some("conflict") => Err(Error::Conflict(
+            v.get("vote").filter(|x| **x != Json::Null).cloned(),
+        )),
         Some("rejected") => Err(Error::Rejected(s(&v, "message").to_string())),
         Some(_) => Err(Error::BadRequest(s(&v, "message").to_string())),
     }
@@ -308,7 +447,9 @@ fn matches_expect(got: &Result<Json, Error>, step: &Json) -> bool {
     let want = step.get("expect").unwrap();
     match (got, want.get("error").and_then(Json::as_str)) {
         (Ok(x), None) => x.canonical_string() == want.get("ok").unwrap().canonical_string(),
-        (Err(Error::Conflict(vote)), Some("conflict")) => vote.clone().unwrap_or(Json::Null) == *want.get("vote").unwrap(),
+        (Err(Error::Conflict(vote)), Some("conflict")) => {
+            vote.clone().unwrap_or(Json::Null) == *want.get("vote").unwrap()
+        }
         (Err(Error::Rejected(m)), Some("rejected")) => m == s(want, "message"),
         (Err(Error::BadRequest(_)), Some("bad_request")) => true,
         _ => false,
@@ -323,7 +464,11 @@ fn env(k: &str) -> String {
 
 fn append(path: &Path, line: &str) {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
     f.write_all(line.as_bytes()).unwrap();
 }
 
@@ -331,18 +476,36 @@ fn append(path: &Path, line: &str) {
 /// `SIGIL_CRASH_SCRIPT` it does nothing.
 #[test]
 fn child_entry() {
-    let Ok(name) = std::env::var("SIGIL_CRASH_SCRIPT") else { return };
+    let Ok(name) = std::env::var("SIGIL_CRASH_SCRIPT") else {
+        return;
+    };
     let (script, stamp_key) = script_of(&name);
     let wut = env("SIGIL_CRASH_WUT");
     let dir = PathBuf::from(env("SIGIL_CRASH_DIR"));
     let who = open_who(&script, &wut, stamp_key.as_ref(), &dir.join("w.redb")).expect("open");
     let app = who.router();
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     let answers = dir.join("answers.jsonl");
-    append(&answers, &format!("{}\n", obj([("open", Json::Int(who.store.last_submitted() as i128))]).canonical_string()));
+    append(
+        &answers,
+        &format!(
+            "{}\n",
+            obj([("open", Json::Int(who.store.last_submitted() as i128))]).canonical_string()
+        ),
+    );
     for (idx, step) in steps_of(&script, &wut).into_iter().enumerate() {
-        who.now.store(step.get("now").and_then(Json::as_int).unwrap() as i64, Ordering::SeqCst);
-        let (op, a) = (s(step, "op"), step.get("args").and_then(Json::as_arr).unwrap());
+        who.now.store(
+            step.get("now").and_then(Json::as_int).unwrap() as i64,
+            Ordering::SeqCst,
+        );
+        let (op, a) = (
+            s(step, "op"),
+            step.get("args").and_then(Json::as_arr).unwrap(),
+        );
         let (code, body) = match who.wire(op, a) {
             Some((method, b)) => rt.block_on(http(&app, method, &b)),
             None => {
@@ -392,7 +555,11 @@ static TMP: Mutex<Option<PathBuf>> = Mutex::new(None);
 fn scratch(tag: &str) -> PathBuf {
     let mut t = TMP.lock().unwrap();
     let root = t.get_or_insert_with(|| {
-        let p = std::env::temp_dir().join(format!("sigil-crash-sweep-{}-{}", std::process::id(), rand::random::<u32>()));
+        let p = std::env::temp_dir().join(format!(
+            "sigil-crash-sweep-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
         std::fs::create_dir_all(&p).unwrap();
         p
     });
@@ -423,7 +590,8 @@ fn run_child(r: &Run) -> Outcome {
         c.env("SIGIL_FP_BATCHES", dir.join("batches.jsonl"));
     }
     if r.model != "kill" {
-        c.env("SIGIL_FP_POWERLOSS", &r.model).env("SIGIL_FP_SEED", r.seed.to_string());
+        c.env("SIGIL_FP_POWERLOSS", &r.model)
+            .env("SIGIL_FP_SEED", r.seed.to_string());
     }
     if r.delay_ms > 0 {
         c.env("SIGIL_FP_DELAY_MS", r.delay_ms.to_string());
@@ -444,7 +612,11 @@ fn run_child(r: &Run) -> Outcome {
         std::thread::sleep(Duration::from_millis(2));
     };
     use std::os::unix::process::ExitStatusExt;
-    Outcome { dir, crashed: status.signal() == Some(6), code: status.code() }
+    Outcome {
+        dir,
+        crashed: status.signal() == Some(6),
+        code: status.code(),
+    }
 }
 
 // ------------------------------------------------------------------------------ baseline and model
@@ -494,35 +666,72 @@ fn read_answers(dir: &Path) -> (Option<u64>, Vec<Answer>) {
 }
 
 fn baseline(script: &str, wut: &str, model: &str) -> Base {
-    let o = run_child(&Run { script: script.into(), wut: wut.into(), model: model.into(), trace: true, batches: true, ..Default::default() });
-    assert_eq!(o.code, Some(0), "baseline run of {script}/{wut} ({model}) failed");
+    let o = run_child(&Run {
+        script: script.into(),
+        wut: wut.into(),
+        model: model.into(),
+        trace: true,
+        batches: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        o.code,
+        Some(0),
+        "baseline run of {script}/{wut} ({model}) failed"
+    );
     let (open, answers) = read_answers(&o.dir);
-    assert!(open.is_some(), "baseline {script}/{wut}: the child never opened");
+    assert!(
+        open.is_some(),
+        "baseline {script}/{wut}: the child never opened"
+    );
     for a in &answers {
         assert!(a.matched, "baseline {script}/{wut}: step {} ({}) over HTTP did not give the reference's answer: {}", a.idx, a.op, a.body);
     }
     let mut batches = vec![];
-    for line in std::fs::read_to_string(o.dir.join("batches.jsonl")).unwrap_or_default().lines() {
+    for line in std::fs::read_to_string(o.dir.join("batches.jsonl"))
+        .unwrap_or_default()
+        .lines()
+    {
         let v = parse(line.as_bytes()).unwrap();
-        assert_eq!(v.get("seq").and_then(Json::as_int), Some(batches.len() as i128 + 1), "batches are logged in order");
+        assert_eq!(
+            v.get("seq").and_then(Json::as_int),
+            Some(batches.len() as i128 + 1),
+            "batches are logged in order"
+        );
         let rows = v.get("entries").and_then(Json::as_arr).unwrap();
         batches.push(
             rows.iter()
                 .map(|r| {
                     let r = r.as_arr().unwrap();
-                    (format!("{}\0{}", r[0].as_str().unwrap(), r[1].as_str().unwrap()), r[2].as_str().unwrap().as_bytes().to_vec())
+                    (
+                        format!("{}\0{}", r[0].as_str().unwrap(), r[1].as_str().unwrap()),
+                        r[2].as_str().unwrap().as_bytes().to_vec(),
+                    )
                 })
                 .collect(),
         );
     }
     let mut points: BTreeMap<String, u64> = BTreeMap::new();
-    for line in std::fs::read_to_string(o.dir.join("trace.txt")).unwrap_or_default().lines() {
+    for line in std::fs::read_to_string(o.dir.join("trace.txt"))
+        .unwrap_or_default()
+        .lines()
+    {
         *points.entry(line.to_string()).or_default() += 1;
     }
     let final_state = dump_state(o.dir.join("w.redb")).expect("baseline store opens");
-    assert_eq!(fold(&batches, batches.len()), final_state, "{script}/{wut}: the batch log does not explain the store ({model})");
+    assert_eq!(
+        fold(&batches, batches.len()),
+        final_state,
+        "{script}/{wut}: the batch log does not explain the store ({model})"
+    );
     let step_seq = answers.iter().map(|a| a.seq).collect();
-    Base { batches, points, open_seq: open.unwrap(), step_seq, final_state }
+    Base {
+        batches,
+        points,
+        open_seq: open.unwrap(),
+        step_seq,
+        final_state,
+    }
 }
 
 fn fold(batches: &[Vec<(String, Vec<u8>)>], k: usize) -> State {
@@ -545,34 +754,59 @@ fn verify(base: &Base, run: &Run, o: &Outcome) -> Vec<String> {
     let (_open, answers) = read_answers(&o.dir);
     let path = o.dir.join("w.redb");
     if !o.crashed && o.code != Some(0) {
-        return vec![format!("child neither crashed at the point nor finished (exit {:?})", o.code)];
+        return vec![format!(
+            "child neither crashed at the point nor finished (exit {:?})",
+            o.code
+        )];
     }
     // The store, as a restarted process finds it.
     let dump = match dump_state(&path) {
         Ok(d) => d,
         Err(e) => return vec![format!("the store cannot be reopened after the crash: {e}")],
     };
-    let legal: Vec<usize> = (0..=base.batches.len()).filter(|k| fold(&base.batches, *k) == dump).collect();
+    let legal: Vec<usize> = (0..=base.batches.len())
+        .filter(|k| fold(&base.batches, *k) == dump)
+        .collect();
     let Some(&kmax) = legal.last() else {
         return vec!["the store is not the state after any whole number of batches: a partial update is visible".into()];
     };
     // 2. nothing a client was told is missing.
-    let need = answers.iter().filter(|a| a.code != 0).map(|a| a.seq).max().unwrap_or(0);
+    let need = answers
+        .iter()
+        .filter(|a| a.code != 0)
+        .map(|a| a.seq)
+        .max()
+        .unwrap_or(0);
     if (kmax as u64) < need {
         bad.push(format!("a reply was sent whose commit is not durable: the store holds {kmax} batches, the last reply needs {need}"));
     }
     for a in answers.iter().filter(|a| a.op == "spend" && a.code == 200) {
         let ok = decode(&a.body).unwrap_or(Json::Null);
         let vote = ok.canonical_string();
-        let sigil = ok.get("sigil").and_then(Json::as_str).unwrap_or_default().to_string();
-        let rec = dump.get(&format!("record\0{sigil}")).map(|b| String::from_utf8_lossy(b).to_string()).unwrap_or_default();
+        let sigil = ok
+            .get("sigil")
+            .and_then(Json::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let rec = dump
+            .get(&format!("record\0{sigil}"))
+            .map(|b| String::from_utf8_lossy(b).to_string())
+            .unwrap_or_default();
         if !rec.contains(&vote) {
-            bad.push(format!("an answered vote for {} is not in the reopened store", &sigil[..8.min(sigil.len())]));
+            bad.push(format!(
+                "an answered vote for {} is not in the reopened store",
+                &sigil[..8.min(sigil.len())]
+            ));
         }
     }
     // 3. retry on the reopened store.
     let j = answers.len();
-    let Some(spec) = script.get("witnesses").and_then(|w| w.get(run.wut.as_str())) else { return bad };
+    let Some(spec) = script
+        .get("witnesses")
+        .and_then(|w| w.get(run.wut.as_str()))
+    else {
+        return bad;
+    };
     let _ = spec;
     let who = match open_who(&script, &run.wut, stamp_key.as_ref(), &path) {
         Ok(w) => w,
@@ -582,8 +816,14 @@ fn verify(base: &Base, run: &Run, o: &Outcome) -> Vec<String> {
         }
     };
     for (idx, step) in steps.iter().enumerate() {
-        who.now.store(step.get("now").and_then(Json::as_int).unwrap() as i64, Ordering::SeqCst);
-        let (op, a) = (s(step, "op"), step.get("args").and_then(Json::as_arr).unwrap());
+        who.now.store(
+            step.get("now").and_then(Json::as_int).unwrap() as i64,
+            Ordering::SeqCst,
+        );
+        let (op, a) = (
+            s(step, "op"),
+            step.get("args").and_then(Json::as_arr).unwrap(),
+        );
         if idx < j {
             if is_pure(op) {
                 let _ = who.call(op, a); // rebuild what a member keeps in memory
@@ -593,7 +833,11 @@ fn verify(base: &Base, run: &Run, o: &Outcome) -> Vec<String> {
         let got = who.call(op, a);
         let ok = matches_expect(&got, step);
         if idx == j {
-            let before = if idx == 0 { base.open_seq } else { base.step_seq[idx - 1] };
+            let before = if idx == 0 {
+                base.open_seq
+            } else {
+                base.step_seq[idx - 1]
+            };
             let after = base.step_seq[idx];
             let durable = kmax as u64 >= after;
             // Whole step durable: a retry is a repeat and may answer so; else it must give the
@@ -604,7 +848,9 @@ fn verify(base: &Base, run: &Run, o: &Outcome) -> Vec<String> {
                 ));
             }
         } else if !ok && !is_pure(op) {
-            bad.push(format!("step {idx} ({op}) after the crash gave {got:?}, not the reference's answer"));
+            bad.push(format!(
+                "step {idx} ({op}) after the crash gave {got:?}, not the reference's answer"
+            ));
         }
     }
     let final_state = {
@@ -636,17 +882,34 @@ fn stamp_probe(script: &Json, stamp_key: Option<&Json>, wut: &str, path: &Path) 
         if s(step, "op") != "spend" {
             continue;
         }
-        let Some(stamp) = step.get("args").and_then(Json::as_arr).and_then(|a| a[0].get("stamp")).cloned() else { continue };
+        let Some(stamp) = step
+            .get("args")
+            .and_then(Json::as_arr)
+            .and_then(|a| a[0].get("stamp"))
+            .cloned()
+        else {
+            continue;
+        };
         n += 1;
-        who.now.store(step.get("now").and_then(Json::as_int).unwrap() as i64, Ordering::SeqCst);
-        let (mut req, _, _) = spend_request(&owner, &who.cid, &format!("{n:04x}"), 0, 1 << 40, "probe");
+        who.now.store(
+            step.get("now").and_then(Json::as_int).unwrap() as i64,
+            Ordering::SeqCst,
+        );
+        let (mut req, _, _) =
+            spend_request(&owner, &who.cid, &format!("{n:04x}"), 0, 1 << 40, "probe");
         if let Json::Obj(m) = &mut req {
             m.insert("stamp".into(), stamp.clone());
         }
         let (r, seq) = w.spend(&req);
         who.store.wait(seq);
         if r != Err(Error::Rejected("missing or spent stamp".into())) {
-            bad.push(format!("stamp {} can be redeemed again after the crash: {r:?}", stamp.get("serial").map(Json::canonical_string).unwrap_or_default()));
+            bad.push(format!(
+                "stamp {} can be redeemed again after the crash: {r:?}",
+                stamp
+                    .get("serial")
+                    .map(Json::canonical_string)
+                    .unwrap_or_default()
+            ));
         }
     }
     who.store.close();
@@ -657,7 +920,11 @@ fn stamp_probe(script: &Json, stamp_key: Option<&Json>, wut: &str, path: &Path) 
 
 /// Every `(point, ordinal)` of the baseline, restricted by `keep`.
 fn points_of(base: &Base, keep: impl Fn(&str) -> bool) -> Vec<(String, u64)> {
-    base.points.iter().filter(|(n, _)| keep(n)).flat_map(|(n, c)| (1..=*c).map(move |k| (n.clone(), k))).collect()
+    base.points
+        .iter()
+        .filter(|(n, _)| keep(n))
+        .flat_map(|(n, c)| (1..=*c).map(move |k| (n.clone(), k)))
+        .collect()
 }
 
 /// Run `jobs` in parallel; returns `(run, violations)` for each.
@@ -667,8 +934,13 @@ fn sweep(base: &Base, template: &Run, points: Vec<(String, u64)>) -> Vec<(Run, V
     std::thread::scope(|sc| {
         for _ in 0..jobs() {
             sc.spawn(|| loop {
-                let Some((name, k)) = queue.lock().unwrap().pop() else { break };
-                let run = Run { at: Some((name, k)), ..template.clone() };
+                let Some((name, k)) = queue.lock().unwrap().pop() else {
+                    break;
+                };
+                let run = Run {
+                    at: Some((name, k)),
+                    ..template.clone()
+                };
                 let o = run_child(&run);
                 let bad = verify(base, &run, &o);
                 let _ = std::fs::remove_dir_all(&o.dir);
@@ -685,7 +957,12 @@ fn report(what: &str, results: &[(Run, Vec<String>)]) -> usize {
         if !bad.is_empty() {
             n += 1;
             if n <= 8 {
-                eprintln!("VIOLATION {what} at {:?} ({}): {}", run.at, run.model, bad.join(" | "));
+                eprintln!(
+                    "VIOLATION {what} at {:?} ({}): {}",
+                    run.at,
+                    run.model,
+                    bad.join(" | ")
+                );
             }
         }
     }
@@ -694,7 +971,12 @@ fn report(what: &str, results: &[(Run, Vec<String>)]) -> usize {
 
 fn assert_clean(what: &str, results: Vec<(Run, Vec<String>)>) {
     let n = report(what, &results);
-    assert_eq!(n, 0, "{what}: {n} of {} crash points violate durability", results.len());
+    assert_eq!(
+        n,
+        0,
+        "{what}: {n} of {} crash points violate durability",
+        results.len()
+    );
 }
 
 fn sweep_target(script: &str, wut: &str, model: &str, seeds: &[u64]) -> usize {
@@ -703,16 +985,27 @@ fn sweep_target(script: &str, wut: &str, model: &str, seeds: &[u64]) -> usize {
         points_of(&base, |_| true)
     } else {
         // The power-loss models differ from a kill only where redb holds unsynced writes.
-        points_of(&base, |n| n.starts_with("commit:") || n.starts_with("backend:") || n == "submit:after_enqueue")
+        points_of(&base, |n| {
+            n.starts_with("commit:") || n.starts_with("backend:") || n == "submit:after_enqueue"
+        })
     };
     let mut total = 0;
     for &seed in seeds {
-        let template = Run { script: script.into(), wut: wut.into(), model: model.into(), seed, ..Default::default() };
+        let template = Run {
+            script: script.into(),
+            wut: wut.into(),
+            model: model.into(),
+            seed,
+            ..Default::default()
+        };
         let results = sweep(&base, &template, pts.clone());
         total += results.len();
         assert_clean(&format!("{script}/{wut}"), results);
     }
-    eprintln!("crash sweep {script}/{wut} [{model}]: {total} crash points, {} batches, all legal", base.batches.len());
+    eprintln!(
+        "crash sweep {script}/{wut} [{model}]: {total} crash points, {} batches, all legal",
+        base.batches.len()
+    );
     total
 }
 
@@ -723,7 +1016,10 @@ fn kill_at_every_point_of_every_target() {
         total += sweep_target(script, wut, "kill", &[0]);
     }
     eprintln!("kill model: {total} crash points in all");
-    assert!(total > 400, "the sweep is meant to cover hundreds of points, ran {total}");
+    assert!(
+        total > 400,
+        "the sweep is meant to cover hundreds of points, ran {total}"
+    );
 }
 
 #[test]
@@ -752,8 +1048,17 @@ fn power_loss_keeps_a_random_torn_subset_of_unsynced_writes() {
 fn every_mutant_is_caught() {
     for (name, script, wut, model, what) in MUTANTS {
         let base = baseline(script, wut, model);
-        let delay = if name == "reply_before_commit" { 150 } else { 0 };
-        let pts = points_of(&base, |n| n.starts_with("commit:") || n.starts_with("backend:") || n.starts_with("submit:") || n.starts_with("witness:"));
+        let delay = if name == "reply_before_commit" {
+            150
+        } else {
+            0
+        };
+        let pts = points_of(&base, |n| {
+            n.starts_with("commit:")
+                || n.starts_with("backend:")
+                || n.starts_with("submit:")
+                || n.starts_with("witness:")
+        });
         let mut caught = 0;
         for seed in [1, 2] {
             let template = Run {
@@ -780,10 +1085,19 @@ fn every_mutant_is_caught() {
                 mutant: Some(name.into()),
                 ..Default::default()
             });
-            let end = Run { script: script.into(), wut: wut.into(), model: model.into(), mutant: Some(name.into()), ..Default::default() };
+            let end = Run {
+                script: script.into(),
+                wut: wut.into(),
+                model: model.into(),
+                mutant: Some(name.into()),
+                ..Default::default()
+            };
             caught += verify(&base, &end, &o).len().min(1);
         }
-        assert!(caught > 0, "mutant {name} ({what}) was not caught by the sweep");
+        assert!(
+            caught > 0,
+            "mutant {name} ({what}) was not caught by the sweep"
+        );
         eprintln!("mutant {name} ({what}): caught");
     }
 }
@@ -792,8 +1106,18 @@ fn every_mutant_is_caught() {
 fn the_honest_build_passes_the_same_probe_the_mutants_fail() {
     // A control: the stamp probe and the retry check are clean without a mutant, uninterrupted.
     let base = baseline("stamps", "s0", "kill");
-    let o = run_child(&Run { script: "stamps".into(), wut: "s0".into(), model: "kill".into(), ..Default::default() });
-    let run = Run { script: "stamps".into(), wut: "s0".into(), model: "kill".into(), ..Default::default() };
+    let o = run_child(&Run {
+        script: "stamps".into(),
+        wut: "s0".into(),
+        model: "kill".into(),
+        ..Default::default()
+    });
+    let run = Run {
+        script: "stamps".into(),
+        wut: "s0".into(),
+        model: "kill".into(),
+        ..Default::default()
+    };
     assert_eq!(verify(&base, &run, &o), Vec::<String>::new());
 }
 
@@ -803,10 +1127,20 @@ fn release_build_has_no_failpoints() {
     // `cargo build --release` does not. The real guarantee is checked on the shipped binary: it
     // contains no failpoint name and no `SIGIL_FP_` variable (docs/VERIFICATION.md §4d).
     // Not `target/release/sigil-witness`: `cargo test --release` rebuilds that one with the feature.
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
+    let target = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"));
     let target = target.join("no-failpoints");
     let st = Command::new(env!("CARGO"))
-        .args(["build", "--release", "--locked", "-p", "sigil-witness", "--bin", "sigil-witness"])
+        .args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "sigil-witness",
+            "--bin",
+            "sigil-witness",
+        ])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env("CARGO_TARGET_DIR", &target)
         .status()
@@ -814,7 +1148,13 @@ fn release_build_has_no_failpoints() {
     assert!(st.success());
     let bin = target.join("release/sigil-witness");
     let data = std::fs::read(&bin).unwrap_or_default();
-    for marker in ["SIGIL_FP_", "commit:before_commit", "submit:after_enqueue", "server:after_wait", "witness:stamp_redeemed"] {
+    for marker in [
+        "SIGIL_FP_",
+        "commit:before_commit",
+        "submit:after_enqueue",
+        "server:after_wait",
+        "witness:stamp_redeemed",
+    ] {
         let hit = data.windows(marker.len()).any(|w| w == marker.as_bytes());
         assert!(!hit, "the release binary contains {marker:?}");
     }

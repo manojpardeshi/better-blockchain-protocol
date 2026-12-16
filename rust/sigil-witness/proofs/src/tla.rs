@@ -26,16 +26,23 @@ pub struct AbsRec {
 }
 
 impl AbsRec {
-    pub const INIT: AbsRec = AbsRec { gen: 0, bound: None };
+    pub const INIT: AbsRec = AbsRec {
+        gen: 0,
+        bound: None,
+    };
 }
 
 /// `Spend(w, s, t)` of Sigil.tla for the header generation `g = GenOf(t, s)`, with the
 /// conjuncts `s ∈ SigilsOf(t)` and `Home[s] = ConsOf(w)` assumed (callers check them).
 /// Returns the successor `(gen', bound')`; `votes' = votes ∪ {<<c, w, s, g, t>>}`.
 pub fn spend(r: AbsRec, g: i128, t: Tid) -> Option<AbsRec> {
-    let enabled = (g > r.gen && r.bound.is_none()) || (g == r.gen && (r.bound.is_none() || r.bound == Some(t)));
+    let enabled = (g > r.gen && r.bound.is_none())
+        || (g == r.gen && (r.bound.is_none() || r.bound == Some(t)));
     if enabled {
-        Some(AbsRec { gen: g, bound: Some(t) })
+        Some(AbsRec {
+            gen: g,
+            bound: Some(t),
+        })
     } else {
         None
     }
@@ -45,7 +52,9 @@ pub fn spend(r: AbsRec, g: i128, t: Tid) -> Option<AbsRec> {
 /// `votes` is unchanged.
 pub fn release(r: AbsRec, death_proof_exists: bool) -> Option<AbsRec> {
     match r.bound {
-        Some(_) if death_proof_exists => r.gen.checked_add(1).map(|gen| AbsRec { gen, bound: None }),
+        Some(_) if death_proof_exists => {
+            r.gen.checked_add(1).map(|gen| AbsRec { gen, bound: None })
+        }
         _ => None,
     }
 }

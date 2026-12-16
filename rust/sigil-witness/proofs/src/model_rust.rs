@@ -54,11 +54,19 @@ pub enum SpendOut {
 
 impl RustRec {
     pub fn alpha(&self) -> AbsRec {
-        AbsRec { gen: self.gen, bound: self.tid }
+        AbsRec {
+            gen: self.gen,
+            bound: self.tid,
+        }
     }
 
     pub fn core(&self) -> Core {
-        Core { gen: self.gen, tid: self.tid, vote: self.vote, abstain: self.abstain }
+        Core {
+            gen: self.gen,
+            tid: self.tid,
+            vote: self.vote,
+            abstain: self.abstain,
+        }
     }
 }
 
@@ -127,18 +135,29 @@ pub fn spend(
     gen: i128,
     tid: Tid,
 ) -> (SpendOut, Option<RustRec>) {
-    let (out, core, pushed) = spend_core(existing.map(RustRec::core), authorised, expired, gen, tid);
+    let (out, core, pushed) =
+        spend_core(existing.map(RustRec::core), authorised, expired, gen, tid);
     let rec = core.map(|c| {
         let mut votes = existing.map(|r| r.votes.clone()).unwrap_or_default();
         votes.extend(pushed);
-        RustRec { gen: c.gen, tid: c.tid, vote: c.vote, abstain: c.abstain, votes }
+        RustRec {
+            gen: c.gen,
+            tid: c.tid,
+            vote: c.vote,
+            abstain: c.abstain,
+            votes,
+        }
     });
     (out, rec)
 }
 
 /// `release_inner` from the frozen check on. Returns `Ok(new gen)` or `Err(())` (rejected),
 /// and the fields afterwards; `votes` is unchanged.
-pub fn release_core(existing: Option<Core>, frozen: bool, proof_ok: bool) -> (Result<i128, ()>, Option<Core>) {
+pub fn release_core(
+    existing: Option<Core>,
+    frozen: bool,
+    proof_ok: bool,
+) -> (Result<i128, ()>, Option<Core>) {
     if frozen {
         return (Err(()), existing);
     }
@@ -158,7 +177,11 @@ pub fn release_core(existing: Option<Core>, frozen: bool, proof_ok: bool) -> (Re
 }
 
 /// `release_core` on a whole record.
-pub fn release(existing: Option<&RustRec>, frozen: bool, proof_ok: bool) -> (Result<i128, ()>, Option<RustRec>) {
+pub fn release(
+    existing: Option<&RustRec>,
+    frozen: bool,
+    proof_ok: bool,
+) -> (Result<i128, ()>, Option<RustRec>) {
     let (out, core) = release_core(existing.map(RustRec::core), frozen, proof_ok);
     let rec = core.map(|c| RustRec {
         gen: c.gen,

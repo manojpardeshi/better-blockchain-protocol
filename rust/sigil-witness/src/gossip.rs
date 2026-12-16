@@ -107,7 +107,9 @@ pub fn verify_fork(f: &Json) -> bool {
     ) else {
         return false;
     };
-    let (Some(ab), Some(bb)) = (a.get("body"), b.get("body")) else { return false };
+    let (Some(ab), Some(bb)) = (a.get("body"), b.get("body")) else {
+        return false;
+    };
     if prefix.is_empty() || prefix.len() >= MAX_CHAIN || ab == bb {
         return false;
     }
@@ -121,18 +123,26 @@ pub fn verify_fork(f: &Json) -> bool {
 
 /// `check_message`: shape and size checks for a gossip message (`Err` is `bad_request`).
 pub fn check_message(msg: &Json) -> Result<(Map, Vec<Json>, Vec<Json>), String> {
-    let Json::Obj(m) = msg else { return Err("gossip message must be an object".into()) };
+    let Json::Obj(m) = msg else {
+        return Err("gossip message must be an object".into());
+    };
     let charters = m.get("charters").cloned().unwrap_or(Json::Obj(Map::new()));
     let proofs = m.get("proofs").cloned().unwrap_or(Json::Arr(vec![]));
     let forks = m.get("forks").cloned().unwrap_or(Json::Arr(vec![]));
-    let (Json::Obj(charters), Json::Arr(proofs), Json::Arr(forks)) = (charters, proofs, forks) else {
+    let (Json::Obj(charters), Json::Arr(proofs), Json::Arr(forks)) = (charters, proofs, forks)
+    else {
         return Err("charters must be an object, proofs and forks lists".into());
     };
     if charters.len() > MAX_CHARTERS {
         return Err(format!("at most {MAX_CHARTERS} charter chains per message"));
     }
-    if charters.values().any(|c| !matches!(c, Json::Arr(a) if a.len() <= MAX_CHAIN)) {
-        return Err(format!("charter chains must be lists of at most {MAX_CHAIN}"));
+    if charters
+        .values()
+        .any(|c| !matches!(c, Json::Arr(a) if a.len() <= MAX_CHAIN))
+    {
+        return Err(format!(
+            "charter chains must be lists of at most {MAX_CHAIN}"
+        ));
     }
     if proofs.len() > MAX_PROOFS {
         return Err(format!("at most {MAX_PROOFS} proofs per message"));
@@ -159,12 +169,17 @@ impl GossipStore {
 
     /// `/v0/proofs`: `{proofs, forks}`.
     pub fn snapshot_json(&self) -> Json {
-        obj([("proofs", Json::Arr(self.proofs.clone())), ("forks", Json::Arr(self.forks.clone()))])
+        obj([
+            ("proofs", Json::Arr(self.proofs.clone())),
+            ("forks", Json::Arr(self.forks.clone())),
+        ])
     }
 
     /// `add_chain`: learn `chain` if it verifiably extends ours. True if we learned something.
     pub fn add_chain(&mut self, reg: &mut CowRegistry, cid: &str, chain: &Json) -> bool {
-        let Some(chain) = chain.as_arr() else { return false };
+        let Some(chain) = chain.as_arr() else {
+            return false;
+        };
         if chain.is_empty() || chain.len() > MAX_CHAIN {
             return false;
         }
@@ -173,7 +188,9 @@ impl GossipStore {
             return false;
         }
         for i in 0..known.len().min(chain.len()) {
-            let Some(body) = chain[i].get("body") else { return false };
+            let Some(body) = chain[i].get("body") else {
+                return false;
+            };
             if Some(body) != known[i].get("body") {
                 self.note_fork(cid, &known, chain, i);
                 return false;
@@ -213,11 +230,17 @@ impl GossipStore {
 
     /// `add_fork`: keep verified fork evidence (one per constellation).
     pub fn add_fork(&mut self, f: &Json) -> bool {
-        let Some(cid) = f.get("constellation").and_then(Json::as_str) else { return false };
-        if self.forked.contains(cid) || self.forks.len() >= self.max_constellations || !verify_fork(f) {
+        let Some(cid) = f.get("constellation").and_then(Json::as_str) else {
+            return false;
+        };
+        if self.forked.contains(cid)
+            || self.forks.len() >= self.max_constellations
+            || !verify_fork(f)
+        {
             return false;
         }
-        let keep = obj(["constellation", "prefix", "a", "b"].map(|k| (k, f.get(k).cloned().unwrap_or(Json::Null))));
+        let keep = obj(["constellation", "prefix", "a", "b"]
+            .map(|k| (k, f.get(k).cloned().unwrap_or(Json::Null))));
         self.forked.insert(cid.to_string());
         self.forks.push(keep);
         true
@@ -228,21 +251,30 @@ impl GossipStore {
         if !verify_equivocation(proof, batch) {
             return false;
         }
-        let (Some(a), Some(b)) = (proof.get("a"), proof.get("b")) else { return false };
-        let Some(pk) = a.get("witness").and_then(Json::as_str) else { return false };
+        let (Some(a), Some(b)) = (proof.get("a"), proof.get("b")) else {
+            return false;
+        };
+        let Some(pk) = a.get("witness").and_then(Json::as_str) else {
+            return false;
+        };
         if self.accused.contains_key(pk) {
             return false;
         }
         // Only members of a known charter: proofs against throwaway keys convict nobody and
         // would let anyone grow the store for free.
-        let (Some(cid), Some(version)) = (a.get("constellation").and_then(Json::as_str), a.get("version").and_then(Json::as_int)) else {
+        let (Some(cid), Some(version)) = (
+            a.get("constellation").and_then(Json::as_str),
+            a.get("version").and_then(Json::as_int),
+        ) else {
             return false;
         };
         match reg.charter(cid, version) {
             Some(c) if c.is_member(pk) => {}
             _ => return false,
         }
-        let (Some(ca), Some(cb)) = (vote_copy(a), vote_copy(b)) else { return false };
+        let (Some(ca), Some(cb)) = (vote_copy(a), vote_copy(b)) else {
+            return false;
+        };
         self.accused.insert(pk.to_string(), self.proofs.len());
         self.proofs.push(obj([("a", ca), ("b", cb)]));
         true
@@ -250,7 +282,12 @@ impl GossipStore {
 
     /// `merge`: admit everything verifiable in a gossip message; return the accepted counts.
     /// Charters first, so a proof against a member of a rotation in the same message counts.
-    pub fn merge(&mut self, reg: &mut CowRegistry, msg: &Json, batch: bool) -> Result<Json, String> {
+    pub fn merge(
+        &mut self,
+        reg: &mut CowRegistry,
+        msg: &Json,
+        batch: bool,
+    ) -> Result<Json, String> {
         let (charters, proofs, forks) = check_message(msg)?;
         let (mut nc, mut np, mut nf) = (0i128, 0i128, 0i128);
         for (cid, chain) in &charters {
@@ -262,6 +299,10 @@ impl GossipStore {
         for p in &proofs {
             np += self.add_proof(reg.get(), p, batch) as i128;
         }
-        Ok(obj([("charters", Json::Int(nc)), ("proofs", Json::Int(np)), ("forks", Json::Int(nf))]))
+        Ok(obj([
+            ("charters", Json::Int(nc)),
+            ("proofs", Json::Int(np)),
+            ("forks", Json::Int(nf)),
+        ]))
     }
 }

@@ -115,7 +115,11 @@ pub fn charter_entries(old: &Registry, new: &Registry, keep: &HashSet<String>) -
 
 /// The `charter` entry for `cid`'s chain in `registry`.
 pub fn charter_entry(registry: &Registry, cid: &str) -> Entry {
-    ("charter".into(), cid.to_string(), Json::Arr(registry.raw_chain(cid).to_vec()))
+    (
+        "charter".into(),
+        cid.to_string(),
+        Json::Arr(registry.raw_chain(cid).to_vec()),
+    )
 }
 
 struct Progress {
@@ -147,7 +151,10 @@ impl Store {
         #[cfg(feature = "failpoints")]
         crate::failpoint::arm();
         let shared = Arc::new(Shared {
-            progress: Mutex::new(Progress { durable: 0, closed: false }),
+            progress: Mutex::new(Progress {
+                durable: 0,
+                closed: false,
+            }),
             cond: Condvar::new(),
             watch: tokio::sync::watch::channel(0).0,
         });
@@ -175,7 +182,10 @@ impl Store {
             tx: Mutex::new(None),
             submitted: Mutex::new(0),
             shared: Arc::new(Shared {
-                progress: Mutex::new(Progress { durable: 0, closed: false }),
+                progress: Mutex::new(Progress {
+                    durable: 0,
+                    closed: false,
+                }),
                 cond: Condvar::new(),
                 watch: tokio::sync::watch::channel(0).0,
             }),
@@ -278,7 +288,9 @@ fn writer_loop(db: Database, rx: mpsc::Receiver<Batch>, shared: Arc<Shared>) {
         }
         let last = batch.last().map(|(s, _)| *s).unwrap_or(0);
         if let Err(e) = commit(&db, &batch) {
-            eprintln!("sigil-witness: store commit failed ({e}); aborting so no vote is ever forgotten");
+            eprintln!(
+                "sigil-witness: store commit failed ({e}); aborting so no vote is ever forgotten"
+            );
             std::process::abort();
         }
         {
@@ -306,7 +318,10 @@ fn commit(db: &Database, batch: &[Batch]) -> Result<(), redb::Error> {
             for (kind, key, value) in entries {
                 let mut txn = db.begin_write()?;
                 txn.set_durability(Durability::Immediate);
-                txn.open_table(STATE)?.insert(format!("{kind}\0{key}").as_str(), value.canonical().as_slice())?;
+                txn.open_table(STATE)?.insert(
+                    format!("{kind}\0{key}").as_str(),
+                    value.canonical().as_slice(),
+                )?;
                 txn.commit()?;
                 crate::failpoint!("commit:after_commit");
             }
@@ -317,7 +332,11 @@ fn commit(db: &Database, batch: &[Batch]) -> Result<(), redb::Error> {
     // The one durability level that makes `commit()` return only after the data is flushed
     // (redb: "guaranteed to be persistent as soon as commit returns"); see the module comment.
     #[cfg(feature = "failpoints")]
-    txn.set_durability(if crate::failpoint::mutant("none_durability") { Durability::None } else { Durability::Immediate });
+    txn.set_durability(if crate::failpoint::mutant("none_durability") {
+        Durability::None
+    } else {
+        Durability::Immediate
+    });
     #[cfg(not(feature = "failpoints"))]
     txn.set_durability(Durability::Immediate);
     {
@@ -346,15 +365,20 @@ fn open_database(path: &Path) -> Result<Database, String> {
 #[cfg(feature = "failpoints")]
 fn open_database(path: &Path) -> Result<Database, String> {
     if std::env::var_os("SIGIL_FP_POWERLOSS").is_some() {
-        let backend = crate::failpoint::Lossy::open(path).map_err(|e| format!("cannot open store: {e}"))?;
-        return Database::builder().create_with_backend(backend).map_err(|e| format!("cannot open store: {e}"));
+        let backend =
+            crate::failpoint::Lossy::open(path).map_err(|e| format!("cannot open store: {e}"))?;
+        return Database::builder()
+            .create_with_backend(backend)
+            .map_err(|e| format!("cannot open store: {e}"));
     }
     Database::create(path).map_err(|e| format!("cannot open store: {e}"))
 }
 
 /// The raw table of the store at `path` (`kind\0key` to canonical value), for the crash sweep.
 #[cfg(feature = "failpoints")]
-pub fn dump_state(path: impl AsRef<Path>) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+pub fn dump_state(
+    path: impl AsRef<Path>,
+) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
     let db = Database::create(path.as_ref()).map_err(|e| format!("cannot open store: {e}"))?;
     let txn = db.begin_read().map_err(|e| e.to_string())?;
     let mut out = std::collections::BTreeMap::new();
@@ -383,13 +407,20 @@ fn load(db: &Database) -> Result<Loaded, String> {
         let (kind, key) = k.value().split_once('\0').ok_or("corrupt store key")?;
         // A record nests what a request carried a few levels deeper, so it gets more depth than
         // a request: anything the witness accepted must load again after a restart.
-        let value = parse_with_depth(v.value(), MAX_DEPTH + 16).map_err(|e| format!("corrupt store value: {e}"))?;
+        let value = parse_with_depth(v.value(), MAX_DEPTH + 16)
+            .map_err(|e| format!("corrupt store value: {e}"))?;
         match kind {
             "pk" => out.pk = value.as_str().map(str::to_string),
             "member" => {
                 let a = value.as_arr().ok_or("corrupt member entry")?;
-                let cid = a.first().and_then(Json::as_str).ok_or("corrupt member entry")?;
-                let ver = a.get(1).and_then(Json::as_int).ok_or("corrupt member entry")?;
+                let cid = a
+                    .first()
+                    .and_then(Json::as_str)
+                    .ok_or("corrupt member entry")?;
+                let ver = a
+                    .get(1)
+                    .and_then(Json::as_int)
+                    .ok_or("corrupt member entry")?;
                 out.member = Some((cid.to_string(), ver));
             }
             // `true` in older stores, the successor charter's hash since successor binding.
@@ -417,7 +448,10 @@ fn load(db: &Database) -> Result<Loaded, String> {
             // A later format is refused so an older binary cannot erase a safety boundary.
             "format" => {
                 if !value.as_int().is_some_and(|f| (0..=3).contains(&f)) {
-                    return Err(format!("store format {} is newer than this version reads", value.canonical_string()));
+                    return Err(format!(
+                        "store format {} is newer than this version reads",
+                        value.canonical_string()
+                    ));
                 }
                 out.format = value.as_int().unwrap();
             }

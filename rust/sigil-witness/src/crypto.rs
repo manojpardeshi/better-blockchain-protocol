@@ -96,7 +96,10 @@ pub fn verify_many(checks: &[SigCheck], batch: bool) -> Vec<bool> {
             return vec![true; checks.len()];
         }
     }
-    checks.iter().map(|c| verify_message(&c.pk, &c.msg, &c.sig)).collect()
+    checks
+        .iter()
+        .map(|c| verify_message(&c.pk, &c.msg, &c.sig))
+        .collect()
 }
 
 /// An Ed25519 key pair; `pk` is the hex-encoded raw public key.

@@ -67,7 +67,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub use tokio_rustls::TlsAcceptor;
 
 use crate::json::{obj, parse, parse_with_depth, Json, MAX_DEPTH};
-use crate::ratelimit::{client_key, ConnectionLimiter, RateLimiter, TrustedProxies, IDLE_TIMEOUT, MAX_CONNECTIONS};
+use crate::ratelimit::{
+    client_key, ConnectionLimiter, RateLimiter, TrustedProxies, IDLE_TIMEOUT, MAX_CONNECTIONS,
+};
 use crate::succession::Standby;
 use crate::witness::{Error, Outcome, Witness};
 
@@ -81,13 +83,22 @@ pub const SCOPED_METHODS: [&str; 1] = ["sell_stamp"];
 pub const STANDBY_ADMIN_METHODS: [&str; 4] = ["standby", "succeed", "probe", "settled"];
 
 pub fn reply(code: StatusCode, v: &Json) -> Response {
-    (code, [(header::CONTENT_TYPE, "application/json")], v.canonical()).into_response()
+    (
+        code,
+        [(header::CONTENT_TYPE, "application/json")],
+        v.canonical(),
+    )
+        .into_response()
 }
 
 fn error(code: StatusCode, kind: &str, message: &str, vote: Option<Json>) -> Response {
     reply(
         code,
-        &obj([("error", Json::str(kind)), ("message", Json::str(message)), ("vote", vote.unwrap_or(Json::Null))]),
+        &obj([
+            ("error", Json::str(kind)),
+            ("message", Json::str(message)),
+            ("vote", vote.unwrap_or(Json::Null)),
+        ]),
     )
 }
 
@@ -96,13 +107,23 @@ fn bad_request(message: &str) -> Response {
 }
 
 fn internal() -> Response {
-    error(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error", None)
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal",
+        "internal error",
+        None,
+    )
 }
 
 fn result_response(r: Result<Json, Error>) -> Response {
     match r {
         Ok(v) => reply(StatusCode::OK, &obj([("ok", v)])),
-        Err(Error::Conflict(vote)) => error(StatusCode::CONFLICT, "conflict", "sigil bound to a different transition", vote),
+        Err(Error::Conflict(vote)) => error(
+            StatusCode::CONFLICT,
+            "conflict",
+            "sigil bound to a different transition",
+            vote,
+        ),
         Err(Error::Rejected(m)) => error(StatusCode::FORBIDDEN, "rejected", &m, None),
         Err(Error::BadRequest(m)) => bad_request(&m),
     }
@@ -127,9 +148,12 @@ pub const MAX_BONDS_FILE: usize = 4 << 20;
 pub fn bonds_body(path: Option<&str>) -> Vec<u8> {
     use std::io::Read;
     const NONE: &[u8] = b"{\"ok\":null}";
-    let Some(path) = path else { return NONE.to_vec() };
+    let Some(path) = path else {
+        return NONE.to_vec();
+    };
     let mut raw = Vec::new();
-    let read = std::fs::File::open(path).and_then(|f| f.take(MAX_BONDS_FILE as u64 + 1).read_to_end(&mut raw));
+    let read = std::fs::File::open(path)
+        .and_then(|f| f.take(MAX_BONDS_FILE as u64 + 1).read_to_end(&mut raw));
     if read.is_err() {
         return NONE.to_vec();
     }
@@ -160,12 +184,21 @@ pub fn router_with_admin(w: Arc<Witness>, admin_token: Option<String>) -> Router
 /// [`router_with_admin`], with every call but the rotation calls charged to its client's token
 /// bucket in `limiter` (the client is the peer address [`serve`] records; without one, all
 /// requests share one bucket).
-pub fn router_with_limits(w: Arc<Witness>, admin_token: Option<String>, limiter: Option<Arc<RateLimiter>>) -> Router {
+pub fn router_with_limits(
+    w: Arc<Witness>,
+    admin_token: Option<String>,
+    limiter: Option<Arc<RateLimiter>>,
+) -> Router {
     router_with_bonds(w, admin_token, None, limiter, None)
 }
 
 /// [`router_with_limits`], with a scoped `stamp_token` that authorises `/v0/sell_stamp` alone.
-pub fn router_with_tokens(w: Arc<Witness>, admin_token: Option<String>, stamp_token: Option<String>, limiter: Option<Arc<RateLimiter>>) -> Router {
+pub fn router_with_tokens(
+    w: Arc<Witness>,
+    admin_token: Option<String>,
+    stamp_token: Option<String>,
+    limiter: Option<Arc<RateLimiter>>,
+) -> Router {
     router_with_bonds(w, admin_token, stamp_token, limiter, None)
 }
 
@@ -183,9 +216,19 @@ pub fn router_with_bonds(
         .route("/v0/charters/:cid", get(charter_chain))
         .route("/v0/proofs", get(proofs))
         .route("/v0/bonds", get(bonds_doc))
-        .route("/v0/:method", post(call).fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) }))
+        .route(
+            "/v0/:method",
+            post(call).fallback(|| async {
+                error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None)
+            }),
+        )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) })
-        .with_state(App { w, admin_token: admin_token.map(Arc::from), stamp_token: stamp_token.map(Arc::from), bonds: bonds.map(Arc::from) });
+        .with_state(App {
+            w,
+            admin_token: admin_token.map(Arc::from),
+            stamp_token: stamp_token.map(Arc::from),
+            bonds: bonds.map(Arc::from),
+        });
     limited(r, limiter, &ADMIN_METHODS)
 }
 
@@ -201,18 +244,32 @@ pub enum Listener {
 /// `r` restricted to what `listener` serves, given the operator calls `admin` (docs/WIRE.md
 /// "Transport security"). Applied outermost, so a refused call is answered before its token or
 /// body is read and without being charged to a rate limit.
-pub fn gate_operator_calls(r: Router, listener: Listener, admin: &'static [&'static str]) -> Router {
+pub fn gate_operator_calls(
+    r: Router,
+    listener: Listener,
+    admin: &'static [&'static str],
+) -> Router {
     r.layer(middleware::from_fn_with_state((listener, admin), gate))
 }
 
-async fn gate(State((listener, admin)): State<(Listener, &'static [&'static str])>, req: Request, next: Next) -> Response {
+async fn gate(
+    State((listener, admin)): State<(Listener, &'static [&'static str])>,
+    req: Request,
+    next: Next,
+) -> Response {
     let path = req.uri().path();
-    let operator = req.method() == axum::http::Method::POST && admin.contains(&path.strip_prefix("/v0/").unwrap_or(path));
+    let operator = req.method() == axum::http::Method::POST
+        && admin.contains(&path.strip_prefix("/v0/").unwrap_or(path));
     match listener {
-        Listener::Public if operator => {
-            error(StatusCode::FORBIDDEN, "rejected", "operator calls are served on the admin listener only", None)
-        }
-        Listener::Admin if !operator && !(req.method() == axum::http::Method::GET && path == "/v0/info") => {
+        Listener::Public if operator => error(
+            StatusCode::FORBIDDEN,
+            "rejected",
+            "operator calls are served on the admin listener only",
+            None,
+        ),
+        Listener::Admin
+            if !operator && !(req.method() == axum::http::Method::GET && path == "/v0/info") =>
+        {
             error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None)
         }
         _ => next.run(req).await,
@@ -241,20 +298,39 @@ async fn plain_method_path(req: Request, next: Next) -> Response {
 
 /// Charge the client one token; answer 429 `rejected` (with `Retry-After`) if it has none left.
 /// The body of a refused request is read and dropped, so the client reliably gets the answer.
-async fn admit(State((limiter, admin)): State<(Arc<RateLimiter>, &'static [&'static str])>, req: Request, next: Next) -> Response {
+async fn admit(
+    State((limiter, admin)): State<(Arc<RateLimiter>, &'static [&'static str])>,
+    req: Request,
+    next: Next,
+) -> Response {
     let path = req.uri().path();
     if admin.contains(&path.strip_prefix("/v0/").unwrap_or(path)) {
         return next.run(req).await; // refused before their body is read, unless authorised
     }
-    let forwarded: Vec<&str> = req.headers().get_all("x-forwarded-for").iter().map(|v| v.to_str().unwrap_or("?")).collect(); // a non-text value is malformed: not skipped
-    let key = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| limiter.key_for(c.0.ip(), &forwarded)).unwrap_or_default();
+    let forwarded: Vec<&str> = req
+        .headers()
+        .get_all("x-forwarded-for")
+        .iter()
+        .map(|v| v.to_str().unwrap_or("?"))
+        .collect(); // a non-text value is malformed: not skipped
+    let key = req
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|c| limiter.key_for(c.0.ip(), &forwarded))
+        .unwrap_or_default();
     let wait = limiter.admit(&key);
     if wait == 0 {
         return next.run(req).await;
     }
     let _ = tokio::time::timeout(IDLE_TIMEOUT, to_bytes(req.into_body(), MAX_BODY)).await;
-    let mut r = error(StatusCode::TOO_MANY_REQUESTS, "rejected", "rate limited", None);
-    r.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from(wait));
+    let mut r = error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rejected",
+        "rate limited",
+        None,
+    );
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(wait));
     r
 }
 
@@ -269,13 +345,23 @@ async fn charters(State(app): State<App>) -> Response {
 /// One constellation's chain (`[]` if unknown): what a client needs, however many other
 /// chains gossip has handed this witness.
 async fn charter_chain(State(app): State<App>, Path(cid): Path<String>) -> Response {
-    reply(StatusCode::OK, &obj([("ok", Json::Arr(app.w.registry().raw_chain(&cid).to_vec()))]))
+    reply(
+        StatusCode::OK,
+        &obj([("ok", Json::Arr(app.w.registry().raw_chain(&cid).to_vec()))]),
+    )
 }
 
 async fn bonds_doc(State(app): State<App>) -> Response {
     let path = app.bonds.clone();
-    let body = tokio::task::spawn_blocking(move || bonds_body(path.as_deref())).await.unwrap_or_else(|_| bonds_body(None));
-    (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], body).into_response()
+    let body = tokio::task::spawn_blocking(move || bonds_body(path.as_deref()))
+        .await
+        .unwrap_or_else(|_| bonds_body(None));
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
 }
 
 async fn proofs(State(app): State<App>) -> Response {
@@ -288,23 +374,46 @@ fn field<'a>(body: &'a Json, k: &str) -> Result<&'a Json, Response> {
 
 /// Constant-time comparison of the `Authorization` header with `Bearer <token>`, for every
 /// token that authorises `method`: the admin token, and for a scoped method the stamp token.
-fn check_admin(method: &str, admin: Option<&str>, stamp: Option<&str>, headers: &HeaderMap) -> Result<(), Response> {
+fn check_admin(
+    method: &str,
+    admin: Option<&str>,
+    stamp: Option<&str>,
+    headers: &HeaderMap,
+) -> Result<(), Response> {
     let scoped = SCOPED_METHODS.contains(&method);
     let tokens: Vec<&str> = admin.into_iter().chain(stamp.filter(|_| scoped)).collect();
     if tokens.is_empty() {
-        return Err(error(StatusCode::FORBIDDEN, "rejected", "admin calls are disabled on this witness (no admin token)", None));
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "rejected",
+            "admin calls are disabled on this witness (no admin token)",
+            None,
+        ));
     }
-    let got = headers.get(header::AUTHORIZATION).map(|v| v.as_bytes()).unwrap_or(b"");
+    let got = headers
+        .get(header::AUTHORIZATION)
+        .map(|v| v.as_bytes())
+        .unwrap_or(b"");
     let mut same = false;
     for token in tokens {
         let want = format!("Bearer {token}");
         // every token is compared, whatever the first said
-        same |= got.len() == want.len() && got.iter().zip(want.as_bytes()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0;
+        same |= got.len() == want.len()
+            && got
+                .iter()
+                .zip(want.as_bytes())
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0;
     }
     if same {
         Ok(())
     } else {
-        Err(error(StatusCode::FORBIDDEN, "rejected", "bad admin token", None))
+        Err(error(
+            StatusCode::FORBIDDEN,
+            "rejected",
+            "bad admin token",
+            None,
+        ))
     }
 }
 
@@ -339,7 +448,11 @@ async fn read_body(
         Json::Obj(Default::default())
     } else {
         // Evidence nests what requests carried a few levels deeper (as in the store).
-        match if big { parse_with_depth(&bytes, MAX_DEPTH + 16) } else { parse(&bytes) } {
+        match if big {
+            parse_with_depth(&bytes, MAX_DEPTH + 16)
+        } else {
+            parse(&bytes)
+        } {
             Ok(v) => v,
             Err(e) => return Err(bad_request(&e.to_string())),
         }
@@ -350,9 +463,22 @@ async fn read_body(
     Ok(body)
 }
 
-async fn call(State(app): State<App>, Path(method): Path<String>, headers: HeaderMap, body: Body) -> Response {
+async fn call(
+    State(app): State<App>,
+    Path(method): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     let admin = ADMIN_METHODS.contains(&method.as_str());
-    let body = match read_body(&method, admin, (app.admin_token.as_deref(), app.stamp_token.as_deref()), &headers, body).await {
+    let body = match read_body(
+        &method,
+        admin,
+        (app.admin_token.as_deref(), app.stamp_token.as_deref()),
+        &headers,
+        body,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -397,13 +523,26 @@ async fn call(State(app): State<App>, Path(method): Path<String>, headers: Heade
             let checked = field(&body, "constellation")
                 .and_then(|_| field(&body, "version"))
                 .and_then(|_| field(&body, "snapshots"))
-                .and_then(|s| if s.as_arr().is_some() { Ok(()) } else { Err(bad_request("snapshots must be a list")) });
+                .and_then(|s| {
+                    if s.as_arr().is_some() {
+                        Ok(())
+                    } else {
+                        Err(bad_request("snapshots must be a list"))
+                    }
+                });
             match checked {
                 Ok(()) => {
                     blocking(move || {
                         let null = Json::Null;
-                        let (c, v) = (body.get("constellation").unwrap_or(&null), body.get("version").unwrap_or(&null));
-                        let snaps = body.get("snapshots").and_then(Json::as_arr).map(Vec::as_slice).unwrap_or(&[]);
+                        let (c, v) = (
+                            body.get("constellation").unwrap_or(&null),
+                            body.get("version").unwrap_or(&null),
+                        );
+                        let snaps = body
+                            .get("snapshots")
+                            .and_then(Json::as_arr)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
                         w.adopt_once_with(c, v, snaps, body.get("checkpoint"))
                     })
                     .await
@@ -441,15 +580,29 @@ struct StandbyApp {
 /// The router of a standby member (SPEC §5.5), as the reference's `StandbyServer`: `admin_token`
 /// enables the operator calls (`standby`, `succeed`, `probe`), every other call is charged to
 /// `limiter`, and `members` are the witness URLs `/v0/probe` challenges by default.
-pub fn standby_router(s: Arc<Standby>, admin_token: Option<String>, limiter: Option<Arc<RateLimiter>>, members: Vec<String>) -> Router {
+pub fn standby_router(
+    s: Arc<Standby>,
+    admin_token: Option<String>,
+    limiter: Option<Arc<RateLimiter>>,
+    members: Vec<String>,
+) -> Router {
     let r = Router::new()
         .route("/v0/info", get(sb_info))
         .route("/v0/charters", get(sb_charters))
         .route("/v0/charters/:cid", get(sb_charter_chain))
         .route("/v0/proofs", get(sb_proofs))
-        .route("/v0/:method", post(sb_call).fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) }))
+        .route(
+            "/v0/:method",
+            post(sb_call).fallback(|| async {
+                error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None)
+            }),
+        )
         .fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) })
-        .with_state(StandbyApp { s, admin_token: admin_token.map(Arc::from), members: Arc::new(members) });
+        .with_state(StandbyApp {
+            s,
+            admin_token: admin_token.map(Arc::from),
+            members: Arc::new(members),
+        });
     limited(r, limiter, &STANDBY_ADMIN_METHODS)
 }
 
@@ -462,16 +615,32 @@ async fn sb_charters(State(app): State<StandbyApp>) -> Response {
 }
 
 async fn sb_charter_chain(State(app): State<StandbyApp>, Path(cid): Path<String>) -> Response {
-    reply(StatusCode::OK, &obj([("ok", Json::Arr(app.s.registry().raw_chain(&cid).to_vec()))]))
+    reply(
+        StatusCode::OK,
+        &obj([("ok", Json::Arr(app.s.registry().raw_chain(&cid).to_vec()))]),
+    )
 }
 
 async fn sb_proofs(State(app): State<StandbyApp>) -> Response {
     reply(StatusCode::OK, &obj([("ok", app.s.proofs())]))
 }
 
-async fn sb_call(State(app): State<StandbyApp>, Path(method): Path<String>, headers: HeaderMap, body: Body) -> Response {
+async fn sb_call(
+    State(app): State<StandbyApp>,
+    Path(method): Path<String>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
     let admin = STANDBY_ADMIN_METHODS.contains(&method.as_str());
-    let body = match read_body(&method, admin, (app.admin_token.as_deref(), None), &headers, body).await {
+    let body = match read_body(
+        &method,
+        admin,
+        (app.admin_token.as_deref(), None),
+        &headers,
+        body,
+    )
+    .await
+    {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -498,13 +667,26 @@ async fn sb_call(State(app): State<StandbyApp>, Path(method): Path<String>, head
             let checked = field(&body, "constellation")
                 .and_then(|_| field(&body, "version"))
                 .and_then(|_| field(&body, "snapshots"))
-                .and_then(|x| if x.as_arr().is_some() { Ok(()) } else { Err(bad_request("snapshots must be a list")) });
+                .and_then(|x| {
+                    if x.as_arr().is_some() {
+                        Ok(())
+                    } else {
+                        Err(bad_request("snapshots must be a list"))
+                    }
+                });
             match checked {
                 Ok(()) => {
                     blocking(move || {
                         let null = Json::Null;
-                        let (c, v) = (body.get("constellation").unwrap_or(&null), body.get("version").unwrap_or(&null));
-                        let snaps = body.get("snapshots").and_then(Json::as_arr).map(Vec::as_slice).unwrap_or(&[]);
+                        let (c, v) = (
+                            body.get("constellation").unwrap_or(&null),
+                            body.get("version").unwrap_or(&null),
+                        );
+                        let snaps = body
+                            .get("snapshots")
+                            .and_then(Json::as_arr)
+                            .map(Vec::as_slice)
+                            .unwrap_or(&[]);
                         s.enter(c, v, snaps, body.get("checkpoint"))
                     })
                     .await
@@ -514,7 +696,11 @@ async fn sb_call(State(app): State<StandbyApp>, Path(method): Path<String>, head
         }
         "succeed" => match field(&body, "charter") {
             Ok(c) => {
-                let (c, sigs, ck) = (c.clone(), body.get("sigs").cloned(), body.get("checkpoint").cloned());
+                let (c, sigs, ck) = (
+                    c.clone(),
+                    body.get("sigs").cloned(),
+                    body.get("checkpoint").cloned(),
+                );
                 blocking(move || s.succeed(&c, sigs.as_ref(), ck.as_ref())).await
             }
             Err(r) => Err(r),
@@ -565,11 +751,23 @@ async fn sb_call(State(app): State<StandbyApp>, Path(method): Path<String>, head
 /// its client takes longer than [`IDLE_TIMEOUT`] to send a request's headers (also between
 /// requests), to send its body (see `call`), or to accept the reply. Each request carries the
 /// peer address as `ConnectInfo<SocketAddr>`, which the rate limit uses.
-pub async fn serve<F>(listener: tokio::net::TcpListener, app: Router, per_client: Option<usize>, shutdown: F) -> io::Result<()>
+pub async fn serve<F>(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    per_client: Option<usize>,
+    shutdown: F,
+) -> io::Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    serve_with(listener, app, ConnectionLimiter::new(MAX_CONNECTIONS, per_client), IDLE_TIMEOUT, shutdown).await
+    serve_with(
+        listener,
+        app,
+        ConnectionLimiter::new(MAX_CONNECTIONS, per_client),
+        IDLE_TIMEOUT,
+        shutdown,
+    )
+    .await
 }
 
 /// [`serve`] over TLS when `tls` is given: each accepted connection must finish its handshake
@@ -585,7 +783,16 @@ pub async fn serve_tls<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    serve_inner(listener, app, ConnectionLimiter::new(MAX_CONNECTIONS, per_client), IDLE_TIMEOUT, tls, TrustedProxies::default(), shutdown).await
+    serve_inner(
+        listener,
+        app,
+        ConnectionLimiter::new(MAX_CONNECTIONS, per_client),
+        IDLE_TIMEOUT,
+        tls,
+        TrustedProxies::default(),
+        shutdown,
+    )
+    .await
 }
 
 /// [`serve_tls`] where connections from `proxies` (`--trusted-proxy`) share their address among all
@@ -601,7 +808,16 @@ pub async fn serve_tls_proxied<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    serve_inner(listener, app, ConnectionLimiter::new(MAX_CONNECTIONS, per_client), IDLE_TIMEOUT, tls, proxies, shutdown).await
+    serve_inner(
+        listener,
+        app,
+        ConnectionLimiter::new(MAX_CONNECTIONS, per_client),
+        IDLE_TIMEOUT,
+        tls,
+        proxies,
+        shutdown,
+    )
+    .await
 }
 
 /// A rustls acceptor for the PEM certificate chain in `cert` and the private key in `key`
@@ -617,10 +833,14 @@ pub fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
         return Err(format!("{cert}: no PEM certificate found"));
     }
     let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{key}: {e}"))?;
-    #[allow(deprecated)] // the ring provider's own default list; the PQ-capable defaults need aws-lc
+    #[allow(deprecated)]
+    // the ring provider's own default list; the PQ-capable defaults need aws-lc
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
     let mut config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13, &tokio_rustls::rustls::version::TLS12])
+        .with_protocol_versions(&[
+            &tokio_rustls::rustls::version::TLS13,
+            &tokio_rustls::rustls::version::TLS12,
+        ])
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
         .with_single_cert(certs, key)
@@ -631,7 +851,11 @@ pub fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
 
 /// Refuse a non-loopback listener without TLS unless `insecure_http` (docs/WIRE.md "Transport
 /// security"). `listeners` are `(flag, host)` pairs.
-pub fn require_secure_exposure(listeners: &[(&str, &str)], tls: bool, insecure_http: bool) -> Result<(), String> {
+pub fn require_secure_exposure(
+    listeners: &[(&str, &str)],
+    tls: bool,
+    insecure_http: bool,
+) -> Result<(), String> {
     if tls || insecure_http {
         return Ok(());
     }
@@ -657,7 +881,16 @@ pub async fn serve_with<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    serve_inner(listener, app, conns, idle, None, TrustedProxies::default(), shutdown).await
+    serve_inner(
+        listener,
+        app,
+        conns,
+        idle,
+        None,
+        TrustedProxies::default(),
+        shutdown,
+    )
+    .await
 }
 
 async fn serve_inner<F>(
@@ -690,7 +923,11 @@ where
             _ = &mut shutdown => break,
         };
         while tasks.try_join_next().is_some() {}
-        let slot = if proxies.is_proxy(addr.ip()) { conns.acquire_proxy(&client_key(addr.ip())) } else { conns.acquire(&client_key(addr.ip())) };
+        let slot = if proxies.is_proxy(addr.ip()) {
+            conns.acquire_proxy(&client_key(addr.ip()))
+        } else {
+            conns.acquire(&client_key(addr.ip()))
+        };
         let Some(slot) = slot else {
             drop(stream); // over a cap: closed unread
             continue;
@@ -706,7 +943,9 @@ where
                 Some(acceptor) => {
                     // The handshake is the client's first words: it gets no more patience than a
                     // request's headers, and a failed one (a plain-HTTP client, a stall) just ends.
-                    if let Ok(Ok(stream)) = tokio::time::timeout(idle, acceptor.accept(stream)).await {
+                    if let Ok(Ok(stream)) =
+                        tokio::time::timeout(idle, acceptor.accept(stream)).await
+                    {
                         serve_connection(stream, addr, app, idle, stop).await
                     }
                 }
@@ -735,7 +974,9 @@ async fn serve_connection<S>(
         async move { tower_service::Service::call(&mut app, req.map(Body::new)).await }
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
-    builder.timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(idle);
+    builder
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(idle);
     let io = hyper_util::rt::TokioIo::new(WriteTimeout::new(stream, idle));
     let conn = builder.serve_connection(io, svc);
     tokio::pin!(conn);
@@ -759,28 +1000,45 @@ struct WriteTimeout<S> {
 
 impl<S> WriteTimeout<S> {
     fn new(io: S, timeout: Duration) -> WriteTimeout<S> {
-        WriteTimeout { io, timeout, deadline: None }
+        WriteTimeout {
+            io,
+            timeout,
+            deadline: None,
+        }
     }
 
     /// After a write returned `Pending`: fail if the deadline has passed, else keep waiting.
     fn stalled(&mut self, cx: &mut Context<'_>) -> Poll<io::Error> {
         let timeout = self.timeout;
-        let d = self.deadline.get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
+        let d = self
+            .deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)));
         match d.as_mut().poll(cx) {
-            Poll::Ready(()) => Poll::Ready(io::Error::new(io::ErrorKind::TimedOut, "client stopped reading")),
+            Poll::Ready(()) => Poll::Ready(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "client stopped reading",
+            )),
             Poll::Pending => Poll::Pending,
         }
     }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for WriteTimeout<S> {
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for WriteTimeout<S> {
-    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
         match Pin::new(&mut self.io).poll_write(cx, buf) {
             Poll::Pending => self.stalled(cx).map(Err),
             done => {

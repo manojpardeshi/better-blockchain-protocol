@@ -21,6 +21,9 @@ fn standby_rejects_unsupported_member_url_before_opening_files() {
     assert!(!out.status.success());
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(stderr.contains("--members: member URL 1:"), "{stderr}");
-    assert!(stderr.contains("only http:// and https:// URLs"), "{stderr}");
+    assert!(
+        stderr.contains("only http:// and https:// URLs"),
+        "{stderr}"
+    );
     assert!(!stderr.contains("does-not-exist.key:"), "{stderr}");
 }

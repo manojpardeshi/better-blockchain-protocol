@@ -32,7 +32,12 @@ fn left(url: &str, deadline: Instant, timeout: Duration) -> Result<Duration, Str
 
 // DNS may return an unreachable address first. Reserve a share of the connect
 // budget for every remaining address while respecting the exchange deadline.
-fn connect_any(url: &str, addrs: impl IntoIterator<Item = SocketAddr>, deadline: Instant, timeout: Duration) -> Result<TcpStream, String> {
+fn connect_any(
+    url: &str,
+    addrs: impl IntoIterator<Item = SocketAddr>,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<TcpStream, String> {
     connect_any_with(url, addrs, deadline, timeout, TcpStream::connect_timeout)
 }
 
@@ -66,7 +71,8 @@ fn connect_any_with(
 pub type TlsConfig = Arc<ClientConfig>;
 
 fn provider() -> Arc<rustls::crypto::CryptoProvider> {
-    #[allow(deprecated)] // the ring provider's own default list; the PQ-capable defaults need aws-lc
+    #[allow(deprecated)]
+    // the ring provider's own default list; the PQ-capable defaults need aws-lc
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
@@ -74,7 +80,9 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// `-----BEGIN`), as the Python clients accept it.
 fn roots_from_ca(ca: &str) -> Result<RootCertStore, String> {
     let certs = if ca.contains("-----BEGIN") {
-        CertificateDer::pem_slice_iter(ca.as_bytes()).collect::<Result<Vec<_>, _>>().map_err(|e| format!("CA bundle: {e}"))?
+        CertificateDer::pem_slice_iter(ca.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("CA bundle: {e}"))?
     } else {
         CertificateDer::pem_file_iter(ca)
             .map_err(|e| format!("{ca}: {e}"))?
@@ -166,27 +174,38 @@ impl Write for Conn {
 /// The host of `host:port` / `[v6]:port`, without brackets (what the certificate must cover).
 fn host_of(hostport: &str) -> &str {
     let host = hostport.rsplit_once(':').map_or(hostport, |(h, _)| h);
-    host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host)
+    host.strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 /// Run the TLS handshake step by step so the exchange deadline bounds it too (a peer trickling
 /// handshake bytes cannot hold the prober).
-fn handshake(url: &str, tls: &mut StreamOwned<ClientConnection, TcpStream>, deadline: Instant, timeout: Duration) -> Result<(), String> {
+fn handshake(
+    url: &str,
+    tls: &mut StreamOwned<ClientConnection, TcpStream>,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<(), String> {
     let StreamOwned { conn, sock } = tls;
     while conn.is_handshaking() {
         if conn.wants_write() {
-            sock.set_write_timeout(Some(left(url, deadline, timeout)?)).map_err(|e| e.to_string())?;
-            conn.write_tls(sock).map_err(|e| format!("{url}: TLS handshake: {e}"))?;
+            sock.set_write_timeout(Some(left(url, deadline, timeout)?))
+                .map_err(|e| e.to_string())?;
+            conn.write_tls(sock)
+                .map_err(|e| format!("{url}: TLS handshake: {e}"))?;
             continue;
         }
-        sock.set_read_timeout(Some(left(url, deadline, timeout)?)).map_err(|e| e.to_string())?;
+        sock.set_read_timeout(Some(left(url, deadline, timeout)?))
+            .map_err(|e| e.to_string())?;
         match conn.read_tls(sock) {
             Ok(0) => return Err(format!("{url}: TLS handshake: connection closed")),
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(format!("{url}: TLS handshake: {e}")),
         }
-        conn.process_new_packets().map_err(|e| format!("{url}: TLS handshake: {e}"))?;
+        conn.process_new_packets()
+            .map_err(|e| format!("{url}: TLS handshake: {e}"))?;
     }
     Ok(())
 }
@@ -203,7 +222,13 @@ pub fn post(url: &str, method: &str, body: &Json, timeout: Duration) -> Result<J
 /// Every socket operation is bounded by `timeout` and the whole exchange by `REPLY_DEADLINE`
 /// timeouts, so a member trickling bytes (handshake, status line, headers or body) cannot hold
 /// the prober.
-pub fn post_with(url: &str, method: &str, body: &Json, timeout: Duration, tls: Option<&TlsConfig>) -> Result<Json, String> {
+pub fn post_with(
+    url: &str,
+    method: &str,
+    body: &Json,
+    timeout: Duration,
+    tls: Option<&TlsConfig>,
+) -> Result<Json, String> {
     post_to(url, method, body, timeout, tls, None)
 }
 
@@ -222,12 +247,19 @@ pub fn post_to(
     let (secure, rest) = match (url.strip_prefix("http://"), url.strip_prefix("https://")) {
         (Some(rest), _) => (false, rest),
         (_, Some(rest)) => (true, rest),
-        _ => return Err(format!("{url}: only http:// and https:// URLs are supported")),
+        _ => {
+            return Err(format!(
+                "{url}: only http:// and https:// URLs are supported"
+            ))
+        }
     };
     let hostport = rest.split('/').next().unwrap_or(rest);
     let addrs: Vec<SocketAddr> = match connect_to {
         Some(addr) => vec![addr],
-        None => hostport.to_socket_addrs().map_err(|e| format!("{url}: {e}"))?.collect(),
+        None => hostport
+            .to_socket_addrs()
+            .map_err(|e| format!("{url}: {e}"))?
+            .collect(),
     };
     let tcp = connect_any(url, addrs, deadline, timeout)?;
     let mut s = if secure {
@@ -235,7 +267,8 @@ pub fn post_to(
             Some(config) => config.clone(),
             None => default_tls().map_err(|e| format!("{url}: {e}"))?,
         };
-        let name = ServerName::try_from(host_of(hostport).to_string()).map_err(|e| format!("{url}: {e}"))?;
+        let name = ServerName::try_from(host_of(hostport).to_string())
+            .map_err(|e| format!("{url}: {e}"))?;
         let conn = ClientConnection::new(config, name).map_err(|e| format!("{url}: {e}"))?;
         let mut stream = StreamOwned::new(conn, tcp);
         handshake(url, &mut stream, deadline, timeout)?;
@@ -252,7 +285,9 @@ pub fn post_to(
     out.extend_from_slice(&data);
     let mut sent = 0;
     while sent < out.len() {
-        s.sock().set_write_timeout(Some(left(url, deadline, timeout)?)).map_err(|e| e.to_string())?;
+        s.sock()
+            .set_write_timeout(Some(left(url, deadline, timeout)?))
+            .map_err(|e| e.to_string())?;
         match s.write(&out[sent..]) {
             Ok(0) => return Err(format!("{url}: connection closed")),
             Ok(n) => sent += n,
@@ -264,7 +299,9 @@ pub fn post_to(
     let mut buf = Vec::new();
     let mut chunk = [0u8; 16 << 10];
     loop {
-        s.sock().set_read_timeout(Some(left(url, deadline, timeout)?)).map_err(|e| e.to_string())?;
+        s.sock()
+            .set_read_timeout(Some(left(url, deadline, timeout)?))
+            .map_err(|e| e.to_string())?;
         let n = match s.read(&mut chunk) {
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
@@ -278,15 +315,26 @@ pub fn post_to(
             return Err(format!("{url}: reply too large"));
         }
     }
-    let end = buf.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| format!("{url}: malformed reply"))?;
+    let end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| format!("{url}: malformed reply"))?;
     let head = std::str::from_utf8(&buf[..end]).map_err(|_| format!("{url}: malformed reply"))?;
-    let status = head.split_whitespace().nth(1).ok_or_else(|| format!("{url}: malformed reply"))?;
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("{url}: malformed reply"))?;
     let mut payload = &buf[end + 4..];
     for line in head.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                let n: usize = v.trim().parse().map_err(|_| format!("{url}: malformed reply"))?;
-                payload = payload.get(..n).ok_or_else(|| format!("{url}: short reply"))?;
+                let n: usize = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("{url}: malformed reply"))?;
+                payload = payload
+                    .get(..n)
+                    .ok_or_else(|| format!("{url}: short reply"))?;
             }
         }
     }
@@ -294,7 +342,9 @@ pub fn post_to(
         return Err(format!("{url}: HTTP {status}"));
     }
     let v = parse(payload).map_err(|e| format!("{url}: {e}"))?;
-    v.get("ok").cloned().ok_or_else(|| format!("{url}: no result"))
+    v.get("ok")
+        .cloned()
+        .ok_or_else(|| format!("{url}: no result"))
 }
 
 #[cfg(test)]
@@ -308,7 +358,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let reachable = listener.local_addr().unwrap();
         let unreachable: SocketAddr = "127.0.0.1:0".parse().unwrap();
-        let stream = connect_any("test", [unreachable, reachable], Instant::now() + Duration::from_secs(4), Duration::from_secs(1)).unwrap();
+        let stream = connect_any(
+            "test",
+            [unreachable, reachable],
+            Instant::now() + Duration::from_secs(4),
+            Duration::from_secs(1),
+        )
+        .unwrap();
         assert_eq!(stream.peer_addr().unwrap(), reachable);
     }
 
@@ -339,7 +395,10 @@ mod tests {
         assert_eq!(stream.peer_addr().unwrap(), reachable);
         assert_eq!(attempts.len(), 2);
         assert_eq!(attempts[0].0, blackholed);
-        assert!(attempts[0].1 <= Duration::from_millis(500), "first attempt used too much connect budget");
+        assert!(
+            attempts[0].1 <= Duration::from_millis(500),
+            "first attempt used too much connect budget"
+        );
         assert_eq!(attempts[1].0, reachable);
         assert!(attempts[1].1 > Duration::ZERO);
     }
@@ -365,7 +424,11 @@ mod tests {
         let t0 = Instant::now();
         let out = post(&url, "heartbeat", &Json::Null, Duration::from_millis(500));
         assert!(out.is_err());
-        assert!(t0.elapsed() < Duration::from_secs(3), "read for {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "read for {:?}",
+            t0.elapsed()
+        );
     }
 
     /// The deadline covers the whole exchange: a status line trickled from the first byte, by a
@@ -376,7 +439,10 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             if let Ok((mut s, _)) = listener.accept() {
-                for b in b"HTTP/1.1 200 OK\r\nX-Pad: ".iter().chain([b'a'; 200].iter()) {
+                for b in b"HTTP/1.1 200 OK\r\nX-Pad: "
+                    .iter()
+                    .chain([b'a'; 200].iter())
+                {
                     std::thread::sleep(Duration::from_millis(300));
                     if s.write_all(&[*b]).is_err() {
                         break;
@@ -386,7 +452,11 @@ mod tests {
         });
         let t0 = Instant::now();
         assert!(post(&url, "heartbeat", &Json::Null, Duration::from_millis(500)).is_err());
-        assert!(t0.elapsed() < Duration::from_secs(3), "read for {:?}", t0.elapsed());
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "read for {:?}",
+            t0.elapsed()
+        );
     }
 
     /// Replies that are not JSON, not an object, have no `ok`, or are too large are errors.
@@ -394,10 +464,20 @@ mod tests {
     fn malformed_replies_are_errors() {
         let big = format!("{{\"ok\": \"{}\"}}", "A".repeat(MAX_REPLY));
         let deep = format!("{{\"ok\": {}{}}}", "[".repeat(100_000), "]".repeat(100_000));
-        for body in ["{not json", "[1, 2]", "{}", "\u{0}\u{ff}", big.as_str(), deep.as_str()] {
+        for body in [
+            "{not json",
+            "[1, 2]",
+            "{}",
+            "\u{0}\u{ff}",
+            big.as_str(),
+            deep.as_str(),
+        ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}", listener.local_addr().unwrap());
-            let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
             std::thread::spawn(move || {
                 if let Ok((mut s, _)) = listener.accept() {
                     let mut buf = [0u8; 4096];
@@ -405,7 +485,11 @@ mod tests {
                     let _ = s.write_all(reply.as_bytes());
                 }
             });
-            assert!(post(&url, "heartbeat", &Json::Null, Duration::from_secs(2)).is_err(), "{:.20}", body);
+            assert!(
+                post(&url, "heartbeat", &Json::Null, Duration::from_secs(2)).is_err(),
+                "{:.20}",
+                body
+            );
         }
     }
 
@@ -448,7 +532,10 @@ mod tests {
                 .with_safe_default_protocol_versions()
                 .unwrap()
                 .with_no_client_auth()
-                .with_single_cert(vec![cert.der().clone()], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())))
+                .with_single_cert(
+                    vec![cert.der().clone()],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
+                )
                 .unwrap();
             Arc::new(config)
         }
@@ -456,17 +543,25 @@ mod tests {
 
     /// Serve one TLS connection with `config`, answering any request with `body`; the result of
     /// the handshake (and whether a request was read) is sent back for the test to inspect.
-    fn tls_member(config: Arc<ServerConfig>, body: &'static str) -> (String, std::sync::mpsc::Receiver<bool>) {
+    fn tls_member(
+        config: Arc<ServerConfig>,
+        body: &'static str,
+    ) -> (String, std::sync::mpsc::Receiver<bool>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let Ok((sock, _)) = listener.accept() else { return };
+            let Ok((sock, _)) = listener.accept() else {
+                return;
+            };
             let mut tls = StreamOwned::new(ServerConnection::new(config).unwrap(), sock);
             let mut buf = [0u8; 4096];
             let served = match tls.read(&mut buf) {
                 Ok(n) if n > 0 => {
-                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
                     let _ = tls.write_all(reply.as_bytes());
                     tls.conn.send_close_notify();
                     let _ = tls.flush();
@@ -484,7 +579,8 @@ mod tests {
     }
 
     fn scratch() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("sigil-client-tls-{:016x}", rand::random::<u64>()));
+        let dir =
+            std::env::temp_dir().join(format!("sigil-client-tls-{:016x}", rand::random::<u64>()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -495,7 +591,14 @@ mod tests {
         let pki = Pki::new("test CA");
         let (url, served) = tls_member(pki.server(localhost()), "{\"ok\": {\"hello\": 1}}");
         let tls = tls_config(Some(&pki.ca_file(&dir))).unwrap();
-        let out = post_with(&url, "heartbeat", &Json::Null, Duration::from_secs(5), Some(&tls)).unwrap();
+        let out = post_with(
+            &url,
+            "heartbeat",
+            &Json::Null,
+            Duration::from_secs(5),
+            Some(&tls),
+        )
+        .unwrap();
         assert_eq!(out.get("hello").and_then(Json::as_int), Some(1));
         assert!(served.recv().unwrap());
         let _ = std::fs::remove_dir_all(dir);
@@ -506,7 +609,14 @@ mod tests {
         let pki = Pki::new("test CA");
         let (url, _served) = tls_member(pki.server(localhost()), "{\"ok\": 1}");
         let tls = tls_config(Some(&pki.ca.pem())).unwrap();
-        assert!(post_with(&url, "heartbeat", &Json::Null, Duration::from_secs(5), Some(&tls)).is_ok());
+        assert!(post_with(
+            &url,
+            "heartbeat",
+            &Json::Null,
+            Duration::from_secs(5),
+            Some(&tls)
+        )
+        .is_ok());
     }
 
     #[test]
@@ -515,9 +625,19 @@ mod tests {
         let (trusted, rogue) = (Pki::new("trusted CA"), Pki::new("rogue CA"));
         let (url, served) = tls_member(rogue.server(localhost()), "{\"ok\": 1}");
         let tls = tls_config(Some(&trusted.ca_file(&dir))).unwrap();
-        let err = post_with(&url, "heartbeat", &Json::Null, Duration::from_secs(5), Some(&tls)).unwrap_err();
+        let err = post_with(
+            &url,
+            "heartbeat",
+            &Json::Null,
+            Duration::from_secs(5),
+            Some(&tls),
+        )
+        .unwrap_err();
         assert!(err.contains("TLS handshake"), "{err}");
-        assert!(!served.recv().unwrap(), "no request may be sent to an unverified member");
+        assert!(
+            !served.recv().unwrap(),
+            "no request may be sent to an unverified member"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -525,10 +645,20 @@ mod tests {
     fn a_certificate_for_another_host_is_refused() {
         let dir = scratch();
         let pki = Pki::new("test CA");
-        let wrong = vec![SanType::DnsName("elsewhere.example".try_into().unwrap()), SanType::IpAddress("10.9.8.7".parse().unwrap())];
+        let wrong = vec![
+            SanType::DnsName("elsewhere.example".try_into().unwrap()),
+            SanType::IpAddress("10.9.8.7".parse().unwrap()),
+        ];
         let (url, served) = tls_member(pki.server(wrong), "{\"ok\": 1}");
         let tls = tls_config(Some(&pki.ca_file(&dir))).unwrap();
-        let err = post_with(&url, "heartbeat", &Json::Null, Duration::from_secs(5), Some(&tls)).unwrap_err();
+        let err = post_with(
+            &url,
+            "heartbeat",
+            &Json::Null,
+            Duration::from_secs(5),
+            Some(&tls),
+        )
+        .unwrap_err();
         assert!(err.contains("TLS handshake"), "{err}");
         assert!(!served.recv().unwrap());
         let _ = std::fs::remove_dir_all(dir);
@@ -561,7 +691,14 @@ mod tests {
             }
         });
         let tls = tls_config(Some(&pki.ca_file(&dir))).unwrap();
-        assert!(post_with(&https, "heartbeat", &Json::Null, Duration::from_secs(2), Some(&tls)).is_err());
+        assert!(post_with(
+            &https,
+            "heartbeat",
+            &Json::Null,
+            Duration::from_secs(2),
+            Some(&tls)
+        )
+        .is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 
