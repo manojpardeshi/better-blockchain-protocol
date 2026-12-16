@@ -277,7 +277,7 @@ the net; there is no protocol guarantee of detection.
 Because a valid proof can be self-made by the witness's operator
 (section 1, property 1) and an unlock signature binds one exact transition, the
 `k` auditors do the judging. `sigil/auditor.py` (new) is a small HTTP daemon
-(`python -m sigil.auditor run --key FILE --registry FILE --policy FILE ...`),
+(`python -m sigil.auditor run --key FILE --directory FILE --policy FILE ...`),
 same envelope and rate limiter as the witness server.
 
 `GET /v0/audit/info` -> `{"pk": ..., "payout": {"beneficiary": <address>,
@@ -326,7 +326,7 @@ claim-bond --bond FILE [--proof FILE | --gossip] --auditor URL [--auditor URL ..
 ```
 
 `--bond FILE` is one entry of a bonds document (`{"ref", "dossier"}`, as served
-by `GET /v0/bonds` or produced by `cli bonds --export`).
+by `GET /v0/bonds` or produced by `cli bonds --export-dir DIR`).
 
 1. `Wallet.watch(dossier, ref)`; `bonds.parse_bond_lock` must match and its
    `witness` must equal the accused witness.
@@ -691,3 +691,111 @@ Implemented as `sigil/bonds.py` (B1), `Wallet.confirm_unspent` / `Wallet.authori
   who never compare notes find nothing (§5.1). The test's wallets spread the proof by `gossip` to the honest
   peers (Rust and Python) and a third party pulled it from them, which shows the daemons accept each other's
   proofs; a restarted daemon still forgets them (§5.1). No wire format changed.
+
+## 12. A worked sizing scenario, from measured times (and what remains an assumption)
+
+This section turns the placeholders of sections 6 and 7 into one worked example and says which
+inputs are measured and which are not. `python3 bench/economics_report.py bench/results.json`
+reproduces it; every assumption below is a flag of that script (`--bond-usd`, `--claimer-bps`,
+`--payments-per-s`, `--mean-payment-usd`, `--detection-s`, `--pledge-ttl-s`), and the cover and
+cap come from `sigil/exposure.py`'s own functions (`converted_cover`, `exposure_report`,
+`CAP_FRACTION` 0.5), not from a re-implementation.
+
+**Measured here, on a shared 4-vCPU sandbox** (docs/BENCHMARKS.md, top box; localhost, so a real
+network adds round trips):
+
+* **Confirmation** of one payment by the reference wallet, 4 to 31 Rust witnesses in sequence:
+  21 ms, 29 ms, 83 ms and 292 ms p50 for n = 4, 7, 16, 31.
+* **Claim.** An auditor signs a claim in 1.7 ms of CPU (8 STATUS calls, a 6.3 KB request), so
+  the machine time of a claim is the confirmation of the payment that moves the bond (21 to 292 ms)
+  plus about 2 ms per auditor and the STATUS round trips: **well under a second** on localhost.
+  The auditors' STATUS calls over a WAN would add tens to hundreds of milliseconds.
+* **A witness's work is independent of the size of a payment and of the history** (a 750 B
+  SPEND at every depth), so a bond neither slows nor costs a witness anything per payment.
+
+**Assumptions about the outside world** (not measured, not defaults of the protocol): the size of
+each witness's bond ($25 000), the value and rate of payments ($200 mean, 20 per second, so
+$4 000 a second through the home), the **detection time** (60 s from the second conflicting vote
+to a holder's wallet that holds both, which needs gossip or a scan, section 5.1; **not measured**
+and the largest term below), the claimer's share (`claimer_bps` 1 000, the auditors' policy
+default, so r = 10%), an operator's cost of capital (10% a year), and the hardware.
+
+### 12.1 The scenario
+
+Every witness of an n-member constellation posts the same bond. An equivocation needs
+2q - n colluding witnesses (2, 3, 6, 11 for n = 4, 7, 16, 31); the cover `B(C)` is the sum of the
+cheapest 2q - n bonds, and a wallet's cap at the home is 0.5 of it.
+
+| n | witnesses that must collude | cover `B(C)` | wallet cap (0.5 x cover) | bond lost by colluders if they claim it themselves, `(1 - r) x cover` | capital locked (n bonds) | at 10% a year |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 2 | $50 000 | $25 000 | $45 000 | $100 000 | $10 000 |
+| 7 | 3 | $75 000 | $37 500 | $67 500 | $175 000 | $17 500 |
+| 16 | 6 | $150 000 | $75 000 | $135 000 | $400 000 | $40 000 |
+| 31 | 11 | $275 000 | $137 500 | $247 500 | $775 000 | $77 500 |
+
+`exposure_report` marks a wallet holding exactly the cap `ok` and one unit more `over`, in all four
+rows.
+
+### 12.2 When is equivocation unprofitable?
+
+A set of colluding witnesses gains by double-spending value `G` and loses the bonds it claims
+(or that are claimed by others): at best for them, `(1 - r) x cover`, because the claimer's
+10% is theirs. **Equivocation is unprofitable when `G < (1 - r) x cover`.**
+
+The value `G` an attacker can double-spend is not known to anyone (section 6); the largest
+figure that is knowable is the value that passes through the home before a conflicting pair of votes
+is noticed and acted on. Take that as the worst case: `G = flow x (detection + claim)`. At
+$4 000 a second and 60.02 to 60.29 s that is **about $240 000 in every row**; the claim time is
+under half a second of it, so the window is the detection time, which is an assumption.
+
+| n | `G` in the window | `(1 - r) x cover` | Unprofitable? | Highest flow it deters | Bond per witness that deters $4 000 a second |
+|---:|---:|---:|---|---:|---:|
+| 4 | $240 093 | $45 000 | **no** (5.3x short) | $750 a second (3.8 payments of $200) | $133 000 |
+| 7 | $240 124 | $67 500 | **no** (3.6x short) | $1 125 a second (5.6) | $88 900 |
+| 16 | $240 340 | $135 000 | **no** (1.8x short) | $2 250 a second (11.2) | $44 500 |
+| 31 | $241 176 | $247 500 | yes, by 3% (2.6%) | $4 110 a second (20.5) | $24 400 |
+
+Two honest readings. First, with the placeholder $25 000 bond **only the 31-member committee
+deters the assumed flow**, and only just; a 4-member committee deters about a fifth of it. The
+other rows need the bond in the last column (5 times larger for n = 4). Second, the answer is
+dominated by two assumptions this repository cannot measure: how fast an equivocation is noticed
+(60 s here; one minute more is a 100% increase in `G`) and what flow the home carries. A home that
+carries $4 000 a second needs bonds of an order of $100 000 each or a bigger committee; a home that
+carries $100 a second is deterred at every size in the table.
+
+### 12.3 What the wallet cap covers, and what it does not
+
+* **The cap is per wallet.** A holder refuses to hold more than 0.5 x cover at a home: $25 000
+  at n = 4. It says nothing about the sum over holders, and ten holders each at the cap hold ten
+  times the cover (section 6: "not enforceable").
+* **Pending pledges per witness** (the value in flight before a payment is final). A witness holds
+  a vote until the transition is sealed; at $4 000 a second and the measured confirmation that is
+  $85 (n = 4), $116, $332 and **$1 170** (n = 31) at any instant: negligible against the bonds. The
+  worst case is a different figure: an authorisation stays usable for `pledge_ttl` (600 s), so up
+  to `flow x 600 s` = **$2.4 million** of signed, unspent authorisations can be outstanding if payers
+  delay submitting them, which exceeds every wallet cap and every cover in the table. Only the
+  first figure is measured; the second is an upper bound on a behaviour that this repository
+  cannot see. In v1 the cap is compared to what a wallet holds, so a holder's own exposure
+  is bounded, while the constellation's total pending value is not.
+* **Unbond horizon.** The rule (a bond must still be locked for at least `min_unbond`, 90 days)
+  is not set by machine time: a claim takes under a second of machine time. It is set by how
+  long equivocation may stay unnoticed; 90 days against a 60-second detection assumption is a
+  factor of 130 000, which is slack for slow gossip and absent holders, not a measured margin.
+  The cost of that slack is the capital: $77 500 a year to carry 31 bonds of $25 000 at 10%,
+  about 1.2 x 10^-7 dollars per payment at the assumed 20 payments a second (2.5 x 10^-6 at one
+  a second): cheap per payment when the home is busy, a fixed cost the operator carries when it is not.
+* **What a holder actually has.** Deterrence, not compensation. A claimed bond goes 10% to the
+  claimer and 90% to a beneficiary the auditors name (section 7: "not victim compensation"), so a
+  holder who is double-spent loses the coin and is paid only if the beneficiary chooses to. The
+  holder's protection is that colluding witnesses are unlikely to gain by cheating
+  (12.2), and that the home is chosen with a cover well above what the holder places there.
+  Waiting for confirmation (21 to 292 ms here) does not reduce this risk, because the conflicting
+  vote does not exist yet at confirmation time; only the bond and the cap do.
+
+### 12.4 What this changes in the repository
+
+Nothing in code: no default was clearly wrong by these numbers (`CAP_FRACTION`, `claimer_bps`
+and the 90-day horizon are policy, not performance). Section 6's "`max_concurrent_loss`
+is an assumption" is now a worked example of how large the assumption is relative to the bond.
+An operator must replace the five assumptions above with their own and run the script again;
+RELEASE_GATES B2 still needs real bonds, independent auditors and measured detection time.

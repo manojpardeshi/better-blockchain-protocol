@@ -15,7 +15,7 @@ python -m testnet.up   --dir ./tn     # restart the same witnesses on their stor
 rm -rf ./tn                           # start over
 ```
 
-`up` creates the directory on first use and prints each constellation id with its witness URLs. Witnesses are detached and keep running until `down`. Add `--stamps` to make witnesses require a [stamp](../sigil/stamps.py) with every spend. Stamps are sold only to the holder of `stamp.token` (written to the testnet directory, passed to every witness as `--stamp-token`); the launcher starts no stamp desk. To sell stamps for a Sigil payment, run `python -m sigil.deskd` per witness (docs/WIRE.md "Stamp desk"), and for tests use `Testnet.stamp_token()` with `tests/stamp_tools.operator_buy_stamps`.
+`up` creates the directory on first use and prints each constellation id with its witness URLs. Witnesses are detached and keep running until `down`. Add `--stamps` to make witnesses require a [stamp](../sigil/stamps.py) with every spend. With two or more constellations the first is the **payment home** (no stamps) and every other constellation requires stamps, each of its witnesses with its own **stamp desk** (`python -m sigil.deskd`, one process per witness, started after the witness and stopped before it): stamps are sold only through the desks, for a payment in `STAMPCOIN`, the price asset the launcher issues at the payment home to a funded **treasury** wallet (`desks/treasury`, passphrase in `desks/passphrase`) on the first start. `up` prints the desks' URLs and the asset; restarting keeps each desk's wallet, key and `desk.db`. `--stamp-price N` sets the price of one stamp (default 5); `--no-desks` keeps the older flavour (every constellation stamp-requiring, no desk, only the holder of `stamp.token` can buy stamps: `Testnet.stamp_token()` with `tests/stamp_tools.operator_buy_stamps`), which is also what `--stamps` means with one constellation. The flow an operator follows (starter allowance, one payment for all desks, a desk killed mid-purchase) is `python -m testnet.drills --out stamps.json --only paid_stamps` and docs/OPERATOR_TESTNET.md, "Paid stamps".
 Use at least one constellation and 1–128 witnesses per constellation; invalid sizes are rejected before any keys or stores are created.
 
 ```
@@ -23,7 +23,8 @@ tn/
   keys/<name>-<i>.json   witness private keys (mode 0600); .pub alongside
   data/<name>-<i>.db     witness stores (SQLite WAL); *.stamps.json with --stamps
   stamp.token            the scoped token that lets a stamp desk (or an operator) buy stamps (--stamps)
-  logs/<name>-<i>.log    witness output
+  desks/                 with stamp desks: passphrase, treasury wallet, and per desk its wallet, key, desk.db and advert
+  logs/<name>-<i>.log    witness output (logs/desk-<name>-<i>.log for its desk)
   registry.json          charter registry
   directory.json         network directory: {"constellations": {cid: [url, ...]}}
   testnet.json           launcher state (ports, pids)

@@ -18,8 +18,13 @@
 //! longest verified charter chain learned for it by gossip, ADOPT or STANDBY): a restart merges
 //! these into the registry file's chains, so a member never starts with a registry older than
 //! its own version (stores written before have none). Each commit uses `Durability::Immediate`, i.e. redb's
-//! checksummed commit followed by `fdatasync`, so a commit that returned survives a crash or
-//! power loss and a batch lands entirely or not at all.
+//! checksummed commit followed by one `fdatasync` (redb 2.6 uses its 1-phase commit: the previous commit
+//! slot stays valid until the new one's checksum verifies), so a commit that returned survives a crash or
+//! power loss and a batch lands entirely or not at all. On macOS redb calls `File::sync_data`, which std
+//! implements as `fcntl(F_FULLFSYNC)`, the flush that reaches the drive; redb uses `F_BARRIERFSYNC` only
+//! for `Durability::Eventual`, which this store never uses. `tests/crash_sweep.rs` crashes the process at
+//! every commit point of every kind of operation (and, on a backend that loses unsynced writes, inside
+//! redb's own commit) and checks all of this.
 //!
 //! **Group commit.** Callers `submit` a batch of entries while holding the witness state lock
 //! and get a sequence number; they then release the lock and wait until the writer thread
@@ -135,8 +140,12 @@ pub struct Store {
 impl Store {
     /// Open (or create) a durable store at `path`, returning it and what it holds.
     pub fn open(path: impl AsRef<Path>) -> Result<(Arc<Store>, Loaded), String> {
-        let db = Database::create(path.as_ref()).map_err(|e| format!("cannot open store: {e}"))?;
+        #[cfg(feature = "failpoints")]
+        crate::failpoint::disarm();
+        let db = open_database(path.as_ref())?;
         let loaded = load(&db)?;
+        #[cfg(feature = "failpoints")]
+        crate::failpoint::arm();
         let shared = Arc::new(Shared {
             progress: Mutex::new(Progress { durable: 0, closed: false }),
             cond: Condvar::new(),
@@ -189,6 +198,9 @@ impl Store {
             self.mark_durable(seq);
             return seq;
         }
+        #[cfg(feature = "failpoints")]
+        crate::failpoint::log_batch(seq, &entries);
+        crate::failpoint!("submit:before_enqueue");
         let tx = self.tx.lock().expect("store lock");
         match tx.as_ref() {
             Some(tx) if tx.send((seq, entries)).is_ok() => {}
@@ -197,6 +209,7 @@ impl Store {
                 std::process::abort();
             }
         }
+        crate::failpoint!("submit:after_enqueue");
         seq
     }
 
@@ -274,6 +287,7 @@ fn writer_loop(db: Database, rx: mpsc::Receiver<Batch>, shared: Arc<Shared>) {
         }
         shared.watch.send_replace(last);
         shared.cond.notify_all();
+        crate::failpoint!("commit:after_publish");
     }
     let mut p = shared.progress.lock().expect("store lock");
     p.closed = true;
@@ -284,7 +298,27 @@ fn writer_loop(db: Database, rx: mpsc::Receiver<Batch>, shared: Arc<Shared>) {
 // `redb::Error` is large, but a failed commit aborts the process: this path is never hot.
 #[allow(clippy::result_large_err)]
 fn commit(db: &Database, batch: &[Batch]) -> Result<(), redb::Error> {
+    crate::failpoint!("commit:begin");
+    #[cfg(feature = "failpoints")]
+    if crate::failpoint::mutant("two_txns") {
+        // A bug that splits one atomic batch into one transaction per row.
+        for (_, entries) in batch {
+            for (kind, key, value) in entries {
+                let mut txn = db.begin_write()?;
+                txn.set_durability(Durability::Immediate);
+                txn.open_table(STATE)?.insert(format!("{kind}\0{key}").as_str(), value.canonical().as_slice())?;
+                txn.commit()?;
+                crate::failpoint!("commit:after_commit");
+            }
+        }
+        return Ok(());
+    }
     let mut txn = db.begin_write()?;
+    // The one durability level that makes `commit()` return only after the data is flushed
+    // (redb: "guaranteed to be persistent as soon as commit returns"); see the module comment.
+    #[cfg(feature = "failpoints")]
+    txn.set_durability(if crate::failpoint::mutant("none_durability") { Durability::None } else { Durability::Immediate });
+    #[cfg(not(feature = "failpoints"))]
     txn.set_durability(Durability::Immediate);
     {
         let mut t = txn.open_table(STATE)?;
@@ -293,10 +327,47 @@ fn commit(db: &Database, batch: &[Batch]) -> Result<(), redb::Error> {
                 let k = format!("{kind}\0{key}");
                 t.insert(k.as_str(), value.canonical().as_slice())?;
             }
+            crate::failpoint!("commit:batch_inserted");
         }
     }
+    crate::failpoint!("commit:before_commit");
     txn.commit()?;
+    crate::failpoint!("commit:after_commit");
     Ok(())
+}
+
+/// Open the database file. With the `failpoints` feature and `SIGIL_FP_POWERLOSS` set it runs on
+/// the power-loss backend of `failpoint.rs`; otherwise (always, in a shipped build) redb's own.
+#[cfg(not(feature = "failpoints"))]
+fn open_database(path: &Path) -> Result<Database, String> {
+    Database::create(path).map_err(|e| format!("cannot open store: {e}"))
+}
+
+#[cfg(feature = "failpoints")]
+fn open_database(path: &Path) -> Result<Database, String> {
+    if std::env::var_os("SIGIL_FP_POWERLOSS").is_some() {
+        let backend = crate::failpoint::Lossy::open(path).map_err(|e| format!("cannot open store: {e}"))?;
+        return Database::builder().create_with_backend(backend).map_err(|e| format!("cannot open store: {e}"));
+    }
+    Database::create(path).map_err(|e| format!("cannot open store: {e}"))
+}
+
+/// The raw table of the store at `path` (`kind\0key` to canonical value), for the crash sweep.
+#[cfg(feature = "failpoints")]
+pub fn dump_state(path: impl AsRef<Path>) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {
+    let db = Database::create(path.as_ref()).map_err(|e| format!("cannot open store: {e}"))?;
+    let txn = db.begin_read().map_err(|e| e.to_string())?;
+    let mut out = std::collections::BTreeMap::new();
+    let t = match txn.open_table(STATE) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(out),
+        Err(e) => return Err(e.to_string()),
+    };
+    for item in t.iter().map_err(|e| e.to_string())? {
+        let (k, v) = item.map_err(|e| e.to_string())?;
+        out.insert(k.value().to_string(), v.value().to_vec());
+    }
+    Ok(out)
 }
 
 fn load(db: &Database) -> Result<Loaded, String> {

@@ -108,3 +108,53 @@ fn http_load_counts_only_matching_votes() {
     assert_eq!(result.get("ok").and_then(Json::as_int), Some(1));
     assert_eq!(result.get("errors").and_then(Json::as_int), Some(3));
 }
+
+#[test]
+fn http_load_sends_recorded_bodies_and_tallies_every_status() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let dir = std::env::temp_dir().join(format!("sigil-bench-bodies-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("bodies.jsonl");
+    std::fs::write(&file, "{\"request\":{\"a\":1}}\n\n{\"request\":{\"a\":2}}\nnot json at all\n").unwrap();
+    let server = std::thread::spawn(move || {
+        // Each response closes the connection, so the client reconnects for the next request.
+        for i in 0..4 {
+            let (path, body, mut reader) = request(accept_with_timeout(&listener));
+            assert_eq!(path, "/v0/spend");
+            // Bodies are cycled in file order, empty lines skipped, and sent verbatim.
+            let want: [&[u8]; 3] = [br#"{"request":{"a":1}}"#, br#"{"request":{"a":2}}"#, b"not json at all"];
+            assert_eq!(body, want[i % 3]);
+            let (status, text) = match i {
+                0 => ("200 OK", r#"{"ok":{}}"#),
+                1 => ("403 Forbidden", r#"{"error":"rejected"}"#),
+                2 => ("429 Too Many Requests", r#"{"error":"rejected"}"#),
+                _ => ("200 OK", r#"{"ok":{}}"#),
+            };
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            )
+            .unwrap();
+        }
+    });
+    let output = Command::new(env!("CARGO_BIN_EXE_sigil-bench"))
+        .args(["http", "--url", &url, "--n", "4", "--concurrency", "1", "--bodies"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let result = parse(&output.stdout).unwrap();
+    assert_eq!(result.get("bench").and_then(Json::as_str), Some("http_load"));
+    assert_eq!(result.get("completed").and_then(Json::as_int), Some(4));
+    assert_eq!(result.get("io_errors").and_then(Json::as_int), Some(0));
+    let statuses = result.get("statuses").unwrap();
+    assert_eq!(statuses.get("200").and_then(Json::as_int), Some(2));
+    assert_eq!(statuses.get("403").and_then(Json::as_int), Some(1));
+    assert_eq!(statuses.get("429").and_then(Json::as_int), Some(1));
+    assert!(result.get("bytes_out_per_request").is_some() && result.get("p99_ms").is_some());
+}

@@ -1,6 +1,6 @@
 # Design: paid stamps (the stamp desk)
 
-Status: implemented (tasks 1 to 15; task 16, measurement, is not done). Section 1
+Status: implemented (tasks 1 to 15; task 16, measurement, is done in a loaded sandbox only (section 14), not on target hardware; the multi-desk purchase of section 9 is one payment, no longer a deviation). Section 1
 describes the code before this change, as it was when the design was written. Companion to [V1_SCOPE.md](../V1_SCOPE.md) and
 [BONDS.md](BONDS.md). Verified against commit `0c43c44`.
 
@@ -23,7 +23,12 @@ value and gains no validator.
 * **Redemption.** `Witness.spend` (and Rust `spend_inner`) redeems the stamp
   **before** any other validation, persists `("stamp", serial, True)` and only
   then checks home, lock and generation. A rejected SPEND therefore still
-  burns its stamp. `StampMint.redeem` rejects a missing, unverifiable or
+  burns its stamp. For a request that is served, the burn is written in the
+  **same transaction** as the vote it paid for (Python `_spend`, Rust
+  `persist`), so a crash never burns a stamp without serving the request and
+  a retry with the same stamp works; the burn alone is written when the
+  request is refused. The promise is "at most once", not "exactly once": see
+  WIRE.md. `StampMint.redeem` rejects a missing, unverifiable or
   already-redeemed serial with `Rejected("missing or spent stamp")`.
 * **Stamps are per witness.** Each witness has its own RSA key
   (`StampMint`; sidecar `<store>.stamps.json` holds `{n,e,d}`, mode 0600). The
@@ -125,6 +130,7 @@ clear by themselves. Big integers are lowercase plain-hex strings (parsed with
   "payment_home": "<cid where quotes' addresses live>",
   "max_batch": 64,
   "quote_ttl": 900,
+  "pay_grace": 43200,
   "starter": {"count": 3, "window": 86400}
 }}
 ```
@@ -167,9 +173,12 @@ Request:
 ```
 
 `blinded` has exactly `count` distinct integers, each in `(0, stamp_key.n)`.
-`refs` may list outputs for **other** desks (the client pays a whole
-constellation in one transition, section 9); the desk acts only on the single
-ref whose output's `sigil_of` equals the quote's sigil and ignores the rest.
+`refs` may list outputs for **other** desks or orders (the client pays a whole
+constellation in one transition, section 9; the shipped client lists only the desk's
+own); the desk acts only on the single ref whose output's `sigil_of` equals the
+quote's sigil and ignores the rest. An output that is not the quote's own can
+never pay it, and an output taken for one quote can never pay another, because
+the quote's address (and so its sigil) is unique to one purchase of one desk.
 
 Response: `{"ok": {"purchase_id": "...", "signatures": ["<hex blind signature>", ...]}}`
 in the order of `blinded`. Replaying a delivered purchase returns **the same**
@@ -181,8 +190,9 @@ Checks, in order (each failure leaves the purchase at its previous state):
 2. Quote exists: else `403 "unknown purchase"`. A quote that is `delivered`
    answers immediately (idempotent) if `blinded` matches its stored binding, else
    `409 "purchase_id bound to a different request"`.
-3. Not expired (`now <= expires`), unless the purchase is already `paid`:
-   else `403 "quote expired"`.
+3. Not expired beyond the grace period (`now <= expires + pay_grace`), unless
+   the purchase is already `paid`: else `403 "quote expired"` (section 5, "Payment
+   after expiry").
 4. No ref matches the quote's sigil: `403 "payment not addressed to this quote"`.
 5. Payment too large or over the V1_SCOPE 5.1 limits: `403 "payment too large"`.
 6. Parcel verification **without taking custody**: `Verifier.verify_parcel` over
@@ -251,6 +261,17 @@ Rules (what the desk must persist **before** replying):
   copy only avoids a witness round trip.
 * **S1 (starter).** The quota row is UPDATEd and committed **before** any value
   is signed. A crash after the commit loses allowance; it can never grant extra.
+* **Payment after expiry.** `expires` tells the buyer when to stop paying a quote; it
+  does not make the desk refuse a payment that was made in time. One payment pays
+  several desks and any of them can be down when it is shown (section 9), so a
+  desk honours a payment for a `quoted` row, at the quoted price, until
+  `expires + pay_grace` (default 12 h, always below the 24 h after which the row
+  and its address key are deleted). Rejected alternatives: *refuse after
+  `expires`* (a payment sealed in time is stranded at an address only the desk can
+  spend, and a late desk would be the buyer's loss); *prove the seal time to the
+  desk* (a transition carries no trusted time, so the desk could not check it).
+  After `expires + pay_grace` the desk refuses with `quote expired` and the buyer
+  keeps the order, flagged `stuck`, as evidence for a manual refund (open question 5).
 * **Pruning.** `quoted` rows past `expires` and unpaid are deleted after 24 h;
   `delivered` rows are kept for `retention` (default 30 days) so that late
   retries still return the same signatures.
@@ -428,8 +449,8 @@ must receive stamps from someone else (option 2, or out-of-band).
 * `sigil/cli.py`: `buy-stamps` as in section 9; `cmd_buy_stamps` replaced.
 * `sigil/network.py`: `Network.create_constellation(..., stamps=True)` unchanged.
 * `testnet/launcher.py`: pass `--admin-token` (or `--stamp-token`) when
-  `stamps` is true and write the token file; add an optional desk process per
-  witness. `testnet/preflight.py`: GET `/v0/info`; if `stamps` is non-null,
+  `stamps` is true and write the token file; add a desk process per
+  witness (done, section 13). `testnet/preflight.py`: GET `/v0/info`; if `stamps` is non-null,
   POST `/v0/sell_stamp {"blinded":"2"}` without a token and require `403`
   (see task 14).
 
@@ -479,33 +500,76 @@ An **order** (persisted in `state.json` key `stamp_orders`):
  "state": "created|quoted|paid|done", "payment_tid": "<tid or null>", "ref": {"tx":"..","i":0}}
 ```
 
-Flow for `buy-stamps CID COUNT` (no `--starter`):
+Flow for `buy-stamps CID COUNT` (no `--starter`), which is one code path for any
+number of desks (a constellation with one desk is the case n = 1). "Order" means
+one batch (at most `max_batch` stamps) at one desk; a desk gets several orders when
+`COUNT > max_batch`.
 
-1. Resume: for every order for `CID` not `done`, continue it from its state (so
-   an interrupted run is finished, never repeated).
-2. For each witness of `CID` with a non-null `desk`: check `desk.amount*COUNT`
-   against `--max-price` (default: refuse if the quote exceeds the advertised
-   price); `COUNT <= desk.max_batch`. Witnesses without a desk are skipped and
-   reported.
-3. For each desk: generate `purchase_id`, serials (`secrets.token_hex(16)`) and
-   blinded values (`stamps.blind`), create the order, **save the wallet**, then
-   `POST quote`; verify the quote signature with `desk.pk`, `amount`, `asset`,
-   `sigil` (computed from the address), `expires`; state `quoted`; save.
-4. Group quotes by asset. Per group build **one** transition: `payment_outputs_many`
-   -> `prepare`, `authorise` (saved by `on_pledge`), `seal`, `finalise`: the same
-   sequence as `cmd_pay`, so pledge and recovery rules apply unchanged. The
-   desks' outputs are `refs[i]`. Record `payment_tid` and `ref` in every order of
-   the group; state `paid`; save. If the wallet cannot cover the sum, nothing is
-   paid and the orders are abandoned (`quoted` orders expire unused).
-   A SEAL failure follows `cmd_pay`'s handling (`unpledge_if_unbound`).
-5. `POST purchase` to each desk with the payment file
-   (`{"dossier": ancestry([tid]), "refs": [all desk refs of the group]}`) and the
-   blinded list. On 503/transport failure: keep `paid`, report, do **not** pay
-   again. On success unblind (`stamps.unblind`), verify each with
-   `stamps.verify_stamp(witness.stamps.public, ...)` where the key is the
-   witness's from `/v0/info`, append valid stamps to `Wallet.stamps[witness_pk]`,
-   state `done`, save. Invalid signatures are dropped and reported.
-6. `buy-stamps --resume` performs step 1 only.
+1. **Settle** what earlier runs left. For every unfinished order of a witness of
+   `CID`: its quote must verify under the desk key the witness advertises now
+   (DESK-10; otherwise it is not touched and, unpaid, dropped). Orders with a
+   recorded payment are grouped by transaction; each group is `paid`, `pending`
+   (still being settled: reseal it, report, nothing else) or `dead` (never bound:
+   its orders return to `quoted` and join the next payment). A quote with under 60
+   seconds left is dropped, unpaid. Unfinished orders count toward `COUNT`, delivered
+   or not, so a resumed run never buys the same stamps again. `--top-up` makes
+   `COUNT` the number of stamps to hold per witness.
+2. **Plan.** For each desk with an advertisement, `COUNT <= max_batch` orders are
+   created for what is still missing: serials (`secrets.token_hex(16)`), blinded
+   values (`stamps.blind`), the `purchase_id`; the wallet is **saved**. Witnesses
+   without a desk are skipped and reported.
+3. **Quote, all desks first.** `POST quote` for every order without one. The quote
+   is verified: signature under the advertised `desk.pk` (bound to the desk), the
+   advertised price (a desk that quotes another price than it advertises is dropped,
+   unpaid), expiry, and the address's home being trusted. Quotes are independent: a
+   desk that is down, or refuses, only loses its own order, which stays `created`
+   for a retry with the same `purchase_id` (idempotent at the desk); no money has
+   moved. The remaining desks are still paid (rejected alternative: abort the whole
+   purchase when one desk fails, which would make every purchase as unreliable as
+   its least reliable desk; the report names the desks left out and
+   `buy-stamps --top-up COUNT` buys exactly those later).
+4. **Pay, once per asset.** Quoted, unpaid orders are checked against `--max-price`
+   (per desk, in total) and for the desks' trusted sets (a desk that would refuse
+   the history of the chosen coins is left out and the rest recomputed). Then ONE
+   transition per asset: `payment_outputs_many` (output `i` pays order `i`, in
+   order, plus at most one change output; at most 100 orders per transition),
+   `prepare`, **record the transaction id and output in every order**, `authorise`
+   (the pledge), **save the wallet**, only then `seal`, `finalise`, state `paid`,
+   save. This is write-ahead order: the intent and the pledge are durable before any
+   witness sees the transition, so a crash anywhere after the save is resumed (step 1:
+   reseal or settle), never paid again. A `seal` failure follows `cmd_pay`'s handling
+   (`unpledge_if_unbound`); the orders keep the transaction id and are settled by
+   step 1 next time. If the wallet cannot cover the sum nothing is paid and the
+   orders are dropped.
+5. **Deliver, per desk.** `POST purchase` to each desk with the payment's dossier
+   (`ancestry([tid])`) and `refs: [that order's output]`. Each desk verifies only
+   its output (section 4.3). On 503 or a transport failure: keep `paid`, report,
+   do **not** pay again. On success unblind (`stamps.unblind`), verify each with
+   `stamps.verify_stamp` under the witness's key, append the valid stamps to
+   `Wallet.stamps[witness_pk]`, state `done`, save. The payment's history
+   (`Wallet.completed`) is released only when every order paid by that transaction
+   is `done`: the other desks are shown the same dossier, and `cli pay` does not
+   hand a payment out as a file while a desk still needs it. Invalid signatures are
+   dropped and reported.
+6. `buy-stamps --resume` performs steps 1, 3, 4 (for orders already quoted) and 5
+   only: nothing new is planned.
+
+**Multi-desk partial failures** (decisions; tests in `tests/test_stamp_multidesk.py`):
+
+| State | What happens |
+|---|---|
+| a desk is down or refuses at quote time | nothing paid for it; the others are paid; `--top-up` later |
+| a desk quotes a different price than it advertised | its order is dropped before paying; the others are paid |
+| quotes with different `expires` | a quote with under 60 s left is left out; the others are paid |
+| the payment is final, some desks are down or refuse | each order stays `paid` with its output; `--resume` retries each independently, as often as needed, until the desk's grace period ends |
+| a desk saw the payment only after its quote expired | honoured until `expires + pay_grace` (section 5) |
+| after `expires + pay_grace` | refused; the order is kept, `stuck`; the coin is at the desk's address: manual refund |
+| a desk changes its price after quoting | the quote (signed, stored at the desk) stands; price changes affect only new quotes |
+| one output of the payment is invalid (underpaid, wrong lock) | that desk refuses with `payment does not match the quote` and takes nothing; the other desks are unaffected; the short output stays at that desk's address |
+| the buyer dies after saving the intent, before or during the seal | resumed from the wallet: reseal or settle the recorded transaction; never a second payment |
+| the buyer dies after the seal, before any desk was contacted | the same; the payment is final and every order is delivered |
+| a desk is shown a payment with outputs for other desks | it acts only on the output addressed to its quote; limits on the transition (inputs, outputs, votes) apply to the whole dossier |
+| the same payment is shown twice to a desk | the second is idempotent: the same signatures, never new ones; other blinded values for the same `purchase_id` are `conflict` |
 
 `--starter`: skip quotes and payment; for each desk with `starter`, send up to
 `starter.count` fresh blinded values to `/v0/desk/starter`, persist the order
@@ -554,6 +618,9 @@ named in section 11.
 16. **Measurement** (not code): run `research/stamp_cost_probe.py` and
     `rust_stamp_cost_probe.py` behind the desk to set `price.amount`
     (RELEASE_GATES B2).
+    **Done on sandbox hardware, still open on target hardware:** section 14 holds the
+    measured costs, the break-even price and the verdict on the defaults; they come from
+    `python3 bench/run_all.py` and `python3 bench/economics_report.py` (docs/BENCHMARKS.md).
 
 ## 11. Acceptance tests
 
@@ -689,8 +756,263 @@ Rust-dependent ones under `tests/integration/` using the existing
    STATUS round per consumed input in the ancestry; for long histories this is
    slow and could make the desk an amplification target. Recommendation: deep
    confirmation always on, bounded by the V1_SCOPE 5.1 limits; measure.
+   **Measured (section 14.5):** a payment with 1 000 hops of history costs the desk
+   62 ms to refuse and 121 ms of CPU to accept, against 2 ms and 7 ms at one hop;
+   the amplification is about 1:1 per hop the attacker has to build.
 5. **(Refunds.)** A paid, undeliverable purchase (witness dead for good) has no
    protocol refund. Recommendation: document it and refund manually.
 6. **(Price unit and denomination.)** Price is per stamp in one asset chosen by
    the operator; which asset a real deployment uses is a product and legal
    decision (RELEASE_GATES B4).
+7. **(Signing cost and the desk's quote storage; found by the measurements of section 14.)**
+   The witness signs a blinded value with plain `pow(m, d, n)` (4.6 ms Rust, 23 ms Python), 13 to 18
+   times the cost of honouring a stamp; signing with the CRT would be about four times faster
+   and needs the prime factors in the stamp sidecar. The desk saves its whole wallet on every quote,
+   so a quote costs more the more quotes are open (about 272 B each); appending would not. Both are
+   product changes outside the measurement task.
+
+## 13. Implementation notes and deviations
+
+What the code does where it differs from the text above, and where the design was
+completed while implementing it.
+
+* **C9, one payment for all desks: implemented as designed (was a deviation).** Until
+  this change the buyer paid each desk with its own transition (n payments, n quorum
+  rounds, n times the stamps at the payer's home, and n partial-failure states).
+  Section 9 now describes the code: all quotes first, one transition per asset with one
+  output per order, the intent and pledge saved before the seal, each desk shown the
+  payment and verifying only its output. A one-desk constellation is the same code with
+  n = 1. Acceptance test C9 is `tests/test_stamp_multidesk.py`,
+  `OnePaymentTests.test_all_desks_are_paid_with_one_transition` (one `seal` round, one
+  transaction, n outputs, the stamps redeem at their witnesses) and, against real
+  processes, `tests/integration/test_stamp_desk.py`.
+* **Payment after expiry (new rule, section 5).** The design said an unpaid quote is
+  refused after `expires`. With one payment for many desks that strands the money of a
+  late desk, so the desk now honours a payment until `expires + pay_grace`. The buyer's
+  60 s margin (DESK-9) stays: it protects against desks of another build.
+* **Exact amounts.** A desk accepts a payment of exactly the quoted amount (not "at
+  least"): an overpayment is refused with `payment does not match the quote` and takes
+  nothing, so money is never donated silently. The buyer builds exact outputs.
+* **`refs`.** The buyer lists only the desk's own output in `refs` (the dossier carries
+  the whole transition, with the other desks' outputs, because the validator needs it);
+  the desk still ignores any other refs it is shown.
+* **`--max-price`** caps what is paid to each desk in one run (a total over desks would
+  need one number per constellation size). **`--top-up`** is new: `COUNT` becomes the
+  number of stamps to hold per witness, which is how the desks left out of a purchase are
+  bought afterwards without buying from the others again.
+* **At most 100 orders per transition.** More (large `COUNT` over a small `max_batch`)
+  become several payments; the validator allows 256 outputs.
+* **Launcher and drill (tasks 13, 14).** `python -m testnet.up --stamps` starts a desk per
+  stamped witness; `testnet.preflight` checks each desk; the `paid_stamps` drill runs
+  the whole flow with real processes and its commands are the ones in
+  docs/OPERATOR_TESTNET.md "Paid stamps". With stamps on two or more constellations the
+  first is the unstamped payment home (a desk needs somewhere to be paid that does not
+  need stamps itself); `--no-desks` keeps the older all-stamped flavour. Preflight
+  asks each desk for a quote, which leaves an unpaid row (`--no-desk-quote` skips it).
+* **Not done.** No refund path: a payment refused after the grace period, or to a desk
+  that is gone, is returned by the operator by hand (section 12, question 5). The
+  buyer does not prove to a desk when it sealed (no trusted time in a transition).
+  Section 6, item 4 stands: the desks of one constellation learn that the same payer
+  bought from each of them, and each other's price and amount.
+
+## 14. Measured costs, the price, and whether the defaults hold
+
+This section answers task 16 with numbers. **Every number is from one core of a shared 4-vCPU
+sandbox that was 90% busy with other jobs** (docs/BENCHMARKS.md, top box): they are noisy lower
+bounds on throughput and the CPU figures are within about 10% run to run, but none is a
+target-hardware figure. **Every dollar figure also rests on assumptions about the outside world**,
+listed in 14.7; the code prints them with every result
+(`python3 bench/economics_report.py bench/results.json [--flag value ...]`, flags for every
+assumption). Where this section says "measured" it means a number in `bench/results.json`.
+
+### 14.1 What one stamp costs the witness and the attacker, by request class
+
+Measured on the witness's own socket, one core, plain HTTP, replayed bodies
+(BENCHMARKS "The reject path"). CPU is the witness's CPU per request. The dollar columns apply
+the assumed prices of 14.7: $0.04 per vCPU-hour, $0.08 per GB the witness sends, $0.05 per GB
+the attacker sends, $0.10 per GB-month of disk kept for 36 months, and a stamp price of 5 units
+of an asset worth $0.01 (the price is the operator's choice; 5 and $0.01 are placeholders).
+
+| Request class | Reply | Rust CPU | Python CPU | Witness cost per request | Attacker cost per request | Attacker / witness |
+|---|---|---:|---:|---:|---:|---:|
+| valid spend with a valid stamp | 200 | 352 µs | 1 260 µs | $1.1e-5 (99% is the 3.2 KB record kept) | $0.050 (price) | 4 400 |
+| valid stamp, wrong home ("burn") | 403 | 248 µs | 660 µs | $3.8e-7 (the 100 B redeemed serial) | $0.050 | 130 000 |
+| replayed stamp | 403 | 36 µs | 260 µs | $1.5e-8 | $7.1e-8 | 4.7 |
+| forged stamp | 403 | 140 µs | 400 µs | $1.6e-8 | $7.1e-8 | 4.4 |
+| no stamp | 403 | 32 µs | 260 µs | $1.5e-8 | $4.2e-8 | 2.8 |
+| not JSON | 400 | 20 µs | 240 µs | $1.7e-8 | $3.5e-8 | 2.1 |
+| over the rate limit | 429 | 20 µs | 240 µs | $1.6e-8 | $4.2e-8 | 2.6 |
+
+What this says:
+
+1. **The stamp does what it is for.** A request that carries a valid stamp costs the attacker
+   the price, about 4 400 times what it costs the witness at the placeholder price. A "burn"
+   (valid stamp, wrong home) is the same for the attacker and cheaper for the witness. The break-even
+   price (14.3) is so far below any price an honest payer would tolerate that cost recovery is
+   never the question; the price is a deterrent and a revenue decision.
+2. **The stamp does not price a request that has no valid stamp.** Replays, forgeries, missing
+   stamps, garbage and 429s cost the attacker only bandwidth, about 2 to 5 times what they cost the
+   witness, and both are around 10^-8 dollars. These are not priced at all; the defence is
+   throughput, not price. Over TLS the picture is the same, except that an unauthenticated handshake
+   costs the Rust witness 708 µs of CPU, so a flood of connection attempts is **17 times** dearer per
+   request than a flood on a kept-alive connection, and costs the client about the same
+   (client-side cost is not in the table).
+3. **How much one core absorbs.** From the CPU column, a Rust witness core can reject about
+   28 000 replays, 31 000 unstamped requests, 50 000 garbage or 429 replies and 7 100 forged
+   stamps per second (the load generator on this machine reached 10 000 to 16 000 per second, see
+   BENCHMARKS). At the default limit of 20 requests per second per client, **filling one core
+   takes about 1 400 clients sending unstamped or replayed requests, 2 500 sending garbage or
+   hitting the limit, and 355 sending forged stamps** (the costliest unpaid class, because of an
+   RSA verify). A valid-stamp flood costs the attacker the price and fills a core at 2 840 per
+   second, or 142 clients at the limit. A Python witness core has one eighth of that headroom
+   (1 260 µs per valid spend; 800 per second): **40 clients at the limit fill it**. The
+   per-client rate limit is therefore a per-client protection, not an aggregate one; sizing the
+   aggregate is a deployment question (14.7).
+4. **Selling a stamp is the expensive operation**, 13 times honouring one on the Rust witness
+   and 18 times on Python (plain `pow(m, d, n)` signing, no CRT: 4.6 ms and 23.2 ms). That is a
+   finding, not a recommendation made here: signing with the CRT would cut it roughly in four
+   and is a change to witness code; it is listed in the open questions.
+
+### 14.2 Buyer cost
+
+Per order of 64 stamps, in the harness (BENCHMARKS "Stamp desk"): the buyer blinds 64 values in
+15 to 19 ms, unblinds and verifies them in 44 to 54 ms and pays in 5 to 8 ms, **about 1.2 ms
+and 1.6 KB per stamp** (request 1.09 KB, reply 0.52 KB), and keeps a 566 B stamp. A payment needs
+one stamp per witness of the home per input, so for one input the buyer spends about 5 ms of
+CPU and 6 KB for a 4-witness home, about 9 ms and 11 KB for 7, and about 38 ms and 50 KB for 31.
+The stamp price is paid on top. The first payment of a deep coin costs the buyer one extra payment
+per desk (14.6).
+
+### 14.3 Break-even price
+
+The price at which the witness's marginal cost of one delivered stamp is covered:
+
+| | Rust witness | Python witness |
+|---|---:|---:|
+| Signing the stamp (CPU) | $5.1e-8 | $2.6e-7 |
+| The desk's CPU per stamp (64 per order) | $8.2e-9 | $9.8e-9 |
+| Honouring it later: CPU, reply, and **keeping the record** | $1.14e-5 | $1.54e-5 |
+| **Break-even per stamp** | **$1.15e-5** | **$1.56e-5** |
+| In units of an asset worth $0.01 | 0.0011 | 0.0016 |
+| Share of the honouring cost that is storage | 99.5% | 99.6% |
+
+**CPU is a rounding error; permanent storage is the cost.** The 3.2 KB (Rust) and 4.3 KB
+(Python) a spend leaves on disk, capitalised for the assumed 36 months, are the whole price.
+This is sensitive to the retention assumption: with compaction (docs/COMPACTION.md) or a
+shorter retention the break-even falls proportionally, and with the price of disk. Python's
+extra 2.1 KB per stamped input is unexplained (BENCHMARKS, "Storage").
+
+### 14.4 The starter allowance
+
+Defaults: 3 stamps per client key per 24 hours per desk; the client key is the IPv4 address, the
+IPv6 /64, or, behind `--trusted-proxy`, the address the trusted proxy saw in `X-Forwarded-For`.
+
+Each free stamp costs the witness its break-even, $1.15e-5 (Rust) or $1.56e-5 (Python). With
+N distinct client keys an attacker gets **3N free stamps a day** from each desk, at no cost
+to himself beyond the requests:
+
+| Distinct client keys | Free stamps / day (one desk) | Cost to the witness / day (Rust, Python) | Disk / day (Rust) | Signing CPU |
+|---:|---:|---:|---:|---:|
+| 1 000 | 3 000 | $0.03, $0.05 | 9.5 MB | 0.0002 core |
+| 100 000 | 300 000 | $3.5, $4.7 | 0.9 GB | 0.016 core |
+| 1 000 000 | 3 000 000 | $35, $47 | 9.5 GB | 0.16 core |
+| 10 000 000 | 30 000 000 | $346, $469 | 95 GB | 1.6 cores |
+
+* **IPv6 makes identities nearly free.** The key is a /64, and one /48 allocation has 65 536 of
+  them (196 608 free stamps a day, $2.3 a day); a /32 has 4.3 billion. IPv4 addresses cost money,
+  so the allowance is only as strong as the address space the attacker can reach; it is not a
+  Sybil defence and is not meant to be.
+* **The desk's own throughput is the ceiling, not the allowance.** A starter request costs the
+  desk 21.6 ms (Rust witness) to 81 ms (Python witness), almost all of it the witness signing
+  three stamps one after the other. One desk therefore hands out at most about 139 free stamps a
+  second (12 million a day, about $140 and 38 GB of disk a day) against a Rust witness, or about
+  37 a second (3.2 million a day) against a Python witness, however many addresses the attacker has.
+* **Behind `--trusted-proxy`** the analysis is the same with the proxy-reported address as the key.
+  Without it, a desk behind a reverse proxy sees the proxy's address for every client and gives
+  the whole world 3 free stamps a day; with it set too widely a client can choose its own key and the
+  allowance is unbounded (a network of every address is refused at start-up, which is the
+  right guard). Both are misconfigurations to check in the deployment guide.
+* **Verdict.** 3 per 24 hours is a bootstrap, not a quota worth defending: it admits a new user
+  to their first few payments at a cost of a fraction of a cent, and an abuser is bounded by the desk's
+  signing throughput and costs the witness about $1e-5 a stamp. Nothing measured says it is
+  wrong; no default changed. An operator who sees it abused has `--starter-count 0`.
+
+### 14.5 The desk's own exposure
+
+* **Quotes and open quotes.** A quote costs 2 to 4 ms with few open quotes and **rises with the number
+  open**, because each quote saves the whole wallet with an fsync: 4.6 ms at 1 000 open (Rust
+  witness run), 11.5 ms at 2 000, and at the 10 000 cap tens of milliseconds
+  (extrapolated; the wallet file grows 272 B per open quote, 2.7 MB at the cap). An attacker needs
+  1 250 client keys (8 per key) to fill the cap, then each quote costs the desk tens of ms of
+  disk work until the quotes expire (`quote_ttl` 900 s). That is a throttle on the desk, not a
+  loss of money. It is **not** clearly a wrong default, so `MAX_OPEN_TOTAL` is left alone;
+  appending one row instead of rewriting the wallet would remove the growth, and that is a code
+  change for the desk's owner, not for this task.
+* **A payment with a long history costs the desk to refuse.** A wrong amount is refused after
+  `verify_parcel`: 2 ms at one hop, 62 ms at 1 000 hops (a 301 KB, 122-transition payment) on
+  the Rust-witness desk, and the same history submitted again costs 58 ms again. Accepting it costs
+  121 ms of CPU and 424 STATUS calls to the home. The attacker pays the cost of building the
+  history (one real hop each), so the amplification is about 1:1 per hop, not a multiple; the
+  per-client rate limit is what bounds it. The desk's limits (2 000 transitions, 16 MiB) are not
+  reached by these figures.
+* **Capacity.** Each payment at the home needs one stamp per witness per input, so a witness's
+  desk must deliver **one stamp per payment per second of load** (not n): sold stamps per second
+  equals payments per second for a given witness.
+
+  | Payments per second at the home | Rust witness: signing CPU (share of a core) | Python witness |
+  |---:|---:|---:|
+  | 1 | 0.5% | 2.3% |
+  | 10 | 4.6% | 23% |
+  | 20 | 9.2% | 46% |
+  | 40 | 18% | 93% |
+  | 100 | 46% (of which honouring: 3.5%) | 232%: not possible, the daemon is one process |
+
+  A Rust witness core sells about 217 stamps a second and honours about 2 800, so if every payment
+  bought fresh stamps it would carry about 195 payments a second; a Python witness core about
+  40. The desk delivers at most about 130 stamps a second to a Rust witness (27 to a Python
+  one) because it sells them one request at a time; buyers who buy in advance in orders of 64 pay
+  one desk round of 0.5 s (2.4 s against Python).
+
+### 14.6 What the multi-desk payment changes
+
+The buyer was measured **before** the change that makes `buy-stamps` quote every desk and pay
+them all in **one multi-output transition** (section 13) instead of one payment per desk. The
+figures were then taken with one desk, whose `orders` rows describe the same single payment the
+new buyer makes. With several desks, the change moves: the buyer's payment cost (one `pay` of
+5 to 8 ms per desk before, so about 20 ms for 4 desks and 160 ms for 31, becomes one payment
+with an output per desk), the size and verification cost of the payment each desk receives (the
+transition now has an output per desk) and the deep-confirmation STATUS calls per payment. It does
+**not** change any witness figure (14.1, 14.3, 14.4) or the desk's signing time, which dominates an
+order. None of these was re-measured after the change.
+
+### 14.7 Verdict, and what is an assumption
+
+**Do the defaults hold?**
+
+* **Price.** There is no default price; the toy 5 units in this section and 0.02 in
+  docs/ECONOMICS.md are placeholders. By these measurements any price above about 0.002
+  units of a $0.01 asset covers the witness's cost; the choice is a trade between deterrent
+  and the cost to an honest payer, who pays one price per witness per input (4 times the price
+  for a 4-witness home, 31 times for 31). **No change.**
+* **Starter allowance of 3 per client per 24 h per desk.** It holds as a bootstrap and is bounded by
+  the desk's own signing throughput; it is Sybil-cheap over IPv6 and cheap everywhere to the extent
+  that addresses are. At about $1e-5 per stamp it is not worth tightening. **No change.**
+* **Rate limit of 20 requests per second per client (burst 100).** It holds per client; one core absorbs
+  about 1 400 to 2 500 such clients of unpaid traffic and 355 of forged stamps (Rust), 40 clients of
+  valid spends on a Python witness. It is off on loopback by design. **No change**, and operators of
+  Python witnesses should read BENCHMARKS before exposing one. The risk that matters for the
+  desk is the open-quote rewrite above.
+* **Nothing measured showed a default clearly wrong**, so none was changed.
+
+**Assumptions about the outside world** (none is measured here; each is a flag of
+`bench/economics_report.py`): the price of a vCPU-hour ($0.04), of egress ($0.08 per GB), of the
+attacker's bandwidth ($0.05 per GB), of disk ($0.10 per GB-month) and how long a record is kept
+(36 months, which sets the break-even); what one unit of the price's asset is worth ($0.01) and the
+price itself (5); that 3 free stamps per client key per day is what the operator configures; that
+attackers can obtain address space at the rate of 14.4; and that the hardware is a core like the
+sandbox's. **Measured on this machine only:** CPU per request, bytes per request and per stamp,
+signing times, durable bytes per input, orders, desk and buyer times.
+
+**Not measured:** target hardware; real networks; concurrent buyers against one desk; a desk
+with 10 000 open quotes; a witness under a mix of honest and attack traffic at once.
+

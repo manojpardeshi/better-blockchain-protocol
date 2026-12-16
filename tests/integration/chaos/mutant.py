@@ -12,7 +12,7 @@ The real ``sigil.witnessd`` runs with one method of the real ``Witness`` patched
   ``internal`` (HTTP 500) reply can be diagnosed; ``SIGIL_CHAOS_TRACE=1`` runs every Python
   witness and standby member this way.
 
-``mutate_spend_source`` applies a one-line source mutation to ``Witness.spend`` and checks
+``mutate_spend_source`` applies a one-line source mutation to ``Witness._spend`` and checks
 that it matched exactly once, so a refactor of the product cannot silently disarm a mutant.
 """
 
@@ -27,12 +27,13 @@ EXPIRY_CHECK = 'if int(self.clock()) > auth["unlock"]["expires"]:'
 
 
 def mutate_spend_source(old: str, new: str) -> None:
-    src = textwrap.dedent(inspect.getsource(witness_mod.Witness.spend))
+    # the validation body of SPEND is ``_spend`` (``spend`` wraps it with the stamp burn)
+    src = textwrap.dedent(inspect.getsource(witness_mod.Witness._spend))
     if src.count(old) != 1:
-        raise SystemExit(f"mutant: {old!r} occurs {src.count(old)} times in Witness.spend")
+        raise SystemExit(f"mutant: {old!r} occurs {src.count(old)} times in Witness._spend")
     ns: dict = {}
     exec(compile(src.replace(old, new), witness_mod.__file__, "exec"), vars(witness_mod), ns)
-    witness_mod.Witness.spend = ns["spend"]
+    witness_mod.Witness._spend = ns["_spend"]
 
 
 def nopersist() -> None:

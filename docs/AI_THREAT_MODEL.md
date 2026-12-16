@@ -11,7 +11,7 @@ The honest conclusion first:
 
 > **What rests on mathematics, a smarter attacker cannot beat.** Quorum
 > intersection, signature unforgeability, hash collision-resistance and the
-> machine-checked safety theorem (TLAPS, [VERIFICATION §1](VERIFICATION.md#1))
+> machine-checked safety theorem (TLAPS, [VERIFICATION §1](VERIFICATION.md#1-what-is-proven-with-no-size-bounds-tlaps))
 > hold no matter how capable the adversary is. A super-human attacker gets
 > *nothing* extra against the core double-spend theorem.
 >
@@ -56,15 +56,15 @@ records which paths are covered by models and which are not.
 
 | Guarantee | Rests on | Can a super-human attacker beat it? |
 |---|---|---|
-| No sigil consumed by two complete transitions (SPEC §8 Theorem) | Quorum intersection + Ed25519 unforgeability + `≤ f` Byzantine per home | **No**, given the assumptions. TLAPS-proved for all sizes, single version ([VERIFICATION §1](VERIFICATION.md#1)) |
+| No sigil consumed by two complete transitions (SPEC §8 Theorem) | Quorum intersection + Ed25519 unforgeability + `≤ f` Byzantine per home | **No**, given the assumptions. TLAPS-proved for all sizes, single version ([VERIFICATION §1](VERIFICATION.md#1-what-is-proven-with-no-size-bounds-tlaps)) |
 | At most one seal per `(sigil, gen)` (Lemma 1) | Quorum intersection | **No** (proved) |
 | Death proofs are sound (Lemma 2) | Quorum intersection, home-bound evidence (§3.9) | **No** (proved) |
 | Honest witness never equivocates (`HonestNoEquiv`) | Local record + durable store | **No** (proved; store inspected by hand) |
 | Witnesses cannot steal (SPEC §8) | Holder re-checks the owner's unlock (validate §6.4) | **No**: even an all-Byzantine quorum cannot forge the owner's signature |
 | Witnesses cannot inflate | Holder checks conservation (validate §6.5) | **Conditional on correct holder code**: BUG-1 was a cache defect that broke this property and is now fixed ([§3](#3-findings)) |
 | Fees cannot censor; witness cannot discriminate | Blind RSA-FDH stamps | Only by breaking RSA-FDH or the blinding |
-| Safety holds across rotation and succession | ADOPT + evidence logs; mirror before vote + fence; `≤ f_k` Byzantine per committee | **No** (TLAPS-proved for all sizes on abstract models, [VERIFICATION §1b, §1c](VERIFICATION.md#1b-safety-under-charter-rotation-unbounded-formalsigilrotproofstla)); see [§2.11](#211-rotation-and-succession) |
-| Liveness / recovery / deep confirmation | **Honest-majority of current operators, honest STATUS answers, cooperative counter-parties** | **Yes, at the assumption**: BUG-2, BUG-4 and BUG-5 are fixed, but the remaining timing and counter-party limits are described in [§2.5](#25-timing-partitions-and-gossip-withholding) and [§2.8](#28-multi-party-swaps-and-counter-party-attacks) |
+| Safety holds across rotation and succession | ADOPT + evidence logs; mirror before vote + fence; `≤ f_k` Byzantine per committee | **No** (TLAPS-proved for all sizes on abstract models, [VERIFICATION §1b, §1c](VERIFICATION.md#1b-safety-under-charter-rotation-unbounded-formalsigilrotproofstla)); see [§2.11](#211-rotation-and-succession-t3t4-at-the-seam) |
+| Liveness / recovery / deep confirmation | **Honest-majority of current operators, honest STATUS answers, cooperative counter-parties** | **Yes, at the assumption**: BUG-2, BUG-4 and BUG-5 are fixed, but the remaining timing and counter-party limits are described in [§2.5](#25-timing-partitions-and-gossip-withholding-t4) and [§2.8](#28-multi-party-swaps-and-counter-party-attacks-t10) |
 | Slashing deters a corrupt quorum | Bond economics + independent auditors on the equivocation branch | **Not established**: BUG-6's self-claim path is fixed, while bond sizing and enforcement remain unspecified ([§2.9](#29-economic-attacks-stamp-pricing-bond-sizing-griefing-t9)) |
 
 The rest of this document walks each AI-relevant capability, cites the existing
@@ -87,7 +87,7 @@ column is the rank.
 | 2 (T2) | **Key theft via agent subversion** (prompt injection) | no theft | key secrecy | **High** for AI-held wallets | **P0** |
 | 3 (T9) | **Economic attacks** (stamp pricing, bond sizing) | slashing economics, availability | lock design + unspecified params | **High**: BUG-6's self-claim path is fixed; economic parameters remain unspecified | **P1** |
 | 4 (T3) | **Operator compromise ≥ f per constellation** (phish / bribe / Sybil) | double-spend safety of that home | `≤ f` honest operators | **High**; AI scales phishing and Sybil | **P1** |
-| 5 (T10) | **Protocol-level attacks** on recovery / swaps | liveness, atomicity | cooperative counter-party | **Medium–High**: BUG-5's indefinite hostage is fixed; fair exchange and pathological splits remain open ([§2.8](#28-multi-party-swaps-and-counter-party-attacks)) | **P1** |
+| 5 (T10) | **Protocol-level attacks** on recovery / swaps | liveness, atomicity | cooperative counter-party | **Medium–High**: BUG-5's indefinite hostage is fixed; fair exchange and pathological splits remain open ([§2.8](#28-multi-party-swaps-and-counter-party-attacks-t10)) | **P1** |
 | 6 (T5) | **Resource exhaustion** (CPU / memory / storage amplification) | availability | per-client rate limit (default off loopback), stamps, size caps | **Low–Medium**: bounded per request and per address; many-address floods remain ([§2.6](#26-resource-exhaustion-t5)) | **P2** |
 | 7 (T6) | **Long-range forgery** by retired keys | safety of old history | long unbonding + deep confirmation | **Medium**: BUG-4's per-parcel bypass is fixed; deep confirmation remains optional and bond policy unspecified | **P1** |
 | 8 (T7) | **Deanonymisation from dossiers** | privacy | nothing today (ancestry is in the clear) | **High** for privacy, no loss of funds | **P2/P3** |
@@ -106,10 +106,10 @@ not open exploits.
 theorem that is otherwise airtight — the math is only as good as its transcription.
 
 **What defends it, and why.** This is Sigil's strongest area *on paper*: the core
-theorem is TLAPS-proved for all sizes ([VERIFICATION §1](VERIFICATION.md#1), 842
+theorem is TLAPS-proved for all sizes ([VERIFICATION §1](VERIFICATION.md#1-what-is-proven-with-no-size-bounds-tlaps), 842
 obligations); rotation, expiry and deep confirmation are TLC-model-checked with
-mutation tests ([§2](VERIFICATION.md#2)); the real Python witness is conformance-
-tested against the proved model ([§3](VERIFICATION.md#3)); and the Rust witness is
+mutation tests ([§2](VERIFICATION.md#2-what-is-model-checked-exhaustively-tlc)); the real Python witness is conformance-
+tested against the proved model ([§3](VERIFICATION.md#3-code-to-model-conformance-the-real-python-witness)); and the Rust witness is
 Kani-proved, exhaustively bounded-checked, fuzzed (65 M execs) and differentially
 tested, finding six bugs now fixed ([VERIFY_RUST.md](VERIFY_RUST.md)). An AI
 adversary that is good at finding bugs is exactly what this machinery is built to
@@ -118,7 +118,7 @@ pre-empt.
 **Residual risk — High.** The verification is scoped to the **witness protocol
 under idealised crypto**. It explicitly does **not** cover the **wallet**, the
 **holder-side validator**, persistence, networking, the server, or liveness
-([VERIFICATION §5](VERIFICATION.md#5)). That is where the value actually is to a
+([VERIFICATION §5](VERIFICATION.md#5-what-is-not-verified-the-honest-gaps)). That is where the value actually is to a
 holder — and it is where this review found **BUG-1**, a critical counterfeit in
 `sigil/validate.py`'s verifier cache (see [§3](#3-findings)). The validator is the
 party "with a real incentive to check" (whitepaper §3); a bug there breaks
@@ -175,7 +175,7 @@ charter registry.
   register is 64 KiB (`gossip_store_growth`).
 * Sybil *trust* is a social problem: an AI that manufactures plausible
   constellation reputations could get a holder to trust a home it controls → then
-  [§2.3](#23-corrupting-a-constellation-t3) applies directly.
+  [§2.3](#23-corrupting-a-constellation-collusion--bribery--f-t3) applies directly.
 
 **Fixed on main (relevant here).** Wallets no longer trust every constellation they
 hear about: by default a wallet trusts only the constellations known when it was
@@ -235,7 +235,7 @@ luck.
   equivocation proofs it necessarily emits) exceeds its gain — see
   [§2.9](#29-economic-attacks-stamp-pricing-bond-sizing-griefing-t9).
 * **P2:** deep confirmation against the current charter for high value (already in
-  the wallet) narrows the window for a *retired* corrupt quorum ([§2.7](#27-long-range-forgery-t6)).
+  the wallet) narrows the window for a *retired* corrupt quorum ([§2.7](#27-long-range-forgery-with-retired-keys-t6)).
 
 ---
 
@@ -270,7 +270,7 @@ keys, but can **destroy** the holder's money by deleting the only copy (the doss
 *is* the money; README, `wallet_store.py`).
 
 **Mitigation:**
-* **P0 for AI-held wallets:** the agent-policy locks of [§5](#5-protecting-ai-agents-that-hold-wallets)
+* **P0 for AI-held wallets:** the agent-policy locks of [§5](#5-protecting-ai-agents-that-hold-wallets-t2)
   (`sigil/agent_policy.py`): co-signing, a delay that requires owner consent for
   early agent spends, and a separately predeclared owner-only claw-back path.
   Choose the lock before delegation; a delay alone does not give the owner a
@@ -540,7 +540,7 @@ holders — no cryptographic break needed, just graph analysis at scale.
 successors verify without trusting the handler; a lying predecessor can omit but not
 invent (SPEC §5.4). The implemented sibling-contested ADOPT is TLC-checked
 (`MC_rot_sibling*`), and the two rotation bugs found earlier are fixed and held as
-regression tests ([VERIFICATION §4](VERIFICATION.md#4)). FREEZE now binds to one
+regression tests ([VERIFICATION §4](VERIFICATION.md#4-bugs-found)). FREEZE now binds to one
 successor (no charter fork).
 
 **Residual risk — Medium.** Rotation and succession safety are now TLAPS-proved
@@ -868,7 +868,7 @@ Being honest about the ceiling:
 
 1. **Compromise of your own keys / agent subversion.** If an AI phishes or injects
    the holder's (or its agent's) signing key, it *is* the owner to every witness and
-   recipient. The agent-policy locks ([§5](#5-protecting-ai-agents-that-hold-wallets))
+   recipient. The agent-policy locks ([§5](#5-protecting-ai-agents-that-hold-wallets-t2))
    raise the bar (co-sign, delay, claw-back) but cannot help if *every* required key
    is compromised. No value system can.
 2. **`≥ f` corruption of a home you trust.** Quorum intersection is a theorem *given*

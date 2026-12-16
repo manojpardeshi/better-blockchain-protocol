@@ -25,10 +25,28 @@ import textwrap
 from sigil import KeyPair, Network, locks, model
 from sigil.charter import charter_body, charter_hash
 from sigil.encoding import canonical
+from sigil.stamps import StampMint, blind, unblind
 from sigil.store import WitnessStore
 from sigil.witness import Rejected, Witness
 
 CRASH_EXIT = 86
+# A fixed 1024-bit stamp key (tests only), so a crashed run and the baseline sign the same stamps.
+MINT_KEY = {
+    "n": "c923c5f5274fbf1f575327d86b4c267cd51ed0d752873d35923b1aff80a4d63eb89da496f7f178f1073bc5ef9494828f576ceb8a30b9f25af7f1890bc196344f4639985116be9625e7ecbec131b09cf0f705d86af35acc4a3887889d1c0d354c214f202cfbea7739eca5b62e44f0472d4c4d108a15095b3e76ca627088e60a2d",
+    "e": "10001",
+    "d": "b24598a0ae550a0a573586ad547c4be87c6431a986a602e44655489a888490b74a9dbe5168348782e96c5b04fb659d4a3aac791f240ccaf741a6bc56c51fc1ffa6afdd796aa01d6227e3b09a47402ed4fa25a842599388bf3566299c9f35d5a49e7fb8c25997728f59710aa78c35bf5fb1c1b7593f0ef408b2c1e032c2662a81",
+}
+
+
+def test_mint() -> StampMint:
+    return StampMint.from_numbers(*(int(MINT_KEY[k], 16) for k in ("n", "e", "d")))
+
+
+def make_stamp(mint: StampMint, serial: str) -> dict:
+    """The stamp for ``serial``: deterministic (an RSA-FDH signature is unique), whatever the blinding."""
+    blinded, r = blind(mint.public, serial)
+    return {"serial": serial, "sig": format(unblind(mint.public, mint.sign_blinded(blinded), r), "x")}
+
 COMMIT_STATES: list | None = None  # baseline only: the store's state after every COMMIT since it was opened
 WRITE_PREFIXES = ("BEGIN", "DELETE", "INSERT", "COMMIT", "ROLLBACK", "UPDATE")
 
@@ -117,15 +135,18 @@ class World:
     def open_store(self) -> WitnessStore:
         """Open the store and put the counting connection on it before anything is written."""
         self.store = WitnessStore(self.db_path)
+        if os.environ.get("SIGIL_CRASH_JOURNAL") == "delete":  # the fallback mode, swept like the default
+            self.store.db.execute("PRAGMA journal_mode=DELETE")
+            self.store.db.execute("PRAGMA synchronous=EXTRA")
         self.faulty = FaultyConnection(self.store.db)
         if COMMIT_STATES is not None:
             self.faulty.on_commit = lambda: COMMIT_STATES.append(state_of(self.store))
         self.store.db = self.faulty
         return self.store
 
-    def durable(self, kp: KeyPair, cid: str | None, version: int = 0) -> Witness:
+    def durable(self, kp: KeyPair, cid: str | None, version: int = 0, stamp_mint: StampMint | None = None) -> Witness:
         self.open_store()
-        w = Witness(kp, self.net.registry, self.net.clock, store=self.store)
+        w = Witness(kp, self.net.registry, self.net.clock, store=self.store, stamp_mint=stamp_mint)
         if cid is not None:
             w.join(cid, version)
         self.witness = w
@@ -257,6 +278,36 @@ def _adopt_world(d: str) -> World:
     return w
 
 
+def _stamp_world(d: str) -> World:
+    """A witness that requires stamps. Five requests, each with its own stamp:
+
+    * ``ok1``: a valid spend (the vote and the stamp's burn are one commit);
+    * ``reuse``: the stamp of ``ok1`` again, on another sigil (refused, nothing written);
+    * ``conflict``: a rival transition for ``ok1``'s sigil (refused, the stamp is burned alone);
+    * ``bad``: an unsatisfied lock (refused, the stamp is burned alone);
+    * ``ok2``: a valid spend for a second sigil.
+    """
+    w = World(d)
+    mint = test_mint()
+    X = w.net.create_constellation("orion", 4)
+    old = w.net.members[X][0]
+    w.net.members[X][0] = w.durable(old.kp, X, stamp_mint=mint)
+    (p1, s1), (p2, s2), (p3, s3) = w.parcel("s1", X), w.parcel("s2", X), w.parcel("s3", X)
+    stamps = {n: make_stamp(mint, f"{i:032x}") for i, n in enumerate(("ok1", "reuse", "conflict", "bad", "ok2"), 1)}
+    ok1 = {**w.request(w.header([(s1, 0)], "a"), s1, p1), "stamp": stamps["ok1"]}
+    reuse = {**w.request(w.header([(s2, 0)], "a"), s2, p2), "stamp": stamps["ok1"]}
+    conflict = {**w.request(w.header([(s1, 0)], "b"), s1, p1), "stamp": stamps["conflict"]}
+    bad = {**w.request(w.header([(s3, 0)], "a"), s3, p3), "stamp": stamps["bad"]}
+    bad["unlock"] = {**bad["unlock"], "sigs": {}}  # the lock is not satisfied
+    ok2 = {**w.request(w.header([(s2, 0)], "a"), s2, p2), "stamp": stamps["ok2"]}
+    reqs = {"ok1": ok1, "reuse": reuse, "conflict": conflict, "bad": bad, "ok2": ok2}
+    w.meta.update(cid=X, seed_of=old.kp.pk, reqs=reqs, stamps=stamps, sigils={"ok1": s1, "ok2": s2},
+                  order=["ok1", "reuse", "conflict", "bad", "ok2"], mint=True)
+    w.ops = [(f"spend {n}", (lambda w, n=n: _answer(lambda: w.witness.spend(reqs[n])))) for n in w.meta["order"]]
+    w.finish_meta(X)
+    return w
+
+
 def _answer(fn):
     """What a client would see: the result, or the refusal (with the vote it carries)."""
     try:
@@ -266,7 +317,7 @@ def _answer(fn):
 
 
 SCENARIOS = {"spend": _spend_world, "release": _release_world, "settle": _settle_world,
-             "freeze": _freeze_world, "adopt": _adopt_world}
+             "freeze": _freeze_world, "adopt": _adopt_world, "stamp": _stamp_world}
 
 
 def seed_key(scenario: str, directory: str) -> KeyPair:
@@ -321,6 +372,13 @@ MUTANTS = {
         "                  *(self._rec(s, r) for s, r in records.items()))",
         'self._persist(("member", "", [cid, version]))\n'
         "    self._persist(*charters, *(self._format_entry() if ck else []), *(self._rec(s, r) for s, r in records.items()))")),
+    # The old order: the stamp's burn written at once, in a transaction of its own, before the vote's.
+    "stamp_burn_before_vote": ("stamp", lambda: mutate_source(
+        Witness, "spend", 'burn.append(("stamp", req["stamp"]["serial"], True))',
+        'self._persist(("stamp", req["stamp"]["serial"], True))')),
+    # A burn that is never written: a restart forgets which stamps were spent.
+    "stamp_burn_not_written": ("stamp", lambda: mutate_source(
+        Witness, "spend", 'burn.append(("stamp", req["stamp"]["serial"], True))', "pass")),
     "nonatomic_batch": ("settle", lambda: mutate_source(
         WitnessStore, "append", 'self.db.executemany("DELETE FROM log WHERE kind = ? AND key = ?", [r[:2] for r in rows])',
         'self.db.executemany("DELETE FROM log WHERE kind = ? AND key = ?", [r[:2] for r in rows])\n'

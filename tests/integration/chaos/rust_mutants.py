@@ -22,13 +22,13 @@ from .cluster import ROOT
 
 MUTATIONS = {
     "nopersist": ("src/witness.rs",
-                  'self.store.submit(vec![("record".into(), sigil.to_string(), rec.to_json())])',
-                  "{ let _ = (sigil, rec); self.store.submit(vec![]) }"),
+                  "        entries.extend(stamp.filter(|_| keep_stamp_burns()).map(stamp_entry));\n        self.store.submit(entries)",
+                  "        let _ = (sigil, rec, stamp);\n        self.store.submit(vec![])"),
     # Two edits: reply without waiting, and a 15 ms commit (an fsync's latency), so that the window
     # between reply and commit is wide enough for a random SIGKILL to land in it.
     "noawait": [("src/server.rs", "app.w.store.wait_async(seq).await; // persist before answering (SPEC §5)",
                  "let _ = seq; // MUTANT: answer before the commit"),
-                ("src/store.rs", "    txn.commit()?;\n    Ok(())",
+                ("src/store.rs", "    txn.commit()?;\n    crate::failpoint!(\"commit:after_commit\");\n    Ok(())",
                  "    std::thread::sleep(std::time::Duration::from_millis(15));\n    txn.commit()?;\n    Ok(())")],
     "noexpiry": ("src/witness.rs", "if now > expires {", "if false && now > expires {"),
 }

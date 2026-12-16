@@ -42,7 +42,7 @@ produce this table.
 | HTTP, Rust | `axum` 0.7.9, `hyper` 1.12.0, `tokio` 1.54.1 | `rust/Cargo.lock` |
 | Formal tools | tla2tools (TLC) 1.7.4, SHA-256 pinned; tlapm 1.6.0-pre, SHA-256 `99db29f1...` (a rolling build, pinned by hash); Java 21 (Temurin) in CI | `formal/check.sh`; `.github/workflows/test.yml` |
 | Fuzz and bounded proofs | cargo-fuzz 0.13.2 (libFuzzer); Kani 0.68.0 with CBMC 6.11.0 | [VERIFY_RUST.md](VERIFY_RUST.md) section 2, 4 and the tool table; `nightly-verify.yml` |
-| Dependency audit | `pip-audit` on `pyproject.toml` dependencies and `cargo audit --file rust/Cargo.lock`, both in CI job `audit` | `.github/workflows/test.yml` |
+| Dependency audit | `pip-audit` on `pyproject.toml` dependencies and `cargo audit --deny yanked` on `rust/Cargo.lock` and on the proofs and fuzz lockfiles, both in CI job `audit` (a yanked crate version fails it) | `.github/workflows/test.yml` |
 
 `ed25519-dalek` 2 to 3 removed RUSTSEC-2026-0620 and the `cargo audit --ignore`
 for it (CHANGELOG). Rust verification is by single signature by default; batch
@@ -84,7 +84,7 @@ part of `python3 -m unittest discover` (section 7).
 | Canonical encoding, hashing, signatures | `sigil/encoding.py`, `sigil/crypto.py`, `sigil/model.py`; Rust `src/json.rs`, `crypto.rs`, `model.rs` | §2, §3.1 to §3.6 | `tests/test_payments.py`, golden vectors `rust/sigil-witness/tests/vectors.json` (`canonical`, `keys`, `ed25519_edge`) via `tests/vectors.rs` |
 | Locks | `sigil/locks.py`; Rust `src/locks.rs` | §3.5 | `tests/test_security.py`; vectors `locks`; fuzz target `locks_eval`; `proofs/tests/locks_exhaustive.rs` |
 | Witness state machine (SPEND, RELEASE, STATUS) | `sigil/witness.py`; Rust `src/witness.rs` | §5.1 to §5.3, §8 | `tests/test_conformance.py` (against the proved model), `tests/test_durability.py`, `tests/redteam/`; Rust `cargo test`; vectors `witness` |
-| Durable store | `sigil/store.py`; Rust `src/store.rs` | §5 ("durable before you answer") | `tests/test_crash_sweep.py` (`tests/crash_sweep.py`), `tests/integration/test_crash_burst.py`, `tests/integration/test_store_compat.py`; Rust `tests/durability.rs`, `legacy_store.rs` |
+| Durable store | `sigil/store.py`; Rust `src/store.rs` | §5 ("durable before you answer") | `tests/test_crash_sweep.py` (`tests/crash_sweep.py`), `tests/integration/test_crash_burst.py`, `tests/integration/test_store_compat.py`, `tests/test_durability_platform.py`; Python `sigil/durability.py`; Rust `tests/durability.rs`, `legacy_store.rs`, `crash_sweep.rs`, `crash_sweep_init.rs` |
 | Store initialisation, lost-store refusal | `sigil/witnessd.py` (`init-store`, `run`, `standby`); Rust `src/main.rs` | [WIRE.md](WIRE.md) "First start is explicit"; [OPERATOR_TESTNET.md](OPERATOR_TESTNET.md) "Lost store" | `tests/integration/test_store_init.py`; Rust `tests/init_store.rs`; `testnet/drills.py` (`lost_store_quarantine`) |
 | Proofs: seals, equivocation, death | `sigil/proofs.py`; Rust `src/proofs.rs` | §3.6, §3.8, §3.9 | `tests/test_conformance.py`, `tests/redteam/test_redteam.py`; vectors `proofs`; fuzz target `proofs_verify`; `proofs/tests/bugs.rs` |
 | Holder-side validation and limits | `sigil/validate.py` | §4, §6 | `tests/test_fuzz_validate.py`, `tests/test_validator_limits.py`, `tests/test_deep_confirmation.py`, `tests/redteam/test_redteam.py` (BUG-1) |
@@ -95,7 +95,7 @@ part of `python3 -m unittest discover` (section 7).
 | Settlement and checkpoints (compaction) | `sigil/witness.py`, `sigil/succession.py`, `sigil/charter.py`; [COMPACTION.md](COMPACTION.md) | §3.12, §5.7, §6.1 | `tests/test_compaction.py`; vectors `compaction`; SETTLE cases in `tests/integration/test_wire_compat.py` |
 | Gossip | `sigil/gossip.py`; Rust `src/gossip.rs` | §3.7, §3.8; WIRE "Gossip" | `tests/test_gossip.py`, `tests/integration/test_gossip.py`; vectors `gossip` |
 | Stamps (blind RSA-FDH) | `sigil/stamps.py`; Rust `src/stamps.rs` | §3.10, §5.6 | `tests/test_stamps.py`, `test_stamp_orders.py`, `test_sell_stamp_gate.py`; vectors `stamps`; `tests/integration/test_stamp_key_restart.py` |
-| Stamp desk (paid stamps) | `sigil/desk.py` (state machine, `desk.db`), `sigil/deskd.py` (daemon), `sigil/stampdesk_client.py` (buyer, `cli buy-stamps`); [design/PAID_STAMPS.md](design/PAID_STAMPS.md) | WIRE "Stamps are sold through a desk", "Stamp desk" | `tests/test_desk.py`, `test_desk_wire.py`, `test_stampdesk_client.py`, `tests/redteam/test_desk_redteam.py`; `tests/integration/test_deskd.py`, `test_desk_crash.py`, `test_stamp_desk.py` |
+| Stamp desk (paid stamps) | `sigil/desk.py` (state machine, `desk.db`), `sigil/deskd.py` (daemon), `sigil/stampdesk_client.py` (buyer, `cli buy-stamps`: one payment for all the desks of a constellation); [design/PAID_STAMPS.md](design/PAID_STAMPS.md); the launcher starts a desk per stamped witness (`testnet/launcher.py`, `testnet.up --stamps`) | WIRE "Stamps are sold through a desk", "Stamp desk" | `tests/test_desk.py`, `test_desk_wire.py`, `test_stampdesk_client.py`, `test_stamp_multidesk.py`, `tests/redteam/test_desk_redteam.py`; `tests/integration/test_deskd.py`, `test_desk_crash.py`, `test_stamp_desk.py`; drill `paid_stamps` |
 | Bonds: lock, publication, verification | `sigil/locks.py` (`bond`), `sigil/bonds.py`; `GET /v0/bonds` in `sigil/server.py` and Rust `src/server.rs`; `witnessd bonds-sign`; [design/BONDS.md](design/BONDS.md) | SPEC §9; WIRE "Bonds" | `tests/test_bonds.py`, `test_bonds_wire.py`, `test_bonds_cli.py`, `tests/redteam/test_bonds_redteam.py`; Rust `tests/bonds.rs` |
 | Auditor and claim | `sigil/auditor.py`; `cli claim-bond`, `cli gossip` | WIRE "Auditors" | `tests/test_bonds.py`, `tests/integration/test_bond_claim.py` (in-process witnesses behind real HTTP), `tests/integration/test_bond_claim_daemons.py` (all real processes: Rust and Python daemons, an equivocating witness process, three auditor processes with the secure defaults, CLI wallets with encrypted keys; section 8), `testnet.drills` drill `bond` |
 | Exposure estimate and wallet cap | `sigil/exposure.py`; `Wallet.receive` (cap check); `cli exposure` | V1_SCOPE §5.2 | `tests/test_bonds_cli.py`; `tests/test_economics.py` |
@@ -138,19 +138,19 @@ those documents; reproduce them with the commands in section 7.
 |---|---|---|
 | **C5.** The real Python witness, wallet, standby and network refine the abstract models under randomised adversarial schedules. | `tests/test_conformance.py`, `tests/test_wallet_conformance.py`, `tests/test_succession_conformance.py`; mutated "amnesiac" or non-mirroring implementations are caught (VERIFICATION §3, §3b, §1c). | Coverage of any schedule not drawn. The check is a step-by-step oracle, not a proof; the default runs are short (seconds). Server, persistence and the Rust code are not covered by these tests. The wallet harness does not attack with crafted headers, poisoned dossiers or rogue constellations, and does not exercise W1 to W5 (tested directly instead). |
 | **C6.** The Rust witness and standby accept and reject exactly what the Python reference does, byte for byte, on the golden vectors and over HTTP. | `rust/sigil-witness/tests/vectors.json` generated by `gen_vectors.py` and compared in CI with `cmp`; 70 `ed25519_edge` signature vectors (non-canonical S, small-order and mixed-order keys and R, bad lengths) checked for single and batch verification; `tests/integration/test_wire_compat.py` (Python and Rust twins answering about 470 wire cases identically); `bench/interop.py` (mixed constellations). | Parity on inputs outside the vectors. Ed25519 acceptance differs between implementations in the edge cases that matter (Python uses OpenSSL through `cryptography`; Rust uses `ed25519-dalek` `verify`): the 70 vectors pin the known ones, they are not a proof of equivalence. **Batch verification (opt-in) is a known divergence**: a signature with a small-order component can pass the batch and fail single verification (BENCHMARKS "Compatibility notes"); by default it is off. Vectors and the CHANGELOG state that verdicts did not change at the dalek 3 upgrade, but the benchmark and Kani runs below predate it. Python-only components (wallet, validator, desk, auditor) have no second implementation to compare against. |
-| **C7.** Rust code relates to the model by bounded proof and exhaustive search. | `rust/sigil-witness/proofs/`: Kani on a transcription of the record logic and on the quorum arithmetic, breadth-first refinement search, exhaustive lock and parser enumeration (VERIFY_RUST §1 to §3). | Kani proves properties of a **transcription** (`model_rust.rs`), not of the shipped functions, except quorum arithmetic. The transcription models only SPEND and RELEASE of a bound or unbound record: nothing mechanised links the Rust ADOPT, FREEZE, stamps or gossip to the model (VERIFY_RUST §7; they are tested against golden vectors only), and the differential driver and fuzz targets do not generate them. The `votes_of_seal`, lock and parser Kani harnesses did not complete within a 600 s limit (CBMC out of memory or timeout) and are excluded from the workflow. The five that complete were re-run with Kani 0.68.0 on this tree, after the dalek 3 upgrade, and are successful (VERIFY_RUST §2); the nightly workflow has been executed only locally, not yet on GitHub (section 8). |
+| **C7.** Rust code relates to the model by bounded proof and exhaustive search. | `rust/sigil-witness/proofs/`: Kani on a transcription of the record logic and on the quorum arithmetic, breadth-first refinement search, exhaustive lock and parser enumeration (VERIFY_RUST §1 to §3). | Kani proves properties of a **transcription** (`model_rust.rs`), not of the shipped functions, except quorum arithmetic. The transcription models only SPEND and RELEASE of a bound or unbound record: nothing mechanised links the Rust ADOPT, FREEZE, stamps or gossip to the model (VERIFY_RUST §7; they are tested against golden vectors only), and the differential driver and fuzz targets do not generate them. The `votes_of_seal`, lock and parser Kani harnesses did not complete within a 600 s limit (CBMC out of memory or timeout) and are excluded from the workflow. The five that complete were re-run with Kani 0.68.0 on this tree, after the dalek 3 upgrade, and are successful (VERIFY_RUST §2); the nightly workflow was executed on GitHub once, at 60 s per fuzz target (section 8). |
 
 ### 4.4 Fuzzing
 
 | Claim | Evidence | Does **not** establish |
 |---|---|---|
-| **C8.** Malicious dossiers only ever produce `InvalidDossier`; Rust parsers, locks and proofs do not panic, and batch and single verification agree. | Python: `tests/test_fuzz_validate.py`, `tests/test_validator_limits.py`, `tests/redteam/`. Rust: eight cargo-fuzz targets (`json_roundtrip`, `locks_eval`, `proofs_verify`, `witness_http_body`, `witness_ops`, and, for the router, store-open and bonds-file surface, `server_router`, `store_open`, `bonds_body`); VERIFY_RUST §0 records a manual campaign of 40 minutes per target, 65.0 million executions and one crash (bug 1, fixed), and §4.1 a re-run of all eight on the current tree (10 minutes each, 30.3 million executions, no crash); regression inputs in `fuzz/regressions`; a differential run against the reference (4,000 episodes) in VERIFY_RUST §5. | Absence of crashes beyond the corpus and time run. The 40-minute campaign predates the dalek upgrade, the TLS listener, the operator listener and the desk and bond endpoints; the 10-minute re-run (§4.1) covers the router gates, the bonds file read and the store-open path, not the standby router, the TLS handshake or bodies near the size limits. The nightly workflow (`nightly-verify.yml`, 120 s per target) has not yet run on GitHub. No fuzz target exists for the Python desk, auditor, bonds parser, wallet archive reader or TLS paths (they have red-team tests instead). |
+| **C8.** Malicious dossiers only ever produce `InvalidDossier`; Rust parsers, locks and proofs do not panic, and batch and single verification agree. | Python: `tests/test_fuzz_validate.py`, `tests/test_validator_limits.py`, `tests/redteam/`. Rust: eight cargo-fuzz targets (`json_roundtrip`, `locks_eval`, `proofs_verify`, `witness_http_body`, `witness_ops`, and, for the router, store-open and bonds-file surface, `server_router`, `store_open`, `bonds_body`); VERIFY_RUST §0 records a manual campaign of 40 minutes per target, 65.0 million executions and one crash (bug 1, fixed), and §4.1 a re-run of all eight on the current tree (10 minutes each, 30.3 million executions, no crash); regression inputs in `fuzz/regressions`; a differential run against the reference (4,000 episodes) in VERIFY_RUST §5. | Absence of crashes beyond the corpus and time run. The 40-minute campaign predates the dalek upgrade, the TLS listener, the operator listener and the desk and bond endpoints; the 10-minute re-run (§4.1) covers the router gates, the bonds file read and the store-open path, not the standby router, the TLS handshake or bodies near the size limits. The nightly workflow (`nightly-verify.yml`, 120 s per target on the schedule) was executed on GitHub on commits da45fad and 3be1757 (60 s per target) and passed; scheduled runs after that are not part of this evidence. No fuzz target exists for the Python desk, auditor, bonds parser, wallet archive reader or TLS paths (they have red-team tests instead). |
 
 ### 4.5 Crash consistency and chaos
 
 | Claim | Evidence | Does **not** establish |
 |---|---|---|
-| **C9.** A witness restarted on its store loses no vote it answered and ends in exactly the state before or after the interrupted operation. | Python store: `os._exit` before and after each write statement of SPEND, RELEASE, FREEZE, SETTLE and ADOPT (64 crash points), a torn-WAL truncation test, seven mutants caught (`tests/test_crash_sweep.py`, VERIFICATION §4d). Both daemons: SIGKILL bursts against real processes (`tests/integration/test_crash_burst.py`). | That a commit reached the disk: a killed process leaves the OS page cache intact. Durability rests on SQLite `synchronous=FULL` and redb `Durability::Immediate` being honoured by the kernel, filesystem and drive; the torn-WAL test emulates losing an unsynced tail, not a drive that lies about fsync. The Rust store has **no injection inside redb**, only SIGKILL timing. Stamp redemption and multi-witness behaviour are not swept. No power-loss test exists. |
+| **C9.** A witness restarted on its store loses no vote it answered, never has a partial multi-row update visible, and ends in exactly the state before or after the interrupted operation; a stamp is never redeemed twice across a crash and a crash never burns it without serving the request. | Python store: `os._exit` before and after each write statement of SPEND, RELEASE, FREEZE, SETTLE, ADOPT and stamp redemption (96 crash points, also in the DELETE-journal fallback), a torn-WAL truncation test, nine mutants caught (`tests/test_crash_sweep.py`, VERIFICATION §4d). Rust store: failpoints at every store write and commit, three crash models (kill 1,078 points; power-loss emulation dropping unsynced writes 1,027 points; a random torn subset 2,054 points), `init-store` and `keygen` crashed at every step, eight plus two mutants caught, release binary checked free of failpoints (`rust/sigil-witness/tests/crash_sweep*.rs`). Both daemons: SIGKILL bursts against real processes (`tests/integration/test_crash_burst.py`). SQLite journal mode and `synchronous` are read back at open and refused if weaker than WAL+FULL (or DELETE+EXTRA). | That a commit reached the disk of a real machine: the power-loss models emulate redb's storage contract, not a drive or filesystem that lies about fsync; SQLite is not run on a lossy file layer. Stamps are at most once, not exactly once: a stamp whose reply is lost or whose request was refused is gone (WIRE). macOS flushing (`F_FULLFSYNC`, `PRAGMA fullfsync`) is mocked only, never run on a Mac. Multi-witness behaviour is not swept. |
 | **C10.** Under injected faults (drops, delays, duplicates, partitions, SIGKILL, clock skew, full disks, Byzantine witnesses and standby members within `f`) the safety invariants hold: no sigil consumed twice, one sealed tid per (sigil, generation), no honest equivocation, no vote lost by a restart. | `tests/integration/chaos/` (`run.py`, `invariants.py`); about 2.1 hours of seeded runs, 1,660 SIGKILLs and 705,000 proxied requests with no safety violation (figures from VERIFICATION §4c, not re-measured here); mutated witnesses and faults beyond `f` are caught. Workflow `chaos.yml` runs nightly. | Behaviour on a real network, real disks, independent operators or independent clocks (gate A3 says a local chaos run cannot substitute). The recorded figures predate this candidate: **a chaos run on the candidate commit must be attached by the release coordinator** (the nightly workflow is the intended source; it has not been run against this tree by this package's authors). Liveness is observed, not asserted. |
 
 ### 4.6 Red team
@@ -168,7 +168,7 @@ because they are the least exercised parts of the candidate.
 |---|---|---|
 | **C12.** Wallet keys are encrypted at rest (scrypt n=2^17, r=8, p=1, then ChaCha20-Poly1305, authenticated envelope); a swapped or stale `keys.json` is refused; backups verify digests and refuse unsafe archive members; one writer at a time per wallet directory (`flock`). | `sigil/wallet_store.py`; `tests/test_wallet_encryption.py`, `test_wallet_lock.py`, `test_wallet_backup.py`; WAL-1, WAL-5, WAL-6 regressions. | Protection of a decrypted seed in process memory, swap or core dumps. Passphrase strength (the KDF cost is fixed, the floor accepted). Resistance to a malicious archive author beyond the entry checks (the digests detect corruption only). Restoring an old backup can make the wallet sign a conflicting transition: this is documented, not prevented. Wallet code is Python only, with no independent implementation. |
 | **C13.** Both daemons serve TLS (1.2 minimum), refuse a non-loopback listener without it unless `--insecure-http`, and can serve operator calls on a separate listener; clients verify certificate chain and host name with no skip option. | `sigil/server.py`, Rust `src/server.rs`; `tests/test_tls.py`, `tests/integration/test_tls_interop.py` (Python and Rust interoperate), `test_listener_redteam.py`; TLS-1 fixed. | The edge cases listed under C11 (IP SANs, wildcard, NUL). Certificate renewal (read once at start). Anything about client certificate authentication (not offered). Behaviour behind a terminating proxy. |
-| **C14.** Stamps are obtainable only by paying a Sigil asset or from a bounded starter allowance; a purchase survives a kill at any point and never charges twice; a stolen desk token cannot freeze or rotate a witness. | `sigil/desk.py` (states `quoted`, `paying`, `paid`, `delivered`, each written to `desk.db` before the next), `sigil/stampdesk_client.py`; `tests/test_desk*.py`, `tests/integration/test_desk_crash.py` (crash matrix), DESK-1 to DESK-9 regressions. | Any formal model of the purchase state machine. Economic soundness (price, starter allowance, abuse by many addresses). Refunds for a paid but undeliverable purchase (none; manual). The desk is a single process with a wallet that holds the payments received. |
+| **C14.** Stamps are obtainable only by paying a Sigil asset or from a bounded starter allowance; a purchase survives a kill at any point and never charges twice; a stolen desk token cannot freeze or rotate a witness. | `sigil/desk.py` (states `quoted`, `paying`, `paid`, `delivered`, each written to `desk.db` before the next), `sigil/stampdesk_client.py`; `tests/test_desk*.py`, `tests/test_stamp_multidesk.py` (one payment for n desks and its partial failures, the buyer killed after each step), `tests/integration/test_desk_crash.py` (crash matrix), the `paid_stamps` drill (real desk processes, one desk killed mid-purchase), DESK-1 to DESK-10 regressions and the mutants of `tests/mutants.py` (an output paying two orders, a replay signing other values, a buyer paying before recording its intent). The design's one-payment-for-all-desks purchase (PAID_STAMPS C9) is implemented; it was a deviation until this change. | Any formal model of the purchase state machine, or of the many-desks-one-payment states (PAID_STAMPS section 9 lists each decision, tested one by one). Economic soundness (price, starter allowance, abuse by many addresses). Refunds for a paid but undeliverable purchase (none; manual): a payment shown to a desk after `expires + pay_grace` (12 h) is refused and the coin stays at an address only the desk can spend. The desk is a single process with a wallet that holds the payments received. |
 | **C15.** A bond is a parcel whose lock pays out only on an equivocation proof plus `k` independent auditor signatures; a holder can verify a published bond, and a third party can collect it. | `locks.bond`; `sigil/bonds.py`, `sigil/auditor.py`; `tests/test_bonds*.py`, `tests/integration/test_bond_claim.py`, `tests/integration/test_bond_claim_daemons.py` (the whole path with separate daemon, auditor and CLI processes, Rust and Python peers, a withheld claim past its expiry, forged proofs, wrong payouts, a second claim), the `bond` drill, BOND-1, BOND-3, BOND-4 regressions. | That any real bond exists, is collectible, or has independent auditors. The processes are local, on loopback, with no TLS and one operator for all of them: the drill shows the code path works, not that independent auditors will sign. The accused witness is a purpose-built process (the chaos suite's), not a faulty production daemon. The double spender is library code. Bonds cover equivocation only: not halts, censorship, charter forks, or key compromise (BONDS §7); a bond within 90 days of its unbond time is claimable only for an equivocation attested earlier (BONDS §11). Bonds cover equivocation only: not halts, censorship, charter forks, or key compromise (BONDS §7). The exposure figure is a holder-side estimate, not network enforcement. |
 
 ### 4.8 What nothing here establishes (VERIFICATION §5, restated)
@@ -265,7 +265,7 @@ the transport.
 
 ### 5.5 Integration and chaos findings (VERIFICATION section 4c)
 
-Eighteen rows in the first table (the prose says nineteen) and eight in the
+Nineteen rows in the first table and eight in the
 second round, none a safety violation of the witness protocol, all fixed with
 regression tests. Notable: the CLI could not spend in a home with a committee;
 a spent payment was re-credited while its home was mostly down; a malformed
@@ -321,7 +321,7 @@ the documents and the code, not from an outside review; the order reflects
    mistake loses a buyer's payment or sells stamps for free. Fifteen
    red-team findings touched the desk and bonds. Review `sigil/desk.py`
    (`_take_payment`, `_forget_stale_quotes`, the quote and purchase locks),
-   `deskd.py`, and the buyer's `advance` in `stampdesk_client.py`. The blind
+   `deskd.py`, and the buyer's `Buyer.run` and `_pay_group` in `stampdesk_client.py` (one transition per asset with one output per desk; the intent and pledge are saved before the seal; a payment's history is kept until every desk it paid has delivered). The blind
    RSA signing path (`sigil/stamps.py`, Rust `stamps.rs` on `num-bigint-dig`)
    takes an attacker-chosen blinded value under the stamp private exponent.
    VERIFY_RUST §7 records that signing is not constant time (Python `pow`,
@@ -370,10 +370,21 @@ the documents and the code, not from an outside review; the order reflects
    than `n - q` unreachable members, and an owner who equivocated leaving a
    sigil contested (Bug 1 fix, "cost is liveness"). Dead-man timing (SPEC §5.5
    L1 to L3) is argued and tested, not proved.
-9. **Economic parameters, unmeasured.** Stamp price, starter allowance, bond
-   size, auditor count and independence, and the 0.5 haircut in the exposure
-   rule are proposals. [ECONOMICS.md](ECONOMICS.md) is a worksheet; the stamp
-   cost probe has not been run on target hardware. Bonds cover equivocation
+9. **Economic parameters, measured only in a sandbox.** Stamp price, starter
+   allowance, bond size, auditor count and independence, and the 0.5 haircut in
+   the exposure rule are proposals. [ECONOMICS.md](ECONOMICS.md) is a worksheet.
+   The costs behind them were measured once, on a shared 4-vCPU sandbox that was
+   90% busy ([BENCHMARKS.md](BENCHMARKS.md), `bench/results.json`): a stamp
+   costs a witness about 1.2e-5 dollars to sell and honour, nearly all of it
+   storage; a Rust core absorbs 28 000 to 50 000 unpaid rejects a second and
+   sells 217 stamps a second; the starter allowance and the 20-requests-a-second
+   limit were judged against those figures without a change
+   ([design/PAID_STAMPS.md](design/PAID_STAMPS.md) section 14), and a worked bond
+   scenario shows a $25 000 bond per witness deterring the assumed flow only at
+   31 witnesses ([design/BONDS.md](design/BONDS.md) section 12). The dollar
+   figures rest on assumed prices of compute, disk and the asset, and on an
+   assumed detection time; the stamp cost probe has not been run on target
+   hardware. Bonds cover equivocation
    only. A corrupt quorum's cheapest double spend needs `2q - n` witnesses and
    nothing in the code prices that against the value at a home.
 10. **Deep confirmation is optional.** Long-range forgery by retired keys is
@@ -403,8 +414,9 @@ pip-audit -r <(python -c 'import tomllib;print("\n".join(tomllib.load(open("pypr
 cargo build --release --locked --manifest-path rust/Cargo.toml
 cargo test  --release --locked --manifest-path rust/Cargo.toml
 cargo test  --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test bugs
+cargo test  --release --locked --manifest-path rust/Cargo.toml -p sigil-witness --test crash_sweep --test crash_sweep_init   # crash sweeps, about 5 min (SIGIL_CRASH_FULL=1: all targets)
 cargo clippy --locked --manifest-path rust/Cargo.toml -- -D warnings
-cargo install cargo-audit --locked && cargo audit --file rust/Cargo.lock
+cargo install cargo-audit --locked && cargo audit --deny yanked --file rust/Cargo.lock   # and rust/sigil-witness/{proofs,fuzz}/Cargo.lock
 PYTHONPATH=. python rust/sigil-witness/tests/gen_vectors.py | cmp - rust/sigil-witness/tests/vectors.json   # golden vectors
 python3 bench/interop.py                                                                                      # Python wallet against Rust processes
 ```
@@ -435,7 +447,7 @@ SIGIL_REQUIRE_RUST=1 SIGIL_SOAK_SECONDS=180 python -m unittest discover -v -s te
 SIGIL_SOAK_SECONDS=1800 python -m unittest tests.integration.test_soak                               # long soak
 python -m tests.integration.chaos.run --seeds 1-10 --minutes 60 --out chaos-stats.json               # chaos.yml's long run
 python -m tests.integration.chaos.run --seeds 1-70                                                   # a longer run
-python3 -m unittest tests.test_crash_sweep tests.test_validator_limits                               # crash sweep, validator limits
+python3 -m unittest tests.test_crash_sweep tests.test_durability_platform tests.test_validator_limits                               # crash sweep, validator limits
 SIGIL_CHAOS_RUST_MUTANTS=1 python -m unittest tests.integration.test_crash_burst                     # Rust mutants (VERIFICATION §4d)
 ```
 
@@ -466,6 +478,7 @@ python3 research/stamp_cost_probe.py --count 100 --stamp-bits 2048              
 python3 research/economics.py scenario.json
 ```
 
+The paid-stamps drill is `python -m testnet.drills --out FILE --only paid_stamps` (a testnet started with `testnet.up --stamps`: a desk process per stamped witness; starter allowance, one payment for four desks, a desk killed mid-purchase and resumed).
 The bond claim drill is `python -m testnet.drills --out FILE --only bond` (its
 commands are listed in [OPERATOR_TESTNET.md](OPERATOR_TESTNET.md) "Witness bonds" and a test
 keeps the two equal); `tests/integration/test_bond_claim_daemons.py` runs the same flow with Rust and Python
@@ -486,12 +499,14 @@ not infer that it works.
   that job has passed on the candidate commit, treat all of it as unexecuted. Even then the
   Python unit is verified statically only, and nothing was run on an operator's own host, kernel,
   certificate authority or monitoring: the hardening options may still break a daemon there.
-* **`nightly-verify.yml` has not yet run on GitHub.** It was corrected after its commands
-  were run by hand on this tree: eight fuzz targets (60 s and 10 min each, no crash) and the
-  five Kani harnesses that complete (all successful, about 15 s in total, VERIFY_RUST §2 and
-  §4.1). A temporary `pull_request` trigger runs it once on the pull request; that run is
-  pending and is for the release coordinator to start and attach. The harnesses that do not
-  complete (`votes_of_seal`, lock evaluation, parser) are not run by it.
+* **`nightly-verify.yml` was executed on GitHub once, on a pull request.** On commits
+  da45fad and 3be1757 both jobs passed: the fuzz job ran all eight targets for 60 s each
+  with no crash, and the Kani job ran the five harnesses that complete, all successful
+  (VERIFY_RUST §2 and §4.1 record the same commands run by hand). That pull-request trigger
+  has been removed; the workflow now runs on the schedule (120 s per target) and on
+  `workflow_dispatch`, and the 60 s run is the only GitHub evidence attached to this
+  version. The harnesses that do not complete (`votes_of_seal`, lock evaluation, parser) are
+  not run by it.
 * **The bond claim has been run against real processes, on one machine only.**
   `tests/integration/test_bond_claim_daemons.py` and the `bond` drill run it
   with `witnessd` and `sigil-witness` daemons (a bond home of its own), an
@@ -502,11 +517,23 @@ not infer that it works.
   other than library code, equivocation seen by victims who never compare
   notes (detection needs one wallet to see both votes: BONDS §5.1), and a drill
   by the external parties gate B2 asks for.
-* **Stamp cost and economics have not been measured on target hardware.**
-  `research/stamp_cost_probe.py` and `rust_stamp_cost_probe.py` exist and are
-  unit-tested; no pilot-hardware numbers exist. The published benchmarks
-  measure votes without stamps, were taken before the dalek upgrade, and use
-  batch verification for the Rust "batch" columns.
+* **The paid-stamps flow has been run against real processes on one machine only** (`testnet.up --stamps`,
+  the `paid_stamps` drill, `tests/integration/test_stamp_desk.py`): loopback, no TLS, one operator for
+  witnesses, desks and the treasury, Python desks. Not done: independent desk operators, a desk behind a
+  reverse proxy with `--trusted-proxy` in the drill (that path has its own test, `tests/integration/test_trusted_proxy.py`),
+  a refund path, or pricing measured anywhere but in the noisy sandbox described next.
+* **Stamp cost and economics have been measured only in a noisy sandbox, not on
+  target hardware.** `research/stamp_cost_probe.py` and
+  `rust_stamp_cost_probe.py` exist and are unit-tested; no pilot-hardware
+  numbers exist. BENCHMARKS.md was rewritten against the current tree (TLS, the
+  dalek 3 upgrade, single verification by default, stamps, the desk, the reject
+  path, dossier memory, store growth and cold start; `python3 bench/run_all.py`).
+  It states that the machine was shared and loaded (load average 10 to 16, all
+  four CPUs 93% busy), so its throughput figures are lower bounds; its CPU per
+  request is stable to about 10%. One thing is not reproducible: the 600 s
+  soak table (kept, marked stale). The memory-store HTTP row, briefly dropped
+  because `--unsafe-memory-store` witnesses had stopped joining a constellation,
+  is measured again.
 * **A chaos run, a full integration run and the formal run on the candidate
   commit** have to be produced by the release coordinator; the figures in
   VERIFICATION §4c are from earlier commits.
@@ -549,6 +576,13 @@ not infer that it works.
   runs (one in about 130): a wallet that had missed a rotation freed a pledge after asking only
   the retired members (`S6-release-despite-prior-vote`); `unpledge_if_unbound` now learns the
   newest charter first (`tests/test_review_fixes.py`).
+* **Durability on real hardware and on macOS.** The crash sweeps (VERIFICATION §4d) show the stores are
+  used correctly under an emulated storage contract. Not done: a real power cut, a drive or filesystem
+  that acknowledges an fsync it did not perform, SQLite on a lossy file layer, network filesystems.
+  On Darwin `fsync` does not flush the drive; the code uses `F_FULLFSYNC` (Python files, directories,
+  `PRAGMA fullfsync`; redb through std's `File::sync_data`), tested only with a mocked platform. Linux
+  is the only supported platform for production witnesses (OPERATOR_TESTNET, Supported platforms).
+  Desk and auditor SQLite stores use the same journal-mode check.
 * **No outside operator has run a witness**, no independent client has verified
   a payment, and no real asset exists. Every drill so far is local and on
   loopback or a test PKI.

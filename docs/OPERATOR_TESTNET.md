@@ -60,7 +60,9 @@ witness (TLS, admin listener, supervised restarts) start from the
    an operator call (it needs `--admin-token` or `--stamp-token`), and prices
    exist only if you run the stamp desk (`python -m sigil.deskd`, WIRE.md
    "Stamp desk"). Back up each desk's wallet directory and `desk.db` with the
-   witness store: the wallet holds the payments received.
+   witness store: the wallet holds the payments received. The local launcher
+   (`python -m testnet.up --stamps`) starts one desk per stamped witness the way
+   this runbook describes; see "Paid stamps" below.
 5. **Agree on recovery before startup.** Back up private keys, wallet data
    and registry material securely. Wallet keys are encrypted at rest when a
    passphrase is given at `init` (`--passphrase-file FILE`,
@@ -260,6 +262,28 @@ Each URL must be a root origin with an explicit port.
 standby's private `--members` addresses differ from the directory's, call that
 standby's admin `/v0/probe` without `urls` instead; it uses the `--members`
 list and returns `answered`.
+
+## Supported platforms and storage
+
+**Production witnesses: Linux only**, on a local filesystem (ext4 or xfs) with real `fsync`. A witness
+answers a vote only after it is durable (SPEC section 5); that holds only if the operating system and
+drive honour the flush.
+
+* **macOS is for development only.** On Darwin `fsync` does not flush the drive's cache. The code uses
+  `fcntl(F_FULLFSYNC)` for every durability point (witness store, wallet files and their directories,
+  key and sidecar files, `init-store`, `restore`), sets `PRAGMA fullfsync` and `checkpoint_fullfsync` on
+  the SQLite stores, and the Rust store relies on std's `File::sync_data`, which is `F_FULLFSYNC` on Apple
+  targets (redb's Immediate durability). **This has been tested only with a mocked platform, never on a
+  Mac**, and `F_FULLFSYNC` is still slow and not honoured by every external drive.
+* **Python SQLite stores** (`witnessd`, standby, `deskd`, auditor) request `journal_mode=WAL` with
+  `synchronous=FULL` and read both back. If the filesystem refuses WAL (some network and FUSE
+  filesystems), they log a warning and use `journal_mode=DELETE` with `synchronous=EXTRA`, which also
+  flushes the directory after the journal is removed; it is slower and crash-swept the same way. Any other
+  result (`OFF`, `MEMORY`, a weaker `synchronous`, or on Darwin a missing `fullfsync`) makes the daemon
+  refuse to start with a one-line message. Do not put a store on NFS or a filesystem mounted with
+  `nobarrier`, `sync` disabled or a write cache the drive does not flush.
+* The Rust witness has no such setting: redb commits with `fdatasync` on every commit and aborts the
+  process if a commit fails.
 
 ## Disk exhaustion
 
@@ -548,3 +572,64 @@ python -m sigil.cli --wallet $WALLETS/b-carol --passphrase-file $PASSFILE --dire
    spent) and that a proof on an invented constellation is refused by every auditor (the second one), that
    `cli bonds` then reports the bond spent with value 0 for every holder and that the second claim fails
    with `bond already spent`.
+
+## Paid stamps: starter, one payment for all desks, a desk that dies mid-purchase
+
+The design is [design/PAID_STAMPS.md](design/PAID_STAMPS.md) and the wire is [WIRE.md](WIRE.md) "Stamp desk". A witness
+started with `--stamps` refuses `sell_stamp` to the public; each stamped witness has its own desk
+(`python -m sigil.deskd`, one process per witness) that sells stamps for a Sigil payment, and a buyer pays **all** desks of a
+constellation with **one** payment transition with one output per desk (`buy-stamps`). The local launcher starts
+this whole arrangement: `python -m testnet.up --stamps` with two or more constellations makes the first one the payment
+home `$H` (no stamps; the desks are paid there) and every other one stamp-requiring, each witness with a desk process
+(a state directory `desks/` with the passphrase, the desks' wallets, keys and `desk.db`, and a funded **treasury** wallet that
+holds the price asset `STAMPCOIN`, issued at `$H` on the first start). Restarting `up` keeps every desk's state. The
+operator steps it automates, for a real deployment, are: `deskd init` per witness (wallet, key, `desk.db`), the witness's
+`--stamp-token` and `--desk-config` (the advert `init` prints), `deskd run --witness URL --witness-token FILE
+--trust CID` per witness, `--trusted-proxy CIDR` on the desk and the witness when a proxy fronts them (so that the starter
+allowance is per client and not one bucket), and a back-up of each desk's wallet directory, key and `desk.db`.
+
+`python -m testnet.drills --out stamps.json --only paid_stamps` runs the drill below on a testnet of its own (`$H` and `$S` with
+four witnesses each, a desk per witness of `$S`) and records the evidence: the price asset, the one payment's transaction and
+its four outputs, the desks' balances (each desk holds exactly its price) and the stamps held after each step.
+`python -m testnet.preflight` also checks each advertised desk: reachable, its description agrees with its witness's `/v0/info`
+(desk key, witness key, price, stamp key), and one quote for one stamp comes back signed by the advertised key at the advertised
+price (`--no-desk-quote` skips the quote, which leaves an unpaid row that expires by itself).
+
+The commands the drill runs, in order. `$NET` is the testnet directory, `$H` and `$S` the two constellation ids, `$DIR` its
+directory file, `$PASSFILE` the passphrase of the buyers' wallets, `$TREASURY` and `$DESKPASS` the launcher's treasury wallet and
+its passphrase file, `$WORK` a scratch directory, `$ASSET` the price asset. Between the last two `buy-stamps` calls the drill
+kills one desk and restarts it with `SIGIL_DESK_CRASH_AT=after_receive_save` (the desk's test hook: it kills itself after
+saving a payment and before signing), so the next `buy-stamps` pays all four desks with one payment, three deliver and the
+fourth dies; the desk is then restarted normally and `--resume` finishes its order without paying again:
+
+<!-- stamps-drill:begin -->
+```sh
+python -m testnet.up --dir $NET --constellations 2 --witnesses 4 --stamps
+python -m testnet.preflight --registry $NET/registry.json --directory $DIR --allow-http
+python -m sigil.cli --wallet $WALLETS/ps-alice --passphrase-file $PASSFILE --directory $DIR init --home $S
+python -m sigil.cli --wallet $WALLETS/ps-alice --passphrase-file $PASSFILE --directory $DIR trust $H
+python -m sigil.cli --wallet $WALLETS/ps-bob --passphrase-file $PASSFILE --directory $DIR init --home $S
+python -m sigil.cli --wallet $WALLETS/ps-bob --passphrase-file $PASSFILE --directory $DIR trust $H
+python -m sigil.cli --wallet $WALLETS/ps-alice --passphrase-file $PASSFILE --directory $DIR address
+python -m sigil.cli --wallet $TREASURY --passphrase-file $DESKPASS --directory $DIR pay $WORK/ps-alice-address.json $ASSET 1000 --out $WORK/ps-funding.json
+python -m sigil.cli --wallet $WALLETS/ps-alice --passphrase-file $PASSFILE --directory $DIR receive $WORK/ps-funding.json --deep
+python -m sigil.cli --wallet $WALLETS/ps-alice --passphrase-file $PASSFILE --directory $DIR buy-stamps $S 3 --starter
+python -m sigil.cli --wallet $WALLETS/ps-alice --passphrase-file $PASSFILE --directory $DIR buy-stamps $S 1 --starter
+python -m sigil.cli --wallet $WALLETS/ps-alice --passphrase-file $PASSFILE --directory $DIR buy-stamps $S 2
+python -m sigil.cli --wallet $WALLETS/ps-bob --passphrase-file $PASSFILE --directory $DIR address
+python -m sigil.cli --wallet $WALLETS/ps-alice --passphrase-file $PASSFILE --directory $DIR pay $WORK/ps-bob-address.json $ASSET 10 --out $WORK/ps-payment.json
+python -m sigil.cli --wallet $WALLETS/ps-bob --passphrase-file $PASSFILE --directory $DIR receive $WORK/ps-payment.json --deep
+python -m sigil.cli --wallet $WALLETS/ps-alice --passphrase-file $PASSFILE --directory $DIR buy-stamps $S 1 --resume
+python -m sigil.cli --wallet $WALLETS/ps-alice --passphrase-file $PASSFILE --directory $DIR buy-stamps $S 2 --resume
+python -m testnet.down --dir $NET
+```
+<!-- stamps-drill:end -->
+
+   Record that the first `buy-stamps --starter` gives each of the four desks' allowance (3 stamps each, nothing paid) and the
+second is refused by every desk (`403`, with `retry_after`: the allowance is per client address and window); that the
+first paid `buy-stamps` returns **one** entry in `payments` with four outputs and `spent` of `4 x 2 x price`; that
+the payment to Bob spends one stamp at each witness of `$S`; and that after the desk died the wallet held `[2, 4, 4, 4]`
+stamps (one payment, three deliveries, an unfinished order that names its desk and says `paid: true`), then `[4, 4, 4, 4]` after
+`--resume` with the desks' balances at exactly `4 x price` each (no second charge). A payment shown to a desk after its quote
+expired is still honoured for `pay_grace` (default 12 hours, `/v0/desk/info`); after that the desk refuses with `quote expired`,
+the buyer keeps the order flagged `stuck` and the operator returns the coin by hand (there is no protocol refund).

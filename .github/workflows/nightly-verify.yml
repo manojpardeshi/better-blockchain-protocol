@@ -12,14 +12,6 @@ on:
       fuzz_seconds:
         description: "Seconds per fuzz target"
         default: "120"
-  # TEMPORARY: remove after the first green run on the PR
-  # A workflow with only schedule/workflow_dispatch triggers cannot be started before it is on
-  # the default branch; this runs it once on the pull request that changes it or what it runs.
-  pull_request:
-    paths:
-      - ".github/workflows/nightly-verify.yml"
-      - "rust/sigil-witness/fuzz/**"
-      - "rust/sigil-witness/proofs/**"
 
 permissions:
   contents: read
@@ -27,8 +19,8 @@ permissions:
 env:
   CARGO_TERM_COLOR: never
   CARGO_NET_RETRY: "5"
-  # 60 s per target on a pull request, the dispatch input or 120 s otherwise.
-  FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '60' || inputs.fuzz_seconds || '120' }}
+  # The dispatch input, or 120 s on the schedule.
+  FUZZ_SECONDS: ${{ inputs.fuzz_seconds || '120' }}
 
 jobs:
   fuzz:
