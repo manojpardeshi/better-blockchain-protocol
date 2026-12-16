@@ -37,7 +37,10 @@ def forget() -> None:
     real = auditor_mod.Auditor.__init__
 
     def __init__(self, key, network, policy, db_path, **kw):
-        real(self, key, network, policy, ":memory:", **kw)
+        import os
+        import tempfile
+        # a fresh, empty database at every start: what was signed before a restart is forgotten
+        real(self, key, network, policy, os.path.join(tempfile.mkdtemp(), "auditor.db"), **kw)
 
     auditor_mod.Auditor.__init__ = __init__
 
