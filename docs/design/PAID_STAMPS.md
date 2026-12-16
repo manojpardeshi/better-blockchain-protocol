@@ -554,6 +554,9 @@ named in section 11.
 16. **Measurement** (not code): run `research/stamp_cost_probe.py` and
     `rust_stamp_cost_probe.py` behind the desk to set `price.amount`
     (RELEASE_GATES B2).
+    **Done on sandbox hardware, still open on target hardware:** section 13 holds the
+    measured costs, the break-even price and the verdict on the defaults; they come from
+    `python3 bench/run_all.py` and `python3 bench/economics_report.py` (docs/BENCHMARKS.md).
 
 ## 11. Acceptance tests
 
@@ -689,8 +692,217 @@ Rust-dependent ones under `tests/integration/` using the existing
    STATUS round per consumed input in the ancestry; for long histories this is
    slow and could make the desk an amplification target. Recommendation: deep
    confirmation always on, bounded by the V1_SCOPE 5.1 limits; measure.
+   **Measured (section 13.5):** a payment with 1 000 hops of history costs the desk
+   62 ms to refuse and 121 ms of CPU to accept, against 2 ms and 7 ms at one hop;
+   the amplification is about 1:1 per hop the attacker has to build.
 5. **(Refunds.)** A paid, undeliverable purchase (witness dead for good) has no
    protocol refund. Recommendation: document it and refund manually.
 6. **(Price unit and denomination.)** Price is per stamp in one asset chosen by
    the operator; which asset a real deployment uses is a product and legal
    decision (RELEASE_GATES B4).
+7. **(Signing cost and the desk's quote storage; found by the measurements of section 13.)**
+   The witness signs a blinded value with plain `pow(m, d, n)` (4.6 ms Rust, 23 ms Python), 13 to 18
+   times the cost of honouring a stamp; signing with the CRT would be about four times faster
+   and needs the prime factors in the stamp sidecar. The desk saves its whole wallet on every quote,
+   so a quote costs more the more quotes are open (about 272 B each); appending would not. Both are
+   product changes outside the measurement task.
+
+## 13. Measured costs, the price, and whether the defaults hold
+
+This section answers task 16 with numbers. **Every number is from one core of a shared 4-vCPU
+sandbox that was 90% busy with other jobs** (docs/BENCHMARKS.md, top box): they are noisy lower
+bounds on throughput and the CPU figures are within about 10% run to run, but none is a
+target-hardware figure. **Every dollar figure also rests on assumptions about the outside world**,
+listed in 13.7; the code prints them with every result
+(`python3 bench/economics_report.py bench/results.json [--flag value ...]`, flags for every
+assumption). Where this section says "measured" it means a number in `bench/results.json`.
+
+### 13.1 What one stamp costs the witness and the attacker, by request class
+
+Measured on the witness's own socket, one core, plain HTTP, replayed bodies
+(BENCHMARKS "The reject path"). CPU is the witness's CPU per request. The dollar columns apply
+the assumed prices of 13.7: $0.04 per vCPU-hour, $0.08 per GB the witness sends, $0.05 per GB
+the attacker sends, $0.10 per GB-month of disk kept for 36 months, and a stamp price of 5 units
+of an asset worth $0.01 (the price is the operator's choice; 5 and $0.01 are placeholders).
+
+| Request class | Reply | Rust CPU | Python CPU | Witness cost per request | Attacker cost per request | Attacker / witness |
+|---|---|---:|---:|---:|---:|---:|
+| valid spend with a valid stamp | 200 | 352 µs | 1 260 µs | $1.1e-5 (99% is the 3.2 KB record kept) | $0.050 (price) | 4 400 |
+| valid stamp, wrong home ("burn") | 403 | 248 µs | 660 µs | $3.8e-7 (the 100 B redeemed serial) | $0.050 | 130 000 |
+| replayed stamp | 403 | 36 µs | 260 µs | $1.5e-8 | $7.1e-8 | 4.7 |
+| forged stamp | 403 | 140 µs | 400 µs | $1.6e-8 | $7.1e-8 | 4.4 |
+| no stamp | 403 | 32 µs | 260 µs | $1.5e-8 | $4.2e-8 | 2.8 |
+| not JSON | 400 | 20 µs | 240 µs | $1.7e-8 | $3.5e-8 | 2.1 |
+| over the rate limit | 429 | 20 µs | 240 µs | $1.6e-8 | $4.2e-8 | 2.6 |
+
+What this says:
+
+1. **The stamp does what it is for.** A request that carries a valid stamp costs the attacker
+   the price, about 4 400 times what it costs the witness at the placeholder price. A "burn"
+   (valid stamp, wrong home) is the same for the attacker and cheaper for the witness. The break-even
+   price (13.3) is so far below any price an honest payer would tolerate that cost recovery is
+   never the question; the price is a deterrent and a revenue decision.
+2. **The stamp does not price a request that has no valid stamp.** Replays, forgeries, missing
+   stamps, garbage and 429s cost the attacker only bandwidth, about 2 to 5 times what they cost the
+   witness, and both are around 10^-8 dollars. These are not priced at all; the defence is
+   throughput, not price. Over TLS the picture is the same, except that an unauthenticated handshake
+   costs the Rust witness 708 µs of CPU, so a flood of connection attempts is **17 times** dearer per
+   request than a flood on a kept-alive connection, and costs the client about the same
+   (client-side cost is not in the table).
+3. **How much one core absorbs.** From the CPU column, a Rust witness core can reject about
+   28 000 replays, 31 000 unstamped requests, 50 000 garbage or 429 replies and 7 100 forged
+   stamps per second (the load generator on this machine reached 10 000 to 16 000 per second, see
+   BENCHMARKS). At the default limit of 20 requests per second per client, **filling one core
+   takes about 1 400 clients sending unstamped or replayed requests, 2 500 sending garbage or
+   hitting the limit, and 355 sending forged stamps** (the costliest unpaid class, because of an
+   RSA verify). A valid-stamp flood costs the attacker the price and fills a core at 2 840 per
+   second, or 142 clients at the limit. A Python witness core has one eighth of that headroom
+   (1 260 µs per valid spend; 800 per second): **40 clients at the limit fill it**. The
+   per-client rate limit is therefore a per-client protection, not an aggregate one; sizing the
+   aggregate is a deployment question (13.7).
+4. **Selling a stamp is the expensive operation**, 13 times honouring one on the Rust witness
+   and 18 times on Python (plain `pow(m, d, n)` signing, no CRT: 4.6 ms and 23.2 ms). That is a
+   finding, not a recommendation made here: signing with the CRT would cut it roughly in four
+   and is a change to witness code; it is listed in the open questions.
+
+### 13.2 Buyer cost
+
+Per order of 64 stamps, in the harness (BENCHMARKS "Stamp desk"): the buyer blinds 64 values in
+15 to 19 ms, unblinds and verifies them in 44 to 54 ms and pays in 5 to 8 ms, **about 1.2 ms
+and 1.6 KB per stamp** (request 1.09 KB, reply 0.52 KB), and keeps a 566 B stamp. A payment needs
+one stamp per witness of the home per input, so for one input the buyer spends about 5 ms of
+CPU and 6 KB for a 4-witness home, about 9 ms and 11 KB for 7, and about 38 ms and 50 KB for 31.
+The stamp price is paid on top. The first payment of a deep coin costs the buyer one extra payment
+per desk (13.6).
+
+### 13.3 Break-even price
+
+The price at which the witness's marginal cost of one delivered stamp is covered:
+
+| | Rust witness | Python witness |
+|---|---:|---:|
+| Signing the stamp (CPU) | $5.1e-8 | $2.6e-7 |
+| The desk's CPU per stamp (64 per order) | $8.2e-9 | $9.8e-9 |
+| Honouring it later: CPU, reply, and **keeping the record** | $1.14e-5 | $1.54e-5 |
+| **Break-even per stamp** | **$1.15e-5** | **$1.56e-5** |
+| In units of an asset worth $0.01 | 0.0011 | 0.0016 |
+| Share of the honouring cost that is storage | 99.5% | 99.6% |
+
+**CPU is a rounding error; permanent storage is the cost.** The 3.2 KB (Rust) and 4.3 KB
+(Python) a spend leaves on disk, capitalised for the assumed 36 months, are the whole price.
+This is sensitive to the retention assumption: with compaction (docs/COMPACTION.md) or a
+shorter retention the break-even falls proportionally, and with the price of disk. Python's
+extra 2.1 KB per stamped input is unexplained (BENCHMARKS, "Storage").
+
+### 13.4 The starter allowance
+
+Defaults: 3 stamps per client key per 24 hours per desk; the client key is the IPv4 address, the
+IPv6 /64, or, behind `--trusted-proxy`, the address the trusted proxy saw in `X-Forwarded-For`.
+
+Each free stamp costs the witness its break-even, $1.15e-5 (Rust) or $1.56e-5 (Python). With
+N distinct client keys an attacker gets **3N free stamps a day** from each desk, at no cost
+to himself beyond the requests:
+
+| Distinct client keys | Free stamps / day (one desk) | Cost to the witness / day (Rust, Python) | Disk / day (Rust) | Signing CPU |
+|---:|---:|---:|---:|---:|
+| 1 000 | 3 000 | $0.03, $0.05 | 9.5 MB | 0.0002 core |
+| 100 000 | 300 000 | $3.5, $4.7 | 0.9 GB | 0.016 core |
+| 1 000 000 | 3 000 000 | $35, $47 | 9.5 GB | 0.16 core |
+| 10 000 000 | 30 000 000 | $346, $469 | 95 GB | 1.6 cores |
+
+* **IPv6 makes identities nearly free.** The key is a /64, and one /48 allocation has 65 536 of
+  them (196 608 free stamps a day, $2.3 a day); a /32 has 4.3 billion. IPv4 addresses cost money,
+  so the allowance is only as strong as the address space the attacker can reach; it is not a
+  Sybil defence and is not meant to be.
+* **The desk's own throughput is the ceiling, not the allowance.** A starter request costs the
+  desk 21.6 ms (Rust witness) to 81 ms (Python witness), almost all of it the witness signing
+  three stamps one after the other. One desk therefore hands out at most about 139 free stamps a
+  second (12 million a day, about $140 and 38 GB of disk a day) against a Rust witness, or about
+  37 a second (3.2 million a day) against a Python witness, however many addresses the attacker has.
+* **Behind `--trusted-proxy`** the analysis is the same with the proxy-reported address as the key.
+  Without it, a desk behind a reverse proxy sees the proxy's address for every client and gives
+  the whole world 3 free stamps a day; with it set too widely a client can choose its own key and the
+  allowance is unbounded (a network of every address is refused at start-up, which is the
+  right guard). Both are misconfigurations to check in the deployment guide.
+* **Verdict.** 3 per 24 hours is a bootstrap, not a quota worth defending: it admits a new user
+  to their first few payments at a cost of a fraction of a cent, and an abuser is bounded by the desk's
+  signing throughput and costs the witness about $1e-5 a stamp. Nothing measured says it is
+  wrong; no default changed. An operator who sees it abused has `--starter-count 0`.
+
+### 13.5 The desk's own exposure
+
+* **Quotes and open quotes.** A quote costs 2 to 4 ms with few open quotes and **rises with the number
+  open**, because each quote saves the whole wallet with an fsync: 4.6 ms at 1 000 open (Rust
+  witness run), 11.5 ms at 2 000, and at the 10 000 cap tens of milliseconds
+  (extrapolated; the wallet file grows 272 B per open quote, 2.7 MB at the cap). An attacker needs
+  1 250 client keys (8 per key) to fill the cap, then each quote costs the desk tens of ms of
+  disk work until the quotes expire (`quote_ttl` 900 s). That is a throttle on the desk, not a
+  loss of money. It is **not** clearly a wrong default, so `MAX_OPEN_TOTAL` is left alone;
+  appending one row instead of rewriting the wallet would remove the growth, and that is a code
+  change for the desk's owner, not for this task.
+* **A payment with a long history costs the desk to refuse.** A wrong amount is refused after
+  `verify_parcel`: 2 ms at one hop, 62 ms at 1 000 hops (a 301 KB, 122-transition payment) on
+  the Rust-witness desk, and the same history submitted again costs 58 ms again. Accepting it costs
+  121 ms of CPU and 424 STATUS calls to the home. The attacker pays the cost of building the
+  history (one real hop each), so the amplification is about 1:1 per hop, not a multiple; the
+  per-client rate limit is what bounds it. The desk's limits (2 000 transitions, 16 MiB) are not
+  reached by these figures.
+* **Capacity.** Each payment at the home needs one stamp per witness per input, so a witness's
+  desk must deliver **one stamp per payment per second of load** (not n): sold stamps per second
+  equals payments per second for a given witness.
+
+  | Payments per second at the home | Rust witness: signing CPU (share of a core) | Python witness |
+  |---:|---:|---:|
+  | 1 | 0.5% | 2.3% |
+  | 10 | 4.6% | 23% |
+  | 20 | 9.2% | 46% |
+  | 40 | 18% | 93% |
+  | 100 | 46% (of which honouring: 3.5%) | 232%: not possible, the daemon is one process |
+
+  A Rust witness core sells about 217 stamps a second and honours about 2 800, so if every payment
+  bought fresh stamps it would carry about 195 payments a second; a Python witness core about
+  40. The desk delivers at most about 130 stamps a second to a Rust witness (27 to a Python
+  one) because it sells them one request at a time; buyers who buy in advance in orders of 64 pay
+  one desk round of 0.5 s (2.4 s against Python).
+
+### 13.6 What a concurrent change will alter
+
+Another change is moving the buyer to **one multi-output payment for all desks** (one
+transition with an output per desk, instead of one payment per desk) and the launcher to start
+the desks. It changes, and these figures will move when it lands: the buyer's payment cost
+(today one `pay` of 5 to 8 ms per desk, so about 20 ms for 4 desks and 160 ms for 31), the size
+and verification cost of the payment the desk receives (the transition has an output per
+desk), and the deep-confirmation STATUS calls per payment. It does **not** change any witness
+figure (13.1, 13.3, 13.4) or the desk's signing time, which dominates an order. The harness
+here uses one desk, so its `orders` rows are unaffected for one desk.
+
+### 13.7 Verdict, and what is an assumption
+
+**Do the defaults hold?**
+
+* **Price.** There is no default price; the toy 5 units in this section and 0.02 in
+  docs/ECONOMICS.md are placeholders. By these measurements any price above about 0.002
+  units of a $0.01 asset covers the witness's cost; the choice is a trade between deterrent
+  and the cost to an honest payer, who pays one price per witness per input (4 times the price
+  for a 4-witness home, 31 times for 31). **No change.**
+* **Starter allowance of 3 per client per 24 h per desk.** It holds as a bootstrap and is bounded by
+  the desk's own signing throughput; it is Sybil-cheap over IPv6 and cheap everywhere to the extent
+  that addresses are. At about $1e-5 per stamp it is not worth tightening. **No change.**
+* **Rate limit of 20 requests per second per client (burst 100).** It holds per client; one core absorbs
+  about 1 400 to 2 500 such clients of unpaid traffic and 355 of forged stamps (Rust), 40 clients of
+  valid spends on a Python witness. It is off on loopback by design. **No change**, and operators of
+  Python witnesses should read BENCHMARKS before exposing one. The risk that matters for the
+  desk is the open-quote rewrite above.
+* **Nothing measured showed a default clearly wrong**, so none was changed.
+
+**Assumptions about the outside world** (none is measured here; each is a flag of
+`bench/economics_report.py`): the price of a vCPU-hour ($0.04), of egress ($0.08 per GB), of the
+attacker's bandwidth ($0.05 per GB), of disk ($0.10 per GB-month) and how long a record is kept
+(36 months, which sets the break-even); what one unit of the price's asset is worth ($0.01) and the
+price itself (5); that 3 free stamps per client key per day is what the operator configures; that
+attackers can obtain address space at the rate of 13.4; and that the hardware is a core like the
+sandbox's. **Measured on this machine only:** CPU per request, bytes per request and per stamp,
+signing times, durable bytes per input, orders, desk and buyer times.
+
+**Not measured:** target hardware; real networks; concurrent buyers against one desk; a desk
+with 10 000 open quotes; a witness under a mix of honest and attack traffic at once.

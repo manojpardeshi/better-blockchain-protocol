@@ -156,6 +156,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
               mock.patch.object(run_all, "rust", return_value=measurements) as rust,
               mock.patch.object(run_all, "sh", return_value=measurements) as python_child,
               mock.patch.object(run_all, "http_server"),
+              mock.patch.object(run_all, "cost_suite", return_value={}),
               mock.patch.object(run_all, "write_results"),
               mock.patch.object(sys, "stdout", new_callable=io.StringIO)):
             run_all.main()

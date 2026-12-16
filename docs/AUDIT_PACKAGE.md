@@ -370,10 +370,21 @@ the documents and the code, not from an outside review; the order reflects
    than `n - q` unreachable members, and an owner who equivocated leaving a
    sigil contested (Bug 1 fix, "cost is liveness"). Dead-man timing (SPEC §5.5
    L1 to L3) is argued and tested, not proved.
-9. **Economic parameters, unmeasured.** Stamp price, starter allowance, bond
-   size, auditor count and independence, and the 0.5 haircut in the exposure
-   rule are proposals. [ECONOMICS.md](ECONOMICS.md) is a worksheet; the stamp
-   cost probe has not been run on target hardware. Bonds cover equivocation
+9. **Economic parameters, measured only in a sandbox.** Stamp price, starter
+   allowance, bond size, auditor count and independence, and the 0.5 haircut in
+   the exposure rule are proposals. [ECONOMICS.md](ECONOMICS.md) is a worksheet.
+   The costs behind them were measured once, on a shared 4-vCPU sandbox that was
+   90% busy ([BENCHMARKS.md](BENCHMARKS.md), `bench/results.json`): a stamp
+   costs a witness about 1.2e-5 dollars to sell and honour, nearly all of it
+   storage; a Rust core absorbs 28 000 to 50 000 unpaid rejects a second and
+   sells 217 stamps a second; the starter allowance and the 20-requests-a-second
+   limit were judged against those figures without a change
+   ([design/PAID_STAMPS.md](design/PAID_STAMPS.md) section 13), and a worked bond
+   scenario shows a $25 000 bond per witness deterring the assumed flow only at
+   31 witnesses ([design/BONDS.md](design/BONDS.md) section 12). The dollar
+   figures rest on assumed prices of compute, disk and the asset, and on an
+   assumed detection time; the stamp cost probe has not been run on target
+   hardware. Bonds cover equivocation
    only. A corrupt quorum's cheapest double spend needs `2q - n` witnesses and
    nothing in the code prices that against the value at a home.
 10. **Deep confirmation is optional.** Long-range forgery by retired keys is
@@ -502,11 +513,18 @@ not infer that it works.
   other than library code, equivocation seen by victims who never compare
   notes (detection needs one wallet to see both votes: BONDS §5.1), and a drill
   by the external parties gate B2 asks for.
-* **Stamp cost and economics have not been measured on target hardware.**
-  `research/stamp_cost_probe.py` and `rust_stamp_cost_probe.py` exist and are
-  unit-tested; no pilot-hardware numbers exist. The published benchmarks
-  measure votes without stamps, were taken before the dalek upgrade, and use
-  batch verification for the Rust "batch" columns.
+* **Stamp cost and economics have been measured only in a noisy sandbox, not on
+  target hardware.** `research/stamp_cost_probe.py` and
+  `rust_stamp_cost_probe.py` exist and are unit-tested; no pilot-hardware
+  numbers exist. BENCHMARKS.md was rewritten against the current tree (TLS, the
+  dalek 3 upgrade, single verification by default, stamps, the desk, the reject
+  path, dossier memory, store growth and cold start; `python3 bench/run_all.py`).
+  It states that the machine was shared and loaded (load average 10 to 16, all
+  four CPUs 93% busy), so its throughput figures are lower bounds; its CPU per
+  request is stable to about 10%. Two things are not reproducible: the
+  memory-store HTTP row (dropped; `--unsafe-memory-store` witnesses no longer
+  join a constellation, so the load generator cannot address them) and the 600 s
+  soak table (kept, marked stale).
 * **A chaos run, a full integration run and the formal run on the candidate
   commit** have to be produced by the release coordinator; the figures in
   VERIFICATION §4c are from earlier commits.

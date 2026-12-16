@@ -6,6 +6,21 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- A cost suite (`python3 bench/run_all.py --suite costs`, folded into the default run; `--quick` for a
+  smoke run) and `bench/economics_report.py`. It measures, on one pinned core and with machine, load and
+  raw samples recorded in `bench/results.json`: SPEND over plain HTTP and TLS for both daemons (with and
+  without `--batch-verify`, 4 to 31 witnesses), the reject path by request class (valid, replayed,
+  missing, forged and burned stamps, garbage, 429), stamp primitives, the stamp desk (quote, order,
+  starter, payment depth, open quotes) and the buyer, holder-side dossier verification and memory by
+  depth and committee size, store growth per input, cold start at 10^3 to 10^5 records, payment latency
+  by committee size, and one auditor claim. `sigil-bench http` gained TLS (`--tls-ca`), a replay mode for
+  recorded bodies (`--bodies`) with a status tally, byte counts and more percentiles; `micro` gained stamp
+  primitives; `bench_python.py dossier` takes `--witnesses`. `tests/test_benchmark_costs.py` runs the
+  suite at toy sizes and checks only the shape of the JSON.
+- `docs/design/PAID_STAMPS.md` section 13 and `docs/design/BONDS.md` section 12: the stamp-pricing and
+  bond-sizing scenarios with measured costs, the break-even price, the starter allowance for N identities,
+  desk capacity, a worked bond scenario, and the verdict on the defaults (none changed). Assumptions about
+  the outside world are listed and are flags of `bench/economics_report.py`.
 - Fuzz targets `server_router` (the real router with the admin/public listener gate, the admin and
   stamp tokens and percent-encoded paths), `store_open` (the store-open and record-restore path on
   arbitrary rows) and `bonds_body` (the `GET /v0/bonds` file read), and `rust/sigil-witness/proofs/kani.sh`.
@@ -78,6 +93,14 @@ All notable changes to this project are documented in this file. The format is b
   applies the policy limits to bond files.
 
 ### Changed
+- `docs/BENCHMARKS.md` was rewritten from a re-run on the current tree. It says at the top that the
+  figures are noisy lower bounds from a loaded shared sandbox, reports medians with ranges, replaces
+  the figures that predated TLS, `ed25519-dalek` 3, single verification by default, validation limits
+  and the store-init changes, and marks the 600 s soak table stale. `bench/run_all.py` gained
+  `--suite all|classic|costs`; the memory-store HTTP configuration was removed because
+  `--unsafe-memory-store` witnesses no longer join a constellation (so the 6 941 votes/s figure of the old
+  page cannot be reproduced). `bench/economics_report.py` is the single place that turns the JSON into
+  dollars.
 - The Rust witness and standby verify each signature on its own by default, so they accept
   exactly the signatures the Python reference accepts. `--batch-verify` opts into Ed25519
   batch verification; `--no-batch-verify` is accepted and does nothing.
