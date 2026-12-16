@@ -49,8 +49,13 @@ witness (TLS, admin listener, supervised restarts) start from the
    to 20 requests per second per observed client with a burst of 100. Do not
    pass `--rate-limit 0` to an exposed daemon unless the front end enforces
    its own limits. A reverse proxy can make every request appear to come from
-   one address; apply limits at the proxy and review
-   [admission control](WIRE.md#admission-control). The current
+   one address; either apply limits at the proxy, or start the daemon (and the
+   stamp desk) with `--trusted-proxy CIDR` for the proxy's address so that the
+   `X-Forwarded-For` header the proxy sets names the client (the proxy must
+   append the real peer and be the only route to the daemon; see
+   [admission control](WIRE.md#admission-control)). Clients themselves never
+   use `HTTP_PROXY`-style variables, follow redirects or honour `Alt-Svc`;
+   if a proxy is needed it belongs in the network path. The current
    `--stamps` flag does not establish pricing by itself: `/v0/sell_stamp` is
    an operator call (it needs `--admin-token` or `--stamp-token`), and prices
    exist only if you run the stamp desk (`python -m sigil.deskd`, WIRE.md

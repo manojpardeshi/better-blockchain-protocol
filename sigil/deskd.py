@@ -5,7 +5,7 @@
     python -m sigil.deskd run  --wallet DIR --directory dir.json --key desk.key --db desk.db \\
                                --witness URL --witness-token FILE [--witness-admin-url URL] \\
                                --public-url URL --price ASSET:AMOUNT [--host H --port P] [--passphrase-file F]
-                               [--tls-cert F --tls-key F | --insecure-http] [--ca-file F]
+                               [--tls-cert F --tls-key F | --insecure-http] [--ca-file F] [--trusted-proxy CIDR ...]
 
 ``init`` creates the desk's wallet, its Ed25519 key and its database, and prints the ``desk``
 object the witness advertises (``witnessd run --desk-config``). ``run`` serves quotes and
@@ -26,7 +26,7 @@ from . import cli, wallet_store
 from .desk import Desk, DeskConfigError, DeskServer, DeskStore
 from .ratelimit import DEFAULT_BURST
 from .server import RemoteWitness, require_secure_exposure
-from .witnessd import _rate, generate_key, load_key
+from .witnessd import _proxy_cidr, _rate, generate_key, load_key
 
 LOCK = ".desk.lock"
 
@@ -104,7 +104,8 @@ def run(args) -> None:
                 raise SystemExit(f"sigil.deskd: {e}") from None
             recovered = desk.recover()
             server = DeskServer(desk, args.host, args.port, rate_limit=args.rate_limit, rate_burst=args.rate_burst,
-                                tls_cert=args.tls_cert, tls_key=args.tls_key)
+                                tls_cert=args.tls_cert, tls_key=args.tls_key,
+                                trusted_proxies=args.trusted_proxy)
             stopping = []
             signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
             signal.signal(signal.SIGINT, lambda *_: stopping.append(1))
@@ -160,6 +161,9 @@ def main(argv=None) -> None:
     r.add_argument("--tls-cert", metavar="FILE")
     r.add_argument("--tls-key", metavar="FILE")
     r.add_argument("--insecure-http", action="store_true")
+    r.add_argument("--trusted-proxy", metavar="CIDR", action="append", default=[], type=_proxy_cidr,
+                   help="a reverse proxy (an IP network, repeatable) whose X-Forwarded-For names the client "
+                        "for the rate limit and the starter allowance; ignored from any other peer")
     r.add_argument("--ca-file", metavar="FILE", help="CA bundle for an https:// witness")
 
     args = p.parse_args(argv)

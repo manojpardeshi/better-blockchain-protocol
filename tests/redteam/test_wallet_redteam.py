@@ -168,6 +168,18 @@ class Wal5KeysSwap(WalletCase):
             self.assertIn("keys", err["message"])
         self.assertEqual(json.load(open(self.keys)), {}, "nothing was written back")
 
+    def test_a_plaintext_copy_of_the_right_keys_is_refused_too(self):
+        """Mutation check: the first test above is also caught by the missing-key check, so it did not pin the
+        rule that a wallet recorded as encrypted never loads a plaintext keys file, whatever it holds."""
+        self.run_cli("alice", "address")
+        w = wallet_store.load(self.path("alice"), cli._network(self.directory), PASS)
+        with open(self.keys, "w") as f:
+            json.dump(dict(w.seeds), f)                  # every key the wallet has, in the clear
+        self.assertTrue(w.seeds)
+        err = self.run_cli("alice", "balance", self.usd, ok=False)
+        self.assertIn("keys", err["message"])
+        self.assertNotIn("ct", json.load(open(self.keys)), "nothing was written back")
+
     def test_a_stale_keys_file_missing_a_key_a_holding_needs_is_refused(self):
         self.run_cli("alice", "address")                 # a key is created and given out
         stale = json.load(open(self.keys))
@@ -263,3 +275,35 @@ class Dos1BondFileLimits(unittest.TestCase):
                 f.write('{"ref": {}, "dossier": {"pad": "' + "x" * (lim.max_bytes + 10) + '"}}')
             with self.assertRaises(cli.CliError):
                 cli._load_entry(p, lim)
+
+    def test_the_file_size_is_judged_before_the_file_is_read(self):
+        """Mutation check: a file over the limit whose dossier part is small is caught by the file-size check alone."""
+        import tempfile
+
+        from sigil.validate import Limits
+        lim = Limits()
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "bond.json")
+            with open(p, "w") as f:
+                f.write('{"ref": {}, "dossier": {"transitions": {}, "seals": {}, "charters": {}}, "pad": "'
+                        + "x" * (lim.max_bytes + 10) + '"}')
+            with self.assertRaises(cli.CliError) as e:
+                cli._load_entry(p, lim)
+            self.assertIn("max_bytes", str(e.exception))
+
+    def test_the_dossier_is_parsed_under_the_limits_whatever_the_file_size(self):
+        """Mutation check: a compact file just under the limit whose dossier, as parsed and re-serialised,
+        is over it is caught by ``Dossier.from_json``'s own size check."""
+        import tempfile
+
+        from sigil.validate import Limits
+        lim = Limits()
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "bond.json")
+            n = int(lim.max_bytes * 0.92 / 2)             # "1," per element: 2 bytes compact, 3 once re-serialised
+            with open(p, "w") as f:
+                f.write('{"ref":{},"dossier":{"transitions":{},"seals":{},"charters":{},"pad":[' + ",".join(["1"] * n) + "]}}")
+            self.assertLess(os.path.getsize(p), lim.max_bytes)
+            with self.assertRaises(cli.CliError) as e:
+                cli._load_entry(p, lim)
+            self.assertIn("max_bytes", str(e.exception))

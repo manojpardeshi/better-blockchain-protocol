@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- `--trusted-proxy CIDR` (repeatable) on `witnessd run|standby`, `sigil-witness run|standby` and `sigil.deskd`: behind a proxy you operate, the client for the rate limit and the starter allowance is read from `X-Forwarded-For` (docs/WIRE.md, admission control).
+- Shared TLS name-case table run against both stacks, a dossier cost benchmark, and tests for hostile certificates, directories and a malicious stamp desk.
 - `containers` CI job: builds both Dockerfiles, runs the four-witness compose lifecycle (now also a deleted
   data volume that is refused and not re-created, with quorum intact), the Rust image and the one-operator
   compose template (TLS, admin listener, healthcheck, restart, SIGKILL, lost volume), and the Rust systemd unit
@@ -34,6 +36,7 @@ All notable changes to this project are documented in this file. The format is b
   even for an equivocation that happened while the bond had more. The horizon is now judged at the time
   `f + 1` members other than the accused attest (`Auditor._attested_time`); an equivocation inside the last
   90 days is still refused. BONDS.md section 11.
+- Red-team pass (docs/AI_THREAT_MODEL.md section 3.2): the buyer delivers a resumed paid order only to the desk whose key signed its quote (DESK-10); the Python clients no longer accept a certificate with only a common name (TLS-2); member URLs with user info, backslashes, whitespace, zone ids, empty ports, queries or fragments are refused in the Python clients and the Rust prober (NET-1); a directory refuses an `admin` entry that names no member, duplicates, or a plain-http admin URL for an https member, and an unusable `ca` (NET-2, NET-3). Regression tests for the first pass's fixes were strengthened where a mutation survived, and `tests/test_mutants.py` keeps the check.
 - `deploy/README.md`: the documented first start did not work as written (`/etc/sigil-witness` was 0750 root so
   the service could not read `registry.json`; `init-store` ran as a user that cannot create `/var/lib/sigil-witness`
   or read the root-only credentials). Steps corrected: the directory is 0755, the credentials directory 0700, and

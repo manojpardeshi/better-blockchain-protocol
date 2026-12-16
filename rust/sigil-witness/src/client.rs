@@ -204,6 +204,20 @@ pub fn post(url: &str, method: &str, body: &Json, timeout: Duration) -> Result<J
 /// timeouts, so a member trickling bytes (handshake, status line, headers or body) cannot hold
 /// the prober.
 pub fn post_with(url: &str, method: &str, body: &Json, timeout: Duration, tls: Option<&TlsConfig>) -> Result<Json, String> {
+    post_to(url, method, body, timeout, tls, None)
+}
+
+/// [`post_with`], connecting to `connect_to` instead of resolving the URL's host: the URL still
+/// decides the name the certificate must cover and the `Host` header. For tests that need to
+/// present an arbitrary name (`tests/tls_names.rs`) without a resolver; the daemons never pass one.
+pub fn post_to(
+    url: &str,
+    method: &str,
+    body: &Json,
+    timeout: Duration,
+    tls: Option<&TlsConfig>,
+    connect_to: Option<SocketAddr>,
+) -> Result<Json, String> {
     let deadline = Instant::now() + timeout * REPLY_DEADLINE;
     let (secure, rest) = match (url.strip_prefix("http://"), url.strip_prefix("https://")) {
         (Some(rest), _) => (false, rest),
@@ -211,7 +225,10 @@ pub fn post_with(url: &str, method: &str, body: &Json, timeout: Duration, tls: O
         _ => return Err(format!("{url}: only http:// and https:// URLs are supported")),
     };
     let hostport = rest.split('/').next().unwrap_or(rest);
-    let addrs = hostport.to_socket_addrs().map_err(|e| format!("{url}: {e}"))?;
+    let addrs: Vec<SocketAddr> = match connect_to {
+        Some(addr) => vec![addr],
+        None => hostport.to_socket_addrs().map_err(|e| format!("{url}: {e}"))?.collect(),
+    };
     let tcp = connect_any(url, addrs, deadline, timeout)?;
     let mut s = if secure {
         let config = match tls {

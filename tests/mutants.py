@@ -1,0 +1,104 @@
+"""Mutation check of the regression tests of the first red-team pass (docs/AI_THREAT_MODEL.md section 3.2).
+
+Each mutant switches one fix off in memory (``mutate_source`` rewrites a function's source, as
+``tests/crash_sweep.py`` does for the store) and names the regression test that must then FAIL.
+``python -m tests.mutants NAME TEST_ID`` applies the mutant and runs that test; the exit status is the
+test's: a mutant is caught when it is non-zero. ``tests/test_mutants.py`` runs every one in a child process.
+Nothing on disk is changed.
+"""
+
+import sys
+import unittest
+
+from tests.crash_sweep import mutate_source
+
+
+def _desk():
+    from sigil.desk import Desk
+    return Desk
+
+
+def _m(cls_path: str, method: str, old: str, new: str):
+    def apply():
+        mod, name = cls_path.rsplit(".", 1)
+        cls = getattr(__import__(mod, fromlist=[name]), name)
+        mutate_source(cls, method, old, new)
+    return apply
+
+
+def _module_function(mod: str, fn: str, old: str, new: str):
+    import importlib
+    import inspect
+    import textwrap
+
+    def apply():
+        m = importlib.import_module(mod)
+        src = textwrap.dedent(inspect.getsource(getattr(m, fn)))
+        if src.count(old) != 1:
+            raise SystemExit(f"mutant: {old!r} occurs {src.count(old)} times in {mod}.{fn}")
+        ns: dict = {}
+        exec(compile(src.replace(old, new), m.__file__, "exec"), vars(m), ns)
+        setattr(m, fn, ns[fn])
+    return apply
+
+
+R = "tests.redteam."
+MUTANTS = {
+    # name: (finding, mutation, test that must fail)
+    "desk1_no_quote_lock": ("DESK-1", _m("sigil.desk.Desk", "quote", "with self._quote_lock:", "if True:"),
+                            R + "test_desk_redteam.Desk1QuoteCapRace"),
+    "desk3_learn_every_charter": ("DESK-3", _m(
+        "sigil.desk.Desk", "_take_payment",
+        "dossier.charters = {c: ch for c, ch in dossier.charters.items() if c in trusted}", "pass"),
+        R + "test_desk_redteam.Desk3RegistryGrowth"),
+    "desk4_keep_unpaid_keys": ("DESK-4", _m("sigil.desk.Desk", "_forget_stale_quotes",
+                                           "stale = self.store.stale_unpaid(now)", "stale = []"),
+                               R + "test_desk_redteam.Desk4QuoteKeyGrowth"),
+    "desk5_no_prechecks": ("DESK-5", _m("sigil.desk.Desk", "_within_limits",
+                                        "    lim = self.wallet.policy.limits\n",
+                                        "    return True\n    lim = self.wallet.policy.limits\n"),
+                           R + "test_desk_redteam.Desk5LimitsReconciled"),
+    "desk5_charter_chains_unbounded": ("DESK-5", _m("sigil.desk.Desk", "_within_limits",
+                                                    "len(dossier.charters) > lim.max_charter_chains", "False"),
+                                       R + "test_desk_redteam.Desk5LimitsReconciled"),
+    "desk6_no_body_budget": ("DESK-6", _m("sigil.desk.DeskServer", "__init__", "if not server.budget.take(n):",
+                                          "if False:"),
+                             R + "test_desk_redteam.Desk6BodyBudget"),
+    "wal1_unbounded_archive": ("WAL-1", _module_function("sigil.cli", "_read_archive",
+                                                         "if m.issparse() or m.size > MAX_ARCHIVE_BYTES or claimed > MAX_ARCHIVE_BYTES:",
+                                                         "if False:"),
+                               R + "test_wallet_redteam.Wal1HugeArchiveMember"),
+    "wal5_plaintext_keys_accepted": ("WAL-5", _module_function(
+        "sigil.wallet_store", "_restore", 'if state.get("keys_encrypted") is True and not is_envelope(seeds):',
+        "if False:"), R + "test_wallet_redteam.Wal5KeysSwap"),
+    "wal5_stale_keys_accepted": ("WAL-5", _module_function("sigil.wallet_store", "_restore", "        if lost:",
+                                                           "        if False:"),
+                                 R + "test_wallet_redteam.Wal5KeysSwap"),
+    "wal6_leaky_utf8_error": ("WAL-6", _module_function(
+        "sigil.cli", "_read_secret_file", 'raise CliError(f"{path} is not valid UTF-8") from None',
+        'raise CliError(f"{path}: {sys.exc_info()[1]}") from None'),
+        R + "test_wallet_redteam.Wal6PassphraseHygiene"),
+    "dos1_no_size_check": ("DOS-1", _module_function("sigil.cli", "_load_entry",
+                                                     "limits.check_size_of(os.path.getsize(path))", "pass"),
+                           R + "test_wallet_redteam.Dos1BondFileLimits"),
+    "dos1_no_shape_limits": ("DOS-1", _module_function("sigil.cli", "_load_entry",
+                                                       'Dossier.from_json(json.dumps(obj["dossier"]), limits)',
+                                                       'Dossier.from_json(json.dumps(obj["dossier"]))'),
+                             R + "test_wallet_redteam.Dos1BondFileLimits"),
+    "bond4_signs_one_claim_for_ever": ("BOND-4", _m("sigil.auditor.Auditor", "_sign",
+                                                    "elif row[1] is not None and now > row[1] + self.max_skew:",
+                                                    "elif False:"),
+                                       R + "test_bonds_redteam.Bond4WithheldClaim"),
+}
+
+
+def main(name: str, test_id: str) -> int:
+    MUTANTS[name][1]()
+    suite = unittest.defaultTestLoader.loadTestsFromName(test_id)
+    result = unittest.TextTestRunner(verbosity=0, stream=open("/dev/null", "w")).run(suite)
+    print(f"{name}: ran {result.testsRun}, failures {len(result.failures)}, errors {len(result.errors)}")
+    return 0 if result.wasSuccessful() else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1], sys.argv[2]))

@@ -207,6 +207,27 @@ class Desk5LimitsReconciled(unittest.TestCase):
         refused(dict(d, seals=dict(d["seals"], **{key: fat})))
         self.assertEqual(calls, [], "all refused before the verifier ran")
 
+    def test_desk_refuses_more_charter_chains_than_the_limit_before_any_verification(self):
+        """Mutation check: the chain-count bound was untested (only versions per chain were)."""
+        from sigil.validate import Limits
+        w = DeskWorld(self)
+        w.wallet.policy.limits = Limits(max_charter_chains=1)
+        q = w.desk.quote(w.new_id(), 1)
+        payment = w.pay(q)
+        _, _, b = blinded_batch(w.public, 1)
+        calls = []
+        real = w.wallet.verifier.verify_parcel
+        w.wallet.verifier.verify_parcel = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+        d = payment["dossier"]
+        self.assertGreaterEqual(len(d["charters"]), 1)
+        cid, chain = fake_genesis_chain(9)
+        crowded = dict(d, charters=dict(d["charters"], **{cid: chain}))
+        self.assertGreater(len(crowded["charters"]), 1)
+        with self.assertRaises(Refused) as e:
+            w.desk.purchase(q["purchase_id"], dict(payment, dossier=crowded), hexes(b))
+        self.assertIn("payment too large", str(e.exception))
+        self.assertEqual(calls, [])
+
 
 class Desk6StarterIdentity(unittest.TestCase):
     """Property: what identifies a starter client (CHECKED, HOLDS): the transport address (an IPv6 /64,

@@ -31,7 +31,7 @@ from .crypto import KeyPair, verify
 from .encoding import MAX_DEPTH, digest, portable
 from .gossip import MAX_CHAIN
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
-                        ConnectionLimiter, RateLimiter, client_key, is_loopback)
+                        ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
 from .server import _HTTPServer, tls_server_context
 from .stamps import parse_hex
 from .validate import Dossier, InvalidDossier
@@ -606,12 +606,15 @@ class DeskServer:
     """Serves one ``Desk`` over HTTP (docs/WIRE.md "Stamp desk"), with the witness server's admission control.
 
     ``rate_limit`` is requests per second per client (``None``: ``DEFAULT_RATE`` off loopback, none on
-    loopback; ``0``: none); ``tls_cert`` and ``tls_key`` make the listener speak HTTPS.
+    loopback; ``0``: none); ``tls_cert`` and ``tls_key`` make the listener speak HTTPS. ``trusted_proxies``
+    (CIDR strings, ``--trusted-proxy``) are reverse proxies whose ``X-Forwarded-For`` names the client for the
+    rate limit and the starter allowance (``sigil.ratelimit.TrustedProxies``); from any other peer the header
+    is ignored.
     """
 
     def __init__(self, desk: Desk, host: str = "127.0.0.1", port: int = 0, *, rate_limit: float | None = None,
                  rate_burst: int = DEFAULT_BURST, tls_cert: str | None = None, tls_key: str | None = None,
-                 max_body_bytes_in_flight: int = MAX_PURCHASE_BYTES_IN_FLIGHT):
+                 max_body_bytes_in_flight: int = MAX_PURCHASE_BYTES_IN_FLIGHT, trusted_proxies=()):
         from http.server import BaseHTTPRequestHandler
         if (tls_cert is None) != (tls_key is None):
             raise ValueError("tls_cert and tls_key go together")
@@ -621,6 +624,7 @@ class DeskServer:
         if rate_limit is None:
             rate_limit = 0 if is_loopback(host) else DEFAULT_RATE
         self.limiter = RateLimiter(rate_limit, rate_burst) if rate_limit > 0 else None
+        self.proxies = TrustedProxies(trusted_proxies)  # --trusted-proxy: whose X-Forwarded-For is believed
         server = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -639,7 +643,8 @@ class DeskServer:
                 super().handle()
 
             def _client(self) -> str:
-                return client_key(self.client_address[0])
+                return client_key(server.proxies.client(self.client_address[0],
+                                                        self.headers.get_all(FORWARDED_HEADER, [])))
 
             def _admitted(self, body: bool) -> bool:
                 if server.limiter is None:
@@ -724,7 +729,7 @@ class DeskServer:
                     pass
 
         conns = ConnectionLimiter(MAX_CONNECTIONS, MAX_CLIENT_CONNECTIONS if self.limiter is not None else None)
-        self.httpd = _HTTPServer((host, port), Handler, conns, tls)
+        self.httpd = _HTTPServer((host, port), Handler, conns, tls, proxies=self.proxies)
         self._thread = None
 
     @property

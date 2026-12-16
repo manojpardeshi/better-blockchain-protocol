@@ -157,7 +157,7 @@ those documents; reproduce them with the commands in section 7.
 
 | Claim | Evidence | Does **not** establish |
 |---|---|---|
-| **C11.** The first review (7 findings) and the second pass over the stamp desk, bonds, listeners, wallet and limits (15 findings) are fixed, each with a regression test that failed without the fix. | AI_THREAT_MODEL §3 and §3.1; `tests/redteam/` and the files named there; a randomised explorer ran about 360,000 witness-level steps and 4,466 wallet-level operations with no violation inside the fault bound and a double spend at `f + 1` as expected (§4 of that document, at an earlier commit). | It is an **internal** review by the authors' tooling: not independent, and not a substitute for gate B3. It reached the places it looked. §3.1 lists what was **not reached**: no desk-side expiry grace; behind a reverse proxy all clients share one starter allowance; the scrypt cost floor is accepted as is; a claim with `claimer_bps` of 10000 is unsignable; the bonds `dossier` is unsigned (bounded since DOS-1); `deep_confirm` under the desk's wallet lock is heavy for a long history; super-linear dossier shapes were probed but not exhaustively; **TLS name-verification edge cases (IP SANs, wildcard, embedded NUL), directory `ca` path handling and mixed-scheme directories were not tested beyond the existing tests.** |
+| **C11.** The first review (7 findings) and the second pass over the stamp desk, bonds, listeners, wallet and limits (15 findings) and the third pass over transport clients, directories, the desk buyer and proxies (6 items) are fixed, each with a regression test that failed without the fix. | AI_THREAT_MODEL §3, §3.1 and §3.2 (which adds a Python/Rust TLS parity table, a dossier cost benchmark and a mutation check of the §3.1 fixes, `tests/test_mutants.py`); `tests/redteam/` and the files named there; a randomised explorer ran about 360,000 witness-level steps and 4,466 wallet-level operations with no violation inside the fault bound and a double spend at `f + 1` as expected (§4 of that document, at an earlier commit). | It is an **internal** review by the authors' tooling: not independent, and not a substitute for gate B3. It reached the places it looked. §3.1 lists what was **not reached**: no desk-side expiry grace; behind a reverse proxy all clients share one starter allowance unless `--trusted-proxy` is set (§3.2); the scrypt cost floor is accepted as is; a claim with `claimer_bps` of 10000 is unsignable; the bonds `dossier` is unsigned (bounded since DOS-1); `deep_confirm` under the desk's wallet lock is heavy for a long history; super-linear dossier shapes were probed but not exhaustively; **§3.2 reached TLS name verification, directory `ca` and `admin` handling and mixed-scheme directories; it did not cover SHA-1/MD5 certificates, revocation, an unsigned desk advert over plain http, or a quote that does not bind the blinded values.** |
 
 ### 4.7 Claims about the newer, less-tested features
 
@@ -219,6 +219,17 @@ can be re-read with its reproduction.
 | WAL-1 | Low-Medium | `cli.py` | A sparse tar member in `restore` caused an uncaught `MemoryError`. |
 | DOS-1 | Low-Medium | `cli.py` | `claim-bond --bond` parsed a stranger's dossier with no limits. |
 | WAL-6 | Low | `cli.py` | A non-UTF-8 passphrase file leaked a byte and its position. |
+
+### 5.2a Third red-team pass (AI_THREAT_MODEL section 3.2): 5 findings fixed, 1 feature added
+
+| ID | Severity | Where | Summary |
+|---|---|---|---|
+| DESK-10 | Medium | `stampdesk_client.py` | A paid order was resumed against whatever desk the witness advertised, whoever signed the quote. |
+| TLS-2 | Medium | `server.py` | Python clients accepted a CN-only certificate with no SAN; Rust did not. |
+| NET-1 | Low-Medium | `server.py`, `probe_url.rs` | Ambiguous member URLs (user info, backslash, whitespace, zone id, empty port) accepted. |
+| NET-2 | Low-Medium | `server.py` | Directory `admin` map: https member with http admin URL, unmatched or duplicate entries. |
+| NET-3 | Low | `server.py` | An unusable directory `ca` was accepted at load. |
+| PROXY-1 | Low-Medium | both daemons, desk | `--trusted-proxy CIDR` with `X-Forwarded-For`, so clients behind a proxy are not one bucket. |
 
 ### 5.3 Formal-verification findings (VERIFICATION section 4)
 
@@ -344,9 +355,12 @@ the documents and the code, not from an outside review; the order reflects
    the `init` marker, legacy stores counting as initialised when they hold a
    joined identity), and [OPERATOR_TESTNET.md](OPERATOR_TESTNET.md) "Lost
    store". More than `n - q` lost stores has no protocol recovery.
-7. **TLS name verification and listener separation.** Not red-teamed beyond
-   TLS-1: IP SANs, wildcard and embedded-NUL certificates, the directory `ca`
-   field, mixed `http`/`https` directories. The operator listener split is a
+7. **TLS name verification and listener separation.** Red-teamed in
+   AI_THREAT_MODEL §3.2 with throwaway CAs (51 hostile-certificate cases run
+   against every Python client and the Rust prober, one shared table; three
+   benign, fail-closed differences are listed there; CN-only acceptance in the
+   Python clients was found and fixed). Not covered: SHA-1 and MD5 certificates,
+   revocation. The operator listener split is a
    gate on method names; review `gate_operator_calls` and `plain_method_path`
    in `server.rs` and the Python equivalent. Python TLS is OpenSSL through
    `ssl`; Rust is `rustls` with `ring`: two independent implementations of
@@ -431,7 +445,9 @@ Environment knobs are listed in `tests/integration/__init__.py`.
 
 ```sh
 python3 -m unittest tests.redteam.test_redteam tests.redteam.test_desk_redteam \
-    tests.redteam.test_bonds_redteam tests.redteam.test_wallet_redteam          # fast regressions
+    tests.redteam.test_bonds_redteam tests.redteam.test_wallet_redteam \
+    tests.redteam.test_transport_redteam tests.redteam.test_desk_client_redteam \
+    tests.test_tls_names tests.test_trusted_proxy tests.test_mutants              # fast regressions
 python3 -m tests.redteam.runner                                                   # long explorer run (SIGIL_REDTEAM_* knobs)
 cd rust/sigil-witness
 cargo run --release --manifest-path proofs/Cargo.toml --bin gen_seeds -- fuzz/corpus
@@ -505,8 +521,11 @@ not infer that it works.
 * **No outside operator has run a witness**, no independent client has verified
   a payment, and no real asset exists. Every drill so far is local and on
   loopback or a test PKI.
-* **TLS name-verification edge cases** (section 4.6) and the **Python wallet's
-  memory handling of decrypted keys** were not tested.
+* **Weak-hash (SHA-1, MD5) certificates, revocation and OCSP** were not tested
+  (section 4.6; the other TLS name-verification cases were, in AI_THREAT_MODEL
+  §3.2), and neither was the **Python wallet's memory handling of decrypted
+  keys**. The Rust half of the §3.2 mutation check is a manual procedure, and
+  `--trusted-proxy` is only as safe as the operator's proxy configuration.
 
 ## 9. What this package is not
 
