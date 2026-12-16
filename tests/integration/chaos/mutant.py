@@ -8,6 +8,10 @@ The real ``sigil.witnessd`` runs with one method of the real ``Witness`` patched
 * ``nopersist``: records are never written to the store (votes and bindings live only in
   memory), so a SIGKILL makes the witness forget what it voted. SPEC §5 durability.
 * ``noexpiry``: SPEND newly binds a sigil on an expired authorisation. SPEC §5.1 step 4.
+* ``nostampmemory``: a redeemed stamp is forgotten at once, so the same stamp pays for any number of requests
+  (paid-stamp mode, ``mode_stamps.py``).
+* ``noafter``: lock time conditions (``after(T)``) are not enforced when voting, so a witness bond can be taken back
+  at once (bond mode, ``mode_bonds.py``).
 * ``trace`` (not a mutant): print the traceback of every exception a call raises, so an
   ``internal`` (HTTP 500) reply can be diagnosed; ``SIGIL_CHAOS_TRACE=1`` runs every Python
   witness and standby member this way.
@@ -67,7 +71,28 @@ def trace() -> None:
         cls.dispatch = dispatch
 
 
-MUTANTS = {"nopersist": nopersist, "noexpiry": noexpiry, "trace": trace}
+def nostampmemory() -> None:
+    """A stamp is verified but never remembered as redeemed: the same stamp is accepted again (STAMPS-stamp-redeemed-twice)."""
+    from sigil import stamps
+
+    real = stamps.StampMint.redeem
+
+    def redeem(self, stamp):
+        ok = real(self, stamp)
+        if ok:
+            self._redeemed.discard(stamp["serial"])
+        return ok
+
+    stamps.StampMint.redeem = redeem
+
+
+def noafter() -> None:
+    """The witness never checks a time lock (``after(T)``): a bond can be unbonded before its unbond time."""
+    real = witness_mod.evaluate
+    witness_mod.evaluate = lambda lock, unlock, sigil, tid, now: real(lock, unlock, sigil, tid, None)
+
+
+MUTANTS = {"noafter": noafter, "nopersist": nopersist, "noexpiry": noexpiry, "trace": trace, "nostampmemory": nostampmemory}
 
 
 def main(argv: list) -> None:
