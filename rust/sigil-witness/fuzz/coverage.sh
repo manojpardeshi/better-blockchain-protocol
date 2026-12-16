@@ -8,7 +8,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then
-    targets=(json_roundtrip locks_eval proofs_verify witness_ops witness_http_body)
+    targets=(json_roundtrip locks_eval proofs_verify witness_ops witness_http_body server_router store_open bonds_body)
 fi
 llvm="$(rustc +nightly --print sysroot)/lib/rustlib/x86_64-unknown-linux-gnu/bin"
 for t in "${targets[@]}"; do

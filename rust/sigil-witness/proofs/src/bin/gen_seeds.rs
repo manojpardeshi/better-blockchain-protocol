@@ -72,5 +72,64 @@ fn main() {
         }
         k += 1;
     }
+    // server_router: operator calls on every listener config with each token, plain and encoded.
+    let rdir = out.join("server_router");
+    let mut n = 0;
+    for cfg in 0u8..5 {
+        let mut bytes = vec![cfg];
+        for (sel, mask, auth, body) in [
+            (9u8, 0u8, 1u8, &b"{}"[..]),
+            (8, 0, 2, &[1, 0xab, 0xcd][..]),
+            (8, 0x7f, 2, &b"{}"[..]),
+            (10, 0x01, 1, &b"{}"[..]),
+            (0, 0, 0, &b""[..]),
+            (4, 0, 0, &b""[..]),
+        ] {
+            bytes.extend([1u8, sel, mask, auth]);
+            bytes.extend(body);
+            bytes.push(0xff);
+        }
+        // a GET of /v0/info and /v0/bonds
+        bytes.extend([0u8, 0, 0, 0, 0xff, 0, 4, 0, 0]);
+        write(&rdir, &format!("cfg{cfg}"), &bytes);
+        n += 1;
+    }
+    let _ = n;
+
+    // bonds_body: a document, a padded one, an array, junk.
+    let bdir = out.join("bonds_body");
+    for (name, b) in [
+        ("doc", &br#"{"version":0,"bonds":[{"witness":"ab","amount":5}],"sig":"cd"}"#[..]),
+        ("padded", &b" \n\t{\"a\":{\"b\":[1,2,3]}}\r\n\x0c"[..]),
+        ("array", &b"[1,2]"[..]),
+        ("empty", &b""[..]),
+        ("junk", &b"{\"a\":"[..]),
+    ] {
+        write(&bdir, name, b);
+    }
+
+    // store_open: rows `kind byte, key, 0x02, value`, separated by 0x01.
+    let sdir = out.join("store_open");
+    let rec = br#"{"gen":0,"tid":null,"header":null,"vote":null,"log":[],"votes":[],"abstain":false}"#;
+    let mut rows: Vec<u8> = Vec::new();
+    for (sel, key, val) in [
+        (0u8, &b""[..], &br#""ab""#[..]),
+        (1, b"", br#"["aa",0]"#),
+        (2, b"", b"false"),
+        (3, b"deadbeef", &rec[..]),
+        (4, b"serial1", b"true"),
+        (10, b"", b"3"),
+        (12, b"", br#"{"role":"witness","pk":"ab","constellation":"cc","join":"genesis"}"#),
+    ] {
+        if !rows.is_empty() {
+            rows.push(1);
+        }
+        rows.push(sel);
+        rows.extend(key);
+        rows.push(2);
+        rows.extend(val);
+    }
+    write(&sdir, "all_kinds", &rows);
+    write(&sdir, "bad_record", b"\x03abc\x02{\"gen\":\"x\"}");
     eprintln!("seeds written under {}", out.display());
 }

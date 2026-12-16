@@ -364,8 +364,9 @@ fn parse_no_panic_4() {
 }
 
 /// The string-escape path with a concrete prefix: `"\u` followed by 5 arbitrary bytes.
-/// Expected to FAIL (bug 1): `Parser::hex4` slices a `str` inside a multi-byte character, e.g.
-/// `"\u111` followed by `é`.
+/// Written to find bug 1 (fixed): `Parser::hex4` sliced a `str` inside a multi-byte character, e.g.
+/// `"\u111` followed by `é`. Does not complete within 600 s (docs/VERIFY_RUST.md section 2); with
+/// the fix a completed run is SUCCESSFUL.
 #[kani::proof]
 #[kani::unwind(10)]
 fn parse_unicode_escape_finds_bug_1() {

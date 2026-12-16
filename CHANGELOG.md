@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- Fuzz targets `server_router` (the real router with the admin/public listener gate, the admin and
+  stamp tokens and percent-encoded paths), `store_open` (the store-open and record-restore path on
+  arbitrary rows) and `bonds_body` (the `GET /v0/bonds` file read), and `rust/sigil-witness/proofs/kani.sh`.
 - Lint (ruff, clippy), dependency audit (pip-audit, cargo-audit) and nightly fuzz and Kani
   workflows.
 - `SECURITY.md`, `CONTRIBUTING.md` and this changelog.
@@ -15,6 +18,15 @@ All notable changes to this project are documented in this file. The format is b
   `claim-bond` and `exposure`. Wallets now collect equivocation proofs from the votes they see.
 
 ### Fixed
+- The nightly fuzz and Kani workflow was written without being run. Its commands were run on the
+  current tree (eight cargo-fuzz targets, no crash; the five completing Kani harnesses with Kani
+  0.68.0, all successful, the dalek 3 and TLS dependencies compile unchanged) and the workflow
+  corrected: pinned cargo-fuzz and Kani, caching, `fuzz/run.sh` and the new `proofs/kani.sh` exit
+  non-zero on a crash, timeout, out-of-memory or failed harness, crash and Kani logs are uploaded,
+  60 s per target on a pull request, and a temporary `pull_request` trigger (to be removed after
+  its first green run). `docs/VERIFY_RUST.md` records the measured Kani results (the harness
+  `quorum_of_empty_charter_is_one` was misnamed in the table; the `votes_of_seal`, lock and parser
+  harnesses still do not complete) and the fuzz results.
 - Red-team pass (docs/AI_THREAT_MODEL.md section 3.1): the desk caps concurrent quotes, no longer
   learns stranger charters, prunes unpaid quote keys, bounds in-flight purchase bytes and uses the
   validator limits; the buyer refuses to pay a quote about to expire or a history the desk does

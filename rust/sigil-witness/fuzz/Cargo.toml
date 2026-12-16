@@ -21,6 +21,11 @@ libfuzzer-sys = "0.4"
 arbitrary = { version = "1", features = ["derive"] }
 sigil-witness = { path = ".." }
 sigil-witness-proofs = { path = "../proofs", features = ["fuzz"] }
+# For the router, store-open and bonds targets: the same versions and features as rust/Cargo.toml.
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["rt", "time", "sync"] }
+tower-service = "0.3"
+redb = "2"
 
 [[bin]]
 name = "json_roundtrip"
@@ -53,6 +58,27 @@ bench = false
 [[bin]]
 name = "proofs_verify"
 path = "fuzz_targets/proofs_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "server_router"
+path = "fuzz_targets/server_router.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "store_open"
+path = "fuzz_targets/store_open.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bonds_body"
+path = "fuzz_targets/bonds_body.rs"
 test = false
 doc = false
 bench = false

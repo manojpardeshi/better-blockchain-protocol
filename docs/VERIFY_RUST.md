@@ -23,10 +23,10 @@ tests (§6), including in CI.
 | Kind of evidence | Scope | Result |
 |---|---|---|
 | Kani proofs on the transcription of the record logic | every record state (unbounded i128 generations), vote histories of ≤ 2 votes | each SPEND/RELEASE step is a TLA+ `Spend`/`Release` step or a stutter, and an invariant implying one tid per `(sigil, gen)` is inductive |
-| Kani proofs on shipped functions | quorum arithmetic (all `usize`) | proved. The `votes_of_seal`, lock and parser harnesses did not complete (time or memory); see §2 |
+| Kani proofs on shipped functions | quorum arithmetic (all `usize`) | proved. The `votes_of_seal`, lock and parser harnesses do not complete within 600 s (time or memory); see §2 |
 | Exhaustive bounded checks of shipped functions | lock evaluation: 72,009 locks × 6 clock readings; parser: all 3.4 M inputs of ≤ 5 bytes over a 20-symbol alphabet | locks are monotone in time and match the spec semantics; the parser never panics on these, and 9,360 inputs of the form `"\u` + ≤ 5 bytes panic (bug 1) |
 | Bounded exhaustive check of the real witness | every state reachable with a 171-op alphabet (3 sigils, 7 headers, gens 0..3, two clock readings, 84 death-proof shapes), and with a 363-op alphabet (276 proof shapes, one clock reading) | 6,067 states / 1,037,457 checked transitions, and 521 / 189,123; no violation. All 10 non-equivalent seeded mutants are killed (§3.4) |
-| Fuzzing (libFuzzer) | 5 targets, 40 min each, plus a 5-min re-run | 65.0 M executions; 1 crash (bug 1) |
+| Fuzzing (libFuzzer) | 5 targets, 40 min each, plus a 5-min re-run (original campaign); 8 targets, 60 s and 10 min each on the current tree (§4.1) | 65.0 M executions in the original campaign, 1 crash (bug 1); 30.3 M executions and no crash in the 10-minute pass on the current tree |
 | Differential vs the Python reference | 4,000 episodes, 143,594 steps; 56,040 JSON texts | votes byte-identical; divergences are bugs 2 and 5 or deliberate strictness |
 
 Bugs: **6, all fixed**. One High (bug 3, a deep request bricks the store), one Medium (bug 4,
@@ -72,19 +72,30 @@ so the cryptographic assumption (Ed25519 unforgeability) is the only one used.
 
 ## 2. What is proved (Kani 0.68.0, CBMC 6.11.0)
 
-`cd rust/sigil-witness/proofs && cargo kani` (harnesses in `src/kani_proofs.rs`).
+`cd rust/sigil-witness/proofs && ./kani.sh --completing` runs the five harnesses below that
+finish, one `cargo kani --harness` each, with a wall-clock limit per harness, and exits 1 on a
+failed, errored, out-of-memory or timed-out one; `./kani.sh --all` also runs the others (logs in
+`proofs/kani-logs/`). `cargo kani` alone runs all 16, including the ones that do not finish (harnesses in
+`src/kani_proofs.rs`).
+
+**Measured on this tree.** Kani 0.68.0 (its bundled toolchain is nightly-2026-08-21, rustc
+1.100.0-nightly) compiles the current dependency graph unchanged: `ed25519-dalek` 3 /
+`curve25519-dalek` 5.1, `sha2` 0.11, the TLS crates and the workspace's MSRV 1.89 are no obstacle,
+so the pin did not need to move. Times are wall-clock seconds of `kani.sh` on a 4-core machine
+shared with other jobs, with the crate already built (a first run adds about 20 s of
+compilation). The five completing harnesses together take about 15 s.
 
 | Harness | Code | Bounds / assumptions | Result | Time |
 |---|---|---|---|---|
-| `quorum_intersection_all_n` | real `charter::{faults, quorum}` | every `n: usize` | no panic or overflow; `q ≤ n`; for `n ≥ 1`: `3f < n`, `2q ≥ n + f + 1` (Lemma 1 counting), `2f < q` (Lemma 2 counting) | 4.6 s |
-| `quorum_of_empty_charter_is_zero` | real `quorum` | `n = 0` | documents bug 2 (`q(0) = 0`, the spec gives 1) | <1 s |
-| `init_satisfies_invariant` | transcription | | `Init` satisfies `inv`, and α(empty) = TLA+ `Init` | <1 s |
-| `spend_refines_tla_and_preserves_invariant` | `model_rust::spend_core` | every record (gen any i128 in [0, 2^62], tid any of 6 or CONTESTED, vote, abstain free), absent records, any authorisation/expiry outcome, `0 ≤ g < 2^62`, any tid; histories of ≤ 2 earlier votes | stutter, or exactly TLA+ `Spend`; a conflict carries only our vote for another tid at the same gen; `inv` preserved | 13 s |
-| `release_refines_tla_and_preserves_invariant` | `model_rust::release_core` | same | only from bound non-contested records with a valid proof; exactly TLA+ `Release`; `gen + 1` never overflows; `inv` preserved | 8 s |
-| `votes_of_seal_never_overrides` | real `proofs::votes_of_seal` | one entry whose own keys are each present or not, plus at most one override key naming any seal field; symbolic integer values | **not completed**: one formulation with symbolic key names crashed CBMC (`corrupted double-linked list`); the per-shape harnesses (`votes_of_seal_shapes_own_*`, all 48 key shapes with symbolic values) each exceeded 45 min. BTreeMap code is out of practical reach of CBMC here; the property is covered by the `proofs_verify` fuzz target (asserted on every input) and the bounded exhaustive check (§3) | >45 min |
-| `lock_eval_monotone_in_time` | real `locks::evaluate` | locks of depth ≤ 2 (≤ 2 children) over `after`/`before`/`never`/absent-`sig` leaves; any i64 times and clock | **not completed** in 20 min; replaced by the exhaustive check in §3.2, which covers a larger lock space (real signatures included) | — |
-| `parse_no_panic_4` | real `json::parse` | every input of ≤ 4 bytes without `.`, `e`, `E` | **not completed**: CBMC ran out of memory after 15 min (7 bytes: no result in 20 min) | — |
-| `parse_unicode_escape_finds_bug_1` | real `json::parse` | `"\u` followed by 5 symbolic bytes | **not completed** in 20 min | — |
+| `quorum_intersection_all_n` | real `charter::{faults, quorum}` | every `n: usize` | **SUCCESSFUL**: no panic or overflow; `q ≥ 1`; `q ≤ n`; for `n ≥ 1`: `3f < n`, `2q ≥ n + f + 1` (Lemma 1 counting), `2f < q` (Lemma 2 counting) | 3 s |
+| `quorum_of_empty_charter_is_one` | real `quorum` | `n = 0` | **SUCCESSFUL**: `quorum(0) = 1` (bug 2, fixed: it used to be 0) | 1 s |
+| `init_satisfies_invariant` | transcription | | **SUCCESSFUL**: `Init` satisfies `inv`, and α(empty) = TLA+ `Init` | 1 s |
+| `spend_refines_tla_and_preserves_invariant` | `model_rust::spend_core` | every record (gen any i128 in [0, 2^62], tid any of 6 or CONTESTED, vote, abstain free), absent records, any authorisation/expiry outcome, `0 ≤ g < 2^62`, any tid; histories of ≤ 2 earlier votes | **SUCCESSFUL**: stutter, or exactly TLA+ `Spend`; a conflict carries only our vote for another tid at the same gen; `inv` preserved | 6 s |
+| `release_refines_tla_and_preserves_invariant` | `model_rust::release_core` | same | **SUCCESSFUL**: only from bound non-contested records with a valid proof; exactly TLA+ `Release`; `gen + 1` never overflows; `inv` preserved | 4 s |
+| `votes_of_seal_shapes_own_{none,w,t,wt,s,ws,ts,wts}` | real `proofs::votes_of_seal` | one entry whose own keys are the named subset of `witness`, `time`, `sig`, with no extra key or one of the five seal fields as an extra key (48 shapes in all); symbolic integer values | **no verdict**: `none` and `wts` (the smallest and the largest) were re-run with a 600 s limit and CBMC ran out of memory at a 9 GB cap after 578 s and 575 s; the other six were not re-run. Earlier runs (same code, before the dependency upgrades) exceeded 45 min each, and one formulation with symbolic key names crashed CBMC. BTreeMap code is out of practical reach of CBMC here; the property is covered by the `proofs_verify` fuzz target (asserted on every input) and the bounded exhaustive check (§3) | > 575 s |
+| `lock_eval_monotone_in_time` | real `locks::evaluate` | locks of depth ≤ 2 (≤ 2 children) over `after`/`before`/`never`/absent-`sig` leaves; any i64 times and clock | **no verdict**: timed out at 600 s (earlier: 20 min). Replaced by the exhaustive check in §3.2, which covers a larger lock space (real signatures included) | > 600 s |
+| `parse_no_panic_4` | real `json::parse` | every input of ≤ 4 bytes without `.`, `e`, `E` | **no verdict**: timed out at 600 s (earlier: CBMC out of memory after 15 min) | > 600 s |
+| `parse_unicode_escape_finds_bug_1` | real `json::parse` | `"\u` followed by 5 symbolic bytes | **no verdict**: timed out at 600 s (earlier: 20 min). Written to find bug 1, which is fixed, so a completed run would now be SUCCESSFUL | > 600 s |
 
 `inv` (per record) says: the generation is in range, and a bound record's generation is
 below 2^62. The stored vote is for the bound tid at the current generation and is in the
@@ -211,7 +222,7 @@ check.
 
 ## 4. Fuzzing (cargo-fuzz 0.13.2, libFuzzer, nightly)
 
-`rust/sigil-witness/fuzz/run.sh SECONDS [targets]`. Seeds come from
+`rust/sigil-witness/fuzz/run.sh SECONDS [targets]` (exit status 1 if any target crashed, timed out or ran out of memory). Seeds come from
 `cargo run --release --manifest-path proofs/Cargo.toml --bin gen_seeds -- fuzz/corpus`.
 `fuzz/coverage.sh` reports line coverage of `src/`.
 
@@ -228,6 +239,47 @@ known-bug filter off (`FUZZ_FLAGS=--no-default-features`). The filter
 (`fuzzgen::hits_known_parser_panic`) is on by default so the campaigns could run past it.
 LibFuzzer flagged "slow units" during runs that overlapped an out-of-memory CBMC run; re-run
 alone, every one takes under 1 s including start-up.
+
+### 4.1 Eight targets on the current tree
+
+The original campaign above predates the `ed25519-dalek` 3 / `curve25519-dalek` 5.1, `sha2` 0.11
+and `rand_core` 0.10 upgrade, the TLS listener, the admin listener, bonds, stamp tokens and
+`init-store`. After it the fuzz crate was rebuilt on the current tree (nightly toolchain,
+cargo-fuzz 0.13.2; no source change was needed for the upgrades), three targets were added for
+that surface, and every target was run once for 60 s and once for 10 minutes, one at a time, on a
+4-core machine shared with other jobs. No target crashed, timed out or ran out of memory.
+
+| Target | New | What it covers | Execs, 60 s | Execs, 10 min | Peak RSS |
+|---|---|---|---|---|---|
+| `json_roundtrip` | | as above | 2,933,282 | 15,856,804 | 584 MB |
+| `locks_eval` | | as above | 231,314 | 1,379,211 | 665 MB |
+| `proofs_verify` | | as above | 27,584 | 199,068 | 464 MB |
+| `witness_ops` | | as above | 65,968 | 293,085 | 515 MB |
+| `witness_http_body` | | as above: the body parse and field path into `World`, not the router | 141,239 | 1,387,015 | 484 MB |
+| `server_router` | yes | the real axum router through `router_with_bonds` / `router_with_tokens`, ungated and gated to the public and the admin listener, with admin and stamp tokens configured or not: raw method, path (operator methods and `/v0/info`, `/v0/bonds`, charters, spend and the rest, with percent-encoded characters and suffixes such as `%2f`, `?`, `/..`), `Authorization` header (valid, wrong, wrong scheme) and body (including a well-formed `sell_stamp`). Asserts: a POST path containing `%` is 404; the public listener answers every operator call 403; an operator call is 200 only with the admin token, or the stamp token for `sell_stamp`, and 403 without a valid one; the admin listener serves nothing but the operator calls and `GET /v0/info`; a 200 body is a JSON object with `ok`. A rate-limited router has to survive the same requests | 141,154 | 1,130,506 | 500 MB |
+| `store_open` | yes | `Store::open` and `Witness::open` on a redb file whose rows are arbitrary (every kind `store.rs` reads, keys without a separator, junk values), then the read-only calls over what was restored. Run without AddressSanitizer (about 100 executions per second against 15 with it) | 990 (with ASan) | 60,931 | 42 MB |
+| `bonds_body` | yes | `server::bonds_body` on arbitrary file bytes: always one JSON object with `ok`; a served document is the file's bytes with the five whitespace bytes trimmed | 1,507,734 | 10,001,802 | 500 MB |
+
+The router target was checked by mutation: with the `%` check of `plain_method_path` removed it
+fails within 39 executions (`POST /v0/%62%6fnds?m=%73 was not an unknown path`); the source was
+restored afterwards.
+
+Coverage (`fuzz/coverage.sh`, line coverage of `src/` reached by that target's corpus): the
+`server_router` corpus covers `gate`, `plain_method_path`, `admit`, `check_admin` and `bonds_doc`
+completely, `read_body` except the two body-too-large and timeout arms, and 36.8 % of `server.rs`
+as a whole (the rest is the standby router and the TLS and connection loop). `bonds_body` covers
+`server::bonds_body` completely except the over-4-MiB cut-off; `store_open` covers 60.5 % of
+`store.rs` lines.
+
+**Deliberately not fuzzed.** (1) The standby router (`standby_router`, `/v0/probe`, `/v0/succeed`):
+a second router with its own token check, but building a standby takes a full succession world;
+it has Rust tests and the Python twin. (2) The TLS handshake and `load_tls`: rustls is the parser,
+the files are the operator's, and `tests/tls.rs` covers the configuration. (3) `check_marker` and
+the `init-store` driver in `main.rs`: the marker is one row of the store and is read by `store_open`;
+`check_marker` only compares three strings with `unwrap_or`, and `init-store` is exercised by
+`tests/init_store.rs` and `tests/integration/test_store_init.py`. (4) Bodies large enough to
+reach the 1 MiB and 256 MiB limits. (5) The Python bonds, desk and wallet parsers (red-team tests
+instead).
 
 ## 5. Differential testing against the Python reference
 
@@ -478,8 +530,9 @@ blocking pool were added after the work above. They are **tested, not verified**
 
 | Tool | Status |
 |---|---|
-| cargo-fuzz 0.13.2 + libFuzzer (nightly) | installed (`cargo install cargo-fuzz`); llvm-tools-preview for coverage |
-| Kani 0.68.0 (CBMC 6.11.0, toolchain nightly-2026-08-21) | installed (`cargo install --locked kani-verifier && cargo kani setup`) |
+| cargo-fuzz 0.13.2 + libFuzzer (rustc 1.102.0-nightly) | installed (`cargo install cargo-fuzz --locked`); llvm-tools-preview for coverage; used for §4.1 |
+| Kani 0.68.0 (CBMC 6.11.0, toolchain nightly-2026-08-21) | installed (`cargo install --locked kani-verifier --version 0.68.0 && cargo kani setup`); compiles the current dependency graph; §2 |
 | Verus | **not installed**: it is distributed only as GitHub release binaries, and the proxy answers 403 for `github.com/verus-lang/verus/releases` and `api.github.com/repos/verus-lang/verus/releases`. TLS verification was not disabled. Kani plus the exhaustive check of the real code stand in for it |
 | proptest / quickcheck | not needed: the exhaustive check and the hand-written PRNG in `restart_equivalence.rs` cover the same ground without new dependencies |
+| `.github/workflows/nightly-verify.yml` | the commands above (fuzz `run.sh`, `proofs/kani.sh --completing`) were run locally. The workflow itself has **not yet run on GitHub**; it also runs on the pull request that introduced this version, which is pending |
 | TLC / TLAPS | not re-run here; `formal/check.sh` covers them (VERIFICATION.md) |

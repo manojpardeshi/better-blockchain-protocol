@@ -1,7 +1,9 @@
 name: nightly-verify
 
-# Short bounded runs of the cargo-fuzz targets (rust/sigil-witness/fuzz/run.sh) and the
-# Kani proofs (rust/sigil-witness/proofs, docs/VERIFY_RUST.md section 2).
+# Short bounded runs of every cargo-fuzz target (rust/sigil-witness/fuzz/run.sh) and the Kani
+# harnesses that complete (rust/sigil-witness/proofs/kani.sh, docs/VERIFY_RUST.md section 2).
+# Either job fails on a crash, timeout or out-of-memory of any fuzz target, and on a failed or
+# timed-out Kani harness. Nothing here is allowed to fail silently: no continue-on-error.
 on:
   schedule:
     - cron: "43 4 * * *"
@@ -10,49 +12,110 @@ on:
       fuzz_seconds:
         description: "Seconds per fuzz target"
         default: "120"
+  # TEMPORARY: remove after the first green run on the PR
+  # A workflow with only schedule/workflow_dispatch triggers cannot be started before it is on
+  # the default branch; this runs it once on the pull request that changes it or what it runs.
+  pull_request:
+    paths:
+      - ".github/workflows/nightly-verify.yml"
+      - "rust/sigil-witness/fuzz/**"
+      - "rust/sigil-witness/proofs/**"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_NET_RETRY: "5"
+  # 60 s per target on a pull request, the dispatch input or 120 s otherwise.
+  FUZZ_SECONDS: ${{ github.event_name == 'pull_request' && '60' || inputs.fuzz_seconds || '120' }}
 
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 8 targets x (FUZZ_SECONDS + start-up) plus two instrumented builds (about 5 minutes each
+    # on a cold runner); 8 x 120 s is about 16 minutes of fuzzing.
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
+      # `fuzz/run.sh` uses `cargo +nightly`, so the toolchain must be installed under that name.
       - uses: dtolnay/rust-toolchain@nightly
-      - run: cargo install cargo-fuzz --locked
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: fuzz-registry-${{ hashFiles('rust/sigil-witness/fuzz/Cargo.lock', 'rust/sigil-witness/proofs/Cargo.lock') }}
+          restore-keys: fuzz-registry-
+      - uses: actions/cache@v4
+        id: cargo-fuzz
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: cargo-fuzz-0.13.2-${{ runner.os }}
+      - name: Install cargo-fuzz
+        if: steps.cargo-fuzz.outputs.cache-hit != 'true'
+        run: cargo install cargo-fuzz --locked --version 0.13.2
       - name: Seed corpus
         working-directory: rust/sigil-witness
-        run: cargo run --release --manifest-path proofs/Cargo.toml --bin gen_seeds -- fuzz/corpus
+        run: cargo run --release --locked --manifest-path proofs/Cargo.toml --bin gen_seeds -- fuzz/corpus
       - name: Run every fuzz target
         working-directory: rust/sigil-witness
-        run: fuzz/run.sh "${{ inputs.fuzz_seconds || '120' }}" | tee fuzz-summary.txt
-      - name: Fail on crashes
-        working-directory: rust/sigil-witness
-        run: |
-          if grep -E "panicked|SUMMARY|Test unit written" fuzz-summary.txt; then exit 1; fi
-          if grep -E "^== .* \(exit [1-9]" fuzz-summary.txt; then exit 1; fi
+        # run.sh exits 1 if any target crashed, timed out or ran out of memory; the shell's
+        # pipefail carries that through `tee`.
+        run: fuzz/run.sh "$FUZZ_SECONDS" | tee fuzz-summary.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: fuzz-logs
+          name: fuzz-logs-and-crashes
           path: |
+            rust/sigil-witness/fuzz-summary.txt
             rust/sigil-witness/fuzz/logs
             rust/sigil-witness/fuzz/artifacts
           if-no-files-found: ignore
+          retention-days: 30
 
   kani:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Measured on a 4-core machine: the five harnesses finish in about 15 s once built; setup
+    # downloads the Kani bundle and its toolchain (a few minutes).
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install kani-verifier --locked --version 0.68.0 && cargo kani setup
-      # docs/VERIFY_RUST.md section 2: `cd rust/sigil-witness/proofs && cargo kani`.
-      # The votes_of_seal, lock and parser harnesses are documented as not completing,
-      # so they are excluded here; the harnesses that do complete run to a result.
-      - name: Kani proofs
-        working-directory: rust/sigil-witness/proofs
+      - uses: actions/cache@v4
+        id: kani
+        with:
+          path: |
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+            ~/.kani
+          key: kani-0.68.0-${{ runner.os }}
+      - name: Install Kani 0.68.0
+        if: steps.kani.outputs.cache-hit != 'true'
         run: |
-          for h in quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisfies_invariant \
-                   spend_refines_tla_and_preserves_invariant release_refines_tla_and_preserves_invariant; do
-            cargo kani --harness "$h"
-          done
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: kani-registry-${{ hashFiles('rust/sigil-witness/proofs/Cargo.lock') }}
+          restore-keys: kani-registry-
+      # docs/VERIFY_RUST.md section 2. The votes_of_seal, lock-evaluation and parser harnesses
+      # do not complete in any bounded time (they are recorded there with what was measured) and
+      # are not run here; kani.sh fails on a failed, errored or timed-out harness (20 min each).
+      - name: Kani harnesses
+        working-directory: rust/sigil-witness/proofs
+        run: ./kani.sh -t 1200 --completing | tee kani-summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kani-log
+          path: |
+            rust/sigil-witness/proofs/kani-summary.txt
+            rust/sigil-witness/proofs/kani-logs
+          if-no-files-found: ignore
+          retention-days: 30

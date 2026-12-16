@@ -988,9 +988,13 @@ name = "sigil-witness-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "axum",
  "libfuzzer-sys",
+ "redb",
  "sigil-witness",
  "sigil-witness-proofs",
+ "tokio",
+ "tower-service",
 ]
 
 [[package]]

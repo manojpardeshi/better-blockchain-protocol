@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Run Kani harnesses one at a time, each under a wall-clock limit, and print one line per harness.
+#
+#   proofs/kani.sh [-t SECONDS] harness...     run these harnesses
+#   proofs/kani.sh [-t SECONDS] --completing   the harnesses docs/VERIFY_RUST.md section 2 records as completing
+#   proofs/kani.sh [-t SECONDS] --all          every harness (the rest are recorded as not completing)
+#
+# Exit status is 1 if any harness FAILED (except the bug-1 documentation harness) or errored, or
+# if a harness expected to complete timed out or ran out of memory.
+# `parse_unicode_escape_finds_bug_1` is not in --completing: it documents bug 1 and is expected
+# to be reported as a failure when it does finish, or to time out. Logs go to kani-logs/.
+set -uo pipefail
+cd "$(dirname "$0")"
+limit=1200
+if [ "${1:-}" = "-t" ]; then limit="$2"; shift 2; fi
+completing=(quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisfies_invariant
+            spend_refines_tla_and_preserves_invariant release_refines_tla_and_preserves_invariant)
+slow=(votes_of_seal_shapes_own_none votes_of_seal_shapes_own_w votes_of_seal_shapes_own_t
+      votes_of_seal_shapes_own_wt votes_of_seal_shapes_own_s votes_of_seal_shapes_own_ws
+      votes_of_seal_shapes_own_ts votes_of_seal_shapes_own_wts lock_eval_monotone_in_time
+      parse_no_panic_4 parse_unicode_escape_finds_bug_1)
+case "${1:-}" in
+    --completing) set -- "${completing[@]}" ;;
+    --all) set -- "${completing[@]}" "${slow[@]}" ;;
+    "") echo "usage: $0 [-t SECONDS] --completing | --all | harness..." >&2; exit 2 ;;
+esac
+mkdir -p kani-logs
+status=0
+for h in "$@"; do
+    log="kani-logs/$h.log"
+    start=$(date +%s)
+    timeout "$limit" cargo kani --harness "kani_proofs::$h" --exact >"$log" 2>&1
+    code=$?
+    secs=$(( $(date +%s) - start ))
+    if [ $code -eq 124 ]; then
+        verdict="TIMEOUT (> ${limit} s)"
+        # Only a harness that is expected to complete turns a timeout into a failure.
+        case " ${completing[*]} " in *" $h "*) status=1 ;; esac
+    elif grep -q "^Out of memory" "$log"; then
+        # CBMC ran out of memory ("CBMC failed with status 6"): no verdict on the property.
+        verdict="OUT OF MEMORY (no verdict)"
+        case " ${completing[*]} " in *" $h "*) status=1 ;; esac
+    elif grep -q "VERIFICATION:- SUCCESSFUL" "$log"; then
+        verdict="SUCCESSFUL"
+    elif grep -q "VERIFICATION:- FAILED" "$log"; then
+        verdict="FAILED"
+        [ "$h" = parse_unicode_escape_finds_bug_1 ] || status=1
+    else
+        verdict="ERROR (exit $code, see $log)"
+        status=1
+    fi
+    echo "kani $h: $verdict in ${secs} s"
+done
+exit $status
