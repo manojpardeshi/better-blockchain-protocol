@@ -144,7 +144,7 @@ those documents; reproduce them with the commands in section 7.
 
 | Claim | Evidence | Does **not** establish |
 |---|---|---|
-| **C8.** Malicious dossiers only ever produce `InvalidDossier`; Rust parsers, locks and proofs do not panic, and batch and single verification agree. | Python: `tests/test_fuzz_validate.py`, `tests/test_validator_limits.py`, `tests/redteam/`. Rust: eight cargo-fuzz targets (`json_roundtrip`, `locks_eval`, `proofs_verify`, `witness_http_body`, `witness_ops`, and, for the router, store-open and bonds-file surface, `server_router`, `store_open`, `bonds_body`); VERIFY_RUST §0 records a manual campaign of 40 minutes per target, 65.0 million executions and one crash (bug 1, fixed), and §4.1 a re-run of all eight on the current tree (10 minutes each, 30.3 million executions, no crash); regression inputs in `fuzz/regressions`; a differential run against the reference (4,000 episodes) in VERIFY_RUST §5. | Absence of crashes beyond the corpus and time run. The 40-minute campaign predates the dalek upgrade, the TLS listener, the operator listener and the desk and bond endpoints; the 10-minute re-run (§4.1) covers the router gates, the bonds file read and the store-open path, not the standby router, the TLS handshake or bodies near the size limits. The nightly workflow (`nightly-verify.yml`, 120 s per target) has not yet run on GitHub. No fuzz target exists for the Python desk, auditor, bonds parser, wallet archive reader or TLS paths (they have red-team tests instead). |
+| **C8.** Malicious dossiers only ever produce `InvalidDossier`; Rust parsers, locks and proofs do not panic, and batch and single verification agree. | Python: `tests/test_fuzz_validate.py`, `tests/test_validator_limits.py`, `tests/redteam/`. Rust: eight cargo-fuzz targets (`json_roundtrip`, `locks_eval`, `proofs_verify`, `witness_http_body`, `witness_ops`, and, for the router, store-open and bonds-file surface, `server_router`, `store_open`, `bonds_body`); VERIFY_RUST §0 records a manual campaign of 40 minutes per target, 65.0 million executions and one crash (bug 1, fixed), and §4.1 a re-run of all eight on the current tree (10 minutes each, 30.3 million executions, no crash); regression inputs in `fuzz/regressions`; a differential run against the reference (4,000 episodes) in VERIFY_RUST §5. | Absence of crashes beyond the corpus and time run. The 40-minute campaign predates the dalek upgrade, the TLS listener, the operator listener and the desk and bond endpoints; the 10-minute re-run (§4.1) covers the router gates, the bonds file read and the store-open path, not the standby router, the TLS handshake or bodies near the size limits. The nightly workflow (`nightly-verify.yml`, 120 s per target on the schedule) was executed on GitHub on commits da45fad and 3be1757 (60 s per target) and passed; scheduled runs after that are not part of this evidence. No fuzz target exists for the Python desk, auditor, bonds parser, wallet archive reader or TLS paths (they have red-team tests instead). |
 
 ### 4.5 Crash consistency and chaos
 
@@ -498,12 +498,14 @@ not infer that it works.
   that job has passed on the candidate commit, treat all of it as unexecuted. Even then the
   Python unit is verified statically only, and nothing was run on an operator's own host, kernel,
   certificate authority or monitoring: the hardening options may still break a daemon there.
-* **`nightly-verify.yml` has not yet run on GitHub.** It was corrected after its commands
-  were run by hand on this tree: eight fuzz targets (60 s and 10 min each, no crash) and the
-  five Kani harnesses that complete (all successful, about 15 s in total, VERIFY_RUST §2 and
-  §4.1). A temporary `pull_request` trigger runs it once on the pull request; that run is
-  pending and is for the release coordinator to start and attach. The harnesses that do not
-  complete (`votes_of_seal`, lock evaluation, parser) are not run by it.
+* **`nightly-verify.yml` was executed on GitHub once, on a pull request.** On commits
+  da45fad and 3be1757 both jobs passed: the fuzz job ran all eight targets for 60 s each
+  with no crash, and the Kani job ran the five harnesses that complete, all successful
+  (VERIFY_RUST §2 and §4.1 record the same commands run by hand). That pull-request trigger
+  has been removed; the workflow now runs on the schedule (120 s per target) and on
+  `workflow_dispatch`, and the 60 s run is the only GitHub evidence attached to this
+  version. The harnesses that do not complete (`votes_of_seal`, lock evaluation, parser) are
+  not run by it.
 * **The bond claim has been run against real processes, on one machine only.**
   `tests/integration/test_bond_claim_daemons.py` and the `bond` drill run it
   with `witnessd` and `sigil-witness` daemons (a bond home of its own), an
