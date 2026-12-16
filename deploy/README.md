@@ -42,30 +42,32 @@ the other operators first: generate the key, send only the `.pub`, compare the g
 
    ```sh
    sudo systemd-sysusers sigil-witness.sysusers          # or: install it as /etc/sysusers.d/sigil-witness.conf
-   sudo install -d -m 0750 /etc/sigil-witness /etc/sigil-witness/credentials
+   sudo install -d -m 0755 /etc/sigil-witness            # the service user reads registry.json from here
+   sudo install -d -m 0700 /etc/sigil-witness/credentials   # root only: systemd hands the files to the service
    sudo install -m 0644 registry.json /etc/sigil-witness/registry.json
-   sudo install -m 0600 w1.json   /etc/sigil-witness/credentials/witness-key.json   # root-owned: systemd hands it over
+   sudo install -m 0600 w1.json   /etc/sigil-witness/credentials/witness-key.json
    sudo install -m 0600 tls.key   /etc/sigil-witness/credentials/tls.key
    sudo install -m 0644 tls.crt   /etc/sigil-witness/credentials/tls.crt
-   head -c 32 /dev/urandom | base64 | sudo install -m 0600 /dev/stdin /etc/sigil-witness/credentials/admin-token
+   sudo install -m 0600 /dev/null /etc/sigil-witness/credentials/admin-token
+   head -c 32 /dev/urandom | base64 | sudo tee /etc/sigil-witness/credentials/admin-token >/dev/null
    sudo install -m 0644 witness.env.example /etc/sigil-witness/witness.env && sudoedit /etc/sigil-witness/witness.env
    ```
 
-2. Create the store **once** with `init-store`, as the service user, outside the supervisor. It writes the witness
-   key, joins charter version 0 and finally a marker binding the store to the key and constellation, then exits
-   (it serves nothing). If it is interrupted, run it again: it completes what is missing and does nothing to a
-   store it already initialised.
+2. Create the store **once** with `init-store`, outside the supervisor. It writes the witness key, joins charter
+   version 0 and finally a marker binding the store to the key and constellation, then exits (it serves nothing).
+   If it is interrupted, run it again: it completes what is missing and does nothing to a store it already
+   initialised. The credentials are readable by root only, so run it as root and hand the directory to the
+   service user:
 
    ```sh
-   sudo -u sigil-witness install -d -m 0700 /var/lib/sigil-witness
-   sudo -u sigil-witness /usr/local/bin/sigil-witness init-store \
+   sudo install -d -m 0700 -o sigil-witness -g sigil-witness /var/lib/sigil-witness
+   sudo /usr/local/bin/sigil-witness init-store \
      --key /etc/sigil-witness/credentials/witness-key.json --registry /etc/sigil-witness/registry.json \
      --constellation "$CID" --store /var/lib/sigil-witness/witness.redb
+   sudo chown -R sigil-witness:sigil-witness /var/lib/sigil-witness && sudo chmod -R go-rwx /var/lib/sigil-witness
    ```
 
-   (The service user cannot read root-owned credentials; for this one-time step copy the key to a temporary
-   path it can read and remove it afterwards, or run the step as root and `chown -R sigil-witness` the
-   directory.) For the Python daemon use `python -m sigil.witnessd init-store ... --store .../witness.db`.
+   For the Python daemon use `python -m sigil.witnessd init-store ... --store .../witness.db` the same way.
    In the compose deployment run it once with the volume mounted (command in the compose file header):
    `docker compose -f docker-compose.witness.yml run --rm --no-deps witness init-store --key=/run/secrets/witness_key
    --registry=/config/registry.json --constellation=$SIGIL_CONSTELLATION --store=/data/witness.redb`.
@@ -107,14 +109,28 @@ healthcheck probes the plain port; the compose file replaces it with one that ve
 (`--resolve` maps the public name to loopback). The compose file runs the container read-only with all capabilities
 dropped, and publishes the admin listener on the host's loopback only.
 
-## What was and was not tested
+## What is tested
 
-The templates were checked statically: `systemd-analyze verify` and `systemd-analyze security --offline` on the units
-(only the "binary not installed" message remains), and `docker compose config` on the compose file. The image has
-**not** been built and no unit has been started in this repository's CI or by its authors on a live host: run
-`systemd-analyze security` and a full restart/kill drill (`kill -9`, then `systemctl restart`, then the preflight)
-on your own host before relying on them. Sandboxing options such as `SystemCallFilter` can break a daemon on a kernel
-or library combination we did not see; loosen them one at a time, in the unit, rather than disabling the sandbox.
+Everything above is meant to be executed by the `containers` job of `.github/workflows/test.yml` (see its comments), on a
+GitHub-hosted runner, with throwaway credentials. Treat it as unexecuted until that job has passed on your commit:
+
+* `deploy/tests/container_smoke.py image` builds `Dockerfile.rust` and runs the image: a start on an empty volume is
+  refused, `init-store` (twice), `run` with TLS and an admin listener on a read-only root with no capabilities, the
+  HEALTHCHECK going healthy, HTTPS `/v0/info` verified against the CA, an operator call on the public port refused,
+  `docker restart` and SIGKILL keeping the witness identity, a start after the volume was deleted refused.
+* `deploy/tests/container_smoke.py compose` does the same through `compose/docker-compose.witness.yml` with its
+  `.env.example` filled in (secrets and config directories via `SIGIL_SECRETS_DIR` / `SIGIL_CONFIG_DIR`).
+* `deploy/tests/systemd_smoke.sh` runs `systemd-analyze verify` on both units, prints `systemd-analyze security
+  --offline=true` (advisory), and follows steps 1 to 4 above for the Rust unit with the binary taken from the image:
+  `init-store`, `systemctl enable --now`, HTTPS and admin checks, `systemctl restart`, a SIGKILL that systemd restarts,
+  the preflight, and finally a deleted store that the service refuses to serve from. The Python unit is verified
+  statically only.
+
+`deploy/tests/https_smoke.py` is the client-side check all three share; run it by hand against any witness
+(`--url`, `--ca`, `--admin-url`, `--token-file`). What remains yours to do on a real host: `systemd-analyze security`
+against your kernel and distribution, certificates from your CA, and the kill/restart drill with your monitoring.
+Sandboxing options such as `SystemCallFilter` can break a daemon on a kernel or library combination CI did not see;
+loosen them one at a time, in the unit, rather than disabling the sandbox.
 
 ## Not covered
 

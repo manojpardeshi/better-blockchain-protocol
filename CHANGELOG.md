@@ -6,6 +6,11 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- `containers` CI job: builds both Dockerfiles, runs the four-witness compose lifecycle (now also a deleted
+  data volume that is refused and not re-created, with quorum intact), the Rust image and the one-operator
+  compose template (TLS, admin listener, healthcheck, restart, SIGKILL, lost volume), and the Rust systemd unit
+  on a runner (`init-store`, start, restart, SIGKILL, lost store, preflight). Scripts in `deploy/tests/`
+  (`container_smoke.py`, `systemd_smoke.sh`, `https_smoke.py`, `fixture.py`).
 - Lint (ruff, clippy), dependency audit (pip-audit, cargo-audit) and nightly fuzz and Kani
   workflows.
 - `SECURITY.md`, `CONTRIBUTING.md` and this changelog.
@@ -15,6 +20,12 @@ All notable changes to this project are documented in this file. The format is b
   `claim-bond` and `exposure`. Wallets now collect equivocation proofs from the votes they see.
 
 ### Fixed
+- `deploy/README.md`: the documented first start did not work as written (`/etc/sigil-witness` was 0750 root so
+  the service could not read `registry.json`; `init-store` ran as a user that cannot create `/var/lib/sigil-witness`
+  or read the root-only credentials). Steps corrected: the directory is 0755, the credentials directory 0700, and
+  `init-store` runs as root followed by a `chown` to the service account.
+- `deploy/compose/docker-compose.witness.yml`: the secrets and config directories are `SIGIL_SECRETS_DIR` /
+  `SIGIL_CONFIG_DIR` (defaults unchanged).
 - Red-team pass (docs/AI_THREAT_MODEL.md section 3.1): the desk caps concurrent quotes, no longer
   learns stranger charters, prunes unpaid quote keys, bounds in-flight purchase bytes and uses the
   validator limits; the buyer refuses to pay a quote about to expire or a history the desk does

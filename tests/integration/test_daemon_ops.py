@@ -497,6 +497,12 @@ class DockerComposeTests(unittest.TestCase):
             self.assertEqual(out.returncode, 0, out.stderr or out.stdout)
             return out.stdout
 
+        def diagnostics():
+            """What a CI log needs to explain a failure: container states and the last log lines."""
+            for args in (("ps", "-a"), ("logs", "--no-color", "--tail=60")):
+                out = subprocess.run([*compose, *args], cwd=ROOT, capture_output=True, text=True, timeout=120)
+                print(f"---- docker compose {' '.join(args)}\n{out.stdout}{out.stderr}", flush=True)
+
         self.addCleanup(run, "down", "-v", "--remove-orphans", "--rmi", "all")
 
         def wait_for_witnesses():
@@ -520,9 +526,16 @@ class DockerComposeTests(unittest.TestCase):
                 result[port] = body["ok"]
             return result
 
+        try:
+            self.lifecycle(docker, project, run, wait_for_witnesses, statuses)
+        except BaseException:
+            diagnostics()
+            raise
+
+    def lifecycle(self, docker, project, run, wait_for_witnesses, statuses):
         run("up", "-d", "--build", timeout=300)
         wait_for_witnesses()
-        directory = json.loads(run("run", "--rm", "--entrypoint", "cat", "init",
+        directory = json.loads(run("run", "--rm", "-T", "--entrypoint", "cat", "init",
                                    "/net/directory.json"))["constellations"]
         cid = next(iter(directory))
         net = RemoteNetwork(directory)
@@ -545,11 +558,39 @@ class DockerComposeTests(unittest.TestCase):
         run("up", "-d")
         wait_for_witnesses()
         self.assertEqual(statuses(original_sigil), bound_before)
-        again = json.loads(run("run", "--rm", "--entrypoint", "cat", "init",
+        again = json.loads(run("run", "--rm", "-T", "--entrypoint", "cat", "init",
                                "/net/directory.json"))["constellations"]
         self.assertEqual(again, directory)
         alice.pay(bob, asset, 5)
         self.assertEqual((alice.balance(asset), bob.balance(asset)), (80, 20))
+
+        # A lost data volume is never re-created: its witness refuses to serve (witness3, whose store is
+        # gone, must not come back with no memory of its votes) while the other three keep the
+        # constellation at quorum, and re-running init changes nothing.
+        run("rm", "-sf", "witness3", "init")  # a stopped container still holds its volumes
+        volume = subprocess.run([docker, "volume", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}",
+                                 "--filter", "label=com.docker.compose.volume=data3"],
+                                capture_output=True, text=True, timeout=60).stdout.split()
+        self.assertEqual(len(volume), 1, volume)
+        gone = subprocess.run([docker, "volume", "rm", volume[0]], capture_output=True, text=True, timeout=60)
+        self.assertEqual(gone.returncode, 0, gone.stderr)
+        run("up", "-d")  # init finds the constellation set up and exits; witness3 starts and refuses
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                with urllib.request.urlopen("http://127.0.0.1:7003/v0/charters", timeout=1):
+                    self.fail("witness3 serves from a deleted volume")
+            except OSError:
+                pass
+            time.sleep(0.5)
+        self.assertIn("no witness store exists here", run("logs", "--no-color", "witness3"))
+        self.assertEqual(run("run", "--rm", "-T", "--no-deps", "--entrypoint", "ls", "witness3", "-A", "/data").strip(),
+                         "", "something re-created the lost store")
+        self.assertIn("already set up", run("run", "--rm", "-T", "init"))
+        self.assertEqual(run("run", "--rm", "-T", "--no-deps", "--entrypoint", "ls", "witness3", "-A", "/data").strip(),
+                         "", "init re-created the lost store")
+        alice.pay(bob, asset, 5)  # three of four witnesses are quorum
+        self.assertEqual((alice.balance(asset), bob.balance(asset)), (75, 25))
 
 
 if __name__ == "__main__":
