@@ -37,7 +37,7 @@ from .crypto import verify
 from .encoding import ADMIN_DEPTH, MAX_DEPTH, portable
 from .gossip import GossipStore
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
-                        ConnectionLimiter, RateLimiter, client_key, is_loopback)
+                        ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
 from .network import plan_checkpoint, settled_answers
 from .stamps import parse_hex
 from .witness import Conflict, Rejected, Witness
@@ -140,8 +140,9 @@ class _HTTPServer(ThreadingHTTPServer):
     request_queue_size = 128  # the default of 5 drops bursts of connects (clients retry after 1 s)
 
     def __init__(self, addr, handler, conns: ConnectionLimiter, tls: ssl.SSLContext | None = None,
-                 admin: bool = False):
+                 admin: bool = False, proxies: TrustedProxies | None = None):
         self.conns = conns
+        self.proxies = proxies or TrustedProxies()
         self.tls = tls
         self.is_admin = admin  # the operator-only listener
         super().__init__(addr, handler)
@@ -154,7 +155,7 @@ class _HTTPServer(ThreadingHTTPServer):
 
     def process_request(self, request, client_address):
         key = client_key(client_address[0])
-        if not self.conns.acquire(key):
+        if not self.conns.acquire(key, capped=not self.proxies.is_proxy(client_address[0])):
             self.shutdown_request(request)
             return
         try:
@@ -198,6 +199,7 @@ class WitnessServer:
                  admin_token: str | None = None, rate_limit: float | None = None,
                  rate_burst: int = DEFAULT_BURST, tls_cert: str | None = None, tls_key: str | None = None,
                  admin_host: str = "127.0.0.1", admin_port: int | None = None, bonds_file: str | None = None,
+                 trusted_proxies=(),
                  stamp_token: str | None = None, desk: dict | None = None):
         if (tls_cert is None) != (tls_key is None):
             raise ValueError("tls_cert and tls_key go together")
@@ -212,6 +214,7 @@ class WitnessServer:
         if rate_limit is None:
             rate_limit = 0 if is_loopback(host) else DEFAULT_RATE
         self.limiter = RateLimiter(rate_limit, rate_burst) if rate_limit > 0 else None
+        self.proxies = TrustedProxies(trusted_proxies)  # --trusted-proxy: whose X-Forwarded-For is believed
         self._lock = threading.Lock()
         self._closing = threading.Event()
         # Gossip shares the witness's registry: a verified rotation learned
@@ -229,7 +232,8 @@ class WitnessServer:
                 """Charge the client one token; answer 429 if it has none left."""
                 if server.limiter is None or method in server.admin_methods:
                     return True
-                wait = server.limiter.admit(client_key(self.client_address[0]))
+                wait = server.limiter.admit(client_key(server.proxies.client(
+                    self.client_address[0], self.headers.get_all(FORWARDED_HEADER, []))))
                 if not wait:
                     return True
                 if body:  # read (and drop) what was sent, so the client reliably gets the answer
@@ -335,7 +339,7 @@ class WitnessServer:
                     pass
 
         conns = ConnectionLimiter(MAX_CONNECTIONS, MAX_CLIENT_CONNECTIONS if self.limiter is not None else None)
-        self.httpd = _HTTPServer((host, port), Handler, conns, tls)
+        self.httpd = _HTTPServer((host, port), Handler, conns, tls, proxies=self.proxies)
         self.admin_listener = None
         if admin_port is not None:
             try:
@@ -491,10 +495,10 @@ class StandbyServer(WitnessServer):
                  rate_limit: float | None = None, rate_burst: int = DEFAULT_BURST,
                  tls_cert: str | None = None, tls_key: str | None = None,
                  admin_host: str = "127.0.0.1", admin_port: int | None = None,
-                 cafile: str | None = None):
+                 cafile: str | None = None, trusted_proxies=()):
         super().__init__(standby, host, port, admin_token=admin_token, rate_limit=rate_limit,
                          rate_burst=rate_burst, tls_cert=tls_cert, tls_key=tls_key,
-                         admin_host=admin_host, admin_port=admin_port)
+                         admin_host=admin_host, admin_port=admin_port, trusted_proxies=trusted_proxies)
         self.cafile = cafile  # trust roots for probing ``https://`` members
         self.standby = standby
         self.members = list(members or [])

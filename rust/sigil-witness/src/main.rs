@@ -168,6 +168,9 @@ enum Cmd {
         /// Requests a client may burst above the rate.
         #[arg(long, value_name = "B", default_value_t = ratelimit::DEFAULT_BURST)]
         rate_burst: u32,
+        /// A reverse proxy (an IP network, repeatable) whose X-Forwarded-For names the client for the rate limit; ignored from any other peer.
+        #[arg(long, value_name = "CIDR")]
+        trusted_proxy: Vec<String>,
         /// PEM certificate chain: serve HTTPS (TLS 1.2 minimum). Needs --tls-key.
         #[arg(long, value_name = "FILE", requires = "tls_key")]
         tls_cert: Option<String>,
@@ -225,6 +228,9 @@ enum Cmd {
         /// Requests a client may burst above the rate.
         #[arg(long, value_name = "B", default_value_t = ratelimit::DEFAULT_BURST)]
         rate_burst: u32,
+        /// A reverse proxy (an IP network, repeatable) whose X-Forwarded-For names the client for the rate limit; ignored from any other peer.
+        #[arg(long, value_name = "CIDR")]
+        trusted_proxy: Vec<String>,
         /// PEM certificate chain: serve HTTPS (TLS 1.2 minimum). Needs --tls-key.
         #[arg(long, value_name = "FILE", requires = "tls_key")]
         tls_cert: Option<String>,
@@ -336,6 +342,7 @@ fn main() {
             probe_every,
             rate_limit,
             rate_burst,
+            trusted_proxy,
             tls_cert,
             tls_key,
             insecure_http,
@@ -356,7 +363,7 @@ fn main() {
             probe_every,
             rate_limit,
             rate_burst,
-            net: Transport { tls_cert, tls_key, insecure_http, admin_host, admin_port },
+            net: Transport { tls_cert, tls_key, insecure_http, admin_host, admin_port, trusted_proxy },
         }),
         Cmd::Run {
             key,
@@ -374,6 +381,7 @@ fn main() {
             adopt,
             rate_limit,
             rate_burst,
+            trusted_proxy,
             tls_cert,
             tls_key,
             insecure_http,
@@ -400,7 +408,7 @@ fn main() {
             adopt,
             rate_limit,
             rate_burst,
-            net: Transport { tls_cert, tls_key, insecure_http, admin_host, admin_port },
+            net: Transport { tls_cert, tls_key, insecure_http, admin_host, admin_port, trusted_proxy },
             batch: batch_verify && !no_batch_verify,
             threads,
             memory: unsafe_memory_store,
@@ -489,6 +497,7 @@ struct Transport {
     insecure_http: bool,
     admin_host: Option<String>,
     admin_port: Option<u16>,
+    trusted_proxy: Vec<String>,
 }
 
 /// What a daemon serves with: an optional TLS acceptor and an optional bound admin listener.
@@ -560,10 +569,11 @@ async fn serve_all(
     admin: Option<(std::net::TcpListener, axum::Router)>,
     per_client: Option<usize>,
     tls: Option<server::TlsAcceptor>,
+    proxies: ratelimit::TrustedProxies,
     scheme: &str,
     wait: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
 ) -> Result<(), String> {
-    let main = tokio::spawn(server::serve_tls(listener, public, per_client, tls.clone(), wait()));
+    let main = tokio::spawn(server::serve_tls_proxied(listener, public, per_client, tls.clone(), proxies, wait()));
     let adm = match admin {
         Some((l, router)) => {
             let l = tokio::net::TcpListener::from_std(l).map_err(|e| e.to_string())?;
@@ -828,7 +838,8 @@ fn run(a: RunArgs) -> Result<(), String> {
     let w = Arc::new(w);
     // Admission control (docs/WIRE.md): on by default unless we only listen on loopback.
     let rate = a.rate_limit.unwrap_or(if ratelimit::is_loopback(host) { 0.0 } else { ratelimit::DEFAULT_RATE });
-    let limiter = if rate > 0.0 { Some(Arc::new(ratelimit::RateLimiter::new(rate, a.rate_burst)?)) } else { None };
+    let proxies = ratelimit::TrustedProxies::new(&a.net.trusted_proxy)?;
+    let limiter = if rate > 0.0 { Some(Arc::new(ratelimit::RateLimiter::new(rate, a.rate_burst)?.with_proxies(proxies.clone()))) } else { None };
     let per_client = limiter.is_some().then_some(ratelimit::MAX_CLIENT_CONNECTIONS);
 
     let mut rt = tokio::runtime::Builder::new_multi_thread();
@@ -857,7 +868,7 @@ fn run(a: RunArgs) -> Result<(), String> {
             }
             None => (public, None),
         };
-        serve_all(listener, public, admin, per_client, net.tls, scheme, wait).await
+        serve_all(listener, public, admin, per_client, net.tls, proxies, scheme, wait).await
     })?;
     drop(rt);
     store.close(); // flush every queued write before exiting
@@ -902,7 +913,8 @@ fn standby(a: StandbyArgs) -> Result<(), String> {
         m.set_probe_ca_file(ca)?;
     }
     let rate = a.rate_limit.unwrap_or(if ratelimit::is_loopback(host) { 0.0 } else { ratelimit::DEFAULT_RATE });
-    let limiter = if rate > 0.0 { Some(Arc::new(ratelimit::RateLimiter::new(rate, a.rate_burst)?)) } else { None };
+    let proxies = ratelimit::TrustedProxies::new(&a.net.trusted_proxy)?;
+    let limiter = if rate > 0.0 { Some(Arc::new(ratelimit::RateLimiter::new(rate, a.rate_burst)?.with_proxies(proxies.clone()))) } else { None };
     let per_client = limiter.is_some().then_some(ratelimit::MAX_CLIENT_CONNECTIONS);
     // The prober: challenge every member for a heartbeat every `probe_every` seconds.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -937,7 +949,7 @@ fn standby(a: StandbyArgs) -> Result<(), String> {
             }
             None => (public, None),
         };
-        serve_all(listener, public, admin, per_client, net.tls, scheme, wait).await
+        serve_all(listener, public, admin, per_client, net.tls, proxies, scheme, wait).await
     })?;
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(rt);

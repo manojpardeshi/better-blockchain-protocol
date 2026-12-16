@@ -263,6 +263,16 @@ class Buyer:
         try:
             if order["starter"]:
                 return self._starter(witness, client, order)
+            if order["quote"] is not None and not verify_quote(order["quote"], witness.desk["pk"]):
+                # The desk advertised now is not the one that quoted this order (the advert changed since).
+                # Its payment and blinded values go to the desk that quoted it, never to another: a
+                # stranger could front-run the purchase with blinded values of its own.
+                if order["payment_tid"] is None:
+                    self._drop(order)
+                self._error(witness, "the desk now advertised did not sign this order's quote; nothing was sent to it"
+                            + ("" if order["payment_tid"] is None else " (the order is kept: restore the advertised desk key)"),
+                            purchase_id=order["purchase_id"], paid=order["payment_tid"] is not None)
+                return 0
             if order["quote"] is None:
                 self._quote(witness, client, order)
             if order["payment_tid"] is None:

@@ -12,7 +12,7 @@
                                      [--init-stamps] [--admin-token FILE] [--stamp-token FILE] [--desk-config FILE] \\
                                      [--adopt] [--rate-limit R] [--rate-burst B]
                                      [--tls-cert FILE --tls-key FILE | --insecure-http]
-                                     [--admin-host H --admin-port P]
+                                     [--admin-host H --admin-port P] [--trusted-proxy CIDR ...]
     python -m sigil.witnessd standby --key key.json --registry registry.json --constellation <cid> \\
                                      --store standby.db [--host 127.0.0.1] [--port 7100] [--wait] \\
                                      [--admin-token FILE] [--members URL ...] [--probe-every S] \\
@@ -481,7 +481,8 @@ def check_transport(args) -> None:
 
 def _transport(args) -> dict:
     return {"tls_cert": args.tls_cert, "tls_key": args.tls_key,
-            "admin_host": args.admin_host or "127.0.0.1", "admin_port": args.admin_port}
+            "admin_host": args.admin_host or "127.0.0.1", "admin_port": args.admin_port,
+            "trusted_proxies": args.trusted_proxy}
 
 
 def _admin_note(server) -> str:
@@ -572,12 +573,25 @@ def _rate(v: str) -> float:
     return r
 
 
+def _proxy_cidr(v: str) -> str:
+    """A ``--trusted-proxy``: an IP network that is not every address."""
+    from .ratelimit import TrustedProxies
+    try:
+        TrustedProxies([v])
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
+    return v
+
+
 def _add_transport(p, standby: bool = False) -> None:
     p.add_argument("--tls-cert", metavar="FILE", help="PEM certificate chain: serve HTTPS (TLS 1.2 minimum)")
     p.add_argument("--tls-key", metavar="FILE", help="PEM private key of --tls-cert")
     p.add_argument("--insecure-http", action="store_true",
                    help="allow plain HTTP on a non-loopback address (only where TLS terminates in front of "
                         "this daemon); without it such a start is refused")
+    p.add_argument("--trusted-proxy", metavar="CIDR", action="append", default=[], type=_proxy_cidr,
+                   help="a reverse proxy (an IP network, repeatable) whose X-Forwarded-For names the client for "
+                        "the rate limit; ignored from any other peer (docs/WIRE.md \"Admission control\")")
     p.add_argument("--admin-host", metavar="H", default=None,
                    help="address of the operator-only listener (default 127.0.0.1; with --admin-port)")
     p.add_argument("--admin-port", type=int, metavar="P", default=None,
