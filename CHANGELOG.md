@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- One payment for all stamp desks (docs/design/PAID_STAMPS.md section 9, test C9; it was a deviation): `buy-stamps` quotes every desk first, then makes ONE transition per asset with one output per desk and batch, saving the intent and the pledge before the seal, and shows each desk the payment so that it verifies only its own output. A desk that is down, refuses or answers late leaves only its own order unfinished (`--resume`, never a second payment); a payment's history is kept until every desk it paid has delivered, and `cli pay` does not hand it out as a file meanwhile. New: `buy-stamps --top-up`, `payments` in its output, `pay_grace` in `/v0/desk/info`. A desk now honours a payment for a quote that expired until `expires + pay_grace` (12 h by default) instead of refusing it (docs/WIRE.md "Payment after expiry").
+- `python -m testnet.up --stamps` (two or more constellations) starts a real `sigil.deskd` per stamped witness with the payment home, price asset (`STAMPCOIN`), funded treasury wallet and ports wired as docs/OPERATOR_TESTNET.md describes (restart keeps desk state; `--no-desks` keeps the old operator-token-only flavour); `testnet.preflight` checks each advertised desk (reachable, agrees with its witness, quote obtainable; `--no-desk-quote`); `testnet.drills` has a `paid_stamps` drill (starter, one payment for four desks, spend, a desk killed mid-purchase and resumed) whose commands are the runbook's.
+- Tests `tests/test_stamp_multidesk.py` and three mutants for the new checks.
 - Fuzz targets `server_router` (the real router with the admin/public listener gate, the admin and
   stamp tokens and percent-encoded paths), `store_open` (the store-open and record-restore path on
   arbitrary rows) and `bonds_body` (the `GET /v0/bonds` file read), and `rust/sigil-witness/proofs/kani.sh`.

@@ -3,7 +3,11 @@
     python -m testnet.preflight --registry registry.json --directory directory.json
 
 Only GET /v0/info and GET /v0/charters/<cid> are sent, plus (for a member that advertises stamps) one
-tokenless POST /v0/sell_stamp, which must be refused. This is a configuration
+tokenless POST /v0/sell_stamp, which must be refused. For a member that advertises a stamp desk, the desk
+is checked too: GET /v0/desk/info must answer and agree with the advertisement (key, witness, price,
+stamp key), and one POST /v0/desk/quote for one stamp must return a quote signed by the advertised desk key
+at the advertised price (``--no-desk-quote`` skips it: a quote leaves an unpaid row at the desk, which
+expires by itself and is counted against this client's open-quote cap meanwhile). This is a configuration
 and reachability check, not a safety proof or a replacement for operator drills.
 
 With ``--require-tls`` (release gate A2, docs/RELEASE_GATES.md) the check also
@@ -21,6 +25,7 @@ import json
 import http.client
 import math
 import os
+import secrets
 import socket
 import ssl
 import tempfile
@@ -28,7 +33,9 @@ from urllib.parse import urlsplit
 
 from sigil.charter import Registry
 from sigil.encoding import load_unique_json
+from sigil.desk import verify_quote
 from sigil.server import RemoteStandby, RemoteWitness, Unreachable, split_member_url, tls_client_context
+from sigil.stampdesk_client import DeskClient, DeskRefusal
 from sigil.witness import Rejected
 
 
@@ -105,8 +112,46 @@ def _operator_call_refused(url: str, cafile: str | None, timeout: float) -> str 
     return f"HTTP {status}"
 
 
+def _desk_errors(client, info: dict, label: str, *, timeout: float, cafile: str | None, quote: bool,
+                 require_tls: bool) -> list[str]:
+    """Problems with the stamp desk a witness advertises: reachable, same as advertised, a quote obtainable.
+
+    Messages carry only fixed phrases and the exception class, never text from the desk.
+    """
+    adv = getattr(client, "desk", None)
+    if info.get("desk") is not None and adv is None:
+        return [f"{label}: malformed desk advertisement in /v0/info"]
+    if adv is None:
+        return []
+    label = f"{label} desk {adv['url']}"
+    if require_tls and not adv["url"].startswith("https://"):
+        return [f"{label}: TLS required: public endpoint is not https"]
+    desk = DeskClient(adv["url"], timeout, cafile=cafile)
+    try:
+        dinfo = desk.info()
+    except (Unreachable, DeskRefusal, ValueError) as exc:
+        return [f"{label}: desk unreachable ({type(exc).__name__})"]
+    key = client.stamps.public if getattr(client, "stamps", None) is not None else None
+    stamp_key = {"n": format(key["n"], "x"), "e": format(key["e"], "x")} if key else None
+    if not (dinfo.get("pk") == adv["pk"] and dinfo.get("witness_pk") == client.pk
+            and dinfo.get("price") == {"asset": adv["asset"], "amount": adv["amount"]}
+            and dinfo.get("max_batch") == adv["max_batch"] and dinfo.get("stamp_key") == stamp_key):
+        return [f"{label}: desk advertisement mismatch: its own description differs from what its witness advertises"]
+    if not quote:
+        return []
+    try:
+        q = desk.call("quote", {"purchase_id": secrets.token_hex(32), "count": 1})
+    except (Unreachable, DeskRefusal, ValueError) as exc:
+        return [f"{label}: desk quote not obtainable ({type(exc).__name__})"]
+    if not (isinstance(q, dict) and verify_quote(q, adv["pk"]) and q.get("asset") == adv["asset"]
+            and q.get("amount") == adv["amount"] and q.get("count") == 1):
+        return [f"{label}: desk quote not obtainable: not signed by the advertised key or not at the advertised price"]
+    return []
+
+
 def check(directory: dict, registry: Registry, *, timeout: float = 3.0,
-          allow_http: bool = False, require_tls: bool = False, cafile: str | None = None) -> list[str]:
+          allow_http: bool = False, require_tls: bool = False, cafile: str | None = None,
+          desk_quote: bool = True) -> list[str]:
     """Return every configuration or endpoint mismatch; only the harmless, unauthenticated
     operator probe of ``require_tls`` (see ``_operator_call_refused``) is ever a POST."""
     errors = []
@@ -204,6 +249,9 @@ def check(directory: dict, registry: Registry, *, timeout: float = 3.0,
                     except Rejected as exc:
                         if "admin" not in str(exc):
                             errors.append(f"{cid} {role} {url}: sell_stamp refused for another reason than the token ({exc})")
+                if role == "witness":
+                    errors.extend(_desk_errors(client, info, f"{cid} {role} {url}", timeout=timeout, cafile=cafile,
+                                               quote=desk_quote, require_tls=require_tls))
                 found.append(client.pk)
                 if chain != expected_chain:
                     errors.append(f"{cid} {role} {url}: served charter chain differs from registry")
@@ -222,6 +270,10 @@ _ERROR_CODES = (
     ("certificate does not verify", "certificate_not_verified"),
     ("TLS handshake failed", "tls_handshake_failed"),
     ("unauthenticated operator call", "public_operator_call_not_refused"),
+    ("malformed desk advertisement", "desk_advertisement_malformed"),
+    ("desk unreachable", "desk_unreachable"),
+    ("desk advertisement mismatch", "desk_advertisement_mismatch"),
+    ("desk quote not obtainable", "desk_quote_failed"),
     ("committee has no constellation entry", "orphan_committee"),
     ("invalid constellation ID", "invalid_constellation_id"),
     ("missing verified registry chain", "missing_registry_chain"),
@@ -318,6 +370,8 @@ def main(argv=None) -> int:
     parser.add_argument("--require-tls", action="store_true",
                         help="also fail unless every public endpoint is https with a verifying certificate "
                              "(system trust or the directory's \"ca\") and refuses an unauthenticated operator call")
+    parser.add_argument("--no-desk-quote", action="store_true",
+                        help="do not ask an advertised stamp desk for a quote (a quote leaves an unpaid row at the desk)")
     parser.add_argument("--report-json", metavar="PATH", help="write a redacted JSON evidence report")
     args = parser.parse_args(argv)
     if not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -354,7 +408,7 @@ def main(argv=None) -> int:
                 print(f"preflight: report write failed: {report_exc}")
         return 1
     errors = check(directory, registry, timeout=args.timeout, allow_http=args.allow_http,
-                   require_tls=args.require_tls, cafile=cafile)
+                   require_tls=args.require_tls, cafile=cafile, desk_quote=not args.no_desk_quote)
     for error in errors:
         print(f"FAIL {error}")
     if args.report_json:

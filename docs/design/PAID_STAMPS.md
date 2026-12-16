@@ -444,8 +444,8 @@ must receive stamps from someone else (option 2, or out-of-band).
 * `sigil/cli.py`: `buy-stamps` as in section 9; `cmd_buy_stamps` replaced.
 * `sigil/network.py`: `Network.create_constellation(..., stamps=True)` unchanged.
 * `testnet/launcher.py`: pass `--admin-token` (or `--stamp-token`) when
-  `stamps` is true and write the token file; add an optional desk process per
-  witness. `testnet/preflight.py`: GET `/v0/info`; if `stamps` is non-null,
+  `stamps` is true and write the token file; add a desk process per
+  witness (done, section 13). `testnet/preflight.py`: GET `/v0/info`; if `stamps` is non-null,
   POST `/v0/sell_stamp {"blinded":"2"}` without a token and require `403`
   (see task 14).
 
@@ -785,6 +785,13 @@ completed while implementing it.
   bought afterwards without buying from the others again.
 * **At most 100 orders per transition.** More (large `COUNT` over a small `max_batch`)
   become several payments; the validator allows 256 outputs.
+* **Launcher and drill (tasks 13, 14).** `python -m testnet.up --stamps` starts a desk per
+  stamped witness; `testnet.preflight` checks each desk; the `paid_stamps` drill runs
+  the whole flow with real processes and its commands are the ones in
+  docs/OPERATOR_TESTNET.md "Paid stamps". With stamps on two or more constellations the
+  first is the unstamped payment home (a desk needs somewhere to be paid that does not
+  need stamps itself); `--no-desks` keeps the older all-stamped flavour. Preflight
+  asks each desk for a quote, which leaves an unpaid row (`--no-desk-quote` skips it).
 * **Not done.** No refund path: a payment refused after the grace period, or to a desk
   that is gone, is returned by the operator by hand (section 12, question 5). The
   buyer does not prove to a desk when it sealed (no trusted time in a transition).

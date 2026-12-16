@@ -77,7 +77,7 @@ $S --wallet bob   receive payment.json [--deep]   # verifies, then takes custody
 $S --wallet bob   balance; $S --wallet bob assets; $S --wallet bob export-dossier
 $S --wallet bob   trust <other-cid>               # accept parcels homed there too (by default a wallet
                                                    # trusts only its home and the directory's constellations)
-$S --wallet alice buy-stamps <cid> 10             # pay each stamp desk of a home whose witnesses require stamps
+$S --wallet alice buy-stamps <cid> 10             # pay every stamp desk of a constellation whose witnesses require stamps, with one payment
 $S --wallet alice buy-stamps <cid> 3 --starter    # the desk's free starter allowance (bootstraps a new wallet)
 $S --wallet op    bond-address --witness PK --auditor PK --auditor PK --auditor PK -k 2 --unbond-days 100   # an address locked as a bond; `pay` it
 $S --wallet op    unbond --bond TID:I              # the operator takes a bond back (only after its unbond time)
