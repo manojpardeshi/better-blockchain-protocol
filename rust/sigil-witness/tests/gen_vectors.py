@@ -711,6 +711,14 @@ def rotation_script():
     TL0, TyL, TL1 = hdr([(sL, 0), (xL, 0)], "l1"), hdr([(xL, 0)], "l2"), hdr([(sL, 1)], "l3")
     seal_yL = model.seal_from_votes([spend(i, TyL, xL, pxL) for i in range(4)])   # x is consumed by Ty: TL0 is dead
     dpL = {"kind": "seal", "sigil": xL, "gen": 0, "parcel": tgt(pxL), "seal": seal_yL}
+    # M: the same, but both authorisations are at ONE generation. When TM0 is proven dead, TM1 is the
+    # only live binding, yet its sibling was bound at its generation and nothing shows TM1 sealed:
+    # a quorum may have sealed the dead sibling's part of it, so the record stays contested.
+    pM, sM = mk("mm")
+    pxM, xM = mk("mx")
+    TM0, TyM, TM1 = hdr([(sM, 0), (xM, 0)], "m1"), hdr([(xM, 0)], "m2"), hdr([(sM, 0)], "m3")
+    seal_yM = model.seal_from_votes([spend(i, TyM, xM, pxM) for i in range(4)])
+    dpM = {"kind": "seal", "sigil": xM, "gen": 0, "parcel": tgt(pxM), "seal": seal_yM}
     spend(0, TF, sF, pF)                                       # F: gen skipping (bound at gen 2)
     spend(3, TG, sG, pG)                                       # G: bound by o3 alone
 
@@ -739,7 +747,11 @@ def rotation_script():
     unmirrored = {sL: [{"kind": "bind", "gen": 0, "auth": dict(
                            {k: req(TL0, sL, pL)[k] for k in ("home", "lock", "salt", "unlock")}, header=TL0)},
                        {"kind": "bind", "gen": 1, "auth": dict(
-                           {k: req(TL1, sL, pL)[k] for k in ("home", "lock", "salt", "unlock")}, header=TL1)}]}
+                           {k: req(TL1, sL, pL)[k] for k in ("home", "lock", "salt", "unlock")}, header=TL1)}],
+                  sM: [{"kind": "bind", "gen": 0, "auth": dict(
+                           {k: req(TM0, sM, pM)[k] for k in ("home", "lock", "salt", "unlock")}, header=TM0)},
+                       {"kind": "bind", "gen": 0, "auth": dict(
+                           {k: req(TM1, sM, pM)[k] for k in ("home", "lock", "salt", "unlock")}, header=TM1)}]}
     junk = [5, "x", unmirrored, {"zz": "notalist", sA: [7, "e", {"kind": "bind", "auth": authA},
                                             {"kind": "bind", "auth": None},
                                             {"kind": "release", "tid": model.transition_id(TA), "header": TA, "proof": {}},
@@ -781,6 +793,11 @@ def rotation_script():
     sc.run("n1", "spend", 1700000334, req(TL0, sL, pL))         # never TL0
     sc.run("n1", "spend", 1700000335, req(TL1, sL, pL))         # votes TL1
     sc.run("n1", "release", 1700000336, sL, dpL)                # nothing left to release
+    sc.run("n1", "record", 1700000337, sM)                     # M: contested, TM0 and TM1 the candidates
+    sc.run("n1", "release", 1700000338, sM, dpM)                # TM0 dead; TM1 alone, but not the top of the evidence
+    sc.run("n1", "record", 1700000339, sM)                     # still contested, TM1 the candidate
+    sc.run("n1", "spend", 1700000340, req(TM1, sM, pM))         # no vote
+    sc.run("n1", "spend", 1700000341, req(TM0, sM, pM))         # no vote
 
     # r3: o3's key re-used in v1. It adopts o0..o2's snapshots and brings its own votes
     # (Network.rotate's re-used-key path), so it abstains where o3 already voted.

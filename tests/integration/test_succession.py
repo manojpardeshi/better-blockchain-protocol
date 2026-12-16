@@ -95,6 +95,10 @@ class SuccessionTests(IntegrationCase):
         chain = net.registry.chain(S)
         self.assertTrue(verify_chain(S, chain) and taken_over(chain, 0))
         self.assertTrue(all(RemoteStandby(u).info()["fenced"] for u in committee))
+        # What a wallet freeing a pledge asks (SPEC §4 rule 3), on both implementations: the
+        # standby members that signed say they are fenced, the members of the dead version,
+        # which a succession never freezes, do not say they are retired.
+        self.assertTrue(all(RemoteStandby(u).retired() for u in committee))
         self.assertEqual([w.version for w in net.witnesses(S)], [1] * 4)
         self.assertEqual({RemoteStandby(u).version for u in new_committee}, {1})
 
@@ -124,6 +128,7 @@ class SuccessionTests(IntegrationCase):
             c.wait_ready(i)
         c.write_chain(S, chain)       # the operator records v1 for processes started from now on
         self.assertTrue(all(RemoteWitness(u).version == 0 for u in members))
+        self.assertFalse(any(RemoteWitness(u).retired() for u in members))
         stale = RemoteNetwork({S: members, H: c.urls(h_idx)}, committees={S: committee}, timeout=10)
         e_addr = erin.address()
         hx, _bx, _ux, again = manual_spend(carol, [carol_ref], [model.parcel(S, usd, 50, e_addr["lock"], e_addr["salt"])])

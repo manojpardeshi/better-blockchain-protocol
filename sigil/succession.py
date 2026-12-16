@@ -440,6 +440,10 @@ class Standby:
         """SETTLED (SPEC §5.7): a standby member only knows its version's checkpoint."""
         return {"settled": [], "checkpointed": [list(e) for e in self.checkpoint]}
 
+    def retired(self) -> bool:
+        """Has this standby member signed a successor (and so fenced)? See ``Witness.retired``."""
+        return self.fenced_for is not None
+
     def info(self) -> dict:
         return {"pk": self.pk, "role": "standby", "constellation": self.cid, "version": self.version,
                 "fenced": self.fenced_for is not None, "dead": self.dead()}

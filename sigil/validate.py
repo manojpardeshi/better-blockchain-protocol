@@ -365,6 +365,11 @@ class Verifier:
                 raise InvalidDossier(f"input {s[:12]} is not sealed")
             if seal["gen"] != gen or seal["constellation"] != p["home"]:
                 raise InvalidDossier("seal does not match the input's home or generation")
+            # A seal is filed under the key it is for, but the key is the sender's word: the
+            # seal itself must be for this sigil and this transition (SPEC §6 rule 4), or a
+            # valid seal of another transition of the input would seal this one.
+            if seal["sigil"] != s or seal["tid"] != tid:
+                raise InvalidDossier("seal is for another transition")
             if not self.policy.trusts(p["home"]):
                 raise InvalidDossier(f"untrusted constellation {p['home'][:12]}")
             votes = seal["votes"]
