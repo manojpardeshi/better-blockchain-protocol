@@ -47,6 +47,7 @@ MAX_TRANSITIONS = 2_000              # transitions the desk does not already hol
 MAX_OPEN_PER_CLIENT = 8
 MAX_OPEN_TOTAL = 10_000
 UNPAID_RETENTION = 24 * 3600         # an expired, unpaid quote row is kept this long
+PAY_GRACE = 12 * 3600                # a payment for an expired quote is still honoured this long (below UNPAID_RETENTION)
 RETENTION = 30 * 24 * 3600           # a delivered purchase is kept this long, for late retries
 PRUNE_EVERY = 60                     # seconds between prunes
 PURCHASE_ID = re.compile(r"[0-9a-f]{64}")
@@ -261,10 +262,13 @@ class Desk:
                  price: int, payment_home: str, public_url: str, max_batch: int = 64, quote_ttl: int = 900,
                  starter_count: int = 3, starter_window: int = 86_400, retention: int = RETENTION,
                  max_open_per_client: int = MAX_OPEN_PER_CLIENT, max_open_total: int = MAX_OPEN_TOTAL,
-                 max_transitions: int = MAX_TRANSITIONS, clock=None, save=None):
+                 max_transitions: int = MAX_TRANSITIONS, pay_grace: int = PAY_GRACE, clock=None, save=None):
         if not (_is_int(price) and price > 0 and 1 <= max_batch <= 1024 and quote_ttl > 0 and starter_count >= 0
                 and starter_window > 0):
             raise ValueError("price, max_batch (1..1024), quote_ttl and starter settings must be positive")
+        if not (_is_int(pay_grace) and 0 <= pay_grace < UNPAID_RETENTION):
+            raise ValueError("pay_grace must be from 0 to less than the unpaid-quote retention (the key is forgotten then)")
+        self.pay_grace = pay_grace
         self.wallet, self.wallet_dir, self.store, self.witness, self.key = wallet, wallet_dir, store, witness, key
         self.asset, self.price, self.payment_home, self.public_url = asset, price, payment_home, public_url.rstrip("/")
         self.max_batch, self.quote_ttl = max_batch, quote_ttl
@@ -314,7 +318,7 @@ class Desk:
         return {"pk": self.key.pk, "witness_pk": w.pk, "constellation": w.cid,
                 "stamp_key": {"n": _hex(w.stamps.public["n"]), "e": _hex(w.stamps.public["e"])},
                 "price": {"asset": self.asset, "amount": self.price}, "payment_home": self.payment_home,
-                "max_batch": self.max_batch, "quote_ttl": self.quote_ttl,
+                "max_batch": self.max_batch, "quote_ttl": self.quote_ttl, "pay_grace": self.pay_grace,
                 "trusted": sorted(self.wallet.policy.trusted),
                 "starter": {"count": self.starter_count, "window": self.starter_window} if self.starter_count else None}
 
@@ -503,14 +507,21 @@ class Desk:
     def _take_payment(self, row: dict, dossier: Dossier, refs: list, blinded_hex: list, bound: str, now: int) -> dict:
         """Steps 3-7 of PAID_STAMPS 4.3 for a ``quoted`` purchase: verify the payment, take custody, mark paid."""
         pid = row["purchase_id"]
-        if now > row["expires"]:
+        # A quote is a price offer, and the buyer's payment may be sealed before it expires and shown only
+        # later (one payment pays many desks, and any of them can be down): the desk honours the quoted
+        # price for ``pay_grace`` after ``expires``, as long as it still holds the address key (PAID_STAMPS 5).
+        if now > row["expires"] + self.pay_grace:
             raise Refused("quote expired")
         if len(blinded_hex) != row["count"]:
             raise BadRequest(f"blinded must hold exactly {row['count']} values (the quote's count)")
+        # The payment may pay other desks in the same transition (one transition, one output per desk): the
+        # desk acts only on the output whose sigil is this quote's own one-time address, so an output meant
+        # for another desk, or for another order of this desk, can never pay this quote (and vice versa).
+        # The same output listed twice is still one output.
         mine = []
         for r in refs:
             try:
-                if model.sigil_of(dossier.output(r)) == row["sigil"]:
+                if model.sigil_of(dossier.output(r)) == row["sigil"] and r not in mine:
                     mine.append(r)
             except (InvalidDossier, KeyError, TypeError, AttributeError, ValueError):
                 continue

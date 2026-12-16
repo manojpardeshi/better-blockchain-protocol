@@ -42,6 +42,26 @@ def _module_function(mod: str, fn: str, old: str, new: str):
     return apply
 
 
+def _m2(cls_path: str, method: str, edits: list):
+    """Several replacements in one method (``mutate_source`` re-reads the original file, so they go in one step)."""
+    def apply():
+        import inspect
+        import sys
+        import textwrap
+        mod, name = cls_path.rsplit(".", 1)
+        cls = getattr(__import__(mod, fromlist=[name]), name)
+        src = textwrap.dedent(inspect.getsource(getattr(cls, method)))
+        for old, new in edits:
+            if src.count(old) != 1:
+                raise SystemExit(f"mutant: {old!r} occurs {src.count(old)} times in {name}.{method}")
+            src = src.replace(old, new)
+        ns: dict = {}
+        exec(compile(src, sys.modules[cls.__module__].__file__, "exec"), vars(sys.modules[cls.__module__]), ns)
+        setattr(cls, method, ns[method])
+    return apply
+
+
+M = "tests.test_stamp_multidesk."
 R = "tests.redteam."
 MUTANTS = {
     # name: (finding, mutation, test that must fail)
@@ -64,6 +84,28 @@ MUTANTS = {
     "desk6_no_body_budget": ("DESK-6", _m("sigil.desk.DeskServer", "__init__", "if not server.budget.take(n):",
                                           "if False:"),
                              R + "test_desk_redteam.Desk6BodyBudget"),
+    "multidesk_output_pays_two_orders": ("C9", _m2("sigil.desk.Desk", "_take_payment", [
+        ('if model.sigil_of(dossier.output(r)) == row["sigil"] and r not in mine:', "if r not in mine:"),
+        ('or parcel["lock"] != address["lock"] or model.sigil_of(parcel) != row["sigil"]):', "):")]),
+        M + "DeskSideTests.test_an_output_cannot_pay_two_orders"),
+    "multidesk_replay_signs_other_values": ("C9", _m(
+        "sigil.desk.Desk", "purchase",
+        'if row["blinded_hash"] != bound:', "if False:"),
+        M + "DeskSideTests.test_the_same_payment_replayed_to_the_same_desk_returns_the_same_stamps"),
+    "multidesk_paid_replay_not_bound": ("C9", _m(
+        "sigil.desk.Desk", "purchase", 'if row["state"] == "paid" and row["blinded_hash"] != bound:', "if False:"),
+        M + "DeskSideTests.test_the_same_payment_replayed_before_delivery_completes_never_signs_fresh_values"),
+    "multidesk_pay_before_recording_intent": ("C9", _m(
+        "sigil.stampdesk_client.Buyer", "_pay_group",
+        "self.save()  # the orders, the pledge and the transaction ID are durable before any witness sees it", "pass"),
+        M + "DurabilityTests.test_crash_after_the_witnesses_bound_the_payment_before_it_was_finalised"),
+    "multidesk_history_released_after_first_desk": ("C9", _m(
+        "sigil.stampdesk_client.Buyer", "_finish", "release = tid is not None and not self._unfinished(tid)",
+        "release = tid is not None"),
+        M + "PartialDeliveryTests.test_one_desk_does_not_answer_and_resumes_alone_without_a_second_payment"),
+    "multidesk_no_pay_grace": ("C9", _m("sigil.desk.Desk", "_take_payment", 'now > row["expires"] + self.pay_grace',
+                                        'now > row["expires"]'),
+                               M + "PartialDeliveryTests.test_a_quote_that_expired_before_the_desk_saw_the_payment_is_honoured_within_the_grace_period"),
     "wal1_unbounded_archive": ("WAL-1", _module_function("sigil.cli", "_read_archive",
                                                          "if m.issparse() or m.size > MAX_ARCHIVE_BYTES or claimed > MAX_ARCHIVE_BYTES:",
                                                          "if False:"),

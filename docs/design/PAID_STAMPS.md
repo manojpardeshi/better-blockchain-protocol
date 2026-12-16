@@ -1,6 +1,6 @@
 # Design: paid stamps (the stamp desk)
 
-Status: implemented (tasks 1 to 15; task 16, measurement, is not done). Section 1
+Status: implemented (tasks 1 to 15; task 16, measurement, is not done; the multi-desk purchase of section 9 is one payment, no longer a deviation). Section 1
 describes the code before this change, as it was when the design was written. Companion to [V1_SCOPE.md](../V1_SCOPE.md) and
 [BONDS.md](BONDS.md). Verified against commit `0c43c44`.
 
@@ -125,6 +125,7 @@ clear by themselves. Big integers are lowercase plain-hex strings (parsed with
   "payment_home": "<cid where quotes' addresses live>",
   "max_batch": 64,
   "quote_ttl": 900,
+  "pay_grace": 43200,
   "starter": {"count": 3, "window": 86400}
 }}
 ```
@@ -167,9 +168,12 @@ Request:
 ```
 
 `blinded` has exactly `count` distinct integers, each in `(0, stamp_key.n)`.
-`refs` may list outputs for **other** desks (the client pays a whole
-constellation in one transition, section 9); the desk acts only on the single
-ref whose output's `sigil_of` equals the quote's sigil and ignores the rest.
+`refs` may list outputs for **other** desks or orders (the client pays a whole
+constellation in one transition, section 9; the shipped client lists only the desk's
+own); the desk acts only on the single ref whose output's `sigil_of` equals the
+quote's sigil and ignores the rest. An output that is not the quote's own can
+never pay it, and an output taken for one quote can never pay another, because
+the quote's address (and so its sigil) is unique to one purchase of one desk.
 
 Response: `{"ok": {"purchase_id": "...", "signatures": ["<hex blind signature>", ...]}}`
 in the order of `blinded`. Replaying a delivered purchase returns **the same**
@@ -181,8 +185,9 @@ Checks, in order (each failure leaves the purchase at its previous state):
 2. Quote exists: else `403 "unknown purchase"`. A quote that is `delivered`
    answers immediately (idempotent) if `blinded` matches its stored binding, else
    `409 "purchase_id bound to a different request"`.
-3. Not expired (`now <= expires`), unless the purchase is already `paid`:
-   else `403 "quote expired"`.
+3. Not expired beyond the grace period (`now <= expires + pay_grace`), unless
+   the purchase is already `paid`: else `403 "quote expired"` (section 5, "Payment
+   after expiry").
 4. No ref matches the quote's sigil: `403 "payment not addressed to this quote"`.
 5. Payment too large or over the V1_SCOPE 5.1 limits: `403 "payment too large"`.
 6. Parcel verification **without taking custody**: `Verifier.verify_parcel` over
@@ -251,6 +256,17 @@ Rules (what the desk must persist **before** replying):
   copy only avoids a witness round trip.
 * **S1 (starter).** The quota row is UPDATEd and committed **before** any value
   is signed. A crash after the commit loses allowance; it can never grant extra.
+* **Payment after expiry.** `expires` tells the buyer when to stop paying a quote; it
+  does not make the desk refuse a payment that was made in time. One payment pays
+  several desks and any of them can be down when it is shown (section 9), so a
+  desk honours a payment for a `quoted` row, at the quoted price, until
+  `expires + pay_grace` (default 12 h, always below the 24 h after which the row
+  and its address key are deleted). Rejected alternatives: *refuse after
+  `expires`* (a payment sealed in time is stranded at an address only the desk can
+  spend, and a late desk would be the buyer's loss); *prove the seal time to the
+  desk* (a transition carries no trusted time, so the desk could not check it).
+  After `expires + pay_grace` the desk refuses with `quote expired` and the buyer
+  keeps the order, flagged `stuck`, as evidence for a manual refund (open question 5).
 * **Pruning.** `quoted` rows past `expires` and unpaid are deleted after 24 h;
   `delivered` rows are kept for `retention` (default 30 days) so that late
   retries still return the same signatures.
@@ -479,33 +495,76 @@ An **order** (persisted in `state.json` key `stamp_orders`):
  "state": "created|quoted|paid|done", "payment_tid": "<tid or null>", "ref": {"tx":"..","i":0}}
 ```
 
-Flow for `buy-stamps CID COUNT` (no `--starter`):
+Flow for `buy-stamps CID COUNT` (no `--starter`), which is one code path for any
+number of desks (a constellation with one desk is the case n = 1). "Order" means
+one batch (at most `max_batch` stamps) at one desk; a desk gets several orders when
+`COUNT > max_batch`.
 
-1. Resume: for every order for `CID` not `done`, continue it from its state (so
-   an interrupted run is finished, never repeated).
-2. For each witness of `CID` with a non-null `desk`: check `desk.amount*COUNT`
-   against `--max-price` (default: refuse if the quote exceeds the advertised
-   price); `COUNT <= desk.max_batch`. Witnesses without a desk are skipped and
-   reported.
-3. For each desk: generate `purchase_id`, serials (`secrets.token_hex(16)`) and
-   blinded values (`stamps.blind`), create the order, **save the wallet**, then
-   `POST quote`; verify the quote signature with `desk.pk`, `amount`, `asset`,
-   `sigil` (computed from the address), `expires`; state `quoted`; save.
-4. Group quotes by asset. Per group build **one** transition: `payment_outputs_many`
-   -> `prepare`, `authorise` (saved by `on_pledge`), `seal`, `finalise`: the same
-   sequence as `cmd_pay`, so pledge and recovery rules apply unchanged. The
-   desks' outputs are `refs[i]`. Record `payment_tid` and `ref` in every order of
-   the group; state `paid`; save. If the wallet cannot cover the sum, nothing is
-   paid and the orders are abandoned (`quoted` orders expire unused).
-   A SEAL failure follows `cmd_pay`'s handling (`unpledge_if_unbound`).
-5. `POST purchase` to each desk with the payment file
-   (`{"dossier": ancestry([tid]), "refs": [all desk refs of the group]}`) and the
-   blinded list. On 503/transport failure: keep `paid`, report, do **not** pay
-   again. On success unblind (`stamps.unblind`), verify each with
-   `stamps.verify_stamp(witness.stamps.public, ...)` where the key is the
-   witness's from `/v0/info`, append valid stamps to `Wallet.stamps[witness_pk]`,
-   state `done`, save. Invalid signatures are dropped and reported.
-6. `buy-stamps --resume` performs step 1 only.
+1. **Settle** what earlier runs left. For every unfinished order of a witness of
+   `CID`: its quote must verify under the desk key the witness advertises now
+   (DESK-10; otherwise it is not touched and, unpaid, dropped). Orders with a
+   recorded payment are grouped by transaction; each group is `paid`, `pending`
+   (still being settled: reseal it, report, nothing else) or `dead` (never bound:
+   its orders return to `quoted` and join the next payment). A quote with under 60
+   seconds left is dropped, unpaid. Unfinished orders count toward `COUNT`, delivered
+   or not, so a resumed run never buys the same stamps again. `--top-up` makes
+   `COUNT` the number of stamps to hold per witness.
+2. **Plan.** For each desk with an advertisement, `COUNT <= max_batch` orders are
+   created for what is still missing: serials (`secrets.token_hex(16)`), blinded
+   values (`stamps.blind`), the `purchase_id`; the wallet is **saved**. Witnesses
+   without a desk are skipped and reported.
+3. **Quote, all desks first.** `POST quote` for every order without one. The quote
+   is verified: signature under the advertised `desk.pk` (bound to the desk), the
+   advertised price (a desk that quotes another price than it advertises is dropped,
+   unpaid), expiry, and the address's home being trusted. Quotes are independent: a
+   desk that is down, or refuses, only loses its own order, which stays `created`
+   for a retry with the same `purchase_id` (idempotent at the desk); no money has
+   moved. The remaining desks are still paid (rejected alternative: abort the whole
+   purchase when one desk fails, which would make every purchase as unreliable as
+   its least reliable desk; the report names the desks left out and
+   `buy-stamps --top-up COUNT` buys exactly those later).
+4. **Pay, once per asset.** Quoted, unpaid orders are checked against `--max-price`
+   (per desk, in total) and for the desks' trusted sets (a desk that would refuse
+   the history of the chosen coins is left out and the rest recomputed). Then ONE
+   transition per asset: `payment_outputs_many` (output `i` pays order `i`, in
+   order, plus at most one change output; at most 100 orders per transition),
+   `prepare`, **record the transaction id and output in every order**, `authorise`
+   (the pledge), **save the wallet**, only then `seal`, `finalise`, state `paid`,
+   save. This is write-ahead order: the intent and the pledge are durable before any
+   witness sees the transition, so a crash anywhere after the save is resumed (step 1:
+   reseal or settle), never paid again. A `seal` failure follows `cmd_pay`'s handling
+   (`unpledge_if_unbound`); the orders keep the transaction id and are settled by
+   step 1 next time. If the wallet cannot cover the sum nothing is paid and the
+   orders are dropped.
+5. **Deliver, per desk.** `POST purchase` to each desk with the payment's dossier
+   (`ancestry([tid])`) and `refs: [that order's output]`. Each desk verifies only
+   its output (section 4.3). On 503 or a transport failure: keep `paid`, report,
+   do **not** pay again. On success unblind (`stamps.unblind`), verify each with
+   `stamps.verify_stamp` under the witness's key, append the valid stamps to
+   `Wallet.stamps[witness_pk]`, state `done`, save. The payment's history
+   (`Wallet.completed`) is released only when every order paid by that transaction
+   is `done`: the other desks are shown the same dossier, and `cli pay` does not
+   hand a payment out as a file while a desk still needs it. Invalid signatures are
+   dropped and reported.
+6. `buy-stamps --resume` performs steps 1, 3, 4 (for orders already quoted) and 5
+   only: nothing new is planned.
+
+**Multi-desk partial failures** (decisions; tests in `tests/test_stamp_multidesk.py`):
+
+| State | What happens |
+|---|---|
+| a desk is down or refuses at quote time | nothing paid for it; the others are paid; `--top-up` later |
+| a desk quotes a different price than it advertised | its order is dropped before paying; the others are paid |
+| quotes with different `expires` | a quote with under 60 s left is left out; the others are paid |
+| the payment is final, some desks are down or refuse | each order stays `paid` with its output; `--resume` retries each independently, as often as needed, until the desk's grace period ends |
+| a desk saw the payment only after its quote expired | honoured until `expires + pay_grace` (section 5) |
+| after `expires + pay_grace` | refused; the order is kept, `stuck`; the coin is at the desk's address: manual refund |
+| a desk changes its price after quoting | the quote (signed, stored at the desk) stands; price changes affect only new quotes |
+| one output of the payment is invalid (underpaid, wrong lock) | that desk refuses with `payment does not match the quote` and takes nothing; the other desks are unaffected; the short output stays at that desk's address |
+| the buyer dies after saving the intent, before or during the seal | resumed from the wallet: reseal or settle the recorded transaction; never a second payment |
+| the buyer dies after the seal, before any desk was contacted | the same; the payment is final and every order is delivered |
+| a desk is shown a payment with outputs for other desks | it acts only on the output addressed to its quote; limits on the transition (inputs, outputs, votes) apply to the whole dossier |
+| the same payment is shown twice to a desk | the second is idempotent: the same signatures, never new ones; other blinded values for the same `purchase_id` are `conflict` |
 
 `--starter`: skip quotes and payment; for each desk with `starter`, send up to
 `starter.count` fresh blinded values to `/v0/desk/starter`, persist the order
@@ -694,3 +753,40 @@ Rust-dependent ones under `tests/integration/` using the existing
 6. **(Price unit and denomination.)** Price is per stamp in one asset chosen by
    the operator; which asset a real deployment uses is a product and legal
    decision (RELEASE_GATES B4).
+
+## 13. Implementation notes and deviations
+
+What the code does where it differs from the text above, and where the design was
+completed while implementing it.
+
+* **C9, one payment for all desks: implemented as designed (was a deviation).** Until
+  this change the buyer paid each desk with its own transition (n payments, n quorum
+  rounds, n times the stamps at the payer's home, and n partial-failure states).
+  Section 9 now describes the code: all quotes first, one transition per asset with one
+  output per order, the intent and pledge saved before the seal, each desk shown the
+  payment and verifying only its output. A one-desk constellation is the same code with
+  n = 1. Acceptance test C9 is `tests/test_stamp_multidesk.py`,
+  `OnePaymentTests.test_all_desks_are_paid_with_one_transition` (one `seal` round, one
+  transaction, n outputs, the stamps redeem at their witnesses) and, against real
+  processes, `tests/integration/test_stamp_desk.py`.
+* **Payment after expiry (new rule, section 5).** The design said an unpaid quote is
+  refused after `expires`. With one payment for many desks that strands the money of a
+  late desk, so the desk now honours a payment until `expires + pay_grace`. The buyer's
+  60 s margin (DESK-9) stays: it protects against desks of another build.
+* **Exact amounts.** A desk accepts a payment of exactly the quoted amount (not "at
+  least"): an overpayment is refused with `payment does not match the quote` and takes
+  nothing, so money is never donated silently. The buyer builds exact outputs.
+* **`refs`.** The buyer lists only the desk's own output in `refs` (the dossier carries
+  the whole transition, with the other desks' outputs, because the validator needs it);
+  the desk still ignores any other refs it is shown.
+* **`--max-price`** caps what is paid to each desk in one run (a total over desks would
+  need one number per constellation size). **`--top-up`** is new: `COUNT` becomes the
+  number of stamps to hold per witness, which is how the desks left out of a purchase are
+  bought afterwards without buying from the others again.
+* **At most 100 orders per transition.** More (large `COUNT` over a small `max_batch`)
+  become several payments; the validator allows 256 outputs.
+* **Not done.** No refund path: a payment refused after the grace period, or to a desk
+  that is gone, is returned by the operator by hand (section 12, question 5). The
+  buyer does not prove to a desk when it sealed (no trusted time in a transition).
+  Section 6, item 4 stands: the desks of one constellation learn that the same payer
+  bought from each of them, and each other's price and amount.
