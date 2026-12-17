@@ -305,6 +305,8 @@ class ChaosCluster(Cluster):
     def restart(self, i: int, wait: bool = True) -> bool:
         """Start ``i`` again on its store and port (after a crash); False if it would not come up."""
         with self.lock:
+            if i in self.retired:
+                return False    # checked under the lock: a retirement racing a restart always wins
             if self.alive(i):
                 return True
             self.procs.pop(i, None)
