@@ -837,13 +837,14 @@ resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about
   violation now carries the buyer's record of the order and its payment (pending, completed, in the dossier, pledges),
   each desk's row for the purchase, and 12 kB of the client's log, so a recurrence shows where the order stopped. The
   paid-order check itself is unchanged and still caught by the `forgetpaid` mutant (the test also reads the new detail).
-* Chaos on this head: `--tls --stamps --bonds` seed 1 twelve times and `--stamps` seeds 1 to 10: **0 violations and
-  0 anomalies of any kind in 22 runs** (CLI buyer runs 984 and 384, of which 585 and 213 were SIGKILLed, 537 at the
-  moment an order was `paid` and 171 when one was `quoted`; 426 desk SIGKILLs and 110 desk crash points; every
-  settle ended with 0 orders left, in about 3 s). Liveness entries: `known:swap-unfinishable` only, plus 28
+* Chaos on this head: `--tls --stamps --bonds` seed 1 twelve times, `--stamps` seeds 1 to 10, and `--tls --stamps
+  --bonds` seeds 2 to 7 at twice the fault rate (`--set chaos_rate=2`): **0 violations and 0 anomalies of any kind in
+  28 runs** (CLI buyer runs 984, 384 and 612, of which 585, 213 and 375 were SIGKILLed, 763 at the moment an order was
+  `paid` and 269 when one was `quoted`; 672 desk SIGKILLs and 110 desk crash points in the first 22 runs; every settle
+  ended with 0 orders left, in about 3 s). Liveness entries: `known:swap-unfinishable` only, plus 28
   `payment-undelivered` in one combined run (workload wallets at the bonded constellation, `seal lacks a quorum of
-  valid votes`; not a stamps payment, not diagnosed here). With one hit in the 19 earlier runs, 22 clean runs would
-  be expected about 30% of the time even if the cause were still there.
+  valid votes`; not a stamps payment, not diagnosed here). With one hit in the 19 earlier runs, 28 clean runs would
+  be expected about 20% of the time even if the cause were still there.
 
 The honest reading: the hit is **not explained**. The windows that can lose a paid order in the product are covered and
 none loses one; the remaining candidates are outside what a one-machine unit sweep reaches (the concurrency of real

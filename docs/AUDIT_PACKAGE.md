@@ -609,11 +609,11 @@ not infer that it works.
   charge check; the final resume runs for about 200 s, and a clean settle took about 3 s; no false positive found);
   it gained a lock against one more CLI run starting just after healing, a check that a CLI buyer holds what its
   finished orders delivered, and a violation that names where the order stopped. Chaos on this head: `--tls --stamps
-  --bonds` seed 1 twelve times and `--stamps` seeds 1 to 10: 0 violations (984 and 384 CLI buyer runs of which 585
-  and 213 were SIGKILLed, 537 at the moment an order was `paid`, 171 when one was `quoted`; 426 desk SIGKILLs, 110
-  desk crash points). At the original rate (1 hit in 19 runs) 22 clean runs would be expected about 30% of the
-  time, so this is **not evidence the cause is gone**. Not done: the cause; runs on a second machine; sweeps that
-  put real TLS and Rust witnesses under the same single-point faults. The same twelve combined runs showed
+  --bonds` seed 1 twelve times, `--stamps` seeds 1 to 10, and `--tls --stamps --bonds` seeds 2 to 7 at twice the fault
+  rate: 0 violations in 28 runs (1,980 CLI buyer runs, 1,173 SIGKILLed, 763 at the moment an order was `paid` and 269
+  when one was `quoted`; 672 desk SIGKILLs). At the original rate (1 hit in 19 runs) 28 clean runs would be expected
+  about 20% of the time, so this is **not evidence the cause is gone**. Not done: the cause; runs on a second machine;
+  sweeps that put real TLS and Rust witnesses under the same single-point faults. The same twelve combined runs showed
   `payment-undelivered` (28 entries, one run, `InvalidDossier: seal lacks a quorum of valid votes`, workload wallets at
   the bonded constellation, not a stamps payment): the one seen before on `--bonds` seed 1, reproduced; not
   diagnosed here.
