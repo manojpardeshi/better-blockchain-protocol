@@ -851,6 +851,11 @@ completed while implementing it.
   first is the unstamped payment home (a desk needs somewhere to be paid that does not
   need stamps itself); `--no-desks` keeps the older all-stamped flavour. Preflight
   asks each desk for a quote, which leaves an unpaid row (`--no-desk-quote` skips it).
+* **Crash sweep and one open observation.** Section 9.1 and `tests/test_stamp_crash_sweep.py` cover every crash point
+  of the buyer and of the desk (and a new desk crash point, `after_sign`); the sweep found no defect. One chaos run
+  (`--tls --stamps --bonds`, seed 1) ended with a paid order unfinished after the faults stopped; it did not
+  recur in 3 reruns and 22 later runs, and its cause is **not known** (docs/VERIFICATION.md section 4c). The chaos
+  violation now records where an order stopped, so a recurrence can be read.
 * **Not done.** No refund path: a payment refused after the grace period, or to a desk
   that is gone, is returned by the operator by hand (section 12, question 5). The
   buyer does not prove to a desk when it sealed (no trusted time in a transition).

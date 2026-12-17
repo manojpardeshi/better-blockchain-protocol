@@ -594,6 +594,29 @@ not infer that it works.
   `python3 -m unittest tests.integration.chaos.test_chaos` 50 tests OK, 1 skipped (1,116 s). Not done: runs on a
   second machine or with other CPU counts, more than 120 plain runs, a root cause for `pledge-unsettled` and
   `status-sweep-failed`.
+* **`STAMPS-paid-order-lost`: one hit, not reproduced, root cause NOT found (open).** One `--tls --stamps --bonds`
+  run (seed 1, code before the final head; the product code of the stamp desk, client and wallet is unchanged
+  since) ended with a CLI buyer's paid order unfinished after the faults stopped and every order was resumed. Work
+  done: the buyer's and the desk's durable state at every step and a verdict per crash point is in
+  `docs/design/PAID_STAMPS.md` section 9.1; `tests/test_stamp_crash_sweep.py` kills the real `sigil.cli buy-stamps`
+  at every event of a whole run (each atomic wallet write, each desk request before and after the desk answered,
+  each witness seal request before and after), kills each desk at each crash point (new: `after_sign`) and before each
+  of its writes, loses each request once, binds a payment at only some witnesses, moves the clock past quote and
+  pledge, and walks 300 random fault sequences, requiring after a `--resume` that no paid order is unfinished, the
+  buyer was charged once and each desk's income equals the stamps it holds: **no failure, no product defect found**,
+  with two mutants showing the sweep fails for a buyer that forgets its payment and a desk that forgets a paid
+  order. The harness ledger was audited (it cannot report an unsealed payment as lost without also failing the
+  charge check; the final resume runs for about 200 s, and a clean settle took about 3 s; no false positive found);
+  it gained a lock against one more CLI run starting just after healing, a check that a CLI buyer holds what its
+  finished orders delivered, and a violation that names where the order stopped. Chaos on this head: `--tls --stamps
+  --bonds` seed 1 twelve times and `--stamps` seeds 1 to 10: 0 violations (984 and 384 CLI buyer runs of which 585
+  and 213 were SIGKILLed, 537 at the moment an order was `paid`, 171 when one was `quoted`; 426 desk SIGKILLs, 110
+  desk crash points). At the original rate (1 hit in 19 runs) 22 clean runs would be expected about 30% of the
+  time, so this is **not evidence the cause is gone**. Not done: the cause; runs on a second machine; sweeps that
+  put real TLS and Rust witnesses under the same single-point faults. The same twelve combined runs showed
+  `payment-undelivered` (28 entries, one run, `InvalidDossier: seal lacks a quorum of valid votes`, workload wallets at
+  the bonded constellation, not a stamps payment): the one seen before on `--bonds` seed 1, reproduced; not
+  diagnosed here.
 * **Disk exhaustion (found by chaos, fixed; no longer open).** A local 56-minute chaos run
   recorded no safety violation, but seed 1 often ended with `final-payment-failed`: two Python
   members of the five-witness constellation held no vote for the last payments. Root cause: their
