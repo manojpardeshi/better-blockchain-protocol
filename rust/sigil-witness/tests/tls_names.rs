@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rcgen::{
-    date_time_ymd, BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    KeyPair as TlsKey, KeyUsagePurpose, SanType,
+    date_time_ymd, BasicConstraints, CertificateParams, DistinguishedName, DnType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair as TlsKey, KeyUsagePurpose, SanType,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -52,14 +52,20 @@ fn ca_params(name: &str, is_ca: IsCa, expired: bool) -> CertificateParams {
     let mut p = CertificateParams::new(vec![]).unwrap();
     p.distinguished_name = dn(Some(name));
     p.is_ca = is_ca;
-    p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign, KeyUsagePurpose::DigitalSignature];
+    p.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
     window(&mut p, expired, false);
     p
 }
 
 fn sub_ca(issuer: &Ca, name: &str, is_ca: IsCa, expired: bool) -> Ca {
     let key = TlsKey::generate().unwrap();
-    let cert = ca_params(name, is_ca, expired).signed_by(&key, &issuer.cert, &issuer.key).unwrap();
+    let cert = ca_params(name, is_ca, expired)
+        .signed_by(&key, &issuer.cert, &issuer.key)
+        .unwrap();
     Ca { cert, key }
 }
 
@@ -73,7 +79,10 @@ fn leaf_params(cert: &Json) -> CertificateParams {
     let mut sans = vec![];
     for d in cert.get("dns").and_then(Json::as_arr).into_iter().flatten() {
         let name = d.as_str().unwrap().to_string();
-        sans.push(SanType::DnsName(name.try_into().expect("this name cannot be encoded in a certificate")));
+        sans.push(SanType::DnsName(
+            name.try_into()
+                .expect("this name cannot be encoded in a certificate"),
+        ));
     }
     for i in cert.get("ip").and_then(Json::as_arr).into_iter().flatten() {
         sans.push(SanType::IpAddress(i.as_str().unwrap().parse().unwrap()));
@@ -95,7 +104,12 @@ fn leaf_params(cert: &Json) -> CertificateParams {
 /// What a server presents for `cert`, and the CA file (PEM text) a client trusts.
 fn forge(cert: &Json) -> (Arc<ServerConfig>, String) {
     let root_key = TlsKey::generate().unwrap();
-    let root = Ca { cert: ca_params("root", IsCa::Ca(BasicConstraints::Unconstrained), false).self_signed(&root_key).unwrap(), key: root_key };
+    let root = Ca {
+        cert: ca_params("root", IsCa::Ca(BasicConstraints::Unconstrained), false)
+            .self_signed(&root_key)
+            .unwrap(),
+        key: root_key,
+    };
     let leaf_key = TlsKey::generate().unwrap();
     let kind = cert.get("chain").and_then(Json::as_str).unwrap_or("direct");
     // Intermediates, nearest the root first; each is signed by the one before it.
@@ -105,32 +119,67 @@ fn forge(cert: &Json) -> (Arc<ServerConfig>, String) {
         cas.push(c);
     };
     match kind {
-        "int" => add(&mut cas, "int1", IsCa::Ca(BasicConstraints::Unconstrained), false),
+        "int" => add(
+            &mut cas,
+            "int1",
+            IsCa::Ca(BasicConstraints::Unconstrained),
+            false,
+        ),
         "int_not_ca" => add(&mut cas, "int1", IsCa::ExplicitNoCa, false),
         "int_no_bc" => add(&mut cas, "int1", IsCa::NoCa, false),
-        "pathlen0_ok" => add(&mut cas, "int1", IsCa::Ca(BasicConstraints::Constrained(0)), false),
+        "pathlen0_ok" => add(
+            &mut cas,
+            "int1",
+            IsCa::Ca(BasicConstraints::Constrained(0)),
+            false,
+        ),
         "pathlen0_deep" => {
-            add(&mut cas, "int1", IsCa::Ca(BasicConstraints::Constrained(0)), false);
-            add(&mut cas, "int2", IsCa::Ca(BasicConstraints::Unconstrained), false);
+            add(
+                &mut cas,
+                "int1",
+                IsCa::Ca(BasicConstraints::Constrained(0)),
+                false,
+            );
+            add(
+                &mut cas,
+                "int2",
+                IsCa::Ca(BasicConstraints::Unconstrained),
+                false,
+            );
         }
-        "expired_int" => add(&mut cas, "int1", IsCa::Ca(BasicConstraints::Unconstrained), true),
+        "expired_int" => add(
+            &mut cas,
+            "int1",
+            IsCa::Ca(BasicConstraints::Unconstrained),
+            true,
+        ),
         "leaf_as_ca" => {
             let ee_key = TlsKey::generate().unwrap();
             let p = leaf_params(&parse_str("{\"cn\": \"ee\", \"dns\": [\"ee.example\"]}").unwrap());
             let ee = p.signed_by(&ee_key, &root.cert, &root.key).unwrap();
-            cas.push(Ca { cert: ee, key: ee_key });
+            cas.push(Ca {
+                cert: ee,
+                key: ee_key,
+            });
         }
         _ => {}
     }
     let issuer = cas.last().unwrap_or(&root);
-    let chain: Vec<CertificateDer<'static>> = cas.iter().rev().map(|c| c.cert.der().clone()).collect();
+    let chain: Vec<CertificateDer<'static>> =
+        cas.iter().rev().map(|c| c.cert.der().clone()).collect();
     let params = leaf_params(cert);
     let leaf = if kind == "self_signed" {
         params.self_signed(&leaf_key).unwrap()
     } else {
-        params.signed_by(&leaf_key, &issuer.cert, &issuer.key).unwrap()
+        params
+            .signed_by(&leaf_key, &issuer.cert, &issuer.key)
+            .unwrap()
     };
-    let anchor = if kind == "self_signed" || kind == "trust_leaf" { leaf.pem() } else { root.cert.pem() };
+    let anchor = if kind == "self_signed" || kind == "trust_leaf" {
+        leaf.pem()
+    } else {
+        root.cert.pem()
+    };
     let mut presented = vec![leaf.der().clone()];
     presented.extend(chain);
     #[allow(deprecated)]
@@ -139,7 +188,10 @@ fn forge(cert: &Json) -> (Arc<ServerConfig>, String) {
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
-        .with_single_cert(presented, PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())))
+        .with_single_cert(
+            presented,
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
+        )
         .unwrap();
     (Arc::new(config), anchor)
 }
@@ -155,7 +207,9 @@ fn serve(config: Arc<ServerConfig>) -> (SocketAddr, std::sync::mpsc::Receiver<bo
         let sock = loop {
             match listener.accept() {
                 Ok((s, _)) => break s,
-                Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
                 Err(_) => {
                     let _ = tx.send(false);
                     return;
@@ -169,7 +223,10 @@ fn serve(config: Arc<ServerConfig>) -> (SocketAddr, std::sync::mpsc::Receiver<bo
         let served = match tls.read(&mut buf) {
             Ok(n) if n > 0 => {
                 let body = "{\"ok\": 1}";
-                let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
                 let _ = tls.write_all(reply.as_bytes());
                 tls.conn.send_close_notify();
                 let _ = tls.flush();
@@ -191,12 +248,23 @@ fn the_name_table_gives_the_expected_verdict() {
     for case in cases {
         let id = case.get("id").and_then(Json::as_str).unwrap();
         let host = case.get("host").and_then(Json::as_str).unwrap();
-        let expect = case.get("expect_rust").or_else(|| case.get("expect")).and_then(Json::as_str).unwrap();
+        let expect = case
+            .get("expect_rust")
+            .or_else(|| case.get("expect"))
+            .and_then(Json::as_str)
+            .unwrap();
         let (config, anchor) = forge(case.get("cert").unwrap());
         let (addr, served) = serve(config);
         let tls = tls_config(Some(&anchor)).unwrap();
         let url = format!("https://{host}:{}", addr.port());
-        let out = post_to(&url, "heartbeat", &Json::Null, Duration::from_secs(2), Some(&tls), Some(addr));
+        let out = post_to(
+            &url,
+            "heartbeat",
+            &Json::Null,
+            Duration::from_secs(2),
+            Some(&tls),
+            Some(addr),
+        );
         let got = if out.is_ok() { "accept" } else { "reject" };
         if got != expect {
             failures.push(format!("{id}: expected {expect}, got {got} ({out:?})"));
@@ -205,7 +273,10 @@ fn the_name_table_gives_the_expected_verdict() {
         if got == "reject" {
             // Nothing may be sent to a member whose name did not verify.
             let sent = served.recv_timeout(Duration::from_secs(6)).unwrap_or(false);
-            assert!(!sent, "{id}: a request reached a member whose certificate did not verify");
+            assert!(
+                !sent,
+                "{id}: a request reached a member whose certificate did not verify"
+            );
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -236,11 +307,20 @@ fn a_server_that_selects_tls_1_1_is_refused() {
         let alert = s.read(&mut rest).unwrap_or(0);
         (buf, alert, rest[0])
     });
-    let (config, anchor) = forge(&parse_str("{\"dns\": [\"localhost\"], \"ip\": [\"127.0.0.1\"]}").unwrap());
+    let (config, anchor) =
+        forge(&parse_str("{\"dns\": [\"localhost\"], \"ip\": [\"127.0.0.1\"]}").unwrap());
     drop(config);
     let tls = tls_config(Some(&anchor)).unwrap();
     let url = format!("https://localhost:{}", addr.port());
-    let err = post_to(&url, "heartbeat", &Json::Null, Duration::from_secs(3), Some(&tls), Some(addr)).unwrap_err();
+    let err = post_to(
+        &url,
+        "heartbeat",
+        &Json::Null,
+        Duration::from_secs(3),
+        Some(&tls),
+        Some(addr),
+    )
+    .unwrap_err();
     assert!(err.contains("TLS handshake"), "{err}");
     let (hello, alert_len, first) = hello_versions.join().unwrap();
     // The ClientHello offers 1.2 and 1.3 only: no 0x0301 / 0x0302 in supported_versions, legacy_version 1.2.
@@ -248,9 +328,18 @@ fn a_server_that_selects_tls_1_1_is_refused() {
     assert_eq!(&hello[9..11], &[0x03, 0x03], "legacy_version is TLS 1.2");
     let supported = find(&hello, &[0x00, 0x2b]).expect("supported_versions extension");
     let n = hello[supported + 4] as usize;
-    let offered: Vec<u16> = hello[supported + 5..supported + 5 + n].chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
-    assert!(offered.iter().all(|v| *v == 0x0304 || *v == 0x0303), "{offered:x?}");
-    assert!(alert_len == 0 || first == 0x15, "the client ends the handshake with an alert or a close");
+    let offered: Vec<u16> = hello[supported + 5..supported + 5 + n]
+        .chunks(2)
+        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+        .collect();
+    assert!(
+        offered.iter().all(|v| *v == 0x0304 || *v == 0x0303),
+        "{offered:x?}"
+    );
+    assert!(
+        alert_len == 0 || first == 0x15,
+        "the client ends the handshake with an alert or a close"
+    );
 }
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {

@@ -5,7 +5,9 @@ use libfuzzer_sys::fuzz_target;
 use sigil_witness::json::parse;
 
 fuzz_target!(|data: &[u8]| {
-    if cfg!(feature = "skip_known_bugs") && sigil_witness_proofs::fuzzgen::hits_known_parser_panic(data) {
+    if cfg!(feature = "skip_known_bugs")
+        && sigil_witness_proofs::fuzzgen::hits_known_parser_panic(data)
+    {
         return;
     }
     if let Ok(v) = parse(data) {

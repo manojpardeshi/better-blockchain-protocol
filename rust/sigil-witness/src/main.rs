@@ -72,7 +72,10 @@ use sigil_witness::json::{obj, parse, Json};
 use sigil_witness::stamps::load_mint_checked;
 use sigil_witness::store::Store;
 use sigil_witness::witness::system_clock;
-use sigil_witness::{load_admin_token, load_key, load_registry, probe_url, ratelimit, server, write_private_new, KeyPair, Standby, Witness};
+use sigil_witness::{
+    load_admin_token, load_key, load_registry, probe_url, ratelimit, server, write_private_new,
+    KeyPair, Standby, Witness,
+};
 
 #[derive(Parser)]
 #[command(name = "sigil-witness", about = "Sigil v0 witness (Rust)", version)]
@@ -286,7 +289,11 @@ fn load_desk_config(path: &str) -> Result<Json, String> {
     };
     let ok = m.len() == 5
         && text_of("url").is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
-        && text_of("pk").is_some_and(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        && text_of("pk").is_some_and(|k| {
+            k.len() == 64
+                && k.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
         && text_of("asset").is_some()
         && int_of("amount").is_some_and(|a| a > 0)
         && int_of("max_batch").is_some_and(|b| (1..=1024).contains(&b));
@@ -313,7 +320,10 @@ fn read_pk(arg: &str) -> Result<String, String> {
     let text = text.trim();
     if text.starts_with('{') {
         let v = parse(text.as_bytes()).map_err(|e| e.to_string())?;
-        v.get("pk").and_then(Json::as_str).map(str::to_string).ok_or_else(|| format!("{arg}: no pk"))
+        v.get("pk")
+            .and_then(Json::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("{arg}: no pk"))
     } else {
         Ok(text.to_string())
     }
@@ -323,10 +333,32 @@ fn main() {
     let cli = Cli::parse();
     let r = match cli.cmd {
         Cmd::Keygen { out } => keygen(&out),
-        Cmd::Genesis { name, keys, out, committee, dead_man } => genesis(&name, &keys, &out, &committee, dead_man),
-        Cmd::InitStore { key, registry, constellation, store, standby, adopt, wait, stamps } => {
-            init_store(InitArgs { key, registry, cid: constellation, store, standby, adopt, wait, stamps })
-        }
+        Cmd::Genesis {
+            name,
+            keys,
+            out,
+            committee,
+            dead_man,
+        } => genesis(&name, &keys, &out, &committee, dead_man),
+        Cmd::InitStore {
+            key,
+            registry,
+            constellation,
+            store,
+            standby,
+            adopt,
+            wait,
+            stamps,
+        } => init_store(InitArgs {
+            key,
+            registry,
+            cid: constellation,
+            store,
+            standby,
+            adopt,
+            wait,
+            stamps,
+        }),
         Cmd::Standby {
             key,
             registry,
@@ -363,7 +395,14 @@ fn main() {
             probe_every,
             rate_limit,
             rate_burst,
-            net: Transport { tls_cert, tls_key, insecure_http, admin_host, admin_port, trusted_proxy },
+            net: Transport {
+                tls_cert,
+                tls_key,
+                insecure_http,
+                admin_host,
+                admin_port,
+                trusted_proxy,
+            },
         }),
         Cmd::Run {
             key,
@@ -408,7 +447,14 @@ fn main() {
             adopt,
             rate_limit,
             rate_burst,
-            net: Transport { tls_cert, tls_key, insecure_http, admin_host, admin_port, trusted_proxy },
+            net: Transport {
+                tls_cert,
+                tls_key,
+                insecure_http,
+                admin_host,
+                admin_port,
+                trusted_proxy,
+            },
             batch: batch_verify && !no_batch_verify,
             threads,
             memory: unsafe_memory_store,
@@ -425,24 +471,44 @@ fn keygen(out: &str) -> Result<(), String> {
     use std::io::Write;
     let pub_file = pub_path(out);
     match std::fs::symlink_metadata(&pub_file) {
-        Ok(_) => return Err(format!("{pub_file}: already exists; refusing to replace a witness key")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+        Ok(_) => {
+            return Err(format!(
+                "{pub_file}: already exists; refusing to replace a witness key"
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{pub_file}: {e}")),
     }
     let (kp, seed) = KeyPair::generate();
-    let v = obj([("seed", Json::str(hex::encode(seed))), ("pk", Json::str(&kp.pk))]);
+    let v = obj([
+        ("seed", Json::str(hex::encode(seed))),
+        ("pk", Json::str(&kp.pk)),
+    ]);
     write_private_new(out, &v.canonical()).map_err(|e| format!("{out}: {e}"))?;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&pub_file)
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pub_file)
         .map_err(|e| format!("{pub_file}: {e}"))?;
-    f.write_all(format!("{}\n", kp.pk).as_bytes()).map_err(|e| format!("{pub_file}: {e}"))?;
+    f.write_all(format!("{}\n", kp.pk).as_bytes())
+        .map_err(|e| format!("{pub_file}: {e}"))?;
     f.sync_all().map_err(|e| format!("{pub_file}: {e}"))?;
     sigil_witness::sync_parent_dir(&pub_file);
     println!("{}", kp.pk);
     Ok(())
 }
 
-fn genesis(name: &str, keys: &[String], out: &str, committee: &[String], dead_man: Option<i64>) -> Result<(), String> {
-    let pks = keys.iter().map(|k| read_pk(k)).collect::<Result<Vec<_>, _>>()?;
+fn genesis(
+    name: &str,
+    keys: &[String],
+    out: &str,
+    committee: &[String],
+    dead_man: Option<i64>,
+) -> Result<(), String> {
+    let pks = keys
+        .iter()
+        .map(|k| read_pk(k))
+        .collect::<Result<Vec<_>, _>>()?;
     let mut uniq = pks.clone();
     uniq.sort();
     uniq.dedup();
@@ -458,13 +524,22 @@ fn genesis(name: &str, keys: &[String], out: &str, committee: &[String], dead_ma
     let mut body = obj([
         ("name", Json::str(name)),
         ("version", Json::Int(0)),
-        ("witnesses", Json::Arr(pks.into_iter().map(Json::Str).collect())),
+        (
+            "witnesses",
+            Json::Arr(pks.into_iter().map(Json::Str).collect()),
+        ),
         ("prev", Json::Null),
     ]);
     if let Some(d) = dead_man {
-        let ks = committee.iter().map(|k| read_pk(k)).collect::<Result<Vec<_>, _>>()?;
+        let ks = committee
+            .iter()
+            .map(|k| read_pk(k))
+            .collect::<Result<Vec<_>, _>>()?;
         let succ = obj([
-            ("committee", Json::Arr(ks.into_iter().map(Json::Str).collect())),
+            (
+                "committee",
+                Json::Arr(ks.into_iter().map(Json::Str).collect()),
+            ),
             ("dead_man", Json::Int(d as i128)),
         ]);
         Successor::parse(&succ).map_err(|_| {
@@ -480,7 +555,13 @@ fn genesis(name: &str, keys: &[String], out: &str, committee: &[String], dead_ma
         Err(_) => Json::Obj(Default::default()),
     };
     if let Json::Obj(m) = &mut reg {
-        m.insert(cid.clone(), Json::Arr(vec![obj([("body", body), ("sigs", Json::Obj(Default::default()))])]));
+        m.insert(
+            cid.clone(),
+            Json::Arr(vec![obj([
+                ("body", body),
+                ("sigs", Json::Obj(Default::default())),
+            ])]),
+        );
     } else {
         return Err(format!("{out}: not a registry"));
     }
@@ -524,7 +605,8 @@ impl Transport {
         };
         let admin = match self.admin_port {
             Some(p) => {
-                let l = std::net::TcpListener::bind((admin_host, p)).map_err(|e| format!("{admin_host}:{p}: {e}"))?;
+                let l = std::net::TcpListener::bind((admin_host, p))
+                    .map_err(|e| format!("{admin_host}:{p}: {e}"))?;
                 l.set_nonblocking(true).map_err(|e| e.to_string())?;
                 Some(l)
             }
@@ -536,12 +618,18 @@ impl Transport {
 
 /// A shutdown signal that any number of servers can wait on. The signal handlers are installed
 /// when this is called (before the daemon announces it is listening), not when first polled.
-fn shutdown_fanout() -> (impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>, tokio::task::JoinHandle<()>) {
+fn shutdown_fanout() -> (
+    impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
+    tokio::task::JoinHandle<()>,
+) {
     let (tx, rx) = tokio::sync::watch::channel(false);
     #[cfg(unix)]
     let (mut term, mut int) = {
         use tokio::signal::unix::{signal, SignalKind};
-        (signal(SignalKind::terminate()).expect("SIGTERM handler"), signal(SignalKind::interrupt()).expect("SIGINT handler"))
+        (
+            signal(SignalKind::terminate()).expect("SIGTERM handler"),
+            signal(SignalKind::interrupt()).expect("SIGINT handler"),
+        )
     };
     let h = tokio::spawn(async move {
         #[cfg(unix)]
@@ -575,7 +663,14 @@ async fn serve_all(
     scheme: &str,
     wait: impl Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
 ) -> Result<(), String> {
-    let main = tokio::spawn(server::serve_tls_proxied(listener, public, per_client, tls.clone(), proxies, wait()));
+    let main = tokio::spawn(server::serve_tls_proxied(
+        listener,
+        public,
+        per_client,
+        tls.clone(),
+        proxies,
+        wait(),
+    ));
     let adm = match admin {
         Some((l, router)) => {
             let l = tokio::net::TcpListener::from_std(l).map_err(|e| e.to_string())?;
@@ -583,13 +678,23 @@ async fn serve_all(
                 println!("operator calls on {scheme}://{}:{}", a.ip(), a.port());
                 let _ = std::io::stdout().flush();
             }
-            Some(tokio::spawn(server::serve_tls(l, router, None, tls, wait())))
+            Some(tokio::spawn(server::serve_tls(
+                l,
+                router,
+                None,
+                tls,
+                wait(),
+            )))
         }
         None => None,
     };
-    main.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+    main.await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
     if let Some(a) = adm {
-        a.await.map_err(|e| e.to_string())?.map_err(|e| e.to_string())?;
+        a.await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -619,23 +724,56 @@ fn no_store_unless_exists(store: &str, role: &str) -> Result<(), String> {
 /// The `init-store` binding of a loaded store, as its `join` mode, or a refusal. A store older than
 /// the marker counts as initialised when it holds a joined identity (`pk` and a member or standby
 /// row); anything else never served, or lost what it held, and is refused.
-fn check_marker(store: &str, role: &str, loaded: &sigil_witness::store::Loaded, pk: &str, cid: &str) -> Result<String, String> {
-    let joined = if role == "witness" { loaded.member.is_some() } else { loaded.standby.is_some() };
+fn check_marker(
+    store: &str,
+    role: &str,
+    loaded: &sigil_witness::store::Loaded,
+    pk: &str,
+    cid: &str,
+) -> Result<String, String> {
+    let joined = if role == "witness" {
+        loaded.member.is_some()
+    } else {
+        loaded.standby.is_some()
+    };
     let Some(m) = &loaded.init else {
         if loaded.pk.as_deref() != Some(pk) || !joined {
-            return Err(refuse(store, &format!("not an initialised {role} store (no init marker, no joined identity)"), true));
+            return Err(refuse(
+                store,
+                &format!("not an initialised {role} store (no init marker, no joined identity)"),
+                true,
+            ));
         }
         return Ok("legacy".into());
     };
     let field = |k: &str| m.get(k).and_then(Json::as_str).unwrap_or("?").to_string();
     if field("role") != role {
-        return Err(refuse(store, &format!("store was initialised as a {}, not a {role}", field("role")), false));
+        return Err(refuse(
+            store,
+            &format!("store was initialised as a {}, not a {role}", field("role")),
+            false,
+        ));
     }
     if field("pk") != pk {
-        return Err(refuse(store, &format!("store belongs to witness key {}, not {}", short(&field("pk")), short(pk)), false));
+        return Err(refuse(
+            store,
+            &format!(
+                "store belongs to witness key {}, not {}",
+                short(&field("pk")),
+                short(pk)
+            ),
+            false,
+        ));
     }
     if field("constellation") != cid {
-        return Err(refuse(store, &format!("store belongs to constellation {}, not {cid}", field("constellation")), false));
+        return Err(refuse(
+            store,
+            &format!(
+                "store belongs to constellation {}, not {cid}",
+                field("constellation")
+            ),
+            false,
+        ));
     }
     Ok(field("join"))
 }
@@ -665,14 +803,28 @@ fn init_store(a: InitArgs) -> Result<(), String> {
         return Err(format!("constellation {cid} is not in {}", a.registry));
     }
     let role = if a.standby { "standby" } else { "witness" };
-    let join = if a.standby { if a.wait { "wait" } else { "genesis" } } else if a.adopt { "adopt" } else { "genesis" };
+    let join = if a.standby {
+        if a.wait {
+            "wait"
+        } else {
+            "genesis"
+        }
+    } else if a.adopt {
+        "adopt"
+    } else {
+        "genesis"
+    };
     let pk = kp.pk.clone();
     let existed = std::fs::symlink_metadata(&a.store).is_ok();
     #[cfg(feature = "failpoints")]
     let in_place = sigil_witness::failpoint::mutant("init_in_place"); // the old order: build the store where it stays
     #[cfg(not(feature = "failpoints"))]
     let in_place = false;
-    let work = if existed || in_place { a.store.clone() } else { format!("{}.init-tmp", a.store) };
+    let work = if existed || in_place {
+        a.store.clone()
+    } else {
+        format!("{}.init-tmp", a.store)
+    };
     if !existed && !in_place {
         let _ = std::fs::remove_file(&work);
     }
@@ -709,28 +861,56 @@ fn init_store(a: InitArgs) -> Result<(), String> {
 }
 
 /// Initialise (or verify) the store file at `work`; the marker is written last.
-fn init_store_at(a: &InitArgs, work: &str, kp: KeyPair, reg: sigil_witness::charter::Registry, role: &str, join: &str, pk: &str)
-    -> Result<(), String> {
+fn init_store_at(
+    a: &InitArgs,
+    work: &str,
+    kp: KeyPair,
+    reg: sigil_witness::charter::Registry,
+    role: &str,
+    join: &str,
+    pk: &str,
+) -> Result<(), String> {
     let cid = a.cid.as_str();
     let (store, loaded) = Store::open(work)?;
     if loaded.init.is_some() {
         let have = check_marker(&a.store, role, &loaded, pk, cid)?;
         store.close();
         if have != join {
-            return Err(refuse(&a.store, &format!("store was initialised to join by {have:?}, not {join:?}"), false));
+            return Err(refuse(
+                &a.store,
+                &format!("store was initialised to join by {have:?}, not {join:?}"),
+                false,
+            ));
         }
         return Ok(());
     }
     if loaded.pk.as_deref().is_some_and(|p| p != pk) {
-        return Err(refuse(&a.store, &format!("store belongs to witness key {}, not {}", short(loaded.pk.as_deref().unwrap_or("")), short(pk)), false));
+        return Err(refuse(
+            &a.store,
+            &format!(
+                "store belongs to witness key {}, not {}",
+                short(loaded.pk.as_deref().unwrap_or("")),
+                short(pk)
+            ),
+            false,
+        ));
     }
     let bound = if a.standby {
-        loaded.standby.as_ref().and_then(|s| s.get("constellation")).and_then(Json::as_str).map(str::to_string)
+        loaded
+            .standby
+            .as_ref()
+            .and_then(|s| s.get("constellation"))
+            .and_then(Json::as_str)
+            .map(str::to_string)
     } else {
         loaded.member.as_ref().map(|(c, _)| c.clone())
     };
     if let Some(c) = bound.filter(|c| c != cid) {
-        return Err(refuse(&a.store, &format!("store belongs to constellation {c}, not {cid}"), false));
+        return Err(refuse(
+            &a.store,
+            &format!("store belongs to constellation {c}, not {cid}"),
+            false,
+        ));
     }
     let pinned = loaded.stamp_key.clone();
     if a.standby {
@@ -743,16 +923,29 @@ fn init_store_at(a: &InitArgs, work: &str, kp: KeyPair, reg: sigil_witness::char
             let key = load_mint_checked(&path, 2048, !exists)?;
             let public = key.public_json();
             match pinned {
-                Some(p) if p != public => return Err(format!("{path}: stamp key differs from the key pinned in {}", a.store)),
+                Some(p) if p != public => {
+                    return Err(format!(
+                        "{path}: stamp key differs from the key pinned in {}",
+                        a.store
+                    ))
+                }
                 Some(_) => {}
                 None => {
-                    let seq = store.submit(vec![("stamp_key".into(), String::new(), public), ("format".into(), String::new(), Json::Int(3))]);
+                    let seq = store.submit(vec![
+                        ("stamp_key".into(), String::new(), public),
+                        ("format".into(), String::new(), Json::Int(3)),
+                    ]);
                     store.wait(seq);
                 }
             }
         }
     }
-    let marker = obj([("role", Json::str(role)), ("pk", Json::str(pk)), ("constellation", Json::str(cid)), ("join", Json::str(join))]);
+    let marker = obj([
+        ("role", Json::str(role)),
+        ("pk", Json::str(pk)),
+        ("constellation", Json::str(cid)),
+        ("join", Json::str(join)),
+    ]);
     let seq = store.submit(vec![("init".into(), String::new(), marker)]);
     store.wait(seq);
     store.close();
@@ -794,7 +987,9 @@ fn run(a: RunArgs) -> Result<(), String> {
     let stamp_token = a.stamp_token.as_deref().map(load_admin_token).transpose()?;
     let desk = a.desk_config.as_deref().map(load_desk_config).transpose()?;
     if a.stamps && token.is_none() && stamp_token.is_none() {
-        return Err("--stamps needs an admin or stamp token: stamps are sold only through the desk".into());
+        return Err(
+            "--stamps needs an admin or stamp token: stamps are sold only through the desk".into(),
+        );
     }
     let (store, loaded) = if a.memory {
         // Gates: the flag is long and says "unsafe"; it refuses a non-loopback listener and any
@@ -806,7 +1001,9 @@ fn run(a: RunArgs) -> Result<(), String> {
         if std::path::Path::new(&a.store).exists() {
             return Err(format!("--unsafe-memory-store: {} exists; refusing to run a benchmark-only witness next to a real store", a.store));
         }
-        eprintln!("sigil-witness: WARNING --unsafe-memory-store: state is not durable (benchmarks only)");
+        eprintln!(
+            "sigil-witness: WARNING --unsafe-memory-store: state is not durable (benchmarks only)"
+        );
         (Store::memory(), Default::default())
     } else {
         // A run never creates or re-creates a store: `init-store` did, once.
@@ -814,7 +1011,11 @@ fn run(a: RunArgs) -> Result<(), String> {
         let (store, loaded) = Store::open(&a.store)?;
         let join = check_marker(&a.store, "witness", &loaded, &kp.pk, cid)?;
         if loaded.member.is_none() && join != "adopt" {
-            return Err(refuse(&a.store, "the store has no joined membership although it was not initialised for ADOPT", true));
+            return Err(refuse(
+                &a.store,
+                "the store has no joined membership although it was not initialised for ADOPT",
+                true,
+            ));
         }
         (store, loaded)
     };
@@ -825,13 +1026,24 @@ fn run(a: RunArgs) -> Result<(), String> {
     let _ = (a.adopt, a.require_existing_store);
     // The memory store has no `init-store` marker, so it joins version 0 of the constellation given on
     // the command line itself (it is gone at exit); every durable store waits for ADOPT only if init-store said so.
-    let mut w = Witness::open_with(kp, reg, cid, store.clone(), loaded, system_clock(), !a.memory)?;
+    let mut w = Witness::open_with(
+        kp,
+        reg,
+        cid,
+        store.clone(),
+        loaded,
+        system_clock(),
+        !a.memory,
+    )?;
     if a.stamps {
         // Redeemed serials come back from the witness store.
         let path = format!("{}.stamps.json", a.store);
         let exists = std::path::Path::new(&path).exists();
         if !exists && pinned_stamp_key.is_none() && redeemed_stamps {
-            return Err(format!("{path}: redeemed stamps exist in {}; restore the original stamp key", a.store));
+            return Err(format!(
+                "{path}: redeemed stamps exist in {}; restore the original stamp key",
+                a.store
+            ));
         }
         if !exists && (pinned_stamp_key.is_some() || (existing_store && !a.init_stamps)) {
             return Err(format!("{path}: missing stamp key for an existing store; restore the original key \
@@ -841,11 +1053,16 @@ fn run(a: RunArgs) -> Result<(), String> {
         let public = key.public_json();
         if let Some(pinned) = pinned_stamp_key {
             if pinned != public {
-                return Err(format!("{path}: stamp key differs from the key pinned in {}", a.store));
+                return Err(format!(
+                    "{path}: stamp key differs from the key pinned in {}",
+                    a.store
+                ));
             }
         } else {
-            let seq = store.submit(vec![("stamp_key".into(), String::new(), public),
-                                        ("format".into(), String::new(), Json::Int(3))]);
+            let seq = store.submit(vec![
+                ("stamp_key".into(), String::new(), public),
+                ("format".into(), String::new(), Json::Int(3)),
+            ]);
             store.wait(seq);
         }
         w = w.with_stamps(key);
@@ -856,10 +1073,22 @@ fn run(a: RunArgs) -> Result<(), String> {
     w.batch_verify = a.batch;
     let w = Arc::new(w);
     // Admission control (docs/WIRE.md): on by default unless we only listen on loopback.
-    let rate = a.rate_limit.unwrap_or(if ratelimit::is_loopback(host) { 0.0 } else { ratelimit::DEFAULT_RATE });
+    let rate = a.rate_limit.unwrap_or(if ratelimit::is_loopback(host) {
+        0.0
+    } else {
+        ratelimit::DEFAULT_RATE
+    });
     let proxies = ratelimit::TrustedProxies::new(&a.net.trusted_proxy)?;
-    let limiter = if rate > 0.0 { Some(Arc::new(ratelimit::RateLimiter::new(rate, a.rate_burst)?.with_proxies(proxies.clone()))) } else { None };
-    let per_client = limiter.is_some().then_some(ratelimit::MAX_CLIENT_CONNECTIONS);
+    let limiter = if rate > 0.0 {
+        Some(Arc::new(
+            ratelimit::RateLimiter::new(rate, a.rate_burst)?.with_proxies(proxies.clone()),
+        ))
+    } else {
+        None
+    };
+    let per_client = limiter
+        .is_some()
+        .then_some(ratelimit::MAX_CLIENT_CONNECTIONS);
 
     let mut rt = tokio::runtime::Builder::new_multi_thread();
     if let Some(n) = a.threads {
@@ -867,27 +1096,64 @@ fn run(a: RunArgs) -> Result<(), String> {
     }
     let rt = rt.enable_all().build().map_err(|e| e.to_string())?;
     rt.block_on(async {
-        let listener = tokio::net::TcpListener::bind((host, port)).await.map_err(|e| format!("{host}:{port}: {e}"))?;
+        let listener = tokio::net::TcpListener::bind((host, port))
+            .await
+            .map_err(|e| format!("{host}:{port}: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let scheme = if net.tls.is_some() { "https" } else { "http" };
         let (wait, _signals) = shutdown_fanout();
         match (w.cid(), w.version()) {
             (Some(c), Some(v)) => {
-                println!("witness {} of {} v{} listening on {scheme}://{}:{}", short(&w.pk), short(&c), v, addr.ip(), addr.port())
+                println!(
+                    "witness {} of {} v{} listening on {scheme}://{}:{}",
+                    short(&w.pk),
+                    short(&c),
+                    v,
+                    addr.ip(),
+                    addr.port()
+                )
             }
-            _ => println!("witness {} awaiting ADOPT into {} listening on {scheme}://{}:{}", short(&w.pk), short(cid), addr.ip(), addr.port()),
+            _ => println!(
+                "witness {} awaiting ADOPT into {} listening on {scheme}://{}:{}",
+                short(&w.pk),
+                short(cid),
+                addr.ip(),
+                addr.port()
+            ),
         }
         let _ = std::io::stdout().flush();
-        let public = server::router_with_bonds(w.clone(), token.clone(), stamp_token.clone(), limiter, a.bonds.clone());
+        let public = server::router_with_bonds(
+            w.clone(),
+            token.clone(),
+            stamp_token.clone(),
+            limiter,
+            a.bonds.clone(),
+        );
         let (public, admin) = match net.admin {
             Some(l) => {
                 let admin = server::router_with_tokens(w.clone(), token, stamp_token, None);
-                (server::gate_operator_calls(public, server::Listener::Public, &server::ADMIN_METHODS),
-                 Some((l, server::gate_operator_calls(admin, server::Listener::Admin, &server::ADMIN_METHODS))))
+                (
+                    server::gate_operator_calls(
+                        public,
+                        server::Listener::Public,
+                        &server::ADMIN_METHODS,
+                    ),
+                    Some((
+                        l,
+                        server::gate_operator_calls(
+                            admin,
+                            server::Listener::Admin,
+                            &server::ADMIN_METHODS,
+                        ),
+                    )),
+                )
             }
             None => (public, None),
         };
-        serve_all(listener, public, admin, per_client, net.tls, proxies, scheme, wait).await
+        serve_all(
+            listener, public, admin, per_client, net.tls, proxies, scheme, wait,
+        )
+        .await
     })?;
     drop(rt);
     store.close(); // flush every queued write before exiting
@@ -927,14 +1193,34 @@ fn standby(a: StandbyArgs) -> Result<(), String> {
     let (store, loaded) = Store::open(&a.store)?;
     check_marker(&a.store, "standby", &loaded, &kp.pk, cid)?;
     let _ = (a.wait, a.require_existing_store);
-    let m = Arc::new(Standby::open(kp, reg, cid, store.clone(), loaded, system_clock(), true)?);
+    let m = Arc::new(Standby::open(
+        kp,
+        reg,
+        cid,
+        store.clone(),
+        loaded,
+        system_clock(),
+        true,
+    )?);
     if let Some(ca) = &a.ca_file {
         m.set_probe_ca_file(ca)?;
     }
-    let rate = a.rate_limit.unwrap_or(if ratelimit::is_loopback(host) { 0.0 } else { ratelimit::DEFAULT_RATE });
+    let rate = a.rate_limit.unwrap_or(if ratelimit::is_loopback(host) {
+        0.0
+    } else {
+        ratelimit::DEFAULT_RATE
+    });
     let proxies = ratelimit::TrustedProxies::new(&a.net.trusted_proxy)?;
-    let limiter = if rate > 0.0 { Some(Arc::new(ratelimit::RateLimiter::new(rate, a.rate_burst)?.with_proxies(proxies.clone()))) } else { None };
-    let per_client = limiter.is_some().then_some(ratelimit::MAX_CLIENT_CONNECTIONS);
+    let limiter = if rate > 0.0 {
+        Some(Arc::new(
+            ratelimit::RateLimiter::new(rate, a.rate_burst)?.with_proxies(proxies.clone()),
+        ))
+    } else {
+        None
+    };
+    let per_client = limiter
+        .is_some()
+        .then_some(ratelimit::MAX_CLIENT_CONNECTIONS);
     // The prober: challenge every member for a heartbeat every `probe_every` seconds.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let (Some(every), false) = (a.probe_every.filter(|e| *e > 0.0), a.members.is_empty()) {
@@ -947,9 +1233,14 @@ fn standby(a: StandbyArgs) -> Result<(), String> {
             }
         });
     }
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|e| e.to_string())?;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
     rt.block_on(async {
-        let listener = tokio::net::TcpListener::bind((host, port)).await.map_err(|e| format!("{host}:{port}: {e}"))?;
+        let listener = tokio::net::TcpListener::bind((host, port))
+            .await
+            .map_err(|e| format!("{host}:{port}: {e}"))?;
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
         let where_ = match m.member() {
             Some((c, v)) => format!("{} v{v}", short(&c)),
@@ -957,18 +1248,40 @@ fn standby(a: StandbyArgs) -> Result<(), String> {
         };
         let scheme = if net.tls.is_some() { "https" } else { "http" };
         let (wait, _signals) = shutdown_fanout();
-        println!("standby {} for {} listening on {scheme}://{}:{}", short(&m.pk), where_, addr.ip(), addr.port());
+        println!(
+            "standby {} for {} listening on {scheme}://{}:{}",
+            short(&m.pk),
+            where_,
+            addr.ip(),
+            addr.port()
+        );
         let _ = std::io::stdout().flush();
         let public = server::standby_router(m.clone(), token.clone(), limiter, a.members.clone());
         let (public, admin) = match net.admin {
             Some(l) => {
                 let admin = server::standby_router(m.clone(), token, None, a.members.clone());
-                (server::gate_operator_calls(public, server::Listener::Public, &server::STANDBY_ADMIN_METHODS),
-                 Some((l, server::gate_operator_calls(admin, server::Listener::Admin, &server::STANDBY_ADMIN_METHODS))))
+                (
+                    server::gate_operator_calls(
+                        public,
+                        server::Listener::Public,
+                        &server::STANDBY_ADMIN_METHODS,
+                    ),
+                    Some((
+                        l,
+                        server::gate_operator_calls(
+                            admin,
+                            server::Listener::Admin,
+                            &server::STANDBY_ADMIN_METHODS,
+                        ),
+                    )),
+                )
             }
             None => (public, None),
         };
-        serve_all(listener, public, admin, per_client, net.tls, proxies, scheme, wait).await
+        serve_all(
+            listener, public, admin, per_client, net.tls, proxies, scheme, wait,
+        )
+        .await
     })?;
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     drop(rt);
@@ -982,6 +1295,8 @@ fn standby(a: StandbyArgs) -> Result<(), String> {
 fn parse_rate(v: &str) -> Result<f64, String> {
     match v.trim().parse::<f64>() {
         Ok(r) if r.is_finite() && r >= 0.0 => Ok(r),
-        _ => Err(format!("must be a finite number >= 0 (0 disables the limit), not {v:?}")),
+        _ => Err(format!(
+            "must be a finite number >= 0 (0 disables the limit), not {v:?}"
+        )),
     }
 }

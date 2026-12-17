@@ -7,21 +7,34 @@ fetched.
 
 import os
 import re
+import subprocess
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-SKIP_DIRS = {".git", "target", "node_modules", ".venv", "venv", "__pycache__", "corpus", "artifacts"}
+SKIP_DIRS = {".git", ".claude", "target", "node_modules", ".venv", "venv", "__pycache__", "corpus", "artifacts"}
 LINK = re.compile(r"(?<!\!)\[(?:[^\]]|\][^(])*?\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 INLINE_CODE = re.compile(r"`[^`\n]*`")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 
 
-def markdown_files() -> list:
-    out = []
-    for base, dirs, files in os.walk(ROOT):
+def markdown_files(root: str = ROOT) -> list:
+    """Markdown files of the tree: those git tracks or would track (so ignored directories are skipped),
+    else every ``.md`` under ``root``; never anything under ``.claude`` (agent worktree copies) or build output."""
+    try:
+        out = subprocess.run(["git", "ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.md"],
+                             cwd=root, capture_output=True, check=True).stdout.decode().split("\0")
+        files = [os.path.join(root, f) for f in out if f]
+        if files:
+            return sorted(f for f in files if not SKIP_DIRS & set(os.path.relpath(f, root).split(os.sep))
+                          and os.path.exists(f))
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    found = []
+    for base, dirs, names in os.walk(root):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        out += [os.path.join(base, f) for f in files if f.endswith(".md")]
-    return sorted(out)
+        found += [os.path.join(base, f) for f in names if f.endswith(".md")]
+    return sorted(found)
 
 
 def slug(heading: str) -> str:
@@ -54,10 +67,10 @@ def anchors(path: str) -> set:
     return out
 
 
-def problems() -> list:
+def problems(root: str = ROOT) -> list:
     cache, bad = {}, []
-    for path in markdown_files():
-        rel = os.path.relpath(path, ROOT)
+    for path in markdown_files(root):
+        rel = os.path.relpath(path, root)
         with open(path, encoding="utf-8") as f:
             text = f.read()
         for n, line in prose_lines(text):
@@ -97,6 +110,18 @@ class DocumentLinks(unittest.TestCase):
     def test_slug_rule(self):
         self.assertEqual(slug("1b. Safety under charter rotation (unbounded, `formal/SigilRotProofs.tla`)"),
                          "1b-safety-under-charter-rotation-unbounded-formalsigilrotproofstla")
+
+    def test_a_broken_link_and_a_broken_anchor_are_caught(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "a.md"), "w") as f:
+                f.write("# Title\n\n[ok](b.md#second) [gone](missing.md) [bad](b.md#nope) [self](#title)\n")
+            with open(os.path.join(d, "b.md"), "w") as f:
+                f.write("# B\n\n## Second\n")
+            os.makedirs(os.path.join(d, ".claude", "x"))
+            with open(os.path.join(d, ".claude", "x", "c.md"), "w") as f:
+                f.write("[skipped](nowhere.md)\n")
+            self.assertEqual(sorted(problems(d)), ["a.md:3: b.md#nope: no such heading",
+                                                   "a.md:3: missing.md: no such file"])
 
     def test_relative_links_and_anchors_resolve(self):
         self.assertEqual(problems(), [])

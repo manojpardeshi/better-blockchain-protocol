@@ -21,8 +21,8 @@ pub mod gossip;
 pub mod json;
 pub mod locks;
 pub mod model;
-pub mod proofs;
 pub mod probe_url;
+pub mod proofs;
 pub mod ratelimit;
 pub mod server;
 pub mod stamps;
@@ -57,7 +57,10 @@ pub use witness::Witness;
 pub fn load_key(path: &str) -> Result<KeyPair, String> {
     let text = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
     let v = json::parse(&text).map_err(|e| format!("{path}: {e}"))?;
-    let seed = v.get("seed").and_then(Json::as_str).ok_or_else(|| format!("{path}: no seed"))?;
+    let seed = v
+        .get("seed")
+        .and_then(Json::as_str)
+        .ok_or_else(|| format!("{path}: no seed"))?;
     let seed: [u8; 32] = crypto::decode_hex(seed)
         .and_then(|b| b.try_into().ok())
         .ok_or_else(|| format!("{path}: seed must be 32 bytes of hex"))?;
@@ -83,7 +86,12 @@ pub fn load_registry(path: &str) -> Result<Registry, String> {
 pub fn write_private(path: &str, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
     f.write_all(data)?;
     f.sync_all()?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
@@ -95,7 +103,10 @@ pub fn write_private(path: &str, data: &[u8]) -> std::io::Result<()> {
 /// rename into place) survives a crash too. Best effort: a directory some filesystems cannot flush
 /// is no reason to fail the write that was already made durable.
 pub fn sync_parent_dir(path: &str) {
-    let dir = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let dir = std::path::Path::new(path)
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
     if let Ok(d) = std::fs::File::open(dir) {
         // `sync_all` is fcntl(F_FULLFSYNC) on macOS (std's `File::sync_all`), fsync elsewhere.
         let _ = d.sync_all();
@@ -113,7 +124,11 @@ pub fn write_private_new(path: &str, data: &[u8]) -> std::io::Result<()> {
     #[cfg(feature = "failpoints")]
     if failpoint::mutant("key_not_atomic") {
         // The old order: create the final file, then write it.
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
         failpoint!("file:created");
         f.write_all(data)?;
         return f.sync_all();
@@ -122,7 +137,11 @@ pub fn write_private_new(path: &str, data: &[u8]) -> std::io::Result<()> {
     let name = target.file_name().and_then(|n| n.to_str()).unwrap_or("key");
     let tmp = target.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp);
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
     let written = f.write_all(data).and_then(|_| f.sync_all());
     drop(f);
     failpoint!("file:tmp_synced");
@@ -146,7 +165,10 @@ pub fn write_private(path: &str, data: &[u8]) -> std::io::Result<()> {
 #[cfg(not(unix))]
 pub fn write_private_new(path: &str, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
     f.write_all(data)?;
     f.sync_all()
 }

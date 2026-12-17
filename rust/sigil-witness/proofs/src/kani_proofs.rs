@@ -63,7 +63,10 @@ struct Hist {
 }
 
 impl Hist {
-    const EMPTY: Hist = Hist { v: [(0, 0); H + 1], present: [false; H + 1] };
+    const EMPTY: Hist = Hist {
+        v: [(0, 0); H + 1],
+        present: [false; H + 1],
+    };
 
     fn any() -> Hist {
         let mut h = Hist::EMPTY;
@@ -97,12 +100,25 @@ fn any_gen() -> i128 {
 
 fn any_core() -> Core {
     let tid = if kani::any() { Some(any_tid()) } else { None };
-    let vote = if kani::any() { Some((any_gen(), any_tid())) } else { None };
-    Core { gen: any_gen(), tid, vote, abstain: kani::any() }
+    let vote = if kani::any() {
+        Some((any_gen(), any_tid()))
+    } else {
+        None
+    };
+    Core {
+        gen: any_gen(),
+        tid,
+        vote,
+        abstain: kani::any(),
+    }
 }
 
 fn no_equivocation(h: &Hist) -> bool {
-    (0..=H).all(|i| (0..=H).all(|j| !(h.present[i] && h.present[j] && h.v[i].0 == h.v[j].0 && h.v[i].1 != h.v[j].1)))
+    (0..=H).all(|i| {
+        (0..=H).all(|j| {
+            !(h.present[i] && h.present[j] && h.v[i].0 == h.v[j].0 && h.v[i].1 != h.v[j].1)
+        })
+    })
 }
 
 /// The inductive invariant of one record: generation in range; the stored vote (if any) is for
@@ -111,7 +127,9 @@ fn no_equivocation(h: &Hist) -> bool {
 /// vote or the reason for `abstain`; and the history has one tid per generation.
 fn inv(r: &Core, h: &Hist) -> bool {
     // A bound record's generation passed `authorises` (< 2^62); a release adds one.
-    let gen_ok = r.gen >= 0 && r.gen <= GEN_LIMIT && (r.tid.is_none() || r.tid == Some(CONTESTED) || r.gen < GEN_LIMIT);
+    let gen_ok = r.gen >= 0
+        && r.gen <= GEN_LIMIT
+        && (r.tid.is_none() || r.tid == Some(CONTESTED) || r.gen < GEN_LIMIT);
     let vote_ok = match r.vote {
         Some((g, t)) => r.tid == Some(t) && t != CONTESTED && g == r.gen && h.contains((g, t)),
         None => true,
@@ -121,13 +139,18 @@ fn inv(r: &Core, h: &Hist) -> bool {
         !h.present[i]
             || (g >= 0
                 && g <= r.gen
-                && (g < r.gen || (r.tid == Some(t) && r.vote == Some((g, t))) || (r.abstain && r.vote.is_none())))
+                && (g < r.gen
+                    || (r.tid == Some(t) && r.vote == Some((g, t)))
+                    || (r.abstain && r.vote.is_none())))
     });
     gen_ok && vote_ok && hist_ok && no_equivocation(h)
 }
 
 fn alpha(c: &Core) -> tla::AbsRec {
-    tla::AbsRec { gen: c.gen, bound: c.tid }
+    tla::AbsRec {
+        gen: c.gen,
+        bound: c.tid,
+    }
 }
 
 #[kani::proof]
@@ -154,7 +177,13 @@ fn spend_refines_tla_and_preserves_invariant() {
     kani::assume(g >= 0 && g < GEN_LIMIT);
     let t: Tid = kani::any();
     kani::assume(t < 6); // a real tid is a 64-hex hash, never "!contested"
-    let (out, post, pushed) = model_rust::spend_core(if exists { Some(pre) } else { None }, authorised, expired, g, t);
+    let (out, post, pushed) = model_rust::spend_core(
+        if exists { Some(pre) } else { None },
+        authorised,
+        expired,
+        g,
+        t,
+    );
     let post_core = post.unwrap_or_default();
     let mut post_hist = hist;
     if let Some(x) = pushed {
@@ -197,7 +226,8 @@ fn release_refines_tla_and_preserves_invariant() {
     kani::assume(inv(&pre, &hist));
     let frozen: bool = kani::any();
     let proof_ok: bool = kani::any();
-    let (out, post) = model_rust::release_core(if exists { Some(pre) } else { None }, frozen, proof_ok);
+    let (out, post) =
+        model_rust::release_core(if exists { Some(pre) } else { None }, frozen, proof_ok);
     let post_core = post.unwrap_or_default();
     match out {
         Ok(g) => {
@@ -236,7 +266,10 @@ fn check_votes_of_seal_shape(mask: u8, extra: usize) {
         }
     }
     if extra < COMMON.len() {
-        e.insert(COMMON[extra].to_string(), Json::Int(kani::any::<i8>() as i128));
+        e.insert(
+            COMMON[extra].to_string(),
+            Json::Int(kani::any::<i8>() as i128),
+        );
     }
     let entry = Json::Obj(e);
     seal.insert("votes".into(), Json::Arr(vec![entry.clone()]));
@@ -244,7 +277,10 @@ fn check_votes_of_seal_shape(mask: u8, extra: usize) {
     let exact = mask == 0b111 && extra == COMMON.len();
     match sigil_witness::proofs::votes_of_seal(&seal) {
         Some(vs) => {
-            assert!(exact, "accepted an entry that is not exactly {{witness, time, sig}}");
+            assert!(
+                exact,
+                "accepted an entry that is not exactly {{witness, time, sig}}"
+            );
             assert_eq!(vs.len(), 1);
             for k in COMMON {
                 assert_eq!(vs[0].get(k), seal.get(k));
@@ -309,7 +345,10 @@ fn time_leaf() -> Json {
 
 fn combinator(children: Vec<Json>) -> Json {
     let mut m = Map::new();
-    m.insert("op".into(), Json::str(if kani::any() { "all" } else { "any" }));
+    m.insert(
+        "op".into(),
+        Json::str(if kani::any() { "all" } else { "any" }),
+    );
     m.insert("of".into(), Json::Arr(children));
     Json::Obj(m)
 }
@@ -324,7 +363,11 @@ fn lock_eval_monotone_in_time() {
     let lock = if kani::any() {
         time_leaf()
     } else {
-        let a = if kani::any() { time_leaf() } else { combinator(vec![time_leaf(), time_leaf()]) };
+        let a = if kani::any() {
+            time_leaf()
+        } else {
+            combinator(vec![time_leaf(), time_leaf()])
+        };
         let b = time_leaf();
         if kani::any() {
             combinator(vec![a])

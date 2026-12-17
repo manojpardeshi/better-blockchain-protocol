@@ -83,16 +83,27 @@ impl World {
             let body = obj([
                 ("name", Json::str(name)),
                 ("version", Json::Int(0)),
-                ("witnesses", Json::Arr(keys.iter().map(|k| Json::str(&k.pk)).collect())),
+                (
+                    "witnesses",
+                    Json::Arr(keys.iter().map(|k| Json::str(&k.pk)).collect()),
+                ),
                 ("prev", Json::Null),
             ]);
-            Cons { cid: constellation_id(&body), body, q: quorum(keys.len()), keys }
+            Cons {
+                cid: constellation_id(&body),
+                body,
+                q: quorum(keys.len()),
+                keys,
+            }
         };
         let cons = vec![mk(1, "C", 4), mk(2, "D", 1), mk(3, "R", 1)];
         let mut reg = Map::new();
         for c in &cons {
             let body = c.body.clone();
-            reg.insert(c.cid.clone(), Json::Arr(vec![obj([("body", body), ("sigs", Json::Obj(Map::new()))])]));
+            reg.insert(
+                c.cid.clone(),
+                Json::Arr(vec![obj([("body", body), ("sigs", Json::Obj(Map::new()))])]),
+            );
         }
         let owner = KeyPair::from_seed(&seed(9, 0));
         let intruder = KeyPair::from_seed(&seed(9, 1));
@@ -102,7 +113,13 @@ impl World {
             let salt = Json::str(format!("salt-{name}"));
             let home_cid = Json::str(&cons[home].cid);
             let sigil = sigil_of(&home_cid, &lock, &salt);
-            sigils.push(SigilInfo { name, home, lock: lock.clone(), salt, sigil });
+            sigils.push(SigilInfo {
+                name,
+                home,
+                lock: lock.clone(),
+                salt,
+                sigil,
+            });
         }
         let headers = header_spec
             .iter()
@@ -114,17 +131,30 @@ impl World {
                         Json::Arr(
                             inputs
                                 .iter()
-                                .map(|(s, g)| Json::Arr(vec![Json::str(&sigils[*s].sigil), Json::Int(*g)]))
+                                .map(|(s, g)| {
+                                    Json::Arr(vec![Json::str(&sigils[*s].sigil), Json::Int(*g)])
+                                })
                                 .collect(),
                         ),
                     ),
                     ("body", Json::str(digest("body", &Json::Int(i as i128)))),
                 ]);
                 let tid = transition_id(&header);
-                HeaderInfo { inputs: inputs.clone(), header, tid }
+                HeaderInfo {
+                    inputs: inputs.clone(),
+                    header,
+                    tid,
+                }
             })
             .collect();
-        World { cons, registry: Json::Obj(reg), owner, intruder, sigils, headers }
+        World {
+            cons,
+            registry: Json::Obj(reg),
+            owner,
+            intruder,
+            sigils,
+            headers,
+        }
     }
 
     pub fn w0_key(&self) -> KeyPair {
@@ -141,7 +171,11 @@ impl World {
 
     pub fn parcel(&self, si: usize) -> Json {
         let s = &self.sigils[si];
-        obj([("home", Json::str(&self.cons[s.home].cid)), ("lock", s.lock.clone()), ("salt", s.salt.clone())])
+        obj([
+            ("home", Json::str(&self.cons[s.home].cid)),
+            ("lock", s.lock.clone()),
+            ("salt", s.salt.clone()),
+        ])
     }
 
     /// A SPEND request for sigil `si` in header `hi`. `lock_ok = false` signs with a key the
@@ -151,9 +185,19 @@ impl World {
         let h = &self.headers[hi];
         let expires = if expired { EXPIRES_PAST } else { EXPIRES_OK };
         let signer = if lock_ok { &self.owner } else { &self.intruder };
-        let sig = signer.sign("unlock", &unlock_message(&s.sigil, &h.tid, Json::Int(expires)));
+        let sig = signer.sign(
+            "unlock",
+            &unlock_message(&s.sigil, &h.tid, Json::Int(expires)),
+        );
         let unlock = obj([
-            ("sigs", Json::Obj([(self.owner.pk.clone(), Json::Str(sig))].into_iter().collect())),
+            (
+                "sigs",
+                Json::Obj(
+                    [(self.owner.pk.clone(), Json::Str(sig))]
+                        .into_iter()
+                        .collect(),
+                ),
+            ),
             ("preimages", Json::Obj(Map::new())),
             ("equivocations", Json::Arr(vec![])),
             ("expires", Json::Int(expires)),
@@ -174,16 +218,33 @@ impl World {
     pub fn authorised(&self, si: usize, hi: usize, lock_ok: bool) -> bool {
         lock_ok
             && self.sigils[si].home == C
-            && self.headers[hi].inputs.iter().filter(|(s, _)| *s == si).count() == 1
+            && self.headers[hi]
+                .inputs
+                .iter()
+                .filter(|(s, _)| *s == si)
+                .count()
+                == 1
     }
 
     pub fn gen_in(&self, si: usize, hi: usize) -> Option<i128> {
-        self.headers[hi].inputs.iter().find(|(s, _)| *s == si).map(|(_, g)| *g)
+        self.headers[hi]
+            .inputs
+            .iter()
+            .find(|(s, _)| *s == si)
+            .map(|(_, g)| *g)
     }
 }
 
 /// A signed vote, as a witness would send it.
-pub fn signed_vote(k: &KeyPair, cid: &str, version: i128, sigil: &str, gen: i128, tid: &str, time: i128) -> Json {
+pub fn signed_vote(
+    k: &KeyPair,
+    cid: &str,
+    version: i128,
+    sigil: &str,
+    gen: i128,
+    tid: &str,
+    time: i128,
+) -> Json {
     let mut v = obj([
         ("constellation", Json::str(cid)),
         ("version", Json::Int(version)),
@@ -257,7 +318,13 @@ impl World {
     /// Build the death proof described by `spec`, against header `ht` (the bound one). Signs
     /// the votes it needs and records them in `genuine`. `w0_votes` are `w0`'s votes from
     /// STATUS of the named sigil.
-    pub fn build_proof(&self, spec: &ProofSpec, ht: usize, w0_votes: &dyn Fn(usize) -> Vec<Json>, genuine: &mut Genuine) -> Json {
+    pub fn build_proof(
+        &self,
+        spec: &ProofSpec,
+        ht: usize,
+        w0_votes: &dyn Fn(usize) -> Vec<Json>,
+        genuine: &mut Genuine,
+    ) -> Json {
         let h = &self.headers[ht];
         let (si, g) = h.inputs[spec.k % h.inputs.len()];
         let s = &self.sigils[si];
@@ -279,8 +346,16 @@ impl World {
         };
         let cons = &self.cons[src];
         // Harness-held members: all of D and R; members 1.. of C (member 0 is w0).
-        let held: Vec<&KeyPair> = cons.keys.iter().skip(if src == C { 1 } else { 0 }).collect();
-        let n = if spec.full { held.len() } else { held.len().saturating_sub(1) };
+        let held: Vec<&KeyPair> = cons
+            .keys
+            .iter()
+            .skip(if src == C { 1 } else { 0 })
+            .collect();
+        let n = if spec.full {
+            held.len()
+        } else {
+            held.len().saturating_sub(1)
+        };
         let mut votes: Vec<Json> = held[..n]
             .iter()
             .map(|k| {
@@ -296,9 +371,16 @@ impl World {
                 }
             }
         }
-        let parcel = if spec.wrong_parcel { self.parcel((si + 1) % self.sigils.len()) } else { self.parcel(si) };
+        let parcel = if spec.wrong_parcel {
+            self.parcel((si + 1) % self.sigils.len())
+        } else {
+            self.parcel(si)
+        };
         let mut p = Map::new();
-        p.insert("kind".into(), Json::str(if spec.seal { "seal" } else { "votes" }));
+        p.insert(
+            "kind".into(),
+            Json::str(if spec.seal { "seal" } else { "votes" }),
+        );
         p.insert("sigil".into(), Json::str(&s.sigil));
         p.insert("gen".into(), Json::Int(g));
         p.insert("parcel".into(), parcel);
@@ -334,12 +416,20 @@ impl World {
     /// a valid death proof for transition `tid` with `header`, counting only genuine votes?
     /// Returns `(valid, strict_valid)`: `strict_valid` additionally requires seal entries to be
     /// exactly `{witness, time, sig}` (the Rust witness's deliberate strictness).
-    pub fn oracle_dead(&self, header: &Json, tid: &str, proof: &Json, genuine: &Genuine) -> (bool, bool) {
+    pub fn oracle_dead(
+        &self,
+        header: &Json,
+        tid: &str,
+        proof: &Json,
+        genuine: &Genuine,
+    ) -> (bool, bool) {
         let r = (|| -> Option<(bool, bool)> {
             let target = proof.get("sigil")?.as_str()?;
             let gen = proof.get("gen")?.as_int()?;
             let named = header.get("inputs")?.as_arr()?.iter().any(|x| {
-                x.as_arr().is_some_and(|a| a.len() == 2 && a[0].as_str() == Some(target) && a[1].as_int() == Some(gen))
+                x.as_arr().is_some_and(|a| {
+                    a.len() == 2 && a[0].as_str() == Some(target) && a[1].as_int() == Some(gen)
+                })
             });
             if !named {
                 return Some((false, false));
@@ -393,7 +483,11 @@ impl World {
                 }
                 _ => return Some((false, false)),
             };
-            if votes.is_empty() || votes.iter().any(|v| v.get("version") != Some(&Json::Int(0))) {
+            if votes.is_empty()
+                || votes
+                    .iter()
+                    .any(|v| v.get("version") != Some(&Json::Int(0)))
+            {
                 return Some((false, false));
             }
             let counted: HashSet<String> = votes

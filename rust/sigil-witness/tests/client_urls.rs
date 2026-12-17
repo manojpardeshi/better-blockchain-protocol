@@ -33,9 +33,14 @@ fn listener(reply: String) -> (String, Arc<AtomicUsize>) {
 
 #[test]
 fn a_redirect_is_not_followed_and_no_alt_svc_is_honoured() {
-    let (evil, evil_count) = listener("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"ok\": 1}".into());
+    let (evil, evil_count) =
+        listener("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"ok\": 1}".into());
     for status in [301, 302, 303, 307, 308] {
-        for location in [format!("{evil}/v0/heartbeat"), "file:///etc/passwd".to_string(), "//evil/".to_string()] {
+        for location in [
+            format!("{evil}/v0/heartbeat"),
+            "file:///etc/passwd".to_string(),
+            "//evil/".to_string(),
+        ] {
             let reply = format!(
                 "HTTP/1.1 {status} Found\r\nLocation: {location}\r\nAlt-Svc: h2=\"{}\"\r\nContent-Length: 0\r\n\r\n",
                 evil.trim_start_matches("http://")
@@ -45,20 +50,37 @@ fn a_redirect_is_not_followed_and_no_alt_svc_is_honoured() {
             assert!(err.contains(&format!("HTTP {status}")), "{err}");
         }
     }
-    assert_eq!(evil_count.load(Ordering::SeqCst), 0, "a redirect target was contacted");
+    assert_eq!(
+        evil_count.load(Ordering::SeqCst),
+        0,
+        "a redirect target was contacted"
+    );
 }
 
 #[test]
 fn the_environments_proxies_are_not_used() {
-    let (proxy, proxy_count) = listener("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"ok\": 1}".into());
-    let (member, member_count) = listener("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into());
-    for key in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+    let (proxy, proxy_count) =
+        listener("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"ok\": 1}".into());
+    let (member, member_count) =
+        listener("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".into());
+    for key in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
         // SAFETY: this test binary runs this test alone with respect to the environment.
         unsafe { std::env::set_var(key, &proxy) };
     }
     let out = post(&member, "heartbeat", &Json::Null, Duration::from_secs(2));
     assert!(out.is_err(), "{out:?}");
-    assert_eq!(proxy_count.load(Ordering::SeqCst), 0, "a request went to the environment's proxy");
+    assert_eq!(
+        proxy_count.load(Ordering::SeqCst),
+        0,
+        "a request went to the environment's proxy"
+    );
     assert_eq!(member_count.load(Ordering::SeqCst), 1);
 }
 

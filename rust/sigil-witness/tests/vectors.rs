@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use sigil_witness::charter::Registry;
-use sigil_witness::crypto::{decode_pk, decode_sig, digest, verify, verify_many, verify_message, KeyPair, SigCheck};
+use sigil_witness::crypto::{
+    decode_pk, decode_sig, digest, verify, verify_many, verify_message, KeyPair, SigCheck,
+};
 use sigil_witness::json::{parse, parse_str, Json};
 use sigil_witness::locks::{evaluate, well_formed};
 use sigil_witness::model::{sigil_of, transition_id, unlock_message};
@@ -16,16 +18,21 @@ use sigil_witness::succession::Standby;
 use sigil_witness::witness::{Error, Witness};
 
 fn vectors() -> Json {
-    let text = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors.json")).expect("vectors.json");
+    let text = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors.json"))
+        .expect("vectors.json");
     parse(&text).expect("vectors parse")
 }
 
 fn arr<'a>(v: &'a Json, k: &str) -> &'a Vec<Json> {
-    v.get(k).and_then(Json::as_arr).unwrap_or_else(|| panic!("missing list {k}"))
+    v.get(k)
+        .and_then(Json::as_arr)
+        .unwrap_or_else(|| panic!("missing list {k}"))
 }
 
 fn s<'a>(v: &'a Json, k: &str) -> &'a str {
-    v.get(k).and_then(Json::as_str).unwrap_or_else(|| panic!("missing string {k}"))
+    v.get(k)
+        .and_then(Json::as_str)
+        .unwrap_or_else(|| panic!("missing string {k}"))
 }
 
 #[test]
@@ -35,10 +42,18 @@ fn canonical_encoding_and_digests() {
     assert!(cases.len() > 1000);
     for c in cases {
         let parsed = parse_str(s(c, "json")).unwrap_or_else(|e| panic!("{e}: {}", s(c, "json")));
-        assert_eq!(parsed.canonical_string(), s(c, "canonical"), "input {}", s(c, "json"));
+        assert_eq!(
+            parsed.canonical_string(),
+            s(c, "canonical"),
+            "input {}",
+            s(c, "json")
+        );
         assert_eq!(digest("test", &parsed), s(c, "digest"));
         // Canonical output re-parses to the same canonical output.
-        assert_eq!(parse_str(s(c, "canonical")).unwrap().canonical_string(), s(c, "canonical"));
+        assert_eq!(
+            parse_str(s(c, "canonical")).unwrap().canonical_string(),
+            s(c, "canonical")
+        );
     }
 }
 
@@ -96,21 +111,35 @@ fn ed25519_edge_cases() {
         let batch = match check(c) {
             None => false,
             Some(k) => {
-                let mk = |c: &SigCheck| SigCheck { pk: c.pk, msg: c.msg.clone(), sig: c.sig };
+                let mk = |c: &SigCheck| SigCheck {
+                    pk: c.pk,
+                    msg: c.msg.clone(),
+                    sig: c.sig,
+                };
                 let got = verify_many(&[mk(&valid), mk(&k), mk(&valid)], true);
                 assert!(got[0] && got[2], "valid neighbours of {}", s(c, "name"));
                 got[1]
             }
         };
         if report {
-            println!("EDGE\t{}\tpython={want}\tsingle={single}\tbatch={batch}", s(c, "name"));
+            println!(
+                "EDGE\t{}\tpython={want}\tsingle={single}\tbatch={batch}",
+                s(c, "name")
+            );
         }
         let want_batch = want || batch_accepts_what_python_refuses.contains(&s(c, "name"));
         if single != want || batch != want_batch {
-            failures.push(format!("{}: python {want}, rust single {single}, rust batch {batch}", s(c, "name")));
+            failures.push(format!(
+                "{}: python {want}, rust single {single}, rust batch {batch}",
+                s(c, "name")
+            ));
         }
     }
-    assert!(failures.is_empty(), "Rust disagrees with the reference:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "Rust disagrees with the reference:\n{}",
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -118,7 +147,14 @@ fn model_ids() {
     let v = vectors();
     for c in arr(&v, "model") {
         let p = c.get("parcel").unwrap();
-        assert_eq!(sigil_of(p.get("home").unwrap(), p.get("lock").unwrap(), p.get("salt").unwrap()), s(c, "sigil"));
+        assert_eq!(
+            sigil_of(
+                p.get("home").unwrap(),
+                p.get("lock").unwrap(),
+                p.get("salt").unwrap()
+            ),
+            s(c, "sigil")
+        );
         assert_eq!(digest("body", c.get("body").unwrap()), s(c, "body_hash"));
         assert_eq!(transition_id(c.get("header").unwrap()), s(c, "tid"));
     }
@@ -129,12 +165,32 @@ fn lock_evaluation() {
     let v = vectors();
     for (i, c) in arr(&v, "locks").iter().enumerate() {
         let lock = c.get("lock").unwrap();
-        assert_eq!(Json::Bool(well_formed(lock)), *c.get("well_formed").unwrap(), "case {i}");
+        assert_eq!(
+            Json::Bool(well_formed(lock)),
+            *c.get("well_formed").unwrap(),
+            "case {i}"
+        );
         for (now, want) in c.get("eval").and_then(Json::as_obj).unwrap() {
-            let now = if now == "None" { None } else { Some(now.parse::<i128>().unwrap()) };
+            let now = if now == "None" {
+                None
+            } else {
+                Some(now.parse::<i128>().unwrap())
+            };
             for batch in [false, true] {
-                let got = evaluate(lock, c.get("unlock").unwrap(), s(c, "sigil"), s(c, "tid"), now, batch);
-                assert_eq!(Json::Bool(got), *want, "lock case {i} at {now:?}: {}", lock.canonical_string());
+                let got = evaluate(
+                    lock,
+                    c.get("unlock").unwrap(),
+                    s(c, "sigil"),
+                    s(c, "tid"),
+                    now,
+                    batch,
+                );
+                assert_eq!(
+                    Json::Bool(got),
+                    *want,
+                    "lock case {i} at {now:?}: {}",
+                    lock.canonical_string()
+                );
             }
         }
     }
@@ -153,20 +209,40 @@ fn seals_equivocations_and_death_proofs() {
         let convicted: HashSet<String> = c
             .get("convicted")
             .and_then(Json::as_arr)
-            .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
             .unwrap_or_default();
         for batch in [false, true] {
-            assert_eq!(verify_seal(c.get("seal").unwrap(), &reg, &convicted, batch), expected(c), "seal {}", s(c, "name"));
+            assert_eq!(
+                verify_seal(c.get("seal").unwrap(), &reg, &convicted, batch),
+                expected(c),
+                "seal {}",
+                s(c, "name")
+            );
         }
     }
     for c in arr(p, "equivocations") {
         for batch in [false, true] {
-            assert_eq!(verify_equivocation(c.get("proof").unwrap(), batch), expected(c), "equivocation {}", s(c, "name"));
+            assert_eq!(
+                verify_equivocation(c.get("proof").unwrap(), batch),
+                expected(c),
+                "equivocation {}",
+                s(c, "name")
+            );
         }
     }
     for c in arr(p, "deaths") {
         for batch in [false, true] {
-            let got = proves_dead(p.get("header").unwrap(), s(p, "tid"), c.get("proof").unwrap(), &reg, batch);
+            let got = proves_dead(
+                p.get("header").unwrap(),
+                s(p, "tid"),
+                c.get("proof").unwrap(),
+                &reg,
+                batch,
+            );
             assert_eq!(got, expected(c), "death proof {}", s(c, "name"));
         }
     }
@@ -184,11 +260,21 @@ fn check_outcome(i: usize, step: &Json, got: Result<Json, Error>) {
             step.get("who").and_then(Json::as_str).unwrap_or("")
         ),
         (Err(Error::Conflict(vote)), Some("conflict")) => {
-            assert_eq!(vote.unwrap_or(Json::Null), *want.get("vote").unwrap(), "step {i}")
+            assert_eq!(
+                vote.unwrap_or(Json::Null),
+                *want.get("vote").unwrap(),
+                "step {i}"
+            )
         }
-        (Err(Error::Rejected(m)), Some("rejected")) => assert_eq!(m, s(want, "message"), "step {i}"),
+        (Err(Error::Rejected(m)), Some("rejected")) => {
+            assert_eq!(m, s(want, "message"), "step {i}")
+        }
         (Err(Error::BadRequest(_)), Some("bad_request")) => {}
-        (got, _) => panic!("step {i} ({}): got {got:?}, want {}", s(step, "op"), want.canonical_string()),
+        (got, _) => panic!(
+            "step {i} ({}): got {got:?}, want {}",
+            s(step, "op"),
+            want.canonical_string()
+        ),
     }
 }
 
@@ -207,13 +293,37 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
         let clock = Box::new(move || n2.load(Ordering::SeqCst) as i128);
         if spec.get("standby") == Some(&Json::Bool(true)) {
             // Built (and standing by for version 0, unless it waits) when the reference built it.
-            now.store(spec.get("now").and_then(Json::as_int).unwrap() as i64, Ordering::SeqCst);
+            now.store(
+                spec.get("now").and_then(Json::as_int).unwrap() as i64,
+                Ordering::SeqCst,
+            );
             let wait = spec.get("wait") == Some(&Json::Bool(true));
-            sbs.insert(who.clone(), Standby::open(kp, reg, cid, Store::memory(), Default::default(), clock, wait).unwrap());
+            sbs.insert(
+                who.clone(),
+                Standby::open(
+                    kp,
+                    reg,
+                    cid,
+                    Store::memory(),
+                    Default::default(),
+                    clock,
+                    wait,
+                )
+                .unwrap(),
+            );
             continue;
         }
         let adopt = spec.get("adopt") == Some(&Json::Bool(true));
-        let mut w = Witness::open_with(kp, reg, cid, Store::memory(), Default::default(), clock, adopt).unwrap();
+        let mut w = Witness::open_with(
+            kp,
+            reg,
+            cid,
+            Store::memory(),
+            Default::default(),
+            clock,
+            adopt,
+        )
+        .unwrap();
         if spec.get("stamps") == Some(&Json::Bool(true)) {
             w = w.with_stamps(StampKey::from_json(stamp_key.expect("stamp key")).unwrap());
         }
@@ -221,7 +331,10 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
     }
     let steps = arr(script, "steps");
     for (i, step) in steps.iter().enumerate() {
-        now.store(step.get("now").and_then(Json::as_int).unwrap() as i64, Ordering::SeqCst);
+        now.store(
+            step.get("now").and_then(Json::as_int).unwrap() as i64,
+            Ordering::SeqCst,
+        );
         let a = arr(step, "args");
         if let Some(m) = sbs.get(s(step, "who")) {
             let got = match s(step, "op") {
@@ -247,10 +360,17 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
             "status" => w.status(&a[0]).0,
             "heartbeat" => w.heartbeat(&a[0]).0,
             "freeze" => w.freeze_with(&a[0], a.get(1)).0,
-            "adopt" => w.adopt_with(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3)).0,
+            "adopt" => {
+                w.adopt_with(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3))
+                    .0
+            }
             "settle" => w.settle(&a[0]).0,
             "settled_records" => Ok(w.settled_records()),
-            "record" => Ok(a[0].as_str().and_then(|x| w.record(x)).map(|r| r.to_json()).unwrap_or(Json::Null)),
+            "record" => Ok(a[0]
+                .as_str()
+                .and_then(|x| w.record(x))
+                .map(|r| r.to_json())
+                .unwrap_or(Json::Null)),
             "sell_stamp" => w.sell_stamp(&a[0]).0,
             "gossip" => w.gossip(&a[0]).0,
             "proofs" => Ok(w.proofs()),
@@ -298,7 +418,10 @@ fn stamps_match_reference() {
     let key = StampKey::from_json(st.get("key").unwrap()).unwrap();
     let hexn = |x: &Json, k: &str| sigil_witness::stamps::parse_hex(s(x, k)).unwrap();
     for c in arr(st, "fdh") {
-        assert_eq!(sigil_witness::stamps::to_hex(&full_domain_hash(&key.n, s(c, "serial"))), s(c, "fdh"));
+        assert_eq!(
+            sigil_witness::stamps::to_hex(&full_domain_hash(&key.n, s(c, "serial"))),
+            s(c, "fdh")
+        );
     }
     for c in arr(st, "blind") {
         let r = hexn(c, "r");
@@ -310,7 +433,12 @@ fn stamps_match_reference() {
         assert_eq!(sigil_witness::stamps::to_hex(&sig), s(c, "sig"));
     }
     for c in arr(st, "verify") {
-        assert_eq!(key.verify(c.get("stamp").unwrap()), expected(c), "stamp {}", s(c, "name"));
+        assert_eq!(
+            key.verify(c.get("stamp").unwrap()),
+            expected(c),
+            "stamp {}",
+            s(c, "name")
+        );
     }
     replay_script(st.get("script").unwrap(), st.get("key"));
 }
@@ -325,10 +453,20 @@ fn witness_script_matches_reference() {
     let kp = KeyPair::from_py_seed(&hex::decode(s(wv, "key_py_seed")).unwrap());
     let now = Arc::new(AtomicI64::new(0));
     let n2 = now.clone();
-    let w = Witness::open(kp, reg, s(wv, "cid"), Store::memory(), Default::default(), Box::new(move || n2.load(Ordering::SeqCst) as i128))
-        .unwrap();
+    let w = Witness::open(
+        kp,
+        reg,
+        s(wv, "cid"),
+        Store::memory(),
+        Default::default(),
+        Box::new(move || n2.load(Ordering::SeqCst) as i128),
+    )
+    .unwrap();
     for (i, step) in arr(wv, "steps").iter().enumerate() {
-        now.store(step.get("now").and_then(Json::as_int).unwrap() as i64, Ordering::SeqCst);
+        now.store(
+            step.get("now").and_then(Json::as_int).unwrap() as i64,
+            Ordering::SeqCst,
+        );
         let args = arr(step, "args");
         let (got, _) = match s(step, "op") {
             "spend" => w.spend(&args[0]),
@@ -338,13 +476,27 @@ fn witness_script_matches_reference() {
         };
         let want = step.get("expect").unwrap();
         match (got, want.get("error").and_then(Json::as_str)) {
-            (Ok(x), None) => assert_eq!(x.canonical_string(), want.get("ok").unwrap().canonical_string(), "step {i}"),
+            (Ok(x), None) => assert_eq!(
+                x.canonical_string(),
+                want.get("ok").unwrap().canonical_string(),
+                "step {i}"
+            ),
             (Err(Error::Conflict(vote)), Some("conflict")) => {
-                assert_eq!(vote.unwrap_or(Json::Null), *want.get("vote").unwrap(), "step {i}")
+                assert_eq!(
+                    vote.unwrap_or(Json::Null),
+                    *want.get("vote").unwrap(),
+                    "step {i}"
+                )
             }
-            (Err(Error::Rejected(m)), Some("rejected")) => assert_eq!(m, s(want, "message"), "step {i}"),
+            (Err(Error::Rejected(m)), Some("rejected")) => {
+                assert_eq!(m, s(want, "message"), "step {i}")
+            }
             (Err(Error::BadRequest(_)), Some("bad_request")) => {}
-            (got, _) => panic!("step {i} ({}): got {got:?}, want {}", s(step, "op"), want.canonical_string()),
+            (got, _) => panic!(
+                "step {i} ({}): got {got:?}, want {}",
+                s(step, "op"),
+                want.canonical_string()
+            ),
         }
     }
 }
@@ -394,27 +546,56 @@ fn rate_limiter_matches_reference() {
         _ => panic!("not a number"),
     };
     assert_eq!(f(d.get("rate").unwrap()), rl::DEFAULT_RATE);
-    assert_eq!(d.get("burst").and_then(Json::as_int), Some(rl::DEFAULT_BURST as i128));
-    assert_eq!(d.get("max_clients").and_then(Json::as_int), Some(rl::MAX_CLIENTS as i128));
-    assert_eq!(d.get("max_connections").and_then(Json::as_int), Some(rl::MAX_CONNECTIONS as i128));
-    assert_eq!(d.get("max_client_connections").and_then(Json::as_int), Some(rl::MAX_CLIENT_CONNECTIONS as i128));
-    assert_eq!(f(d.get("idle_timeout").unwrap()), rl::IDLE_TIMEOUT.as_secs_f64());
+    assert_eq!(
+        d.get("burst").and_then(Json::as_int),
+        Some(rl::DEFAULT_BURST as i128)
+    );
+    assert_eq!(
+        d.get("max_clients").and_then(Json::as_int),
+        Some(rl::MAX_CLIENTS as i128)
+    );
+    assert_eq!(
+        d.get("max_connections").and_then(Json::as_int),
+        Some(rl::MAX_CONNECTIONS as i128)
+    );
+    assert_eq!(
+        d.get("max_client_connections").and_then(Json::as_int),
+        Some(rl::MAX_CLIENT_CONNECTIONS as i128)
+    );
+    assert_eq!(
+        f(d.get("idle_timeout").unwrap()),
+        rl::IDLE_TIMEOUT.as_secs_f64()
+    );
     for b in arr(r, "buckets") {
         let burst = b.get("burst").and_then(Json::as_int).unwrap() as u32;
         let max_clients = b.get("max_clients").and_then(Json::as_int).unwrap() as usize;
-        let lim = RateLimiter::with_max_clients(f(b.get("rate").unwrap()), burst, max_clients).unwrap();
+        let lim =
+            RateLimiter::with_max_clients(f(b.get("rate").unwrap()), burst, max_clients).unwrap();
         for (i, c) in arr(b, "calls").iter().enumerate() {
             let c = c.as_arr().unwrap();
             let want = c[2].as_int().unwrap() as u64;
-            assert_eq!(lim.admit_at(c[0].as_str().unwrap(), f(&c[1])), want, "call {i} of {}", b.canonical_string().len());
+            assert_eq!(
+                lim.admit_at(c[0].as_str().unwrap(), f(&c[1])),
+                want,
+                "call {i} of {}",
+                b.canonical_string().len()
+            );
         }
     }
     for k in arr(r, "keys") {
         let k = k.as_arr().unwrap();
-        assert_eq!(client_key_str(k[0].as_str().unwrap()), k[1].as_str().unwrap());
+        assert_eq!(
+            client_key_str(k[0].as_str().unwrap()),
+            k[1].as_str().unwrap()
+        );
     }
     for k in arr(r, "loopback") {
         let k = k.as_arr().unwrap();
-        assert_eq!(Json::Bool(is_loopback(k[0].as_str().unwrap())), k[1], "{}", k[0].canonical_string());
+        assert_eq!(
+            Json::Bool(is_loopback(k[0].as_str().unwrap())),
+            k[1],
+            "{}",
+            k[0].canonical_string()
+        );
     }
 }

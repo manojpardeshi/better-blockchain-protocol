@@ -10,7 +10,11 @@ use sigil_witness::json::{parse, Json};
 use sigil_witness::server::bonds_body;
 
 fn dir() -> std::path::PathBuf {
-    let base = if std::path::Path::new("/dev/shm").is_dir() { "/dev/shm".into() } else { std::env::temp_dir() };
+    let base = if std::path::Path::new("/dev/shm").is_dir() {
+        "/dev/shm".into()
+    } else {
+        std::env::temp_dir()
+    };
     let d = base.join(format!("sigil-fuzz-bonds-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&d);
     d
@@ -34,7 +38,10 @@ fuzz_target!(|data: &[u8]| {
             want.push(b'}');
             assert_eq!(out, want, "served bytes differ from the file");
         }
-        other => panic!("bonds reply ok is neither null nor an object: {}", other.canonical_string()),
+        other => panic!(
+            "bonds reply ok is neither null nor an object: {}",
+            other.canonical_string()
+        ),
     }
     // A missing path and no path both mean no document.
     assert_eq!(bonds_body(None), b"{\"ok\":null}");

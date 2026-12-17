@@ -28,9 +28,17 @@ use sigil_witness::witness::{Error, Witness};
 fn outcome(r: Result<Json, Error>) -> Json {
     match r {
         Ok(v) => obj([("ok", v)]),
-        Err(Error::Conflict(v)) => obj([("error", Json::str("conflict")), ("vote", v.unwrap_or(Json::Null))]),
-        Err(Error::Rejected(m)) => obj([("error", Json::str("rejected")), ("message", Json::str(m))]),
-        Err(Error::BadRequest(m)) => obj([("error", Json::str("bad_request")), ("message", Json::str(m))]),
+        Err(Error::Conflict(v)) => obj([
+            ("error", Json::str("conflict")),
+            ("vote", v.unwrap_or(Json::Null)),
+        ]),
+        Err(Error::Rejected(m)) => {
+            obj([("error", Json::str("rejected")), ("message", Json::str(m))])
+        }
+        Err(Error::BadRequest(m)) => obj([
+            ("error", Json::str("bad_request")),
+            ("message", Json::str(m)),
+        ]),
     }
 }
 
@@ -45,23 +53,42 @@ fn main() {
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Json {
             let msg = match parse(line.as_bytes()) {
                 Ok(m) => m,
-                Err(e) => return obj([("error", Json::str("bad_request")), ("message", Json::str(format!("parse: {e}")))]),
+                Err(e) => {
+                    return obj([
+                        ("error", Json::str("bad_request")),
+                        ("message", Json::str(format!("parse: {e}"))),
+                    ])
+                }
             };
-            let args = msg.get("args").and_then(Json::as_arr).cloned().unwrap_or_default();
+            let args = msg
+                .get("args")
+                .and_then(Json::as_arr)
+                .cloned()
+                .unwrap_or_default();
             let arg = |i: usize| args.get(i).cloned().unwrap_or(Json::Null);
             if let Some(n) = msg.get("now").and_then(Json::as_int) {
                 clock.store(n as i64, Ordering::SeqCst);
             }
             match msg.get("op").and_then(Json::as_str).unwrap_or("") {
                 "init" => {
-                    let reg = Registry::from_json(msg.get("registry").expect("registry")).expect("registry");
-                    let seed = hex::decode(msg.get("py_seed").and_then(Json::as_str).expect("seed")).expect("hex");
+                    let reg = Registry::from_json(msg.get("registry").expect("registry"))
+                        .expect("registry");
+                    let seed =
+                        hex::decode(msg.get("py_seed").and_then(Json::as_str).expect("seed"))
+                            .expect("hex");
                     let kp = KeyPair::from_py_seed(&seed);
                     let c2 = clock.clone();
                     let cid = msg.get("cid").and_then(Json::as_str).expect("cid");
                     w = Some(
-                        Witness::open(kp, reg, cid, Store::memory(), Loaded::default(), Box::new(move || c2.load(Ordering::SeqCst) as i128))
-                            .expect("open"),
+                        Witness::open(
+                            kp,
+                            reg,
+                            cid,
+                            Store::memory(),
+                            Loaded::default(),
+                            Box::new(move || c2.load(Ordering::SeqCst) as i128),
+                        )
+                        .expect("open"),
                     );
                     obj([("ok", Json::Bool(true))])
                 }
@@ -75,7 +102,12 @@ fn main() {
                 _ => obj([("error", Json::str("bad_request"))]),
             }
         }));
-        let reply = reply.unwrap_or_else(|_| obj([("error", Json::str("panic")), ("message", Json::str("panicked"))]));
+        let reply = reply.unwrap_or_else(|_| {
+            obj([
+                ("error", Json::str("panic")),
+                ("message", Json::str("panicked")),
+            ])
+        });
         out.write_all(&reply.canonical()).expect("stdout");
         out.write_all(b"\n").expect("stdout");
         out.flush().expect("stdout");

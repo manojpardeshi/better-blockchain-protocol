@@ -11,7 +11,9 @@ use sigil_witness::charter::Registry;
 use sigil_witness::json::{obj, Json};
 use sigil_witness::proofs::{proves_dead, verify_equivocation, verify_seal, votes_of_seal};
 use sigil_witness_proofs::fuzzgen::{mutate, Mutation, Pool};
-use sigil_witness_proofs::world::{default_headers, signed_vote, Genuine, ProofSpec, Src, UChoice, World, C, NOW, PHANTOM_TID};
+use sigil_witness_proofs::world::{
+    default_headers, signed_vote, Genuine, ProofSpec, Src, UChoice, World, C, NOW, PHANTOM_TID,
+};
 
 #[derive(Arbitrary, Debug)]
 struct Case {
@@ -57,7 +59,11 @@ fuzz_target!(|case: Case| {
     let w0_votes: Vec<Vec<Json>> = world
         .sigils
         .iter()
-        .map(|s| (0..3).map(|g| signed_vote(&w0, world.cid(C), 0, &s.sigil, g, PHANTOM_TID, NOW)).collect())
+        .map(|s| {
+            (0..3)
+                .map(|g| signed_vote(&w0, world.cid(C), 0, &s.sigil, g, PHANTOM_TID, NOW))
+                .collect()
+        })
         .collect();
     for v in w0_votes.iter().flatten() {
         genuine.add(v);
@@ -72,19 +78,35 @@ fuzz_target!(|case: Case| {
     let d2 = proves_dead(&h.header, &h.tid, &proof, reg, true);
     assert_eq!(d1, d2, "batch verification changed a death-proof verdict");
     if d1 {
-        assert!(world.oracle_dead(&h.header, &h.tid, &proof, &genuine).0, "accepted an invalid death proof: {}", proof.canonical_string());
+        assert!(
+            world.oracle_dead(&h.header, &h.tid, &proof, &genuine).0,
+            "accepted an invalid death proof: {}",
+            proof.canonical_string()
+        );
     }
     if let Some(seal) = proof.get("seal") {
         let none = HashSet::new();
         let s1 = verify_seal(seal, reg, &none, false);
-        assert_eq!(s1, verify_seal(seal, reg, &none, true), "batch verification changed a seal verdict");
+        assert_eq!(
+            s1,
+            verify_seal(seal, reg, &none, true),
+            "batch verification changed a seal verdict"
+        );
         if s1 {
-            assert!(world.oracle_seal(seal, &genuine), "accepted an invalid seal: {}", seal.canonical_string());
+            assert!(
+                world.oracle_seal(seal, &genuine),
+                "accepted an invalid seal: {}",
+                seal.canonical_string()
+            );
         }
         if let Some(vs) = votes_of_seal(seal) {
             for v in &vs {
                 for k in ["constellation", "version", "sigil", "gen", "tid"] {
-                    assert_eq!(v.get(k), seal.get(k), "a seal entry overrode the seal's {k}");
+                    assert_eq!(
+                        v.get(k),
+                        seal.get(k),
+                        "a seal entry overrode the seal's {k}"
+                    );
                 }
             }
         }
@@ -93,7 +115,15 @@ fuzz_target!(|case: Case| {
     let keys = &world.cons[C].keys;
     let tids = [world.headers[0].tid.as_str(), world.headers[1].tid.as_str()];
     let mk = |kk: u8, t: u8| {
-        signed_vote(&keys[kk as usize % 4], world.cid(C), 0, &world.sigils[0].sigil, (t / 2 % 2) as i128, tids[t as usize % 2], NOW)
+        signed_vote(
+            &keys[kk as usize % 4],
+            world.cid(C),
+            0,
+            &world.sigils[0].sigil,
+            (t / 2 % 2) as i128,
+            tids[t as usize % 2],
+            NOW,
+        )
     };
     let (a, b) = (mk(case.eq.0, case.eq.1), mk(case.eq.2, case.eq.3));
     genuine.add(&a);
@@ -103,10 +133,17 @@ fuzz_target!(|case: Case| {
         mutate(&mut p, m, pool);
     }
     let e1 = verify_equivocation(&p, false);
-    assert_eq!(e1, verify_equivocation(&p, true), "batch verification changed an equivocation verdict");
+    assert_eq!(
+        e1,
+        verify_equivocation(&p, true),
+        "batch verification changed an equivocation verdict"
+    );
     if e1 {
         let (a, b) = (p.get("a").expect("a"), p.get("b").expect("b"));
-        assert!(genuine.contains(a) && genuine.contains(b), "equivocation proof with a non-genuine vote");
+        assert!(
+            genuine.contains(a) && genuine.contains(b),
+            "equivocation proof with a non-genuine vote"
+        );
         for k in ["witness", "constellation", "sigil", "gen"] {
             assert_eq!(a.get(k), b.get(k), "equivocation proof votes differ in {k}");
         }

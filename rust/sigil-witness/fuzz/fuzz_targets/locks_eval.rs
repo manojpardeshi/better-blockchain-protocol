@@ -22,13 +22,27 @@ fuzz_target!(|case: LockCase| {
     let wf = well_formed(&lock);
     if r {
         assert!(wf, "an ill-formed lock evaluated to true");
-        assert!(evaluate(&lock, &unlock, LOCK_SIGIL, LOCK_TID, None, false), "lock not monotone in time");
+        assert!(
+            evaluate(&lock, &unlock, LOCK_SIGIL, LOCK_TID, None, false),
+            "lock not monotone in time"
+        );
     }
     if let Some(e) = ctx.expected_wf(&case.lock) {
-        assert_eq!(e, wf, "well_formed differs from the spec oracle: {}", lock.canonical_string());
+        assert_eq!(
+            e,
+            wf,
+            "well_formed differs from the spec oracle: {}",
+            lock.canonical_string()
+        );
     }
     if let Some(e) = ctx.expected(&case.lock, &case.unlock, now) {
-        assert_eq!(e, r, "evaluate differs from the spec oracle: {} / {}", lock.canonical_string(), unlock.canonical_string());
+        assert_eq!(
+            e,
+            r,
+            "evaluate differs from the spec oracle: {} / {}",
+            lock.canonical_string(),
+            unlock.canonical_string()
+        );
     }
     let _ = keys_in(&lock);
 });

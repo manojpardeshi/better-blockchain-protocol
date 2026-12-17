@@ -18,16 +18,21 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::charter::{charter_hash, checkpoint_hash, quorum, short, valid_checkpoint_set, Charter, Registry, MAX_CHARTER_BYTES};
-use crate::succession::well_formed_body;
+use crate::charter::{
+    charter_hash, checkpoint_hash, quorum, short, valid_checkpoint_set, Charter, Registry,
+    MAX_CHARTER_BYTES,
+};
 use crate::crypto::KeyPair;
 use crate::gossip::{check_message, CowRegistry, GossipStore};
 use crate::json::{obj, Json};
 use crate::locks::evaluate;
 use crate::model::{heartbeat_payload, sigil_of, transition_id, vote_payload};
-use crate::proofs::{acked_by, parse_settlement, proves_dead, unverifiable_death, verify_seal, verify_vote};
+use crate::proofs::{
+    acked_by, parse_settlement, proves_dead, unverifiable_death, verify_seal, verify_vote,
+};
 use crate::stamps::StampKey;
 use crate::store::{charter_entries, charter_entry, restore_charters, Entry, Loaded, Store};
+use crate::succession::well_formed_body;
 
 pub const CONTESTED: &str = "!contested";
 
@@ -96,7 +101,10 @@ impl Record {
             (
                 "candidates",
                 Json::Arr(
-                    self.candidates.iter().map(|(g, t, h)| Json::Arr(vec![Json::Int(*g), Json::str(t), h.clone()])).collect(),
+                    self.candidates
+                        .iter()
+                        .map(|(g, t, h)| Json::Arr(vec![Json::Int(*g), Json::str(t), h.clone()]))
+                        .collect(),
                 ),
             ),
             ("settled", Json::Int(self.settled)),
@@ -139,19 +147,32 @@ impl Record {
 /// `authorises`: validate an owner authorisation, returning the `(gen, tid)` it binds.
 /// `now` is the clock for time locks (`None`: time conditions hold, as for a holder or ADOPT).
 /// A non-object unlock is malformed, so it binds nothing (`Ok(None)`), as in the reference.
-pub fn authorises(sigil: &Json, auth: &Json, now: Option<i128>, batch: bool) -> Result<Option<(i128, String)>, Error> {
+pub fn authorises(
+    sigil: &Json,
+    auth: &Json,
+    now: Option<i128>,
+    batch: bool,
+) -> Result<Option<(i128, String)>, Error> {
     let null = Json::Null;
     let get = |k: &str| auth.get(k).unwrap_or(&null);
-    let Some(sigil) = sigil.as_str() else { return Ok(None) };
+    let Some(sigil) = sigil.as_str() else {
+        return Ok(None);
+    };
     let header = get("header");
-    let Some(inputs) = header.get("inputs").and_then(Json::as_arr) else { return Ok(None) };
+    let Some(inputs) = header.get("inputs").and_then(Json::as_arr) else {
+        return Ok(None);
+    };
     if sigil_of(get("home"), get("lock"), get("salt")) != sigil {
         return Ok(None);
     }
     let mut sigils: Vec<&str> = Vec::with_capacity(inputs.len());
     let mut gens = Vec::new();
     for inp in inputs {
-        let Some([s, g]) = inp.as_arr().map(Vec::as_slice).and_then(|a| <&[Json; 2]>::try_from(a).ok()) else {
+        let Some([s, g]) = inp
+            .as_arr()
+            .map(Vec::as_slice)
+            .and_then(|a| <&[Json; 2]>::try_from(a).ok())
+        else {
             return Ok(None);
         };
         let Some(s) = s.as_str() else { return Ok(None) };
@@ -188,7 +209,10 @@ pub type Clock = Box<dyn Fn() -> i128 + Send + Sync>;
 
 pub fn system_clock() -> Clock {
     Box::new(|| {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i128).unwrap_or(0)
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i128)
+            .unwrap_or(0)
     })
 }
 
@@ -226,7 +250,8 @@ pub struct Witness {
     pub store: Arc<Store>,
     clock: Clock,
     /// Use Ed25519 batch verification for seals, death proofs and equivocation proofs.
-    pub batch_verify: bool,    /// The constellations the registry file names: only their chains are persisted.
+    pub batch_verify: bool,
+    /// The constellations the registry file names: only their chains are persisted.
     keep: HashSet<String>,
 }
 
@@ -242,7 +267,10 @@ struct OrderedMap<K, V> {
 
 impl<K: std::hash::Hash + Eq + Clone, V> OrderedMap<K, V> {
     fn new() -> Self {
-        OrderedMap { keys: HashMap::new(), items: Vec::new() }
+        OrderedMap {
+            keys: HashMap::new(),
+            items: Vec::new(),
+        }
     }
 
     fn insert(&mut self, k: K, v: V) {
@@ -272,7 +300,14 @@ impl Witness {
     /// Restore a witness from its store, or join `cid` on first start, exactly like
     /// `sigil.witnessd.build_witness`: a fresh store joins version 0, and refuses to start if
     /// the constellation has rotated past it (a later version is entered only by ADOPT).
-    pub fn open(kp: KeyPair, registry: Registry, cid: &str, store: Arc<Store>, loaded: Loaded, clock: Clock) -> Result<Witness, String> {
+    pub fn open(
+        kp: KeyPair,
+        registry: Registry,
+        cid: &str,
+        store: Arc<Store>,
+        loaded: Loaded,
+        clock: Clock,
+    ) -> Result<Witness, String> {
         Witness::open_with(kp, registry, cid, store, loaded, clock, false)
     }
 
@@ -294,13 +329,17 @@ impl Witness {
             return Err(format!("constellation {cid} is not in the registry"));
         }
         let mut setup: Vec<Entry> = Vec::new();
-        let store_format = loaded.format.max(if loaded.stamp_key.is_some() { 3 } else { 0 });
+        let store_format = loaded
+            .format
+            .max(if loaded.stamp_key.is_some() { 3 } else { 0 });
         if loaded.stamp_key.is_some() && loaded.format < 3 {
             setup.push(("format".into(), String::new(), Json::Int(3)));
         }
         match &loaded.pk {
             None => setup.push(("pk".into(), String::new(), Json::str(&kp.pk))),
-            Some(pk) if *pk != kp.pk => return Err("store belongs to a different witness key".into()),
+            Some(pk) if *pk != kp.pk => {
+                return Err("store belongs to a different witness key".into())
+            }
             _ => {}
         }
         let member = match loaded.member {
@@ -310,7 +349,11 @@ impl Witness {
             None => {
                 let chain = registry.chain(cid);
                 if !chain.iter().any(|c| c.is_member(&kp.pk)) {
-                    return Err(format!("{} is not a member of {}", short(&kp.pk), short(cid)));
+                    return Err(format!(
+                        "{} is not a member of {}",
+                        short(&kp.pk),
+                        short(cid)
+                    ));
                 }
                 if chain.len() > 1 {
                     return Err(format!(
@@ -318,7 +361,11 @@ impl Witness {
                         short(cid)
                     ));
                 }
-                setup.push(("member".into(), String::new(), Json::Arr(vec![Json::str(cid), Json::Int(0)])));
+                setup.push((
+                    "member".into(),
+                    String::new(),
+                    Json::Arr(vec![Json::str(cid), Json::Int(0)]),
+                ));
                 Some((cid.to_string(), 0))
             }
         };
@@ -328,14 +375,22 @@ impl Witness {
         }
         let mut records = HashMap::with_capacity(loaded.records.len());
         for (s, r) in &loaded.records {
-            records.insert(s.clone(), Record::from_json(r).ok_or_else(|| format!("corrupt record for {s}"))?);
+            records.insert(
+                s.clone(),
+                Record::from_json(r).ok_or_else(|| format!("corrupt record for {s}"))?,
+            );
         }
         Ok(Witness {
             pk: kp.pk.clone(),
             kp,
             registry: RwLock::new(Arc::new(registry)),
             gossip: Mutex::new(GossipStore::default()),
-            state: Mutex::new(State { records, member, frozen: loaded.frozen, frozen_for: loaded.frozen_for }),
+            state: Mutex::new(State {
+                records,
+                member,
+                frozen: loaded.frozen,
+                frozen_for: loaded.frozen_for,
+            }),
             stamps: None,
             desk: None,
             redeemed: Mutex::new(loaded.stamps),
@@ -370,11 +425,21 @@ impl Witness {
 
     /// The constellation joined or adopted (`None` while awaiting ADOPT).
     pub fn cid(&self) -> Option<String> {
-        self.state.lock().expect("state lock").member.as_ref().map(|m| m.0.clone())
+        self.state
+            .lock()
+            .expect("state lock")
+            .member
+            .as_ref()
+            .map(|m| m.0.clone())
     }
 
     pub fn version(&self) -> Option<i128> {
-        self.state.lock().expect("state lock").member.as_ref().map(|m| m.1)
+        self.state
+            .lock()
+            .expect("state lock")
+            .member
+            .as_ref()
+            .map(|m| m.1)
     }
 
     /// The current charter registry (a snapshot: gossip may replace it later).
@@ -396,7 +461,9 @@ impl Witness {
             ("tid", Json::str(tid)),
             ("time", Json::Int(now)),
         ]);
-        let sig = self.kp.sign("vote", &vote_payload(&v).expect("complete vote"));
+        let sig = self
+            .kp
+            .sign("vote", &vote_payload(&v).expect("complete vote"));
         if let Json::Obj(m) = &mut v {
             m.insert("sig".into(), Json::Str(sig));
         }
@@ -424,7 +491,11 @@ impl Witness {
             return None;
         }
         // Verified outside the lock: of two concurrent redemptions only one inserts.
-        self.redeemed.lock().expect("stamp lock").insert(serial.to_string()).then(|| serial.to_string())
+        self.redeemed
+            .lock()
+            .expect("stamp lock")
+            .insert(serial.to_string())
+            .then(|| serial.to_string())
     }
 
     /// SPEND (SPEC §5.1). `req` carries sigil, header, home, lock, salt, unlock, [stamp],
@@ -472,14 +543,21 @@ impl Witness {
         out
     }
 
-    fn spend_body(&self, req: &Json, cid: &str, version: i128, stamp: &mut Option<String>) -> Result<Json, Error> {
+    fn spend_body(
+        &self,
+        req: &Json,
+        cid: &str,
+        version: i128,
+        stamp: &mut Option<String>,
+    ) -> Result<Json, Error> {
         let (cid, version) = (cid.to_string(), version);
         let null = Json::Null;
         let sigil_v = req.get("sigil").unwrap_or(&null);
         if req.get("home").and_then(Json::as_str) != Some(cid.as_str()) {
             return rejected("sigil does not live here");
         }
-        let auth = obj(["home", "lock", "salt", "unlock", "header"].map(|k| (k, req.get(k).cloned().unwrap_or(Json::Null))));
+        let auth = obj(["home", "lock", "salt", "unlock", "header"]
+            .map(|k| (k, req.get(k).cloned().unwrap_or(Json::Null))));
         if auth.canonical().len() > MAX_AUTH_BYTES {
             return rejected("authorisation too large");
         }
@@ -496,7 +574,11 @@ impl Witness {
             }
         };
         let sigil = sigil_v.as_str().expect("authorised sigil is a string");
-        let expires = auth.get("unlock").and_then(|u| u.get("expires")).and_then(Json::as_int).expect("checked");
+        let expires = auth
+            .get("unlock")
+            .and_then(|u| u.get("expires"))
+            .and_then(Json::as_int)
+            .expect("checked");
         // Mirror before vote (SPEC §5.5): with a successor committee, a vote is only created with
         // acks from a quorum of it, so any succession inherits the binding. The acks are checked
         // here, outside the lock (at most one signature per member); the verdict is used below
@@ -505,7 +587,17 @@ impl Witness {
         // tell whether acks are needed: `None`, and no vote is created at all.
         let gate: Option<Option<bool>> = self.registry().charter(&cid, version).map(|c| {
             c.successor.as_ref().map(|k| {
-                acked_by(req.get("mirror"), &k.committee, &cid, version, sigil, gen, &tid).len() >= quorum(k.committee.len())
+                acked_by(
+                    req.get("mirror"),
+                    &k.committee,
+                    &cid,
+                    version,
+                    sigil,
+                    gen,
+                    &tid,
+                )
+                .len()
+                    >= quorum(k.committee.len())
             })
         });
 
@@ -563,7 +655,11 @@ impl Witness {
             }
             rec.tid = Some(tid.clone());
             rec.header = auth.get("header").cloned();
-            rec.log.push(obj([("kind", "bind".into()), ("gen", Json::Int(gen)), ("auth", auth)]));
+            rec.log.push(obj([
+                ("kind", "bind".into()),
+                ("gen", Json::Int(gen)),
+                ("auth", auth),
+            ]));
         }
         if rec.tid.as_deref() != Some(tid.as_str()) {
             return Err(Error::Conflict(rec.vote.clone()));
@@ -575,7 +671,9 @@ impl Witness {
             // Nothing is persisted on refusal.
             match gate {
                 None => return rejected("own charter version unknown"),
-                Some(Some(false)) => return rejected("needs mirror acks from a quorum of the successor committee"),
+                Some(Some(false)) => {
+                    return rejected("needs mirror acks from a quorum of the successor committee")
+                }
                 _ => {}
             }
             rec.vote = Some(fresh.clone());
@@ -605,7 +703,9 @@ impl Witness {
             if matches!(sigil, Json::Arr(_) | Json::Obj(_)) {
                 return Err(Error::BadRequest("unhashable sigil".into()));
             }
-            let Some(s) = sigil.as_str() else { return rejected("nothing to release") };
+            let Some(s) = sigil.as_str() else {
+                return rejected("nothing to release");
+            };
             match st.records.get(s) {
                 Some(r) if r.tid.is_some() && r.settled != 0 => {
                     return rejected("sigil consumed: its transition is complete")
@@ -619,11 +719,21 @@ impl Witness {
         }
         let sigil = sigil.as_str().expect("checked");
         let registry = self.registry();
-        let home = self.state.lock().expect("state lock").active().map(|(c, _)| c);
+        let home = self
+            .state
+            .lock()
+            .expect("state lock")
+            .active()
+            .map(|(c, _)| c);
         // Verify against the snapshot, outside the lock, then re-check the record is unchanged.
         let contested = snapshot.tid.as_deref() == Some(CONTESTED);
         let killed: Vec<Candidate> = if contested {
-            snapshot.candidates.iter().filter(|(_, t, h)| proves_dead(h, t, proof, &registry, self.batch_verify)).cloned().collect()
+            snapshot
+                .candidates
+                .iter()
+                .filter(|(_, t, h)| proves_dead(h, t, proof, &registry, self.batch_verify))
+                .cloned()
+                .collect()
         } else {
             let header = snapshot.header.clone().unwrap_or(Json::Null);
             let tid = snapshot.tid.clone().expect("bound");
@@ -634,7 +744,15 @@ impl Witness {
             }
         };
         let sealed = if contested {
-            sealed_candidate(&snapshot, &killed, proof, sigil, home.as_deref(), &registry, self.batch_verify)
+            sealed_candidate(
+                &snapshot,
+                &killed,
+                proof,
+                sigil,
+                home.as_deref(),
+                &registry,
+                self.batch_verify,
+            )
         } else {
             None
         };
@@ -646,7 +764,12 @@ impl Witness {
             return rejected("witness not active");
         }
         let mut rec = match st.records.get(sigil) {
-            Some(r) if r.gen == snapshot.gen && r.tid == snapshot.tid && r.candidates == snapshot.candidates && r.settled == 0 => {
+            Some(r)
+                if r.gen == snapshot.gen
+                    && r.tid == snapshot.tid
+                    && r.candidates == snapshot.candidates
+                    && r.settled == 0 =>
+            {
                 r.clone()
             }
             _ => return rejected("record changed; retry"),
@@ -658,7 +781,10 @@ impl Witness {
             rec.candidates.retain(|c| !killed.contains(c));
             // We never vote while contested, so the generation can rise as each candidate
             // dies; once none is left we sit past all of them, unbound.
-            rec.gen = killed.iter().map(|(g, _, _)| g + 1).fold(rec.gen, i128::max);
+            rec.gen = killed
+                .iter()
+                .map(|(g, _, _)| g + 1)
+                .fold(rec.gen, i128::max);
             if let Some((g, t, h)) = sealed {
                 // The one candidate left is sealed at its generation (by any version of our
                 // home), so no other tid can ever be sealed there (SPEC §8 Lemma 1): bind to
@@ -670,21 +796,28 @@ impl Witness {
                     ("seal", proof.get("seal").cloned().unwrap_or(Json::Null)),
                 ]));
                 rec.abstain = rec.votes.iter().any(|v| {
-                    v.get("gen").and_then(Json::as_int) == Some(g) && v.get("tid").and_then(Json::as_str) != Some(t.as_str())
+                    v.get("gen").and_then(Json::as_int) == Some(g)
+                        && v.get("tid").and_then(Json::as_str) != Some(t.as_str())
                 });
                 rec.gen = g;
                 rec.tid = Some(t);
                 rec.header = Some(h);
                 rec.candidates.clear();
-            } else if let Some((g, t, h)) =
-                lone_survivor(&rec, home.as_deref(), &registry, self.batch_verify, &self.pk, sigil)
-            {
+            } else if let Some((g, t, h)) = lone_survivor(
+                &rec,
+                home.as_deref(),
+                &registry,
+                self.batch_verify,
+                &self.pk,
+                sigil,
+            ) {
                 // The proofs left one live binding, the top of the evidence: what ADOPT would
                 // have made of the same evidence together with these releases (SPEC §5.4), so
                 // bind to it. Otherwise a record contested by a release that was never mirrored
                 // could never be voted on again, though nothing is left to contest.
                 rec.abstain = rec.votes.iter().any(|v| {
-                    v.get("gen").and_then(Json::as_int) == Some(g) && v.get("tid").and_then(Json::as_str) != Some(t.as_str())
+                    v.get("gen").and_then(Json::as_int) == Some(g)
+                        && v.get("tid").and_then(Json::as_str) != Some(t.as_str())
                 });
                 rec.gen = g;
                 rec.tid = Some(t);
@@ -693,7 +826,12 @@ impl Witness {
             } else if rec.candidates.is_empty() {
                 rec.tid = None;
                 // A re-used key skips every generation it voted at (abstention).
-                if let Some(top) = rec.votes.iter().filter_map(|v| v.get("gen").and_then(Json::as_int)).max() {
+                if let Some(top) = rec
+                    .votes
+                    .iter()
+                    .filter_map(|v| v.get("gen").and_then(Json::as_int))
+                    .max()
+                {
                     rec.gen = rec.gen.max(top + 1);
                 }
             }
@@ -729,8 +867,14 @@ impl Witness {
         if cert.canonical().len() > MAX_SETTLE_BYTES {
             return rejected("settlement too large");
         }
-        let Some((tid, inputs)) = parse_settlement(cert) else { return rejected("invalid settlement certificate") };
-        let mine: Vec<(String, i128)> = inputs.iter().filter(|i| i.2 == cid).map(|i| (i.0.clone(), i.1)).collect();
+        let Some((tid, inputs)) = parse_settlement(cert) else {
+            return rejected("invalid settlement certificate");
+        };
+        let mine: Vec<(String, i128)> = inputs
+            .iter()
+            .filter(|i| i.2 == cid)
+            .map(|i| (i.0.clone(), i.1))
+            .collect();
         if mine.is_empty() {
             return rejected("no input of this transition lives here");
         }
@@ -738,7 +882,11 @@ impl Witness {
         let held: Vec<(String, i128)> = {
             let st = self.state.lock().expect("state lock");
             mine.iter()
-                .filter(|(s, g)| st.records.get(s).is_some_and(|r| r.gen == *g && r.tid.as_deref() == Some(tid.as_str())))
+                .filter(|(s, g)| {
+                    st.records
+                        .get(s)
+                        .is_some_and(|r| r.gen == *g && r.tid.as_deref() == Some(tid.as_str()))
+                })
                 .cloned()
                 .collect()
         };
@@ -754,7 +902,10 @@ impl Witness {
         if !inputs.iter().all(|(_, _, home, seal)| current(home, seal)) {
             return rejected("a seal is not from its home's current charter version");
         }
-        if !inputs.iter().all(|(_, _, _, seal)| verify_seal(seal, &registry, &HashSet::new(), self.batch_verify)) {
+        if !inputs
+            .iter()
+            .all(|(_, _, _, seal)| verify_seal(seal, &registry, &HashSet::new(), self.batch_verify))
+        {
             return rejected("invalid settlement certificate");
         }
         let mut st = self.state.lock().expect("state lock");
@@ -764,7 +915,11 @@ impl Witness {
         let mut changed: Vec<(String, Record)> = Vec::new();
         for (s, g) in &held {
             let Some(r) = st.records.get(s) else { continue };
-            if r.settled != 0 || r.gen != *g || r.tid.as_deref() != Some(tid.as_str()) || changed.iter().any(|(c, _)| c == s) {
+            if r.settled != 0
+                || r.gen != *g
+                || r.tid.as_deref() != Some(tid.as_str())
+                || changed.iter().any(|(c, _)| c == s)
+            {
                 continue;
             }
             let mut rec = r.clone();
@@ -773,7 +928,11 @@ impl Witness {
         }
         if !changed.is_empty() {
             let mut entries: Vec<Entry> = vec![format_entry(self.store_format)];
-            entries.extend(changed.iter().map(|(s, r)| ("record".to_string(), s.clone(), r.to_json())));
+            entries.extend(
+                changed
+                    .iter()
+                    .map(|(s, r)| ("record".to_string(), s.clone(), r.to_json())),
+            );
             self.store.submit(entries);
             for (s, r) in changed {
                 st.records.insert(s, r);
@@ -781,14 +940,22 @@ impl Witness {
         }
         let mut out: Vec<String> = held.into_iter().map(|(s, _)| s).collect();
         out.sort();
-        Ok(obj([("settled", Json::Arr(out.into_iter().map(Json::Str).collect()))]))
+        Ok(obj([(
+            "settled",
+            Json::Arr(out.into_iter().map(Json::Str).collect()),
+        )]))
     }
 
     /// SETTLED (SPEC §5.7, an operator call): `{settled, checkpointed}`, our settled and
     /// checkpointed records as `[sigil, gen, tid]`, sorted.
     pub fn settled_records(&self) -> Json {
         let st = self.state.lock().expect("state lock");
-        let mut keys: Vec<&String> = st.records.iter().filter(|(_, r)| r.settled != 0).map(|(s, _)| s).collect();
+        let mut keys: Vec<&String> = st
+            .records
+            .iter()
+            .filter(|(_, r)| r.settled != 0)
+            .map(|(s, _)| s)
+            .collect();
         keys.sort();
         let (mut settled, mut checkpointed) = (Vec::new(), Vec::new());
         for s in keys {
@@ -800,7 +967,10 @@ impl Witness {
                 checkpointed.push(e);
             }
         }
-        obj([("settled", Json::Arr(settled)), ("checkpointed", Json::Arr(checkpointed))])
+        obj([
+            ("settled", Json::Arr(settled)),
+            ("checkpointed", Json::Arr(checkpointed)),
+        ])
     }
 
     /// STATUS (SPEC §5.3): `{gen, tid, votes}`.
@@ -814,8 +984,16 @@ impl Witness {
             return (Err(Error::Rejected("witness not active".into())), 0);
         }
         let out = match sigil.as_str().and_then(|s| st.records.get(s)) {
-            None => obj([("gen", Json::Int(0)), ("tid", Json::Null), ("votes", Json::Arr(vec![]))]),
-            Some(r) => obj([("gen", Json::Int(r.gen)), ("tid", r.tid.clone().into()), ("votes", Json::Arr(r.votes.clone()))]),
+            None => obj([
+                ("gen", Json::Int(0)),
+                ("tid", Json::Null),
+                ("votes", Json::Arr(vec![])),
+            ]),
+            Some(r) => obj([
+                ("gen", Json::Int(r.gen)),
+                ("tid", r.tid.clone().into()),
+                ("votes", Json::Arr(r.votes.clone())),
+            ]),
         };
         let seq = self.store.last_submitted();
         drop(st);
@@ -830,8 +1008,14 @@ impl Witness {
         let Some((cid, version)) = self.state.lock().expect("state lock").active() else {
             return (rejected("witness not active"), 0);
         };
-        let Some(challenge) = challenge.as_str().filter(|c| (1..=128).contains(&c.chars().count())) else {
-            return (rejected("challenge must be a string of 1 to 128 characters"), 0);
+        let Some(challenge) = challenge
+            .as_str()
+            .filter(|c| (1..=128).contains(&c.chars().count()))
+        else {
+            return (
+                rejected("challenge must be a string of 1 to 128 characters"),
+                0,
+            );
         };
         let mut h = obj([
             ("constellation", Json::str(&cid)),
@@ -839,7 +1023,10 @@ impl Witness {
             ("witness", Json::str(&self.pk)),
             ("challenge", Json::str(challenge)),
         ]);
-        let sig = self.kp.sign("heartbeat", &heartbeat_payload(&h).expect("complete heartbeat"));
+        let sig = self.kp.sign(
+            "heartbeat",
+            &heartbeat_payload(&h).expect("complete heartbeat"),
+        );
         if let Json::Obj(m) = &mut h {
             m.insert("sig".into(), Json::Str(sig));
         }
@@ -848,7 +1035,12 @@ impl Witness {
 
     /// The full record of a sigil, for tests and tools (`None` if the witness has none).
     pub fn record(&self, sigil: &str) -> Option<Record> {
-        self.state.lock().expect("state lock").records.get(sigil).cloned()
+        self.state
+            .lock()
+            .expect("state lock")
+            .records
+            .get(sigil)
+            .cloned()
     }
 
     /// `sell_stamp`: blind-sign `blinded` (hex), returning the blind signature (hex).
@@ -857,7 +1049,10 @@ impl Witness {
             None => Err(Error::BadRequest("blinded must be a hex string".into())),
             Some(b) => match &self.stamps {
                 None => rejected("this witness does not sell stamps"),
-                Some(key) => key.sign_blinded(&b).map(|s| Json::str(crate::stamps::to_hex(&s))).map_err(Error::BadRequest),
+                Some(key) => key
+                    .sign_blinded(&b)
+                    .map(|s| Json::str(crate::stamps::to_hex(&s)))
+                    .map_err(Error::BadRequest),
             },
         };
         (r, 0)
@@ -894,12 +1089,17 @@ impl Witness {
 
     fn freeze_inner(&self, next_charter: &Json, checkpoint: Option<&Json>) -> Result<Json, Error> {
         let mut st = self.state.lock().expect("state lock");
-        let Some((cid, version)) = st.member.clone() else { return rejected("witness not active") };
+        let Some((cid, version)) = st.member.clone() else {
+            return rejected("witness not active");
+        };
         let Some(prev) = next_charter.as_obj().and_then(|m| m.get("prev")) else {
             return Err(Error::BadRequest("'prev'".into()));
         };
         let registry = self.registry();
-        let ours = registry.charter(&cid, version).map(|c| c.body.clone()).unwrap_or(Json::Null);
+        let ours = registry
+            .charter(&cid, version)
+            .map(|c| c.body.clone())
+            .unwrap_or(Json::Null);
         if prev.as_str() != Some(charter_hash(&ours).as_str()) {
             return rejected("charter does not extend ours");
         }
@@ -909,7 +1109,12 @@ impl Witness {
         let well_formed = well_formed_body(next_charter)
             && next_charter.get("name") == ours.get("name")
             && matches!(next_charter.get("version"), Some(Json::Int(v)) if *v == version + 1)
-            && obj([("body", next_charter.clone()), ("sigs", Json::Obj(Default::default()))]).canonical().len()
+            && obj([
+                ("body", next_charter.clone()),
+                ("sigs", Json::Obj(Default::default())),
+            ])
+            .canonical()
+            .len()
                 <= MAX_CHARTER_BYTES;
         if !well_formed {
             return rejected("not a valid next version of our charter");
@@ -917,11 +1122,20 @@ impl Witness {
         let ck = checkpoint_for(next_charter.get("checkpoint"), checkpoint)?;
         for (s, (g, t)) in &ck {
             match st.records.get(s) {
-                Some(r) if r.settled != 0 && r.gen == *g && r.tid.as_deref() == Some(t.as_str()) => {}
-                _ => return rejected("checkpoint names a binding this witness does not hold settled"),
+                Some(r)
+                    if r.settled != 0 && r.gen == *g && r.tid.as_deref() == Some(t.as_str()) => {}
+                _ => {
+                    return rejected(
+                        "checkpoint names a binding this witness does not hold settled",
+                    )
+                }
             }
         }
-        if st.records.iter().any(|(s, r)| r.settled == CHECKPOINTED && !ck.contains_key(s)) {
+        if st
+            .records
+            .iter()
+            .any(|(s, r)| r.settled == CHECKPOINTED && !ck.contains_key(s))
+        {
             // The extension rule: a checkpointed record has no log to hand over.
             return rejected("checkpoint drops a sigil of our own checkpoint");
         }
@@ -937,7 +1151,8 @@ impl Witness {
             #[cfg(not(feature = "failpoints"))]
             let write = true;
             if write {
-                self.store.submit(vec![("frozen".into(), String::new(), Json::str(&h))]);
+                self.store
+                    .submit(vec![("frozen".into(), String::new(), Json::str(&h))]);
             }
             st.frozen = true;
             st.frozen_for = Some(h);
@@ -945,14 +1160,21 @@ impl Witness {
         // Our signed votes travel with the evidence, so that a re-used key never votes another
         // transition at a (sigil, generation) where it already voted.
         // A re-used key keeps its own vote for a checkpointed binding (STATUS still shows it).
-        let reused = next_charter.get("witnesses").and_then(Json::as_arr).is_some_and(|ws| ws.iter().any(|w| w.as_str() == Some(self.pk.as_str())));
+        let reused = next_charter
+            .get("witnesses")
+            .and_then(Json::as_arr)
+            .is_some_and(|ws| ws.iter().any(|w| w.as_str() == Some(self.pk.as_str())));
         let snapshot = Json::Obj(
             st.records
                 .iter()
                 .filter_map(|(s, r)| {
                     if !ck.contains_key(s) {
                         let mut log = r.log.clone();
-                        log.extend(r.votes.iter().map(|v| obj([("kind", "vote".into()), ("vote", v.clone())])));
+                        log.extend(
+                            r.votes
+                                .iter()
+                                .map(|v| obj([("kind", "vote".into()), ("vote", v.clone())])),
+                        );
                         return Some((s.clone(), Json::Arr(log)));
                     }
                     let want = r.tid.clone().map(|t| (r.gen, t));
@@ -967,7 +1189,10 @@ impl Witness {
                 .collect(),
         );
         drop(st);
-        Ok(obj([("sig", Json::str(self.kp.sign("charter", next_charter))), ("snapshot", snapshot)]))
+        Ok(obj([
+            ("sig", Json::str(self.kp.sign("charter", next_charter))),
+            ("snapshot", snapshot),
+        ]))
     }
 
     /// ADOPT: join charter `version` of `cid`, inheriting the predecessors' bindings from
@@ -978,7 +1203,13 @@ impl Witness {
     /// not an object, a log that is not a list, an entry that is not an object) are skipped.
     /// With a checkpoint in the new charter, `checkpoint` must be its set (SPEC §5.7): each entry
     /// becomes a checkpointed record, with no log, whatever the snapshots say about it.
-    pub fn adopt_with(&self, cid: &Json, version: &Json, snapshots: &[Json], checkpoint: Option<&Json>) -> Outcome {
+    pub fn adopt_with(
+        &self,
+        cid: &Json,
+        version: &Json,
+        snapshots: &[Json],
+        checkpoint: Option<&Json>,
+    ) -> Outcome {
         let mut st = self.state.lock().expect("state lock");
         let r = self.adopt_locked(&mut st, cid, version, snapshots, checkpoint);
         drop(st);
@@ -987,12 +1218,21 @@ impl Witness {
 
     /// `/v0/adopt`: ADOPT once, on a witness that has not joined any charter version. A retry
     /// for the version already adopted answers the same; anything else is refused.
-    pub fn adopt_once_with(&self, cid: &Json, version: &Json, snapshots: &[Json], checkpoint: Option<&Json>) -> Outcome {
+    pub fn adopt_once_with(
+        &self,
+        cid: &Json,
+        version: &Json,
+        snapshots: &[Json],
+        checkpoint: Option<&Json>,
+    ) -> Outcome {
         let mut st = self.state.lock().expect("state lock");
         let r = match &st.member {
             Some((c, v)) => {
                 if cid.as_str() == Some(c.as_str()) && version.as_int() == Some(*v) {
-                    Ok(obj([("constellation", Json::str(c)), ("version", Json::Int(*v))]))
+                    Ok(obj([
+                        ("constellation", Json::str(c)),
+                        ("version", Json::Int(*v)),
+                    ]))
                 } else {
                     rejected("already a member of a charter version: ADOPT runs once, on a fresh witness")
                 }
@@ -1013,7 +1253,9 @@ impl Witness {
     ) -> Result<Json, Error> {
         let registry = self.registry();
         let not_member = || Error::BadRequest("not a member of this charter".into());
-        let (Some(cid), Some(version)) = (cid.as_str(), version.as_int()) else { return Err(not_member()) };
+        let (Some(cid), Some(version)) = (cid.as_str(), version.as_int()) else {
+            return Err(not_member());
+        };
         let charter: &Charter = match registry.charter(cid, version) {
             Some(c) if c.is_member(&self.pk) => c,
             _ => return Err(not_member()),
@@ -1028,7 +1270,8 @@ impl Witness {
             let Some(m) = snap.as_obj() else { continue };
             for (sigil, log) in m {
                 if let Some(log) = log.as_arr() {
-                    let (kept, seen) = evidence.get_mut_or_insert_with(sigil.clone(), Default::default);
+                    let (kept, seen) =
+                        evidence.get_mut_or_insert_with(sigil.clone(), Default::default);
                     for e in log.iter().filter(|e| e.as_obj().is_some()) {
                         if seen.insert(e.canonical()) {
                             kept.push(e.clone());
@@ -1037,20 +1280,30 @@ impl Witness {
                 }
             }
         }
-        let mut records: Vec<(String, Record)> = Vec::with_capacity(evidence.items.len() + ck.len());
+        let mut records: Vec<(String, Record)> =
+            Vec::with_capacity(evidence.items.len() + ck.len());
         let mut ck_sorted: Vec<(&String, &(i128, String))> = ck.iter().collect();
         ck_sorted.sort();
         for (sigil, (g, t)) in ck_sorted {
             // Our own vote for exactly this binding, if our key cast one (a re-used key).
             let want = Some((*g, t.clone()));
-            let mut mine: Option<Json> = st.records.get(sigil).and_then(|p| p.votes.iter().find(|v| vote_key(v) == want).cloned());
+            let mut mine: Option<Json> = st
+                .records
+                .get(sigil)
+                .and_then(|p| p.votes.iter().find(|v| vote_key(v) == want).cloned());
             if mine.is_none() {
                 if let Some(i) = evidence.keys.get(sigil) {
                     mine = evidence.items[*i].1 .0.iter().find_map(|e| {
-                        let v = e.get("vote").filter(|_| e.get("kind").and_then(Json::as_str) == Some("vote"))?;
+                        let v = e
+                            .get("vote")
+                            .filter(|_| e.get("kind").and_then(Json::as_str) == Some("vote"))?;
                         let is = |k: &str, w: &str| v.get(k).and_then(Json::as_str) == Some(w);
-                        (is("witness", &self.pk) && is("sigil", sigil) && is("constellation", cid) && vote_key(v) == want && verify_vote(v))
-                            .then(|| v.clone())
+                        (is("witness", &self.pk)
+                            && is("sigil", sigil)
+                            && is("constellation", cid)
+                            && vote_key(v) == want
+                            && verify_vote(v))
+                        .then(|| v.clone())
                     });
                 }
             }
@@ -1068,7 +1321,15 @@ impl Witness {
             if ck.contains_key(&sigil) {
                 continue;
             }
-            let ev = classify_evidence(&sigil, log, cid, &registry, batch, Some(&self.pk), &HashSet::new());
+            let ev = classify_evidence(
+                &sigil,
+                log,
+                cid,
+                &registry,
+                batch,
+                Some(&self.pk),
+                &HashSet::new(),
+            );
             let prior = st.records.get(&sigil);
             let mut own: OrderedMap<(i128, String), Json> = OrderedMap::new(); // votes our key cast
             if let Some(prior) = prior {
@@ -1086,12 +1347,31 @@ impl Witness {
             if ev.log.is_empty() && own.items.is_empty() && prior.is_none() {
                 continue; // nothing verifiable bears on this sigil: no record (no padding carried)
             }
-            let Evidence { binds, dead, sealed, log, .. } = ev;
-            let floor = binds.items.iter().map(|((g, t), _)| if dead.contains(t) { g + 1 } else { *g }).fold(0, i128::max);
+            let Evidence {
+                binds,
+                dead,
+                sealed,
+                log,
+                ..
+            } = ev;
+            let floor = binds
+                .items
+                .iter()
+                .map(|((g, t), _)| if dead.contains(t) { g + 1 } else { *g })
+                .fold(0, i128::max);
             // A death proof is a timeless fact about a transition, so it retires that binding
             // wherever it was reported.
-            let alive: Vec<&((i128, String), Json)> = binds.items.iter().filter(|((_, t), _)| !dead.contains(t)).collect();
-            let mut rec = Record { gen: floor, log, votes: own.items.iter().map(|(_, v)| v.clone()).collect(), ..Default::default() };
+            let alive: Vec<&((i128, String), Json)> = binds
+                .items
+                .iter()
+                .filter(|((_, t), _)| !dead.contains(t))
+                .collect();
+            let mut rec = Record {
+                gen: floor,
+                log,
+                votes: own.items.iter().map(|(_, v)| v.clone()).collect(),
+                ..Default::default()
+            };
             // Two tids bound at one generation mean the owner equivocated there, and the log
             // cannot show which one (if either) a quorum sealed. So a lone live binding is
             // inherited only if it had no sibling at its generation, dead or alive.
@@ -1116,12 +1396,20 @@ impl Witness {
                 // Inheriting a binding never makes our key sign a second tid at g.
                 rec.abstain = own.items.iter().any(|((og, ot), _)| og == g && ot != t);
             } else if alive.is_empty() && !own.items.is_empty() {
-                let top = own.items.iter().map(|((og, _), _)| *og).max().expect("non-empty");
+                let top = own
+                    .items
+                    .iter()
+                    .map(|((og, _), _)| *og)
+                    .max()
+                    .expect("non-empty");
                 rec.gen = floor.max(top + 1); // skipping our own generations is abstention
             } else if !alive.is_empty() {
                 // Contested: never vote; released once every candidate is proven dead.
                 rec.tid = Some(CONTESTED.to_string());
-                let mut c: Vec<Candidate> = alive.iter().map(|((g, t), h)| (*g, t.clone(), h.clone())).collect();
+                let mut c: Vec<Candidate> = alive
+                    .iter()
+                    .map(|((g, t), h)| (*g, t.clone(), h.clone()))
+                    .collect();
                 c.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
                 rec.candidates = c;
             }
@@ -1134,17 +1422,28 @@ impl Witness {
         if self.keep.contains(cid) {
             batch_entries.push(charter_entry(&registry, cid));
         }
-        batch_entries.push(("member".into(), String::new(), Json::Arr(vec![Json::str(cid), Json::Int(version)])));
+        batch_entries.push((
+            "member".into(),
+            String::new(),
+            Json::Arr(vec![Json::str(cid), Json::Int(version)]),
+        ));
         if !ck.is_empty() {
             batch_entries.push(format_entry(self.store_format));
         }
-        batch_entries.extend(records.iter().map(|(s, r)| ("record".to_string(), s.clone(), r.to_json())));
+        batch_entries.extend(
+            records
+                .iter()
+                .map(|(s, r)| ("record".to_string(), s.clone(), r.to_json())),
+        );
         self.store.submit(batch_entries);
         st.member = Some((cid.to_string(), version));
         for (s, r) in records {
             st.records.insert(s, r);
         }
-        Ok(obj([("constellation", Json::str(cid)), ("version", Json::Int(version))]))
+        Ok(obj([
+            ("constellation", Json::str(cid)),
+            ("version", Json::Int(version)),
+        ]))
     }
 
     // -------------------------------------------------------------------------- gossip
@@ -1157,7 +1456,9 @@ impl Witness {
         let mut g = self.gossip.lock().expect("gossip lock");
         let base = self.registry();
         let mut reg = CowRegistry::new(&base);
-        let out = g.merge(&mut reg, msg, self.batch_verify).map_err(Error::BadRequest);
+        let out = g
+            .merge(&mut reg, msg, self.batch_verify)
+            .map_err(Error::BadRequest);
         let mut seq = 0;
         if let Some(changed) = reg.into_changed() {
             // A restart must not forget a version learned here (durable before the answer).
@@ -1187,7 +1488,13 @@ impl Witness {
             ("constellation", cid),
             ("version", version),
             ("frozen", Json::Bool(st.frozen)),
-            ("stamps", self.stamps.as_ref().map(StampKey::public_json).unwrap_or(Json::Null)),
+            (
+                "stamps",
+                self.stamps
+                    .as_ref()
+                    .map(StampKey::public_json)
+                    .unwrap_or(Json::Null),
+            ),
             ("features", Json::Arr(vec![Json::str("checkpoint")])),
             ("desk", self.desk.clone().unwrap_or(Json::Null)),
         ])
@@ -1215,12 +1522,19 @@ fn sealed_candidate(
         return None;
     }
     let seal = proof.get("seal")?;
-    let left: Vec<&Candidate> = rec.candidates.iter().filter(|c| !killed.contains(c)).collect();
+    let left: Vec<&Candidate> = rec
+        .candidates
+        .iter()
+        .filter(|c| !killed.contains(c))
+        .collect();
     if left.len() != 1 {
         return None;
     }
     let (g, t, _) = left[0];
-    let top = killed.iter().map(|(kg, _, _)| kg + 1).fold(rec.gen, i128::max);
+    let top = killed
+        .iter()
+        .map(|(kg, _, _)| kg + 1)
+        .fold(rec.gen, i128::max);
     let ok = home.is_some()
         && seal.get("sigil").and_then(Json::as_str) == Some(sigil)
         && seal.get("gen").and_then(Json::as_int) == Some(*g)
@@ -1237,20 +1551,51 @@ fn sealed_candidate(
 /// `_lone_survivor`): exactly one binding of the record's own evidence is alive, every other one
 /// (dead or alive) is at a lower generation (at most as high if a verified seal settles its
 /// generation), and our own votes are not above it.
-fn lone_survivor(rec: &Record, home: Option<&str>, registry: &Registry, batch: bool, pk: &str, sigil: &str) -> Option<Candidate> {
+fn lone_survivor(
+    rec: &Record,
+    home: Option<&str>,
+    registry: &Registry,
+    batch: bool,
+    pk: &str,
+    sigil: &str,
+) -> Option<Candidate> {
     let home = home?;
     if rec.candidates.len() != 1 {
         return None;
     }
-    let ev = classify_evidence(sigil, rec.log.clone(), home, registry, batch, Some(pk), &HashSet::new());
-    let alive: Vec<&((i128, String), Json)> = ev.binds.items.iter().filter(|((_, t), _)| !ev.dead.contains(t)).collect();
-    if alive.len() != 1 || alive[0].0 .0 != rec.candidates[0].0 || alive[0].0 .1 != rec.candidates[0].1 {
+    let ev = classify_evidence(
+        sigil,
+        rec.log.clone(),
+        home,
+        registry,
+        batch,
+        Some(pk),
+        &HashSet::new(),
+    );
+    let alive: Vec<&((i128, String), Json)> = ev
+        .binds
+        .items
+        .iter()
+        .filter(|((_, t), _)| !ev.dead.contains(t))
+        .collect();
+    if alive.len() != 1
+        || alive[0].0 .0 != rec.candidates[0].0
+        || alive[0].0 .1 != rec.candidates[0].1
+    {
         return None;
     }
     let ((g, t), h) = alive[0];
     let sealed_here = ev.sealed.contains(&(*g, t.clone()));
-    let top = ev.binds.items.iter().all(|((g2, t2), _)| (g2 == g && t2 == t) || *g2 < *g || (sealed_here && *g2 <= *g));
-    let own_ok = rec.votes.iter().all(|v| v.get("gen").and_then(Json::as_int).is_some_and(|vg| vg <= *g));
+    let top = ev
+        .binds
+        .items
+        .iter()
+        .all(|((g2, t2), _)| (g2 == g && t2 == t) || *g2 < *g || (sealed_here && *g2 <= *g));
+    let own_ok = rec.votes.iter().all(|v| {
+        v.get("gen")
+            .and_then(Json::as_int)
+            .is_some_and(|vg| vg <= *g)
+    });
     (top && own_ok).then(|| (*g, t.clone(), h.clone()))
 }
 
@@ -1321,18 +1666,31 @@ pub(crate) fn classify_evidence(
                 // ADOPT, by our own key): anyone can mint keys and sign votes with them.
                 let signer_ok = match voter {
                     Some(pk) => is("witness", pk),
-                    None => match (v.get("version").and_then(Json::as_int), v.get("witness").and_then(Json::as_str)) {
-                        (Some(ver), Some(w)) => registry.charter(cid, ver).is_some_and(|c| c.is_member(w)),
+                    None => match (
+                        v.get("version").and_then(Json::as_int),
+                        v.get("witness").and_then(Json::as_str),
+                    ) {
+                        (Some(ver), Some(w)) => {
+                            registry.charter(cid, ver).is_some_and(|c| c.is_member(w))
+                        }
                         _ => false,
                     },
                 };
-                if signer_ok && is("sigil", sigil) && is("constellation", cid) && vote_key(v).is_some() && verify_vote(v) {
+                if signer_ok
+                    && is("sigil", sigil)
+                    && is("constellation", cid)
+                    && vote_key(v).is_some()
+                    && verify_vote(v)
+                {
                     votes.push(v.clone());
                     is_vote[i] = true;
                 }
             }
             Some("bind") => {
-                let auth = e.get("auth").cloned().unwrap_or(Json::Obj(Default::default()));
+                let auth = e
+                    .get("auth")
+                    .cloned()
+                    .unwrap_or(Json::Obj(Default::default()));
                 // A non-object unlock (`Err`) is never bound by an honest witness.
                 if let Ok(Some(b)) = authorises(&sigil_j, &auth, None, batch) {
                     binds.insert(b, auth.get("header").cloned().unwrap_or(Json::Null));
@@ -1345,7 +1703,10 @@ pub(crate) fn classify_evidence(
                     && sl.get("constellation").and_then(Json::as_str) == Some(cid)
                     && verify_seal(sl, registry, &HashSet::new(), batch)
                 {
-                    if let (Some(g), Some(t)) = (sl.get("gen").and_then(Json::as_int), sl.get("tid").and_then(Json::as_str)) {
+                    if let (Some(g), Some(t)) = (
+                        sl.get("gen").and_then(Json::as_int),
+                        sl.get("tid").and_then(Json::as_str),
+                    ) {
                         sealed.insert((g, t.to_string()));
                         seals.push((i, (g, t.to_string())));
                     }
@@ -1354,7 +1715,9 @@ pub(crate) fn classify_evidence(
             Some("release") => {
                 let null = Json::Null;
                 let h = e.get("header").unwrap_or(&null);
-                let Some(t) = e.get("tid").and_then(Json::as_str) else { continue };
+                let Some(t) = e.get("tid").and_then(Json::as_str) else {
+                    continue;
+                };
                 let proof = e.get("proof").unwrap_or(&null);
                 if transition_id(h) == t && proves_dead(h, t, proof, registry, batch) {
                     dead.insert(t.to_string());
@@ -1398,7 +1761,11 @@ pub(crate) fn classify_evidence(
             out_log.push(e.clone());
             kept.push(e);
         } else if is_vote[i] {
-            let signer = e.get("vote").and_then(|v| v.get("witness")).and_then(Json::as_str).unwrap_or("");
+            let signer = e
+                .get("vote")
+                .and_then(|v| v.get("witness"))
+                .and_then(Json::as_str)
+                .unwrap_or("");
             if voter.is_some() || bound_sigil || members.contains(signer) {
                 kept.push(e);
             }
@@ -1406,7 +1773,14 @@ pub(crate) fn classify_evidence(
             kept.push(e);
         }
     }
-    Evidence { binds, dead, sealed, votes, log: out_log, kept }
+    Evidence {
+        binds,
+        dead,
+        sealed,
+        votes,
+        log: out_log,
+        kept,
+    }
 }
 
 /// `(v["gen"], v["tid"])` of one of our votes.
@@ -1416,7 +1790,10 @@ fn vote_key(v: &Json) -> Option<(i128, String)> {
 
 /// The checkpoint set `entries` of a charter whose body's `checkpoint` is `body_ck`, as
 /// `{sigil: (gen, tid)}` (`Witness._checkpoint_for`). A body without one has the empty set.
-pub(crate) fn checkpoint_for(body_ck: Option<&Json>, entries: Option<&Json>) -> Result<HashMap<String, (i128, String)>, Error> {
+pub(crate) fn checkpoint_for(
+    body_ck: Option<&Json>,
+    entries: Option<&Json>,
+) -> Result<HashMap<String, (i128, String)>, Error> {
     let entries = entries.filter(|e| !e.is_null());
     let Some(ck) = body_ck else {
         return match entries {
@@ -1426,15 +1803,22 @@ pub(crate) fn checkpoint_for(body_ck: Option<&Json>, entries: Option<&Json>) -> 
         };
     };
     match entries {
-        Some(e) if valid_checkpoint_set(e) && ck.as_str() == Some(checkpoint_hash(e).as_str()) => Ok(e
-            .as_arr()
-            .expect("checked")
-            .iter()
-            .map(|x| {
-                let a = x.as_arr().expect("checked");
-                (a[0].as_str().expect("checked").to_string(), (a[1].as_int().expect("checked"), a[2].as_str().expect("checked").to_string()))
-            })
-            .collect()),
+        Some(e) if valid_checkpoint_set(e) && ck.as_str() == Some(checkpoint_hash(e).as_str()) => {
+            Ok(e.as_arr()
+                .expect("checked")
+                .iter()
+                .map(|x| {
+                    let a = x.as_arr().expect("checked");
+                    (
+                        a[0].as_str().expect("checked").to_string(),
+                        (
+                            a[1].as_int().expect("checked"),
+                            a[2].as_str().expect("checked").to_string(),
+                        ),
+                    )
+                })
+                .collect())
+        }
         _ => rejected("checkpoint set does not match the charter"),
     }
 }
@@ -1456,7 +1840,11 @@ fn stamp_entry(serial: String) -> Entry {
 }
 
 fn format_entry(store_format: i128) -> Entry {
-    ("format".into(), String::new(), Json::Int(2.max(store_format)))
+    (
+        "format".into(),
+        String::new(),
+        Json::Int(2.max(store_format)),
+    )
 }
 
 #[cfg(test)]

@@ -35,17 +35,30 @@ pub fn constellation_id(genesis_body: &Json) -> String {
 
 /// `charter._is_hash`: a 64-character lowercase hex string.
 pub fn is_hash(v: &Json) -> bool {
-    v.as_str().is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    v.as_str().is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 /// `charter.valid_checkpoint_set` (SPEC §3.7, §5.7): a list of `[sigil, gen, tid]` (strings and a
 /// non-negative integer), sorted by sigil, sigils distinct.
 pub fn valid_checkpoint_set(v: &Json) -> bool {
-    let Some(entries) = v.as_arr() else { return false };
+    let Some(entries) = v.as_arr() else {
+        return false;
+    };
     let mut prev: Option<&str> = None;
     for e in entries {
-        let Some([s, g, t]) = e.as_arr().and_then(|a| <&[Json; 3]>::try_from(a.as_slice()).ok()) else { return false };
-        let (Some(s), Some(g), Some(_)) = (s.as_str(), g.as_int(), t.as_str()) else { return false };
+        let Some([s, g, t]) = e
+            .as_arr()
+            .and_then(|a| <&[Json; 3]>::try_from(a.as_slice()).ok())
+        else {
+            return false;
+        };
+        let (Some(s), Some(g), Some(_)) = (s.as_str(), g.as_int(), t.as_str()) else {
+            return false;
+        };
         if g < 0 || prev.is_some_and(|p| p >= s) {
             return false;
         }
@@ -78,7 +91,11 @@ impl Successor {
             return Err(bad());
         }
         let c = m.get("committee").and_then(Json::as_arr).ok_or_else(bad)?;
-        let dead_man = m.get("dead_man").and_then(Json::as_int).filter(|d| *d > 0).ok_or_else(bad)?;
+        let dead_man = m
+            .get("dead_man")
+            .and_then(Json::as_int)
+            .filter(|d| *d > 0)
+            .ok_or_else(bad)?;
         let mut committee = Vec::with_capacity(c.len());
         for k in c {
             committee.push(k.as_str().ok_or_else(bad)?.to_string());
@@ -86,10 +103,16 @@ impl Successor {
         let mut unique: Vec<&str> = committee.iter().map(String::as_str).collect();
         unique.sort_unstable();
         unique.dedup();
-        if committee.is_empty() || committee.len() > MAX_WITNESSES || unique.len() != committee.len() {
+        if committee.is_empty()
+            || committee.len() > MAX_WITNESSES
+            || unique.len() != committee.len()
+        {
             return Err(bad());
         }
-        Ok(Successor { committee, dead_man })
+        Ok(Successor {
+            committee,
+            dead_man,
+        })
     }
 
     pub fn is_member(&self, pk: &str) -> bool {
@@ -114,11 +137,21 @@ pub struct Charter {
 
 impl Charter {
     fn from_body(body: &Json) -> Result<Charter, String> {
-        let version = body.get("version").and_then(Json::as_int).ok_or("charter version must be an integer")?;
-        let ws = body.get("witnesses").and_then(Json::as_arr).ok_or("charter witnesses must be a list")?;
+        let version = body
+            .get("version")
+            .and_then(Json::as_int)
+            .ok_or("charter version must be an integer")?;
+        let ws = body
+            .get("witnesses")
+            .and_then(Json::as_arr)
+            .ok_or("charter witnesses must be a list")?;
         let mut witnesses = Vec::with_capacity(ws.len());
         for w in ws {
-            witnesses.push(w.as_str().ok_or("witness keys must be strings")?.to_string());
+            witnesses.push(
+                w.as_str()
+                    .ok_or("witness keys must be strings")?
+                    .to_string(),
+            );
         }
         let mut unique: Vec<&str> = witnesses.iter().map(String::as_str).collect();
         unique.sort_unstable();
@@ -138,8 +171,18 @@ impl Charter {
             Some(c) if is_hash(c) => c.as_str().map(str::to_string),
             Some(_) => return Err("malformed checkpoint".into()),
         };
-        let keys = witnesses.iter().filter_map(|w| decode_pk(w).map(|k| (w.clone(), k))).collect();
-        Ok(Charter { body: body.clone(), version, witnesses, keys, successor, checkpoint })
+        let keys = witnesses
+            .iter()
+            .filter_map(|w| decode_pk(w).map(|k| (w.clone(), k)))
+            .collect();
+        Ok(Charter {
+            body: body.clone(),
+            version,
+            witnesses,
+            keys,
+            successor,
+            checkpoint,
+        })
     }
 
     pub fn is_member(&self, pk: &str) -> bool {
@@ -159,7 +202,10 @@ impl Charter {
 /// `charter.verify_chain`: a list of `{"body", "sigs"}` charters, version 0 first.
 pub fn verify_chain(cid: &str, chain: &[Json]) -> Result<Vec<Charter>, String> {
     let first = chain.first().ok_or("empty chain")?;
-    if chain.iter().any(|c| c.canonical().len() > MAX_CHARTER_BYTES) {
+    if chain
+        .iter()
+        .any(|c| c.canonical().len() > MAX_CHARTER_BYTES)
+    {
         return Err(format!("a charter is at most {MAX_CHARTER_BYTES} bytes"));
     }
     let fb = first.get("body").ok_or("charter without body")?;
@@ -173,7 +219,10 @@ pub fn verify_chain(cid: &str, chain: &[Json]) -> Result<Vec<Charter>, String> {
     for pair in chain.windows(2) {
         let pb = pair[0].get("body").ok_or("charter without body")?;
         let cb = pair[1].get("body").ok_or("charter without body")?;
-        let pv = pb.get("version").and_then(Json::as_int).ok_or("bad version")?;
+        let pv = pb
+            .get("version")
+            .and_then(Json::as_int)
+            .ok_or("bad version")?;
         if cb.get("version").and_then(Json::as_int) != Some(pv + 1) {
             return Err("charter versions must be consecutive".into());
         }
@@ -186,7 +235,10 @@ pub fn verify_chain(cid: &str, chain: &[Json]) -> Result<Vec<Charter>, String> {
         let mut members: Vec<&str> = prev.authority().iter().map(String::as_str).collect();
         members.sort_unstable();
         members.dedup(); // Python: set(authority(pb))
-        let sigs = pair[1].get("sigs").and_then(Json::as_obj).ok_or("charter sigs must be an object")?;
+        let sigs = pair[1]
+            .get("sigs")
+            .and_then(Json::as_obj)
+            .ok_or("charter sigs must be an object")?;
         let signers = sigs
             .iter()
             .filter(|(pk, sig)| {
@@ -216,7 +268,8 @@ impl Registry {
         let mut reg = Registry::default();
         for (cid, chain) in m {
             let chain = chain.as_arr().ok_or("a chain must be a list")?;
-            reg.add_chain(cid, chain).map_err(|e| format!("invalid charter chain for {}: {e}", short(cid)))?;
+            reg.add_chain(cid, chain)
+                .map_err(|e| format!("invalid charter chain for {}: {e}", short(cid)))?;
         }
         Ok(reg)
     }
@@ -279,7 +332,12 @@ impl Registry {
 
     /// Every chain as served on `/v0/charters`.
     pub fn to_json(&self) -> Json {
-        Json::Obj(self.raw.iter().map(|(k, v)| (k.clone(), Json::Arr(v.clone()))).collect())
+        Json::Obj(
+            self.raw
+                .iter()
+                .map(|(k, v)| (k.clone(), Json::Arr(v.clone())))
+                .collect(),
+        )
     }
 }
 

@@ -20,8 +20,23 @@ use sigil_witness::testkit::genesis;
 use sigil_witness::witness::{system_clock, Witness};
 
 const STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("state");
-const KINDS: [&str; 15] =
-    ["pk", "member", "frozen", "record", "stamp", "stamp_key", "standby", "fenced", "mirror", "checkpoint", "format", "charter", "init", "future", "pk"];
+const KINDS: [&str; 15] = [
+    "pk",
+    "member",
+    "frozen",
+    "record",
+    "stamp",
+    "stamp_key",
+    "standby",
+    "fenced",
+    "mirror",
+    "checkpoint",
+    "format",
+    "charter",
+    "init",
+    "future",
+    "pk",
+];
 
 struct Fx {
     reg: Json,
@@ -35,7 +50,11 @@ fn fx() -> &'static Fx {
     FX.get_or_init(|| {
         let k = KeyPair::from_py_seed(b"so0");
         let (cid, reg) = genesis("so", &[&k]);
-        let base = if std::path::Path::new("/dev/shm").is_dir() { "/dev/shm".into() } else { std::env::temp_dir() };
+        let base = if std::path::Path::new("/dev/shm").is_dir() {
+            "/dev/shm".into()
+        } else {
+            std::env::temp_dir()
+        };
         let dir = base.join(format!("sigil-fuzz-store-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         Fx { reg, cid, dir }
@@ -52,12 +71,16 @@ fuzz_target!(|data: &[u8]| {
         {
             let mut t = txn.open_table(STATE).unwrap();
             for row in data.split(|b| *b == 1).take(24) {
-                let Some((&sel, rest)) = row.split_first() else { continue };
+                let Some((&sel, rest)) = row.split_first() else {
+                    continue;
+                };
                 let (key, value) = match rest.iter().position(|b| *b == 2) {
                     Some(i) => (&rest[..i], &rest[i + 1..]),
                     None => (rest, &rest[rest.len()..]),
                 };
-                let Ok(key) = std::str::from_utf8(key) else { continue };
+                let Ok(key) = std::str::from_utf8(key) else {
+                    continue;
+                };
                 let k = if sel as usize >= KINDS.len() * 2 {
                     key.to_string() // no kind separator at all
                 } else {
@@ -68,7 +91,9 @@ fuzz_target!(|data: &[u8]| {
         }
         txn.commit().unwrap();
     }
-    let Ok((store, loaded)) = Store::open(&path) else { return };
+    let Ok((store, loaded)) = Store::open(&path) else {
+        return;
+    };
     let kp = KeyPair::from_py_seed(b"so0");
     let sigils: Vec<String> = loaded.records.keys().cloned().collect();
     let reg = Registry::from_json(&fx.reg).unwrap();

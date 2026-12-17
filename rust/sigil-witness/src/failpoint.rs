@@ -50,14 +50,25 @@ fn config() -> &'static Config {
         Config {
             at,
             trace: std::env::var("SIGIL_FP_TRACE").ok(),
-            delay: Duration::from_millis(std::env::var("SIGIL_FP_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(0)),
-            mutant: std::env::var("SIGIL_FP_MUTANT").ok().filter(|m| !m.is_empty()),
+            delay: Duration::from_millis(
+                std::env::var("SIGIL_FP_DELAY_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0),
+            ),
+            mutant: std::env::var("SIGIL_FP_MUTANT")
+                .ok()
+                .filter(|m| !m.is_empty()),
         }
     })
 }
 
 fn append(path: &str, line: &str) {
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -89,7 +100,10 @@ pub fn hit(name: &'static str) {
     }
     static COUNTS: OnceLock<Mutex<HashMap<&'static str, u64>>> = OnceLock::new();
     let n = {
-        let mut m = COUNTS.get_or_init(Default::default).lock().expect("failpoint lock");
+        let mut m = COUNTS
+            .get_or_init(Default::default)
+            .lock()
+            .expect("failpoint lock");
         let n = m.entry(name).or_insert(0);
         *n += 1;
         *n
@@ -113,9 +127,18 @@ pub fn log_batch(seq: u64, entries: &[crate::store::Entry]) {
     if let Ok(path) = std::env::var("SIGIL_FP_BATCHES") {
         let rows: Vec<crate::json::Json> = entries
             .iter()
-            .map(|(k, key, v)| crate::json::Json::Arr(vec![k.as_str().into(), crate::json::Json::str(key), crate::json::Json::str(v.canonical_string())]))
+            .map(|(k, key, v)| {
+                crate::json::Json::Arr(vec![
+                    k.as_str().into(),
+                    crate::json::Json::str(key),
+                    crate::json::Json::str(v.canonical_string()),
+                ])
+            })
             .collect();
-        let line = crate::json::obj([("seq", crate::json::Json::Int(seq as i128)), ("entries", crate::json::Json::Arr(rows))]);
+        let line = crate::json::obj([
+            ("seq", crate::json::Json::Int(seq as i128)),
+            ("entries", crate::json::Json::Arr(rows)),
+        ]);
         append(&path, &format!("{}\n", line.canonical_string()));
     }
 }
@@ -141,9 +164,19 @@ pub struct Lossy {
 
 impl Lossy {
     pub fn open(path: &std::path::Path) -> io::Result<Lossy> {
-        let file = Arc::new(std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?);
+        let file = Arc::new(
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?,
+        );
         let pending: Pending = Default::default();
-        registry().lock().expect("failpoint lock").push((file.clone(), pending.clone()));
+        registry()
+            .lock()
+            .expect("failpoint lock")
+            .push((file.clone(), pending.clone()));
         Ok(Lossy { file, pending })
     }
 }
@@ -157,9 +190,13 @@ impl StorageBackend for Lossy {
         let mut buf = vec![0u8; len];
         self.file.read_exact_at(&mut buf, offset)?;
         for (o, data) in self.pending.lock().expect("failpoint lock").iter() {
-            let (lo, hi) = ((*o).max(offset), (*o + data.len() as u64).min(offset + len as u64));
+            let (lo, hi) = (
+                (*o).max(offset),
+                (*o + data.len() as u64).min(offset + len as u64),
+            );
             if lo < hi {
-                buf[(lo - offset) as usize..(hi - offset) as usize].copy_from_slice(&data[(lo - *o) as usize..(hi - *o) as usize]);
+                buf[(lo - offset) as usize..(hi - offset) as usize]
+                    .copy_from_slice(&data[(lo - *o) as usize..(hi - *o) as usize]);
             }
         }
         Ok(buf)
@@ -186,7 +223,10 @@ impl StorageBackend for Lossy {
     }
 
     fn write(&self, offset: u64, data: &[u8]) -> Result<(), io::Error> {
-        self.pending.lock().expect("failpoint lock").push((offset, data.to_vec()));
+        self.pending
+            .lock()
+            .expect("failpoint lock")
+            .push((offset, data.to_vec()));
         crate::failpoint!("backend:write");
         Ok(())
     }
@@ -205,8 +245,14 @@ pub fn flush_all() {
 /// `random` keeps each unsynced write whole with probability 1/2, a prefix of it (a multiple of
 /// 512 bytes) with probability 1/4, and nothing otherwise. Nothing is done without the variable.
 fn power_loss() {
-    let Ok(mode) = std::env::var("SIGIL_FP_POWERLOSS") else { return };
-    let mut x = std::env::var("SIGIL_FP_SEED").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1) | 1;
+    let Ok(mode) = std::env::var("SIGIL_FP_POWERLOSS") else {
+        return;
+    };
+    let mut x = std::env::var("SIGIL_FP_SEED")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(1)
+        | 1;
     let mut next = move || {
         x ^= x << 13;
         x ^= x >> 7;

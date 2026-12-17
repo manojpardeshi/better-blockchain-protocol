@@ -31,10 +31,50 @@ pub struct Pool {
 impl Pool {
     pub fn new(world: &World) -> Pool {
         let mut strs: Vec<String> = [
-            "", "sig", "multi", "after", "before", "hash", "equivocation", "all", "any", "never", "op", "pk", "k",
-            "pks", "t", "h", "of", "witness", "seal", "votes", "kind", "sigil", "gen", "tid", "parcel", "home",
-            "lock", "salt", "header", "inputs", "body", "unlock", "sigs", "preimages", "equivocations", "expires",
-            "constellation", "version", "time", "a", "b", "!contested", "\u{e9}", "\\u",
+            "",
+            "sig",
+            "multi",
+            "after",
+            "before",
+            "hash",
+            "equivocation",
+            "all",
+            "any",
+            "never",
+            "op",
+            "pk",
+            "k",
+            "pks",
+            "t",
+            "h",
+            "of",
+            "witness",
+            "seal",
+            "votes",
+            "kind",
+            "sigil",
+            "gen",
+            "tid",
+            "parcel",
+            "home",
+            "lock",
+            "salt",
+            "header",
+            "inputs",
+            "body",
+            "unlock",
+            "sigs",
+            "preimages",
+            "equivocations",
+            "expires",
+            "constellation",
+            "version",
+            "time",
+            "a",
+            "b",
+            "!contested",
+            "\u{e9}",
+            "\\u",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -63,10 +103,15 @@ impl Pool {
             FVal::Float(_) => Json::Float(0.5),
             FVal::Pool(i) => Json::Str(self.s(*i)),
             FVal::Text(s) => Json::Str(s.clone()),
-            FVal::Arr(a) if depth < 4 => Json::Arr(a.iter().take(8).map(|x| self.json(x, depth + 1)).collect()),
-            FVal::Obj(m) if depth < 4 => {
-                Json::Obj(m.iter().take(8).map(|(k, x)| (self.s(*k), self.json(x, depth + 1))).collect())
+            FVal::Arr(a) if depth < 4 => {
+                Json::Arr(a.iter().take(8).map(|x| self.json(x, depth + 1)).collect())
             }
+            FVal::Obj(m) if depth < 4 => Json::Obj(
+                m.iter()
+                    .take(8)
+                    .map(|(k, x)| (self.s(*k), self.json(x, depth + 1)))
+                    .collect(),
+            ),
             _ => Json::Null,
         }
     }
@@ -93,7 +138,11 @@ pub fn mutate(v: &mut Json, m: &Mutation, pool: &Pool) {
         if let Some((&b, rest)) = path.split_first() {
             match v {
                 Json::Obj(map) if !map.is_empty() => {
-                    let key = map.keys().nth(b as usize % map.len()).cloned().expect("non-empty");
+                    let key = map
+                        .keys()
+                        .nth(b as usize % map.len())
+                        .cloned()
+                        .expect("non-empty");
                     if rest.is_empty() {
                         match a {
                             Action::Remove => {
@@ -219,7 +268,10 @@ pub struct LockCtx {
 
 impl LockCtx {
     pub fn new(world: &World) -> LockCtx {
-        LockCtx { keys: lock_keys(), pool: Pool::new(world) }
+        LockCtx {
+            keys: lock_keys(),
+            pool: Pool::new(world),
+        }
     }
 
     fn pk(&self, i: u8) -> String {
@@ -243,15 +295,33 @@ impl LockCtx {
             FLock::Sig(k) => node("sig", vec![("pk", Json::str(self.pk(*k)))]),
             FLock::Multi(k, ks) => node(
                 "multi",
-                vec![("k", Json::Int(*k as i128 % 5)), ("pks", Json::Arr(ks.iter().take(7).map(|i| Json::str(self.pk(*i))).collect()))],
+                vec![
+                    ("k", Json::Int(*k as i128 % 5)),
+                    (
+                        "pks",
+                        Json::Arr(ks.iter().take(7).map(|i| Json::str(self.pk(*i))).collect()),
+                    ),
+                ],
             ),
             FLock::After(t) => node("after", vec![("t", Json::Int(*t as i128))]),
             FLock::Before(t) => node("before", vec![("t", Json::Int(*t as i128))]),
             FLock::Hash(i) => node("hash", vec![("h", Json::str(LockCtx::hash_of(*i)))]),
             FLock::Equiv(k) => node("equivocation", vec![("witness", Json::str(self.pk(*k)))]),
             FLock::All(of) | FLock::Any(of) if depth < 10 => node(
-                if matches!(l, FLock::All(_)) { "all" } else { "any" },
-                vec![("of", Json::Arr(of.iter().take(70).map(|x| self.lock_json(x, depth + 1)).collect()))],
+                if matches!(l, FLock::All(_)) {
+                    "all"
+                } else {
+                    "any"
+                },
+                vec![(
+                    "of",
+                    Json::Arr(
+                        of.iter()
+                            .take(70)
+                            .map(|x| self.lock_json(x, depth + 1))
+                            .collect(),
+                    ),
+                )],
             ),
             FLock::All(_) | FLock::Any(_) => node("never", vec![]),
             FLock::Never => node("never", vec![]),
@@ -282,7 +352,11 @@ impl LockCtx {
                 b
             }
         };
-        let a = if kind == EqKind::OtherWitnessInA { signed_vote(other, "C", 0, "q", 0, "t1", 1) } else { a };
+        let a = if kind == EqKind::OtherWitnessInA {
+            signed_vote(other, "C", 0, "q", 0, "t1", 1)
+        } else {
+            a
+        };
         obj([("a", a), ("b", b)])
     }
 
@@ -295,9 +369,15 @@ impl LockCtx {
         for (k, kind) in u.sigs.iter().take(8) {
             let key = &self.keys[*k as usize % self.keys.len()];
             let v = match kind {
-                SigKind::Good => Json::Str(key.sign("unlock", &unlock_message(sigil, tid, expires.clone()))),
-                SigKind::WrongTid => Json::Str(key.sign("unlock", &unlock_message(sigil, "other", expires.clone()))),
-                SigKind::WrongExpires => Json::Str(key.sign("unlock", &unlock_message(sigil, tid, Json::Int(-12345)))),
+                SigKind::Good => {
+                    Json::Str(key.sign("unlock", &unlock_message(sigil, tid, expires.clone())))
+                }
+                SigKind::WrongTid => {
+                    Json::Str(key.sign("unlock", &unlock_message(sigil, "other", expires.clone())))
+                }
+                SigKind::WrongExpires => {
+                    Json::Str(key.sign("unlock", &unlock_message(sigil, tid, Json::Int(-12345))))
+                }
                 SigKind::Garbage => Json::str("00".repeat(64)),
                 SigKind::NotStr => Json::Int(7),
             };
@@ -306,10 +386,19 @@ impl LockCtx {
         let mut pre = Map::new();
         for (i, good) in u.preimages.iter().take(4) {
             let h = LockCtx::hash_of(*i);
-            let p = if *good { PREIMAGES[*i as usize % PREIMAGES.len()] } else { "ff" };
+            let p = if *good {
+                PREIMAGES[*i as usize % PREIMAGES.len()]
+            } else {
+                "ff"
+            };
             pre.insert(h, Json::str(p));
         }
-        let eqs: Vec<Json> = u.equivs.iter().take(4).map(|(k, kind)| self.eq_proof(*k, *kind)).collect();
+        let eqs: Vec<Json> = u
+            .equivs
+            .iter()
+            .take(4)
+            .map(|(k, kind)| self.eq_proof(*k, *kind))
+            .collect();
         let mut m = Map::new();
         m.insert("sigs".into(), Json::Obj(sigs));
         m.insert("preimages".into(), Json::Obj(pre));
@@ -365,14 +454,23 @@ impl LockCtx {
 
     fn has_sig(&self, u: &FUnlock, pk: &str) -> bool {
         // The last entry for a key wins (it is a JSON object).
-        u.sigs.iter().take(8).filter(|(k, _)| self.pk(*k) == pk).last().is_some_and(|(_, kind)| *kind == SigKind::Good)
+        u.sigs
+            .iter()
+            .take(8)
+            .filter(|(k, _)| self.pk(*k) == pk)
+            .last()
+            .is_some_and(|(_, kind)| *kind == SigKind::Good)
     }
 
     fn ev(&self, l: &FLock, u: &FUnlock, now: Option<i128>) -> bool {
         match l {
             FLock::Sig(k) => self.has_sig(u, &self.pk(*k)),
             FLock::Multi(k, ks) => {
-                let n = ks.iter().take(7).filter(|i| self.has_sig(u, &self.pk(**i))).count();
+                let n = ks
+                    .iter()
+                    .take(7)
+                    .filter(|i| self.has_sig(u, &self.pk(**i)))
+                    .count();
                 n >= *k as usize % 5
             }
             FLock::After(t) => now.map_or(true, |n| n >= *t as i128),
@@ -388,7 +486,10 @@ impl LockCtx {
             }
             FLock::Equiv(k) => {
                 let pk = self.pk(*k);
-                u.equivs.iter().take(4).any(|(j, kind)| *kind == EqKind::Valid && self.pk(*j) == pk)
+                u.equivs
+                    .iter()
+                    .take(4)
+                    .any(|(j, kind)| *kind == EqKind::Valid && self.pk(*j) == pk)
             }
             FLock::All(of) => of.iter().take(70).all(|x| self.ev(x, u, now)),
             FLock::Any(of) => of.iter().take(70).any(|x| self.ev(x, u, now)),
@@ -408,5 +509,7 @@ fn has_raw(l: &FLock) -> bool {
 /// Inputs that hit the known `json::parse` panic (a `\\u` escape followed by non-ASCII bytes
 /// within its four hex digits; see docs/VERIFY_RUST.md, bug 1). Conservative.
 pub fn hits_known_parser_panic(data: &[u8]) -> bool {
-    data.windows(2).enumerate().any(|(i, w)| w == b"\\u" && data[i + 2..].iter().take(4).any(|b| *b >= 0x80))
+    data.windows(2)
+        .enumerate()
+        .any(|(i, w)| w == b"\\u" && data[i + 2..].iter().take(4).any(|b| *b >= 0x80))
 }
