@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- Chaos S6 decided by event order: the fault proxies stamp request arrival and reply end in the same sequence as
+  the wallets' sweep, release and renewal events, record every authorisation (`unlock.expires`) and every STATUS
+  answer per witness, and the check attributes a vote to the authorisation that created it, so a run gives a
+  definite violation or pass instead of `S6-vote-order-uncertain` (an order that still cannot be shown stays
+  `uncertain`, never a pass). Any `violations` or `uncertain` entry now keeps the whole run directory whatever the
+  flags, writes `evidence/ledger.json` and the wallets' files into it, names it in the result (`kept_dir`) and on
+  stderr. Tests: `tests/integration/chaos/test_s6_ordering.py` (mutations, controls, a real-process mutant wallet),
+  `tests/test_pledge_drop_paths.py` (every path that drops, forgets or loses a pledge).
 - Durability evidence: a Rust crash sweep (`rust/sigil-witness/tests/crash_sweep.rs`, `crash_sweep_init.rs`) with
   test-only failpoints (feature `failpoints`, absent from release builds, which a test checks) at every store write
   and commit, three crash models (process kill, power loss dropping unsynced writes, a random torn subset) and
@@ -76,6 +84,12 @@ All notable changes to this project are documented in this file. The format is b
   the tables and AUDIT_PACKAGE section 8 the limits.
 
 ### Fixed
+- `Wallet.unpledge_if_unbound` (and `abort`) dropped a pledge that had changed while the sweep ran: a renewal of the
+  same transition during the members' answers (a second thread, a re-entrant call) was deleted with the old pledge
+  while its new unlocks could already be on the wire. Both now compare the pledge to the one they judged and keep it
+  if it differs (`tests/test_pledge_drop_paths.py`, fails before). Whether this was the cause of the one
+  `S6-release-despite-prior-vote` seen in about 130 runs is not proven: that hit showed a vote already visible
+  before the sweep, which this race does not produce.
 - Chaos harness: `--bonds` builds the clock shim even when the seed draws no clock faults, so the mode can move
   the auditors' and claimers' clocks past a claim blocked by an unfinished one (BOND-4). Seed 9 of
   `--tls --stamps --bonds` ended with `bond-unclaimed` twice before (regression test
