@@ -36,6 +36,11 @@ class Crash(BaseException):
     """The process dies here."""
 
 
+_excepthook = threading.excepthook
+# A desk's handler thread that dies of a ``Crash`` is the point of the test, not a traceback to print.
+threading.excepthook = lambda a: None if issubclass(a.exc_type, Crash) else _excepthook(a)
+
+
 class PartialSeal:
     """The first seal request of the run reaches only the witnesses of the home that are not in ``down`` (their votes
     are cast and kept, there is no quorum): a payment bound at some witnesses only. ``net.down`` is cleared after."""
@@ -168,12 +173,62 @@ class DeskCrash:
 
     def __enter__(self):
         self.desk.crash_hook = self._hook
-        # the dying handler thread would print its traceback: this crash is the point of the test
-        self._hooked = threading.excepthook
-        threading.excepthook = lambda a: None if issubclass(a.exc_type, Crash) else self._hooked(a)
         return self
 
     def __exit__(self, *exc):
-        threading.excepthook = self._hooked
         self.desk.crash_hook = None
+        return False
+
+
+class _CountingDb:
+    """Stands in for a desk's sqlite connection: every write statement is an event of the desk."""
+
+    WRITES = ("INSERT", "UPDATE", "DELETE", "BEGIN", "COMMIT", "REPLACE")
+
+    def __init__(self, real, hit):
+        self.real, self.hit = real, hit
+
+    def execute(self, sql, *args):
+        if sql.lstrip().upper().startswith(self.WRITES):
+            self.hit("sql:" + " ".join(sql.split()[:3]))
+        return self.real.execute(sql, *args)
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+
+class DeskEvents:
+    """Counts the writes of desk ``desk_index`` (every atomic file write of its wallet, every database write) and
+    dies (``Crash`` in its handler) just before the ``crash_at``-th; the desk is rebuilt from its files afterwards."""
+
+    def __init__(self, world, desk_index: int, crash_at: int | None = None):
+        self.world, self.i, self.crash_at = world, desk_index, crash_at
+        self.n, self.log, self.fired = 0, [], None
+
+    def hit(self, name: str) -> None:
+        self.n += 1
+        self.log.append(name)
+        if self.n == self.crash_at:
+            self.fired = name
+            raise Crash(name)
+
+    def __enter__(self):
+        self.desk = self.world.desks[self.i]
+        wdir = os.path.abspath(os.path.join(self.world.dir, f"desk-wallet-{self.i}")) + os.sep
+        real = wallet_store._atomic_write
+
+        def write(path, data, mode=0o600, *, replace=True):
+            if os.path.abspath(path).startswith(wdir):
+                self.hit("write:" + os.path.basename(path))
+            return real(path, data, mode, replace=replace)
+
+        self._patch = mock.patch.object(wallet_store, "_atomic_write", write)
+        self._patch.start()
+        self._db = self.desk.store.db
+        self.desk.store.db = _CountingDb(self._db, self.hit)
+        return self
+
+    def __exit__(self, *exc):
+        self.desk.store.db = self._db
+        self._patch.stop()
         return False

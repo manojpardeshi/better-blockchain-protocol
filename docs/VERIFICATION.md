@@ -805,6 +805,47 @@ auditors under a private CA, `claim-bond` built its auditor clients without the 
 reachable auditor of this bond", so no bond could be claimed over TLS; it now passes the wallet network's CA. No
 other product defect was found by the modes.
 
+**`STAMPS-paid-order-lost`, one hit, root cause not found (open).** One `--tls --stamps --bonds` run (seed 1, code
+before the final head) ended with a CLI buyer's paid order unfinished after the faults stopped and every order was
+resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about it, and what is and is not known:
+
+* The buyer's and the desk's durable state at every step of quote, payment, purchase and delivery is written down
+  with a verdict per crash point in `docs/design/PAID_STAMPS.md` section 9.1. Reading found no window in which a paid
+  order is unrecoverable and no way to be charged twice.
+* `tests/test_stamp_crash_sweep.py` makes that a test (`tests/stamp_sweep.py` injects the faults): the real `sigil.cli
+  buy-stamps` against real desk servers; the buyer is killed at **every** event of a whole run (each atomic wallet
+  write, including between `dossier.json` and `state.json`; each desk request before it leaves and after the desk
+  answered it; each witness seal request before and after; 40 events for two desks, 27 for one, 53 for three), with
+  plain and encrypted wallets, with the clock then moved past the quote and the pledge; each desk is killed at each
+  of its crash points (a new one, `after_sign`: signed, not yet recorded) and before **each** of its wallet-file and
+  database writes; every desk and seal request is lost once; a payment is bound at only some witnesses and finished
+  after the pledge expired; three orders at one desk are paid by one transition; and 300 random fault sequences from a
+  seed (25 in the default run). After each fault the killed side is rebuilt from its files alone and `--resume` runs.
+  Required each time: no paid order unfinished, the buyer charged exactly the price of the stamps it holds, each
+  desk's income equal to what it signed for this buyer, every stamp valid. **Result: no failure**, so the sweep found
+  no defect and does not explain the hit. Two mutants show it can fail (a buyer that treats its recorded payment as
+  dead and pays again; the desk mutant `forgetpaid`), next to the chaos mutants above.
+* The ledger was audited. An order whose payment never sealed cannot be reported as paid-and-lost on its own: the
+  coin is still held, so `STAMPS-buyer-charged-wrongly` fires with it (so, if the original run reported only
+  `STAMPS-paid-order-lost`, which is inferred and not kept, the payment was final and the desk had its row, else
+  `STAMPS-desk-income-mismatch` would have fired too). A buyer killed in the final resume is run again: the loop
+  attempts a resume every few seconds, at least five times, and ends 60 s after the pledge-settle bound of 150 s,
+  about 200 s; a clean settle took about 3 s in 12 of 12 combined runs. An order that legitimately expired unpaid is
+  dropped by the client and carries no payment. Gaps closed: a CLI buyer's driver thread could start one more run just
+  after healing began (a window of microseconds; now refused under a lock, with a test); a CLI buyer's delivered
+  stamps are now checked against its finished orders (`STAMPS-delivered-stamps-mismatch`, with a mutation test); the
+  violation now carries the buyer's record of the order and its payment (pending, completed, in the dossier, pledges),
+  each desk's row for the purchase, and 12 kB of the client's log, so a recurrence shows where the order stopped. The
+  paid-order check itself is unchanged and still caught by the `forgetpaid` mutant (the test also reads the new detail).
+* Chaos: `--tls --stamps --bonds` seed 1 repeated 12 times, then `--stamps` seeds 1 to 10 (see the results table
+  below): 0 violations of any `STAMPS-` kind in 984 CLI buyer runs of the combined mode (585 SIGKILLed, 402 of them at
+  the moment an order was `paid`, 110 when one was `quoted`), 303 desk SIGKILLs and 79 desk crash points.
+
+The honest reading: the hit is **not explained**. The windows that can lose a paid order in the product are covered and
+none loses one; the remaining candidates are outside what a one-machine unit sweep reaches (the concurrency of real
+desk and witness processes under network faults, TLS, Rust witnesses) or a one-off of the harness that the added detail
+will show if it returns.
+
 Observations of the modes that are not defects of the code under test (kept so they are not rediscovered):
 a wallet in a stamped constellation spends a stamp on every request to a witness, re-seals of a pending payment
 (the wallet's recovery) included, so a wallet whose pool ran dry cannot settle its pledges until it buys more

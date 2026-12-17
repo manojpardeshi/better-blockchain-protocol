@@ -26,7 +26,7 @@ from sigil import stampdesk_client
 from sigil.desk import CRASH_POINTS
 from sigil.stamps import verify_stamp
 from tests.desk_support import MultiDeskWorld
-from tests.stamp_sweep import Buyer, Crash, DeskCrash, Events, PartialSeal
+from tests.stamp_sweep import Buyer, Crash, DeskCrash, DeskEvents, Events, PartialSeal
 
 DEEP = os.environ.get("SIGIL_SWEEP_DEEP") == "1"
 PAID_POINTS = tuple(p for p in CRASH_POINTS if p != "starter_after_commit")   # the starter path moves no money
@@ -37,9 +37,10 @@ class SweepCase(unittest.TestCase):
     N = 2
     COUNT = 2
     ENCRYPTED = False
+    DESK_KW: dict = {}
 
     def setUp(self):
-        self.w = MultiDeskWorld(self, self.N)
+        self.w = MultiDeskWorld(self, self.N, **self.DESK_KW)
         self.buyers = []
 
     def buyer(self) -> Buyer:
@@ -134,6 +135,29 @@ class SweepCase(unittest.TestCase):
                 self.w.clock.advance(jump)
             self.finish(b)
             self.assert_consistent(b, f"message {k} ({ev.fired}) lost, clock +{jump}", income0)
+
+    def sweep_desk_writes(self, i: int, *, jump: int = 0) -> list:
+        """Desk ``i`` dies just before its k-th write (wallet files, database rows) of a whole purchase, for k = 1, 2,
+        ... until a purchase has fewer writes than k (what a desk writes depends on what it did before, e.g. a prune)."""
+        fired, k = [], 1
+        while True:
+            b = self.buyer()
+            income0 = self.incomes()
+            crash = DeskEvents(self.w, i, k)
+            with crash:
+                b.run(self.COUNT)
+            if crash.fired is None:
+                self.assertEqual(b.held(), [self.COUNT] * self.N)
+                return fired
+            fired.append(crash.fired)
+            self.w.kill_desk(i)
+            if jump:
+                self.w.clock.advance(jump)
+            self.w.restart_desk(i)
+            self.finish(b)
+            self.assert_consistent(b, f"desk {i} died before its write {k} ({crash.fired}), clock +{jump}", income0)
+            k += 1
+            self.assertLess(k, 200)
 
     def partial_seal(self, down_idx: tuple, *, jump: int = 0) -> None:
         """The payment is bound at only some witnesses of the home (the rest are down): resume once they are back."""
@@ -233,6 +257,20 @@ class DeskCrashSweep(SweepCase):
                 with self.subTest(desk=i, point=point):
                     self.desk_dies(i, point, jump=self.w.desks[0].quote_ttl + 10)
 
+    def test_each_desk_dies_before_each_of_its_writes(self):
+        """Every atomic write of the desk wallet (between its files too) and every row of desk.db, of a whole purchase."""
+        for i in range(self.N):
+            with self.subTest(desk=i):
+                fired = self.sweep_desk_writes(i)
+                self.assertGreater(len(fired), 12)
+                self.assertTrue({"write:state.json", "write:dossier.json", "write:keys.json"} <= set(fired), fired)
+                self.assertTrue(any(f.startswith("sql:INSERT") for f in fired) and any(f.startswith("sql:UPDATE") for f in fired))
+
+    def test_each_desk_dies_before_each_of_its_writes_and_the_quote_expires_before_it_is_back(self):
+        for i in range(self.N):
+            with self.subTest(desk=i):
+                self.sweep_desk_writes(i, jump=self.w.desks[0].quote_ttl + 10)
+
     def test_a_desk_dies_at_the_same_point_on_the_retry_too(self):
         """It comes back, dies at the same point again on the resumed purchase, comes back again."""
         for point in PAID_POINTS:
@@ -255,6 +293,7 @@ class RandomWalk(SweepCase):
 
     def walk(self, seed: int, rounds: int = 25):
         r = random.Random(seed)
+        self.w = MultiDeskWorld(self, self.N, **self.DESK_KW)   # a fresh world: the funds and the desks' books are the walk's own
         b = self.buyer()
         income0 = self.incomes()
         log = []
@@ -288,6 +327,26 @@ class RandomWalk(SweepCase):
         for seed in range(int(os.environ.get("SIGIL_SWEEP_WALKS", "25"))):
             with self.subTest(seed=seed):
                 self.walk(seed)
+
+
+class SeveralOrdersAtOneDeskSweep(SweepCase):
+    """One desk, batches of 2, five stamps: three orders at the same desk paid by outputs of one transition."""
+
+    N = 1
+    COUNT = 5
+    DESK_KW = {"max_batch": 2}
+
+    def test_every_buyer_event_of_a_whole_run(self):
+        fired = self.sweep_buyer()
+        self.assertGreater(len(fired), 40)
+
+    def test_the_desk_dies_at_each_point(self):
+        for point in PAID_POINTS:
+            with self.subTest(point=point):
+                self.desk_dies(0, point)
+
+    def test_every_request_is_lost_once(self):
+        self.sweep_lost_messages()
 
 
 class SweepHasTeeth(SweepCase):

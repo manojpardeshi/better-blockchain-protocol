@@ -1210,6 +1210,37 @@ class StampsMode(ChaosCase):
                 self.assertEqual("STAMPS-stamp-redeemed-twice" in found, caught, found)
 
 
+class StampsBuyerDriver(unittest.TestCase):
+    """A CLI buyer's driver thread never starts a run once healing began; the settle phase's own runs still do."""
+
+    def mode(self, d):
+        return SimpleNamespace(dir=d, rng=random.Random(1), S="s" * 64, D="d" * 64, stop=threading.Event(),
+                               pass_file=os.path.join(d, "pw"), dir_all=os.path.join(d, "dir.json"),
+                               count=lambda *a, **k: None)
+
+    def test_no_run_is_started_after_healing_began(self):
+        from .mode_stamps import Buyer
+        with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as popen:
+            m = self.mode(d)
+            b = Buyer(m, "b")
+            m.stop.set()
+            self.assertIsNone(b.run_once(2, driver=True))
+            popen.assert_not_called()
+            self.assertEqual(b.runs, 0)
+
+    def test_the_settle_phase_still_runs_the_cli_after_healing_began(self):
+        from .mode_stamps import Buyer
+        with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as popen:
+            popen.return_value.poll.return_value = 0
+            popen.return_value.returncode = 0
+            m = self.mode(d)
+            b = Buyer(m, "b")
+            m.stop.set()
+            self.assertEqual(b.run_once(1, resume=True), 0)
+            popen.assert_called_once()
+            self.assertIn("--resume", popen.call_args.args[0])
+
+
 class BondsMode(ChaosCase):
     """``--bonds``: bonded witnesses, three auditor processes, an equivocator, claims; each invariant against a mutant."""
 
