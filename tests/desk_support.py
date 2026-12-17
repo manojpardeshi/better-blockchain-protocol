@@ -6,6 +6,7 @@ desk's quote addresses live, a stamped one-witness constellation ``S``, an HTTP 
 that sells stamps to the scoped token only, and a ``Desk`` for it with its own wallet directory.
 """
 
+import errno
 import json
 import os
 import secrets
@@ -65,7 +66,19 @@ class DeskWorld:
         self.desk = self.make_desk()
         self.server = None
         if serve:
-            self.server = DeskServer(self.desk, "127.0.0.1", self.desk_port).start()
+            for attempt in range(10):
+                try:
+                    self.server = DeskServer(self.desk, "127.0.0.1", self.desk_port).start()
+                    break
+                except OSError as e:
+                    if e.errno != errno.EADDRINUSE or attempt == 9:
+                        raise
+                    # The port was free when picked and is taken now: move the desk (and what advertises it).
+                    self.desk.store.close()
+                    self.desk_port = free_port(exclude={self.desk_port})
+                    self.public_url = f"http://127.0.0.1:{self.desk_port}"
+                    self.advert["url"] = self.public_url
+                    self.desk = self.make_desk()
             case.addCleanup(self.server.stop)
         case.addCleanup(self.desk.store.close)
 
@@ -161,7 +174,7 @@ class MultiDeskWorld:
             wallet_store.save(wallet, wdir)
             self.wallets.append(wallet)
             self.desks.append(self._make_desk(i))
-            self.serve(i)
+            self._first_serve(i)
         case.addCleanup(self._close)
 
     def _rmtree(self):
@@ -188,6 +201,25 @@ class MultiDeskWorld:
 
     def serve(self, i: int) -> None:
         self.servers[i] = DeskServer(self.desks[i], "127.0.0.1", self.ports[i]).start()
+
+    def _first_serve(self, i: int) -> None:
+        """Serve desk ``i`` on its picked port; if another listener took the port meanwhile, move the desk.
+
+        A picked port can be lost between picking and binding (the suite opens many listeners and
+        connections). Everything that embeds the port (the witness's advert, the desk's public URL)
+        is rebuilt. A restart (``serve`` after ``unserve``) keeps its port: the closed listener's
+        port is reusable (``SO_REUSEADDR``).
+        """
+        for attempt in range(10):
+            try:
+                return self.serve(i)
+            except OSError as e:
+                if e.errno != errno.EADDRINUSE or attempt == 9:
+                    raise
+                self.desks[i].store.close()
+                self.ports[i] = free_port(exclude=set(self.ports))
+                self.wsrv[i].desk = self.advert(i)
+                self.desks[i] = self._make_desk(i)
 
     def unserve(self, i: int) -> None:
         if self.servers[i] is not None:

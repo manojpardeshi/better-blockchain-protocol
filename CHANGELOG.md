@@ -76,6 +76,7 @@ All notable changes to this project are documented in this file. The format is b
   the tables and AUDIT_PACKAGE section 8 the limits.
 
 ### Fixed
+- Test support: `MultiDeskWorld` and `DeskWorld` no longer fail with `EADDRINUSE` when a picked desk port is taken before it is bound; the desk is moved to a fresh port and its advert rebuilt (restarts keep their port).
 - **A payee accepted a seal for another transition.** `Verifier._check_spend` did not check `seal.sigil` and
   `seal.tid` against the spend it validated, so a valid seal of T2 filed under `(s, T')` made a never-sealed `T'`
   acceptable to a payee that does not deep-confirm. It now refuses (SPEC §6 rule 4; `tests/test_seal_redteam.py`).
