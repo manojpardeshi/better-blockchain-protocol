@@ -755,11 +755,7 @@ prove it. Findings: (1) `bond-unclaimed` for seed 9 of the combined mode, 2 of 2
 draws no clock faults, so no shim was loaded and the mode could not warp the auditors' and claimers' clocks past three
 claims each signed by one auditor (BOND-4); the shim is now built whenever bonds is on, pinned by
 `BondsMode.test_bonds_without_clock_faults_can_still_warp_past_a_blocking_claim`. The fixed rerun passed without needing
-a warp. (2) `pledge-unsettled` at `--tls` seed 4 (one of two runs): three pledges of one wallet got no vote from a
-5-witness home for over 100 recovery passes after a failed succession and a recovery rotation under rogue
-certificates; no safety violation; the cause is **not found** (the repeat with `--tls` and the plain control were
-clean). (3) `status-sweep-failed` (2 runs, seed 3): a successor-committee member that never activated was swept as
-an honest active process; not diagnosed. Suites: `unittest discover` 917 OK; `discover -s tests/integration -t .` 200
+a warp. (2) `pledge-unsettled` at `--tls` seed 4 (one of two runs): three pledges of one wallet got no vote from a 5-witness home for over 100 recovery passes after a failed succession and a recovery rotation under rogue certificates; no safety violation. **Root cause: a harness bug** (verified from the code path and the run's own counters: `failed-succession-fenced` 1, `kill-after-succeed` 2, no recovery): two standby members had signed the successor and fenced, fewer than the quorum of three, so the successor never existed and the old home could not collect its acknowledgement quorum; the recovery rotation failed (rogue certificates on the new standby members) and the harness then killed and retired the successor's members, abandoning a successor that SPEC §5.5 says must be completed. The wallet's fail-closed release (a fenced standby member keeps the pledge) was correct. Not a product deadlock: the successor could still be completed. The harness now defers a succession whose standby members signed or cannot be asked, keeps its members, and completes it by cooperative rotation once the faults heal, reporting `succession-unfinished` (a liveness entry) if it cannot; it abandons only when every standby member answered and none is fenced. Reproduced deterministically by `test_chaos.FailedSuccession` (two members really fenced via the daemons; the home cannot seal; after the heal the successor is completed and a payment seals; a mutation test keeps `succession-unfinished` firing). The repeat runs did not reach this state again (the original run's per-process fenced flags were not re-read: its stores are redb files). Product change, text only: `RemoteNetwork.succeed` now says when members signed and fenced and that the same successor must be completed (SPEC §5.5). (3) `status-sweep-failed` (2 of 70 plain seed-3 runs): **harness bug**, two causes. The run that logged "succession gave up: unknown constellation" built its operator client without the verified local chain (`op_rotate` already did), so a partition hiding every home member at the first charter fetch raised `ValueError` (not retried) and left the never-activated successor members running and unretired; reproduced deterministically, it fails on the previous harness. The run with 15 failed attempts retired its successors, but a restart already past its `retired` check (a disk-full episode's `free`) waited for the cluster lock while the operator killed the member and was then granted it: the member was started after its kill and before its retirement (a log shows exactly one extra start of that member, after the others' last; the interleaving is **inferred** from it, and reproduced by `test_retirement_beats_a_racing_restart`, which fails without the fix). Retirement now precedes the kill and `ChaosCluster.restart` refuses a retired process under the lock; the TLS mode's heal no longer restarts retired processes (it could revive them); the final sweep skips retired processes. A member of the published directory that is not active is still reported. Confirmation after the fixes: `--tls` seeds 3 and 4, three runs each, and plain seed 3, 20 runs: 0 violations, 0 anomalies, no `pledge-unsettled`, `status-sweep-failed` or `payment-undelivered`; the only liveness entries are the documented `known:swap-unfinishable` (11 of 26 runs). One run of each of plain seed 3 and `--tls` seed 3 ended its succession without any member signing (abandoned cleanly, nothing swept); no run reached the deferred path, which is covered by the deterministic tests only. Suites: `unittest discover` 917 OK; `discover -s tests/integration -t .` 200
 OK, 3 skipped; `tests.integration.chaos.test_chaos` 50 OK, 1 skipped. Everything here is one machine and statistical.
 
 **S6 closed by construction where it can be, and by soak where it cannot (head after bc3c622).**
@@ -848,6 +844,52 @@ Finding of the new modes (fixed, regression test `tests/test_bonds_cli.py::BondC
 auditors under a private CA, `claim-bond` built its auditor clients without the directory's CA and reported "no
 reachable auditor of this bond", so no bond could be claimed over TLS; it now passes the wallet network's CA. No
 other product defect was found by the modes.
+
+**`STAMPS-paid-order-lost`, one hit, root cause not found (open).** One `--tls --stamps --bonds` run (seed 1, code
+before the final head) ended with a CLI buyer's paid order unfinished after the faults stopped and every order was
+resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about it, and what is and is not known:
+
+* The buyer's and the desk's durable state at every step of quote, payment, purchase and delivery is written down
+  with a verdict per crash point in `docs/design/PAID_STAMPS.md` section 9.1. Reading found no window in which a paid
+  order is unrecoverable and no way to be charged twice.
+* `tests/test_stamp_crash_sweep.py` makes that a test (`tests/stamp_sweep.py` injects the faults): the real `sigil.cli
+  buy-stamps` against real desk servers; the buyer is killed at **every** event of a whole run (each atomic wallet
+  write, including between `dossier.json` and `state.json`; each desk request before it leaves and after the desk
+  answered it; each witness seal request before and after; 40 events for two desks, 27 for one, 53 for three), with
+  plain and encrypted wallets, with the clock then moved past the quote and the pledge; each desk is killed at each
+  of its crash points (a new one, `after_sign`: signed, not yet recorded) and before **each** of its wallet-file and
+  database writes; every desk and seal request is lost once; a payment is bound at only some witnesses and finished
+  after the pledge expired; three orders at one desk are paid by one transition; and 300 random fault sequences from a
+  seed (25 in the default run). After each fault the killed side is rebuilt from its files alone and `--resume` runs.
+  Required each time: no paid order unfinished, the buyer charged exactly the price of the stamps it holds, each
+  desk's income equal to what it signed for this buyer, every stamp valid. **Result: no failure**, so the sweep found
+  no defect and does not explain the hit. Two mutants show it can fail (a buyer that treats its recorded payment as
+  dead and pays again; the desk mutant `forgetpaid`), next to the chaos mutants above.
+* The ledger was audited. An order whose payment never sealed cannot be reported as paid-and-lost on its own: the
+  coin is still held, so `STAMPS-buyer-charged-wrongly` fires with it (so, if the original run reported only
+  `STAMPS-paid-order-lost`, which is inferred and not kept, the payment was final and the desk had its row, else
+  `STAMPS-desk-income-mismatch` would have fired too). A buyer killed in the final resume is run again: the loop
+  attempts a resume every few seconds, at least five times, and ends 60 s after the pledge-settle bound of 150 s,
+  about 200 s; a clean settle took about 3 s in 12 of 12 combined runs. An order that legitimately expired unpaid is
+  dropped by the client and carries no payment. Gaps closed: a CLI buyer's driver thread could start one more run just
+  after healing began (a window of microseconds; now refused under a lock, with a test); a CLI buyer's delivered
+  stamps are now checked against its finished orders (`STAMPS-delivered-stamps-mismatch`, with a mutation test); the
+  violation now carries the buyer's record of the order and its payment (pending, completed, in the dossier, pledges),
+  each desk's row for the purchase, and 12 kB of the client's log, so a recurrence shows where the order stopped. The
+  paid-order check itself is unchanged and still caught by the `forgetpaid` mutant (the test also reads the new detail).
+* Chaos on this head: `--tls --stamps --bonds` seed 1 twelve times, `--stamps` seeds 1 to 10, and `--tls --stamps
+  --bonds` seeds 2 to 7 at twice the fault rate (`--set chaos_rate=2`): **0 violations and 0 anomalies of any kind in
+  28 runs** (CLI buyer runs 984, 384 and 612, of which 585, 213 and 375 were SIGKILLed, 763 at the moment an order was
+  `paid` and 269 when one was `quoted`; 672 desk SIGKILLs and 110 desk crash points in the first 22 runs; every settle
+  ended with 0 orders left, in about 3 s). Liveness entries: `known:swap-unfinishable` only, plus 28
+  `payment-undelivered` in one combined run (workload wallets at the bonded constellation, `seal lacks a quorum of
+  valid votes`; not a stamps payment, not diagnosed here). With one hit in the 19 earlier runs, 28 clean runs would
+  be expected about 20% of the time even if the cause were still there.
+
+The honest reading: the hit is **not explained**. The windows that can lose a paid order in the product are covered and
+none loses one; the remaining candidates are outside what a one-machine unit sweep reaches (the concurrency of real
+desk and witness processes under network faults, TLS, Rust witnesses) or a one-off of the harness that the added detail
+will show if it returns.
 
 Observations of the modes that are not defects of the code under test (kept so they are not rediscovered):
 a wallet in a stamped constellation spends a stamp on every request to a witness, re-seals of a pending payment

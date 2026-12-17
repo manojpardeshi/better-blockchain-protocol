@@ -985,6 +985,131 @@ class Findings(ChaosCase):
             self.fail(f"the live home no longer seals after the failed succession attempt: {e}")
 
 
+class FailedSuccession(ChaosCase):
+    """What the operator (the harness) does after a succession fails partway, and what the liveness checks
+    then expect. Two open observations of the long runs, reproduced deterministically:
+
+    * ``--tls`` seed 4, ``pledge-unsettled``: standby members signed (and fenced for) a successor that never
+      reached a quorum; the harness gave up and killed the successor's members, so the home could never collect
+      its acknowledgement quorum again and the pledges addressed to it stayed unsettled. SPEC §5.5: a successor
+      body some member signed must be completed, never abandoned. Harness bug.
+    * plain seed 3, ``status-sweep-failed`` ("witness not active"): never-activated successor members were swept
+      as honest, active witnesses, because a give-up (``unknown constellation``, a transient partition at the
+      operator's first charter fetch) left them running and unretired, and because a restart racing the
+      retirement could revive a retired member. Harness bug.
+    """
+
+    def succession_run(self, **over):
+        return self.scenario(kinds="python", committee=True, dead_man=3, **over)
+
+    def partial_signing(self):
+        """Patch: only two of the four standby members are ever asked to SUCCEED (they sign and fence)."""
+        orig = RemoteNetwork._committee_sign
+
+        def partial(net, cid, *a, **kw):
+            saved = net.committees[cid]
+            net.committees[cid] = saved[:2]
+            try:
+                return orig(net, cid, *a, **kw)
+            finally:
+                net.committees[cid] = saved
+        return patch.object(RemoteNetwork, "_committee_sign", partial)
+
+    def test_retirement_beats_a_racing_restart(self):
+        """A restart that passed its ``retired`` check and then waited for the cluster lock (the chaos
+        thread's timer, a disk-full episode) must not revive a process the operator retires meanwhile."""
+        run = self.succession_run()
+        c, cid = run.c, run.cids[0]
+        i = c.indices(cid)[0]
+        started = threading.Event()
+        result = []
+
+        def racing_restart():
+            started.set()
+            result.append(run._restart_one(i))   # passes the retired check, then blocks on the lock
+
+        with c.lock:
+            t = threading.Thread(target=racing_restart)
+            t.start()
+            started.wait(5)
+            time.sleep(0.3)
+            run._retire([i])
+        t.join(15)
+        self.assertFalse(c.alive(i), "a retired process was revived by a restart that raced the retirement")
+
+    def test_succession_works_when_the_home_is_unreachable_at_the_first_charter_fetch(self):
+        """FINDING (harness): ``op_succession`` built its operator client without the verified local chain, so
+        a partition hiding every home member at the first fetch raised ``unknown constellation`` (ValueError,
+        not retried) and left the never-activated successors running, unretired."""
+        run = self.succession_run()
+        c, cid = run.c, run.cids[0]
+        for i in c.indices(cid):
+            c.proxies[i].faults.partition = "refuse"   # the public endpoints; the standby members hear the home
+        outcome = run.op_succession(random.Random(1))
+        for i in c.indices(cid):
+            c.proxies[i].faults.partition = None
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(run.cids[0], cid)
+        self.assertNotEqual(run.directory[cid], [c.url(i) for i in c.indices(cid)[:4]])
+
+    def test_a_failed_succession_with_signed_members_is_deferred_then_completed(self):
+        """FINDING (harness; ``--tls`` seed 4): two standby members signed the successor and fenced, the
+        recovery rotation failed (rogue certificates there), the harness killed the successor's members and
+        the home, unable to get 3 of 4 acknowledgements, never voted again."""
+        run = self.succession_run()
+        c, cid = run.c, run.cids[0]
+        old_urls = list(run.directory[cid])
+        with self.partial_signing(), patch.object(run, "_recover_fenced_succession", return_value=None):
+            outcome = run.op_succession(random.Random(1))
+        self.assertEqual(outcome, "deferred")
+        # The operator is told what state the home is in (not the misleading "not enough members agree").
+        self.assertTrue(any("are now fenced" in n and "never abandon" in n for n in run.notes), run.notes[-5:])
+        self.assertEqual(sum(s is True for s in run._standby_states(cid)), 2)
+        self.assertEqual(run.directory[cid], old_urls)
+        (_cid, new_urls, _new_k, _net, idx), = run.deferred_successions
+        self.assertTrue(all(c.alive(i) and i not in c.retired for i in idx), "the signed successor's members were killed")
+        # The home is halted: it cannot collect a quorum of mirror acknowledgements, whatever the wallets do.
+        with self.assertRaises(SealFailed):
+            with run._locked("alice", "bob"):
+                self.pay(run, "alice", "bob", 1)
+        run.heal()
+        self.assertEqual(run.directory[cid], new_urls)
+        self.assertEqual([x for x in run.liveness if x["kind"] == "succession-unfinished"], [])
+        self.assertEqual(run.faults["failed-succession-recovered"], 1)
+        self.pay_eventually(run, "alice", "bob", 1, within=60)
+        self.assertEqual(self.check(run), [])
+
+    def test_a_succession_nobody_signed_is_abandoned_and_its_members_are_not_swept(self):
+        """No standby member signed (every one answered, none fenced): nothing is owed, the new processes are
+        retired and the final STATUS sweep does not expect them to answer."""
+        run = self.succession_run()
+        c = run.c
+        with patch.object(RemoteNetwork, "succeed", side_effect=RuntimeError("not enough standby members agree")):
+            outcome = run.op_succession(random.Random(1))
+        self.assertEqual(outcome, "failed")
+        self.assertFalse(run.deferred_successions)
+        self.assertTrue(c.retired and not any(c.alive(i) for i in c.retired))
+        run.heal()
+        run.final_status()
+        self.assertEqual([x for x in run.liveness if x["kind"] == "status-sweep-failed"], [])
+
+    def test_mutation_an_unfinishable_succession_is_still_reported(self):
+        """The liveness check must still catch a real stall: a signed successor that cannot be completed is a
+        ``succession-unfinished`` entry, and a never-activated member of the directory is still swept."""
+        run = self.succession_run()
+        cid = run.cids[0]
+        with self.partial_signing(), patch.object(run, "_recover_fenced_succession", return_value=None):
+            self.assertEqual(run.op_succession(random.Random(1)), "deferred")
+            run.heal()
+        self.assertEqual([x["kind"] for x in run.liveness if x["kind"] == "succession-unfinished"],
+                         ["succession-unfinished"])
+        # A member that is part of no constellation but not retired is a failure of the sweep, as before.
+        extra = run.c.add_members(cid, ["python"])
+        run._start_new(extra)
+        run.final_status()
+        self.assertIn("status-sweep-failed", [x["kind"] for x in run.liveness])
+
+
 # ---------------------------------------------------------------------------------------------------------
 # The opt-in modes (--tls, --stamps, --bonds): a short deterministic smoke test of each, and for every
 # invariant of a mode a mutation test (a deliberately broken component the invariant must catch).
@@ -1140,7 +1265,26 @@ class StampsMode(ChaosCase):
         run = self.stamps_run(stamps_mutant="forgetpaid")
         self.crash_and_buy(run, "after_receive_save")
         self.resume_all(run)
-        self.assertIn("STAMPS-paid-order-lost", kinds_of(self.check(run)))
+        found = self.check(run)
+        self.assertIn("STAMPS-paid-order-lost", kinds_of(found))
+        # The violation says where the order stopped: the buyer's record, its payment, and what each desk's books say.
+        lost = next(v for v in found if v["kind"] == "STAMPS-paid-order-lost")
+        self.assertEqual(set(lost["order"]), {"count", "payment_tid", "ref", "quote_expires", "quote_amount"})
+        self.assertTrue(lost["payment"]["in_dossier"] or lost["payment"]["completed"], lost["payment"])
+        self.assertEqual({r["state"] for r in lost["desk_rows"]}, {"quoted"}, lost["desk_rows"])   # the mutant forgot it
+        self.assertIn("client_log_tail", lost)
+
+    def test_a_cli_buyer_whose_finished_orders_exceed_the_stamps_it_holds_is_caught(self):
+        run = self.stamps_run()
+        m = run.modes[0]
+        b = m.buyers[0]
+        from sigil import cli, wallet_store
+        w = wallet_store.load(b.dir, cli._network(m.dir_all), "chaos stamps passphrase")
+        w.stamp_orders["ab" * 32] = {"state": "done", "count": 3, "witness": "x", "desk": "u", "starter": False,
+                                     "payment_tid": None, "purchase_id": "ab" * 32}
+        wallet_store.save(w, b.dir)
+        found = self.check(run)
+        self.assertIn("STAMPS-delivered-stamps-mismatch", kinds_of(found))
 
     def test_mutant_desk_that_marks_paid_before_keeping_the_payment_is_caught(self):
         run = self.stamps_run(stamps_mutant="nowalletsave")
@@ -1193,6 +1337,37 @@ class StampsMode(ChaosCase):
                         pass
                 found = kinds_of(self.check(run))
                 self.assertEqual("STAMPS-stamp-redeemed-twice" in found, caught, found)
+
+
+class StampsBuyerDriver(unittest.TestCase):
+    """A CLI buyer's driver thread never starts a run once healing began; the settle phase's own runs still do."""
+
+    def mode(self, d):
+        return SimpleNamespace(dir=d, rng=random.Random(1), S="s" * 64, D="d" * 64, stop=threading.Event(),
+                               pass_file=os.path.join(d, "pw"), dir_all=os.path.join(d, "dir.json"),
+                               count=lambda *a, **k: None)
+
+    def test_no_run_is_started_after_healing_began(self):
+        from .mode_stamps import Buyer
+        with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as popen:
+            m = self.mode(d)
+            b = Buyer(m, "b")
+            m.stop.set()
+            self.assertIsNone(b.run_once(2, driver=True))
+            popen.assert_not_called()
+            self.assertEqual(b.runs, 0)
+
+    def test_the_settle_phase_still_runs_the_cli_after_healing_began(self):
+        from .mode_stamps import Buyer
+        with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as popen:
+            popen.return_value.poll.return_value = 0
+            popen.return_value.returncode = 0
+            m = self.mode(d)
+            b = Buyer(m, "b")
+            m.stop.set()
+            self.assertEqual(b.run_once(1, resume=True), 0)
+            popen.assert_called_once()
+            self.assertIn("--resume", popen.call_args.args[0])
 
 
 class BondsMode(ChaosCase):

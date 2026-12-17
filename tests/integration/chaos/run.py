@@ -179,6 +179,7 @@ class ChaosRun:
         # A failed FREEZE cannot be rolled back: keep the exact proposal and operator
         # client so it can be completed once the injected faults have healed.
         self.deferred_rotations: list[tuple[str, list[str], RemoteNetwork, RotationIncomplete | None]] = []
+        self.deferred_successions: list = []   # (cid, new_urls, new_committee_urls, net, new indices)
         self.dir_lock = threading.Lock()
         self.directory: dict = {}
         self.committees: dict = {}
@@ -879,9 +880,15 @@ class ChaosRun:
                 for i in r.sample(new_idx, r.randint(0, 1)):
                     self._arm(i, "adopt", r)
             time.sleep(self.cfg.dead_man + 1.5)
+            # As op_rotate: a partition can hide every home member during the operator's first charter
+            # fetch ("unknown constellation"); the cluster's registry file already holds the verified chain.
+            with open(self.c.registry) as f:
+                local = json.load(f)[cid]
+            registry = Registry()
+            registry.add_chain(cid, local)
             net = RemoteNetwork({cid: list(self.directory[cid])}, committees={cid: list(self.committees[cid])},
-                                timeout=self.cfg.client_timeout + 2, **self.c.net_kwargs())
-            v = None
+                                timeout=self.cfg.client_timeout + 2, registry=registry, **self.c.net_kwargs())
+            v, keep = None, False
             try:
                 for attempt in range(15):
                     try:
@@ -895,35 +902,86 @@ class ChaosRun:
                         self.log(f"succession attempt {attempt}: {e}")
                         self._restart_down(range(len(self.c.witnesses)))
                         time.sleep(1)
+                if v is None:
+                    states = self._standby_states(cid)
+                    if any(s is not False for s in states):
+                        # A member may have signed (and fenced for) this successor: the home can no longer
+                        # collect an ack quorum (test_chaos.Findings). The only way out is to complete this
+                        # very successor cooperatively: rotate to the same members and committee.
+                        self.log("succession failed with fenced or unreachable standby members; "
+                                 "completing it by rotation")
+                        if any(states):
+                            self.faults["failed-succession-fenced"] += 1
+                        v = self._recover_fenced_succession(net, cid, new_urls, new_k)
+                        if v is not None:
+                            self.faults["failed-succession-recovered"] += 1
+                        else:
+                            # SPEC §5.5: a successor body some member signed must be completed, never
+                            # abandoned. Keep its new members; finish it once the faults have healed.
+                            self.deferred_successions.append((cid, new_urls, new_k, net, new_idx + nk))
+                            keep = True
+                            return "deferred"
+                if v is None:
+                    return "failed"
+                chain = net.registry.chain(cid)
+                self.c.write_chain(cid, chain)
+                self._publish(cid, new_urls, new_k)
+                self.log(f"succession of {cid[:8]} to v{v}")
+                return "ok"
             finally:
                 for i in home:
                     self.c.probes[i].faults.partition = None
+                if v is None and not keep:
+                    # No member signed anything (every standby member answered, none fenced): the new
+                    # processes belong to no constellation. Retire them before anything can revive them.
+                    self._retire(new_idx + nk)
+
+    def _standby_states(self, cid: str) -> list:
+        """Per standby member of ``cid``: True if fenced, False if it answered and is not, None if unknown."""
+        out = []
+        for u in self.committees[cid]:
+            try:
+                out.append(bool(RemoteStandby(u, 5, **self._tls_kw()).info().get("fenced")))
+            except Rejected:
+                out.append(None)
+        return out
+
+    def _retire(self, idx) -> None:
+        """Take processes out of the cluster for good. Marked first, and ``ChaosCluster.restart`` refuses a
+        retired index under the cluster lock, so no timer, disk-full episode or heal can revive one in between."""
+        idx = list(idx)
+        with self.c.lock:
+            self.c.retired.update(idx)
+            for i in idx:
+                self.c.kill(i)
+
+    def _complete_deferred_successions(self) -> None:
+        """Finish a succession some standby member signed, once the faults are cleared (SPEC §5.5).
+
+        Abandoned only if every standby member answers and none is fenced; a successor that cannot be
+        completed is a liveness finding (the home can never vote again)."""
+        for cid, new_urls, new_k, net, idx in self.deferred_successions:
+            v = None
+            for _ in range(4):
+                if all(s is False for s in self._standby_states(cid)):
+                    break
+                v = self._recover_fenced_succession(net, cid, new_urls, new_k)
+                if v is not None:
+                    break
+                self._restart_down(range(len(self.c.witnesses)))
             if v is None:
-                fenced = []
-                for u in self.committees[cid]:
-                    try:
-                        fenced.append(RemoteStandby(u, 5, **self._tls_kw()).info().get("fenced"))
-                    except Rejected:
-                        pass
-                if any(fenced):
-                    # A member signed (and fenced for) this successor: the home can no longer
-                    # collect an ack quorum (test_chaos.Findings). The only way out is to complete
-                    # this very successor cooperatively: rotate to the same members and committee.
-                    self.log("succession failed with fenced standby members; completing it by rotation")
-                    self.faults["failed-succession-fenced"] += 1
-                    v = self._recover_fenced_succession(net, cid, new_urls, new_k)
-                    if v is not None:
-                        self.faults["failed-succession-recovered"] += 1
-            if v is None:
-                for i in new_idx + nk:
-                    self.c.kill(i)
-                    self.c.retired.add(i)
-                return "failed"
-            chain = net.registry.chain(cid)
-            self.c.write_chain(cid, chain)
+                if all(s is False for s in self._standby_states(cid)):
+                    self.log(f"deferred succession of {cid[:8]}: no member signed it, abandoned")
+                    self._retire(idx)
+                else:
+                    self.liveness.append({"kind": "succession-unfinished", "constellation": cid,
+                                          "new_members": new_urls, "standby_states": self._standby_states(cid)})
+                continue
+            self.c.write_chain(cid, net.registry.chain(cid))
             self._publish(cid, new_urls, new_k)
-            self.log(f"succession of {cid[:8]} to v{v}")
-            return "ok"
+            self.log(f"completed deferred succession of {cid[:8]} to v{v}")
+            self.faults["failed-succession-recovered"] += 1
+        self.deferred_successions.clear()
 
     def _recover_fenced_succession(self, net, cid: str, new_urls: list, new_k: list) -> int | None:
         # A standalone SUCCEED can only carry the current checkpoint. A standby that
@@ -1228,6 +1286,7 @@ class ChaosRun:
         self.faults["held-delivered-at-heal"] += n
         self._gossip_registry()
         self._complete_deferred_rotations()
+        self._complete_deferred_successions()
         for m in self.modes:
             m.heal_end()
         self.log("healed")
@@ -1482,7 +1541,8 @@ class ChaosRun:
                 return name, None, repr(e)
             return name, res, None
 
-        idx = [i for i in self._honest_witnesses() if self.c.alive(i)]
+        # Only processes the protocol expects to answer: a retired process belongs to no constellation.
+        idx = [i for i in self._honest_witnesses() if self.c.alive(i) and i not in self.c.retired]
         with ThreadPoolExecutor(8) as ex:
             for name, res, err in ex.map(sweep, idx):
                 if res is not None:

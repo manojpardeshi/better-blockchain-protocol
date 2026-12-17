@@ -569,10 +569,7 @@ not infer that it works.
   not proof**; it would take about 400 clean runs to be 95% sure a 1-in-130 rate is gone. The deterministic
   coverage is `tests/test_pledge_release_currency.py`. Liveness entries (not violations): `known:swap-unfinishable`
   in 27 of the 120 runs (all of the documented class; no payment lost); `status-sweep-failed`
-  (`Rejected('witness not active')` from a successor-committee member that never activated, in 2 seed-3 runs
-  where the succession did not complete, one of them "succession gave up: unknown constellation"; the harness
-  sweeps those processes as if honest and active; **not diagnosed to root cause, no safety consequence seen**);
-  one `uncertain` entry `S6-vote-order-uncertain` in one run (five records, one release): the vote was first observed
+  (`Rejected('witness not active')` from a successor-committee member that never activated, in 2 seed-3 runs where the succession did not complete) was a **harness bug**, now fixed (the operator client lacked the verified local chain, so a give-up left the successor members unretired; a restart racing the retirement could revive one; VERIFICATION §4c); `pledge-unsettled` once at `--tls` seed 4 after a failed succession was also a harness bug (the harness abandoned a successor some standby members had signed, which SPEC §5.5 says must be completed; the wallet's fail-closed release was correct). Both reproduced deterministically in `test_chaos.FailedSuccession`; plain seed 3 20 runs and `--tls` seeds 3 and 4 three runs each afterwards: none recurred; state and operator guidance for a halted home are in SPEC §5.5; one `uncertain` entry `S6-vote-order-uncertain` in one run (five records, one release): the vote was first observed
   after the owner's renewed authorisation and the wallet's own STATUS sweep showed no vote at any of the five
   members, and the clock has one-second resolution, so the order is consistent with a legitimate later vote but
   is not proven from the log. **Follow-up (head after bc3c622):** the harness now orders S6 by event sequence and
@@ -583,11 +580,7 @@ not infer that it works.
   show the old hit is gone (VERIFICATION §4c). Modes: `--tls` seeds 1 to 5, `--stamps` 1 to 5, `--bonds` 1 to 5 and `--tls
   --stamps --bonds` 1 to 10: 0 violations and 0 anomalies in 25 runs. `--bonds` 1 to 5 were all clean (the 19
   `payment-undelivered` once seen on seed 1 did not recur, so no control was needed), and `STAMPS-paid-order-lost`
-  did not recur. Two non-`known` liveness entries remain open: **`pledge-unsettled`, `--tls` seed 4** (one run
-  of two; three pledges of alice at one 5-witness home that returned no vote for more than 100 recovery passes
-  after a failed succession and a recovery rotation under rogue certificates; the repeat of the same seed with
-  `--tls` and the same seed without it were both clean, so whether it is TLS-specific is **unknown**; the kept
-  logs show nothing beyond a wallet registry that held one version; open) and **`bond-unclaimed`, seed 9 of
+  did not recur. One non-`known` liveness entry was open when that run ended (`pledge-unsettled` at `--tls` seed 4, above: since found to be a harness bug and fixed) besides **`bond-unclaimed`, seed 9 of
   `--tls --stamps --bonds`** (2 of 2 runs): root cause found, a harness gap, not a product defect. Seed 9 draws
   `skew="none"`, so no clock shim was built, so the mode could not move the auditors' clocks past the unfinished
   claims (`warps` 0) after three claimers got one auditor each to sign three different claims (a three-way split,
@@ -599,6 +592,29 @@ not infer that it works.
   `python3 -m unittest tests.integration.chaos.test_chaos` 50 tests OK, 1 skipped (1,116 s). Not done: runs on a
   second machine or with other CPU counts, more than 120 plain runs, a root cause for `pledge-unsettled` and
   `status-sweep-failed`.
+* **`STAMPS-paid-order-lost`: one hit, not reproduced, root cause NOT found (open).** One `--tls --stamps --bonds`
+  run (seed 1, code before the final head; the product code of the stamp desk, client and wallet is unchanged
+  since) ended with a CLI buyer's paid order unfinished after the faults stopped and every order was resumed. Work
+  done: the buyer's and the desk's durable state at every step and a verdict per crash point is in
+  `docs/design/PAID_STAMPS.md` section 9.1; `tests/test_stamp_crash_sweep.py` kills the real `sigil.cli buy-stamps`
+  at every event of a whole run (each atomic wallet write, each desk request before and after the desk answered,
+  each witness seal request before and after), kills each desk at each crash point (new: `after_sign`) and before each
+  of its writes, loses each request once, binds a payment at only some witnesses, moves the clock past quote and
+  pledge, and walks 300 random fault sequences, requiring after a `--resume` that no paid order is unfinished, the
+  buyer was charged once and each desk's income equals the stamps it holds: **no failure, no product defect found**,
+  with two mutants showing the sweep fails for a buyer that forgets its payment and a desk that forgets a paid
+  order. The harness ledger was audited (it cannot report an unsealed payment as lost without also failing the
+  charge check; the final resume runs for about 200 s, and a clean settle took about 3 s; no false positive found);
+  it gained a lock against one more CLI run starting just after healing, a check that a CLI buyer holds what its
+  finished orders delivered, and a violation that names where the order stopped. Chaos on this head: `--tls --stamps
+  --bonds` seed 1 twelve times, `--stamps` seeds 1 to 10, and `--tls --stamps --bonds` seeds 2 to 7 at twice the fault
+  rate: 0 violations in 28 runs (1,980 CLI buyer runs, 1,173 SIGKILLed, 763 at the moment an order was `paid` and 269
+  when one was `quoted`; 672 desk SIGKILLs). At the original rate (1 hit in 19 runs) 28 clean runs would be expected
+  about 20% of the time, so this is **not evidence the cause is gone**. Not done: the cause; runs on a second machine;
+  sweeps that put real TLS and Rust witnesses under the same single-point faults. The same twelve combined runs showed
+  `payment-undelivered` (28 entries, one run, `InvalidDossier: seal lacks a quorum of valid votes`, workload wallets at
+  the bonded constellation, not a stamps payment): the one seen before on `--bonds` seed 1, reproduced; not
+  diagnosed here.
 * **Disk exhaustion (found by chaos, fixed; no longer open).** A local 56-minute chaos run
   recorded no safety violation, but seed 1 often ended with `final-payment-failed`: two Python
   members of the five-witness constellation held no vote for the last payments. Root cause: their
