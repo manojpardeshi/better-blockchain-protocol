@@ -213,6 +213,9 @@ class Network:
         snapshots: list = []
         sigs = self._committee_signatures(cid, nxt, {}, snapshots, ck)
         if len(sigs) < quorum(len(cur["successor"]["committee"])):
+            if sigs:  # as RemoteNetwork.succeed: those members signed and fenced
+                raise RuntimeError(f"only {len(sigs)} standby members signed this successor and are now fenced; "
+                                   "complete this same successor, never abandon it (SPEC §5.5)")
             raise RuntimeError("not enough standby members agree the version is dead")
         return self._install(cid, chain, nxt, sigs, snapshots, new_keys, ckeys, witness_cls, (), ck)
 
