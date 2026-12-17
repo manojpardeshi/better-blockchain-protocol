@@ -569,20 +569,13 @@ not infer that it works.
   not proof**; it would take about 400 clean runs to be 95% sure a 1-in-130 rate is gone. The deterministic
   coverage is `tests/test_pledge_release_currency.py`. Liveness entries (not violations): `known:swap-unfinishable`
   in 27 of the 120 runs (all of the documented class; no payment lost); `status-sweep-failed`
-  (`Rejected('witness not active')` from a successor-committee member that never activated, in 2 seed-3 runs
-  where the succession did not complete, one of them "succession gave up: unknown constellation"; the harness
-  sweeps those processes as if honest and active; **not diagnosed to root cause, no safety consequence seen**);
-  one `uncertain` entry `S6-vote-order-uncertain` in one run (five records, one release): the vote was first observed
+  (`Rejected('witness not active')` from a successor-committee member that never activated, in 2 seed-3 runs where the succession did not complete) was a **harness bug**, now fixed (the operator client lacked the verified local chain, so a give-up left the successor members unretired; a restart racing the retirement could revive one; VERIFICATION §4c); `pledge-unsettled` once at `--tls` seed 4 after a failed succession was also a harness bug (the harness abandoned a successor some standby members had signed, which SPEC §5.5 says must be completed; the wallet's fail-closed release was correct). Both reproduced deterministically in `test_chaos.FailedSuccession`; plain seed 3 20 runs and `--tls` seeds 3 and 4 three runs each afterwards: none recurred; state and operator guidance for a halted home are in SPEC §5.5; one `uncertain` entry `S6-vote-order-uncertain` in one run (five records, one release): the vote was first observed
   after the owner's renewed authorisation and the wallet's own STATUS sweep showed no vote at any of the five
   members, and the clock has one-second resolution, so the order is consistent with a legitimate later vote but
   is not proven from the log. Modes: `--tls` seeds 1 to 5, `--stamps` 1 to 5, `--bonds` 1 to 5 and `--tls
   --stamps --bonds` 1 to 10: 0 violations and 0 anomalies in 25 runs. `--bonds` 1 to 5 were all clean (the 19
   `payment-undelivered` once seen on seed 1 did not recur, so no control was needed), and `STAMPS-paid-order-lost`
-  did not recur. Two non-`known` liveness entries remain open: **`pledge-unsettled`, `--tls` seed 4** (one run
-  of two; three pledges of alice at one 5-witness home that returned no vote for more than 100 recovery passes
-  after a failed succession and a recovery rotation under rogue certificates; the repeat of the same seed with
-  `--tls` and the same seed without it were both clean, so whether it is TLS-specific is **unknown**; the kept
-  logs show nothing beyond a wallet registry that held one version; open) and **`bond-unclaimed`, seed 9 of
+  did not recur. One non-`known` liveness entry was open when that run ended (`pledge-unsettled` at `--tls` seed 4, above: since found to be a harness bug and fixed) besides **`bond-unclaimed`, seed 9 of
   `--tls --stamps --bonds`** (2 of 2 runs): root cause found, a harness gap, not a product defect. Seed 9 draws
   `skew="none"`, so no clock shim was built, so the mode could not move the auditors' clocks past the unfinished
   claims (`warps` 0) after three claimers got one auditor each to sign three different claims (a three-way split,

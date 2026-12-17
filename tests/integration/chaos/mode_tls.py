@@ -240,6 +240,9 @@ class TlsMode(Mode):
 
     def heal_begin(self) -> None:
         for i in sorted(self.c.rogue):
+            if i in self.c.retired:   # retired for good: it is not restarted, whatever certificate it holds
+                self.c.rogue.discard(i)
+                continue
             if not restore_good(self.c, i):
                 self.run.liveness.append({"kind": "tls-rogue-did-not-rejoin", "process": self.c.witnesses[i]["name"]})
             else:
