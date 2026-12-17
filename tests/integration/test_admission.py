@@ -8,11 +8,13 @@ abusive client is played from 127.0.0.2, the honest wallets from 127.0.0.1.
 import http.client
 import json
 import threading
+import time
 import unittest
 import urllib.parse
 
 from sigil import model, wallet_store
 from sigil.ratelimit import DEFAULT_BURST
+from sigil.validate import InvalidDossier
 from sigil.wallet import SealFailed, Wallet
 from sigil.witness import Rejected
 from tests.stamp_tools import operator_buy_stamps
@@ -96,14 +98,29 @@ class AdmissionTests(IntegrationCase):
         bob = Wallet("bob", net, T)
         usd = alice.issue("USD", 1000)
         paid = 0
+        undelivered = []     # sealed payments the payee refused (shed) when shown them: (tid, ref)
         for _ in range(40):                           # far faster than 5 requests per second
+            # Alice and Bob share one source address, hence one bucket at each witness, so the bucket
+            # can run dry inside Alice's seal (SealFailed, a pledge) or inside Bob's own unspent check.
+            # A shed answer is "not now" (docs/WIRE.md "Client behaviour"): Bob then refuses closed and
+            # takes nothing, and the sealed payment is shown to him again later. Which call meets the
+            # empty bucket depends on timing, so both are the wallet running over its limit.
+            addr = bob.address()
+            refs, outputs = alice.payment_outputs(usd, 1, addr)
             try:
-                alice.pay(bob, usd, 1)
-                paid += 1
+                tid = alice.transact(refs, outputs)
             except SealFailed:
                 break
+            alice.represent_releases([tid])
+            try:
+                bob.receive(alice.dossier.ancestry([tid], have=bob.held_history()), [model.ref(tid, 0)])
+                paid += 1
+            except InvalidDossier as e:
+                self.assertIn("too few of the parcel's witnesses answered", str(e))
+                undelivered.append(tid)
         else:
             self.fail("the wallet was never rate limited")
+        self.assertEqual(bob.balance(usd), paid)     # a refused receipt took nothing
         self.assertGreaterEqual(paid, 1)
         self.assertEqual(len(alice.pending), 1)      # the failed payment is a pledge, kept
         (tid,) = alice.pending
@@ -111,6 +128,9 @@ class AdmissionTests(IntegrationCase):
         # Once the authorisation has expired (and the buckets refilled), the next payment first
         # settles the pledge: it completes the partly bound payment or drops an unbound one.
         wait_until(expires + alice.max_skew + 1, "the pledge to expire")
+        # A full bucket takes burst / rate seconds to refill (docs/WIRE.md "Admission control"): wait
+        # that long, so the payments below start with their whole allowance, whatever the load.
+        wait_until(time.time() + 15 / 5 + 1, "the buckets to refill")
         for url in self.c.urls(idx):
             poll(lambda url=url: _answers(url), timeout=30, interval=0.2, what=f"{url} to admit us again")
         alice.pay(bob, usd, 1)
@@ -118,6 +138,9 @@ class AdmissionTests(IntegrationCase):
         self.assertEqual(alice.pending, {})
         live = {h["sigil"] for h in alice.holdings.values()}
         self.assertFalse(live & set(alice.pledged), "no parcel left pledged")
+        for done in undelivered:                      # shown again now the buckets have refilled
+            bob.receive(alice.dossier.ancestry([done], have=bob.held_history()), [model.ref(done, 0)])
+            paid += 1
         for done in alice.completed:                  # a completed retry is handed to the payee
             bob.receive(alice.dossier.ancestry([done]), [model.ref(done, 0)])
             paid += 1
