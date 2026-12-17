@@ -76,6 +76,14 @@ All notable changes to this project are documented in this file. The format is b
   the tables and AUDIT_PACKAGE section 8 the limits.
 
 ### Fixed
+- Chaos harness, after a failed succession: a successor some standby member had signed is now deferred and
+  completed after the faults heal instead of being abandoned (SPEC §5.5; it left the old home unable to collect its
+  acknowledgement quorum, seen as `pledge-unsettled` at `--tls` seed 4), reporting `succession-unfinished` if it
+  cannot; successor members are retired before they are killed and `ChaosCluster.restart` refuses a retired
+  process under its lock; the operator client starts from the verified local chain (`unknown constellation` under a
+  partition); the final sweep skips retired processes. The two liveness observations were harness bugs
+  (`test_chaos.FailedSuccession`). `RemoteNetwork.succeed` and `Network.succeed` now say when members signed and
+  fenced and that the same successor must be completed.
 - Chaos harness: `--bonds` builds the clock shim even when the seed draws no clock faults, so the mode can move
   the auditors' and claimers' clocks past a claim blocked by an unfinished one (BOND-4). Seed 9 of
   `--tls --stamps --bonds` ended with `bond-unclaimed` twice before (regression test
