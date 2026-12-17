@@ -758,6 +758,50 @@ claims each signed by one auditor (BOND-4); the shim is now built whenever bonds
 a warp. (2) `pledge-unsettled` at `--tls` seed 4 (one of two runs): three pledges of one wallet got no vote from a 5-witness home for over 100 recovery passes after a failed succession and a recovery rotation under rogue certificates; no safety violation. **Root cause: a harness bug** (verified from the code path and the run's own counters: `failed-succession-fenced` 1, `kill-after-succeed` 2, no recovery): two standby members had signed the successor and fenced, fewer than the quorum of three, so the successor never existed and the old home could not collect its acknowledgement quorum; the recovery rotation failed (rogue certificates on the new standby members) and the harness then killed and retired the successor's members, abandoning a successor that SPEC §5.5 says must be completed. The wallet's fail-closed release (a fenced standby member keeps the pledge) was correct. Not a product deadlock: the successor could still be completed. The harness now defers a succession whose standby members signed or cannot be asked, keeps its members, and completes it by cooperative rotation once the faults heal, reporting `succession-unfinished` (a liveness entry) if it cannot; it abandons only when every standby member answered and none is fenced. Reproduced deterministically by `test_chaos.FailedSuccession` (two members really fenced via the daemons; the home cannot seal; after the heal the successor is completed and a payment seals; a mutation test keeps `succession-unfinished` firing). The repeat runs did not reach this state again (the original run's per-process fenced flags were not re-read: its stores are redb files). Product change, text only: `RemoteNetwork.succeed` now says when members signed and fenced and that the same successor must be completed (SPEC §5.5). (3) `status-sweep-failed` (2 of 70 plain seed-3 runs): **harness bug**, two causes. The run that logged "succession gave up: unknown constellation" built its operator client without the verified local chain (`op_rotate` already did), so a partition hiding every home member at the first charter fetch raised `ValueError` (not retried) and left the never-activated successor members running and unretired; reproduced deterministically, it fails on the previous harness. The run with 15 failed attempts retired its successors, but a restart already past its `retired` check (a disk-full episode's `free`) waited for the cluster lock while the operator killed the member and was then granted it: the member was started after its kill and before its retirement (a log shows exactly one extra start of that member, after the others' last; the interleaving is **inferred** from it, and reproduced by `test_retirement_beats_a_racing_restart`, which fails without the fix). Retirement now precedes the kill and `ChaosCluster.restart` refuses a retired process under the lock; the TLS mode's heal no longer restarts retired processes (it could revive them); the final sweep skips retired processes. A member of the published directory that is not active is still reported. Confirmation after the fixes: `--tls` seeds 3 and 4, three runs each, and plain seed 3, 20 runs: 0 violations, 0 anomalies, no `pledge-unsettled`, `status-sweep-failed` or `payment-undelivered`; the only liveness entries are the documented `known:swap-unfinishable` (11 of 26 runs). One run of each of plain seed 3 and `--tls` seed 3 ended its succession without any member signing (abandoned cleanly, nothing swept); no run reached the deferred path, which is covered by the deterministic tests only. Suites: `unittest discover` 917 OK; `discover -s tests/integration -t .` 200
 OK, 3 skipped; `tests.integration.chaos.test_chaos` 50 OK, 1 skipped. Everything here is one machine and statistical.
 
+**S6 closed by construction where it can be, and by soak where it cannot (head after bc3c622).**
+
+*Every path that drops, forgets or loses a pledge* (`Wallet.pledged` is only ever shrunk in four places), and what
+a witness may already hold then. Deterministic tests in `tests/test_pledge_drop_paths.py` and
+`tests/test_pledge_release_currency.py`:
+
+| Path | A witness may already hold a vote? | Verdict |
+|---|---|---|
+| `unpledge_if_unbound` (called by `release_expired_pledges`, `authorise` for a different tid, `transact`/`refresh`/`unbond`/`pay`/`claim-bond` after a failed seal) | yes, possibly at a version the wallet has not seen | fail-closed: expiry plus skew, the newest charter learned, every current member and standby answered clean, none contested, none retired, registry unchanged; the stale-view, refresh-failure, rotation, succession, contested and liar cases are pinned. **Hole found by reading and fixed:** the pledge was deleted without checking it was still the one judged, so a renewal of the same transition during the sweep (a second thread, a re-entrant call) was deleted with it. `test_a_pledge_renewed_while_the_sweep_runs_is_not_dropped` fails before and passes after |
+| `abort` (death proof) | yes, for the dead tid, by design | needs a verified proof (Lemma 2) and a quorum of members free at g + 1; with a proof but a quorum still bound to the rival the pledge stays; with no proof, or a sealed transition, it stays. The same compare-before-delete guard was added |
+| `finalise` (the input is spent) | irrelevant: the sigil can never be signed again | pops only the consumed inputs; another coin's pledge is untouched (tested) |
+| `wallet_store.load` (older file, legacy two-item pledge, restore) | yes | a restored pledge keeps gating the release, a legacy one (expiry 0) included; only `spent` sigils are dropped. A **stale backup that lacks the pledge** (`cmd_restore`, RESTORE_WARNING) cannot be gated by what it does not know: `authorise` asks the members and refuses once any reachable one shows a binding or vote for another tid (tested), but a vote held only at an unreachable member is invisible, so the wallet can sign a second transition for that coin. Witnesses vote once per generation, so this cannot seal two (S1/S2 hold); it can leave the coin unfinishable. Inherent to restoring an old snapshot, not an S6 release |
+| a crash between steps | n/a | after an in-memory release the file still lists the pledge (the safe direction, tested); a failed pledge save raises before any unlock is returned (tested, no vote at any member); `finalise`/`abort` change memory first and are saved by the caller |
+| `represent_releases` / `_represent_release` | n/a | they send stored death proofs to witnesses and never write `pledged` (tested); the CLI paths call `unpledge_if_unbound` and nothing else |
+
+*Harness.* The old S6 check used the signed one-second clock with the skew margin and could not order events inside
+it, hence `S6-vote-order-uncertain`. Now the fault proxies stamp request arrival and reply end in the same sequence
+as the wallets' sweep start, release and renewal (`Observer.mark`, with the monotonic ns kept for logs), and log every
+authorisation (`unlock.expires`) and every STATUS answer per witness. A vote first seen after the sweep began is
+attributed: the last STATUS read of that witness that did not hold it bounds its creation from below; it is a pass
+only if a renewed authorisation (expiry beyond the released one, request arrived after the renewal) reached that
+witness in the window, and the vote's signed time is not before the renewal minus the skew; it is a violation if
+only the released authorisation could have made it. Where nothing can be attributed (the witness process died
+mid-request, no STATUS read after the sweep began) the entry stays `uncertain` and the run directory is kept; it is never a
+pass. Mutation tests (`tests/integration/chaos/test_s6_ordering.py`): a vote after release with no renewal, a vote
+before the sweep, a renewal that never reached the witness, a vote signed before the renewal existed, a wallet
+whose STATUS sweep is blinded on a real cluster, each caught; controls: a legitimate later vote under a renewed
+authorisation (also inside one clock second, also first shown by a later STATUS) is neither violation nor
+uncertain. Evidence: any `violations` or `uncertain` entry keeps the full run directory regardless of flags,
+writes `evidence/ledger.json` (every vote with its sequence numbers, STATUS answers, authorisations, release events)
+and the wallets' files, names the directory in the result (`kept_dir`) and on stderr (`SAFETY EVIDENCE KEPT`); tested.
+
+*Soak on this head* (wallet.py changed, so the earlier 120 runs do **not** count): 103 plain runs (seed 3: 52, 51
+other seeds once each), 2,781 SIGKILLs, 5,158 operations, 224 pledge releases each ordered by the sharpened check:
+**0 violations, 0 uncertain, 0 anomalies**. Liveness only: `known:swap-unfinishable` 97 entries; `payment-undelivered`
+2 entries in one seed-3 run (`InvalidDossier: deep confirmation failed`, the succession area owned elsewhere, no safety
+consequence; directory kept). Arithmetic: at the old rate of 1 in 130, 0 hits in 103 runs has probability
+(1 - 1/130)^103 = 0.45, so this is **not** evidence the rate fell (about 400 runs would give 0.05). The statistical
+question was not closed by the soak (the loop is resumable: one `--out` per run, 400 not reached because runs took
+1 to 4 minutes each under shared load); what the run adds is that every release is now ordered definitely, so a
+future hit cannot be ambiguous or lose its evidence. Suites: `tests.integration.chaos.test_chaos` + `test_s6_ordering`
+65 tests, 1 skipped, one start-up error (a witness exited while the machine was loaded, `BondsMode.test_control_early_unbond_is_refused`) that
+passes alone; `tests.test_pledge_drop_paths` 13 OK.
+
 **Opt-in chaos modes** (`chaos/mode_tls.py`, `mode_stamps.py`, `mode_bonds.py`; `--tls`, `--stamps`, `--bonds`,
 combinable, default off so every seed of a plain run keeps its meaning; none is drawn by `Config.random`, and each mode
 has its own seeded RNG so enabling one does not reshuffle the faults of the others). They add what the plain runs left

@@ -192,7 +192,11 @@ class FaultProxy:
         finally:
             conn.close()
 
-    def _observe(self, method: str, body: bytes, reply) -> None:
+    def _stamp(self):
+        mark = getattr(self.observer, "mark", None)
+        return mark() if mark is not None else None
+
+    def _observe(self, method: str, body: bytes, reply, t_in=None) -> None:
         try:
             req = json.loads(body) if body else None
         except ValueError:
@@ -204,7 +208,7 @@ class FaultProxy:
             except ValueError:
                 rep = None
         try:
-            self.observer.record(self.name, method, req, None if reply is None else reply[0], rep)
+            self.observer.record(self.name, method, req, None if reply is None else reply[0], rep, t_in)
         except Exception as e:  # noqa: BLE001 - observation must never break the traffic
             self._count(f"observer-error:{type(e).__name__}")
 
@@ -235,6 +239,7 @@ class FaultProxy:
     def _handle(self, handler, verb: str, body: bytes) -> None:
         path = handler.path
         method = path.removeprefix("/v0/")
+        t_in = self._stamp()
         headers = {k: v for k, v in handler.headers.items() if k.lower() in ("content-type", "authorization")}
         self._count("requests")
         label = getattr(handler.connection, "cert_label", None)
@@ -279,10 +284,11 @@ class FaultProxy:
             reply = result[0] if result else None
         else:
             reply = self._forward(verb, path, headers, body)
-        self._observe(method, body, reply)
+        self._observe(method, body, reply, t_in)
         if faulty and reply is not None and self._roll(f.p_dup):
             self._count("duplicated")
-            self._observe(method, body, self._forward(verb, path, headers, body))
+            t_dup = self._stamp()
+            self._observe(method, body, self._forward(verb, path, headers, body), t_dup)
         if plan is not None and plan[0] == "after":
             self._count("kill-after")
             plan[2]()
@@ -305,8 +311,9 @@ class FaultProxy:
                   and (pinned is None or h[4] == pinned)]
             self.held = [h for h in self.held if h not in go]
         for verb, path, headers, body, _pinned in go:
+            t_in = self._stamp()
             reply = self._forward(verb, path, headers, body)
-            self._observe(path.removeprefix("/v0/"), body, reply)
+            self._observe(path.removeprefix("/v0/"), body, reply, t_in)
             self._count("held-delivered")
         return len(go)
 
