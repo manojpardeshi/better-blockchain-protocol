@@ -1207,6 +1207,11 @@ class Wallet:
         # needs its own complete STATUS sweep before this pledge may be released.
         if self.network.registry.latest(home) != charter:
             return False
+        # The pledge the sweep was about must still be the one standing: authorising the same
+        # transition again during the sweep (a second thread, a re-entrant call) extended it, and
+        # its new unlocks may already be on the wire, which the answers above cannot show.
+        if self.pledged.get(sigil) != pledge:
+            return False
         del self.pledged[sigil]
         return True
 
@@ -1253,6 +1258,8 @@ class Wallet:
                                        "proof": proof})
                 except Rejected:
                     pass
+            if self.pledged.get(s) != pledge:
+                continue  # changed while we asked the members: judge it again next time
             h["gen"] = pledge[0] + 1
             del self.pledged[s]
             self.aborted[s] = {"gen": pledge[0], "tid": tid, "proof": proof}
