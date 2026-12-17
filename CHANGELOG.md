@@ -76,6 +76,13 @@ All notable changes to this project are documented in this file. The format is b
   the tables and AUDIT_PACKAGE section 8 the limits.
 
 ### Fixed
+- Chaos harness: `--bonds` builds the clock shim even when the seed draws no clock faults, so the mode can move
+  the auditors' and claimers' clocks past a claim blocked by an unfinished one (BOND-4). Seed 9 of
+  `--tls --stamps --bonds` ended with `bond-unclaimed` twice before (regression test
+  `BondsMode.test_bonds_without_clock_faults_can_still_warp_past_a_blocking_claim`).
+- Final-head verification recorded in `docs/VERIFICATION.md` (section 4c) and `docs/AUDIT_PACKAGE.md` (section 8): 120
+  plain chaos runs with no safety violation, the mode runs, three suites; two liveness entries remain open
+  (`pledge-unsettled` at `--tls` seed 4, `status-sweep-failed`), neither with a safety consequence.
 - **A payee accepted a seal for another transition.** `Verifier._check_spend` did not check `seal.sigil` and
   `seal.tid` against the spend it validated, so a valid seal of T2 filed under `(s, T')` made a never-sealed `T'`
   acceptable to a payee that does not deep-confirm. It now refuses (SPEC §6 rule 4; `tests/test_seal_redteam.py`).
