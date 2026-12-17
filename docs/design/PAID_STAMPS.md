@@ -579,6 +579,48 @@ store. `--exact`: split a coin to the exact total first (separate transition).
 
 Exit codes follow `cli.main` (1 on `CliError`/`SealFailed`).
 
+### 9.1 Where a crash can fall, and what survives it
+
+The contract: a buyer who has paid obtains the stamps by running `buy-stamps --resume`, across a crash of the
+buyer, a crash and restart of a desk, and any number of retries, for as long as the desk comes back within
+`pay_grace`; and is charged once. The wallet is two files written one after the other, each atomically
+(`dossier.json`, then `state.json`; `keys.json` first when a key was added), so a crash between them leaves the new
+history with the old state, which is harmless: a state never names a transaction the dossier lacks.
+
+| Step | Buyer's durable state after it | A crash here (before it / after it) | Verdict |
+|---|---|---|---|
+| plan: serials, blinding factors, `purchase_id` | `state.json`: order `created` | before: no order, nothing asked, nothing paid / after: the order is quoted by the next run (same `purchase_id`, the desk answers a repeat) | recoverable, nothing paid |
+| quote reply | order `quoted` with the signed quote | the desk's row exists and the buyer asked again: same address and expiry (`quote` is idempotent) | recoverable, nothing paid |
+| payment authorised | orders carry the transaction ID and output; `pending`, the pledge and the issued change address are in the same `state.json` | before: nothing reached a witness / after: the next run reseals the recorded transition with the unlocks it holds, or, once the pledge expired, settles it (finish or abort with proof); a payment bound at only some witnesses is finished the same way | recoverable, never a second payment |
+| seal (votes at the home's witnesses) | none new | a request lost, or the process killed, before or after any one witness voted: as above | recoverable |
+| finalise, order `paid`, `completed` | `state.json` with the history kept in `dossier.json` | before: still `pending`, reseal is idempotent / after: delivery is next | recoverable |
+| `purchase` sent | none | the desk may have taken the payment and signed, or not; the reply may be lost: the same `purchase_id` and blinded values get the same signatures (`delivered` rows are kept `retention`, 30 days) | recoverable |
+| signatures received | `state.json`: stamps appended and the order `done` in one write | before: the desk is asked again, same signatures / after: done | recoverable, stamps are money and durable before anything else |
+| history released | `completed` and the outgoing flag dropped only when every order paid by that transaction is `done`; the dossier pruned after | a crash between the two leaves history that is pruned by the next run | recoverable |
+
+| Desk step (`SIGIL_DESK_CRASH_AT`) | Durable at the desk | After a restart | Verdict |
+|---|---|---|---|
+| `after_quote_address` | the address key in the desk wallet, no row | the buyer asks again: a new address, the old key stays unused | recoverable, nothing paid |
+| `after_quote_insert` | the row `quoted` | the same quote is returned | recoverable |
+| `after_bind` | the row `paying` with the buyer's blinded values | `recover` puts it back to `quoted` unless the wallet holds the parcel; the resumed purchase takes the payment | recoverable |
+| `after_receive_save` | the parcel in the desk wallet, the row `paying` | `recover` finds the parcel and marks it `paid` | recoverable |
+| `after_paid` | the row `paid` | the resumed purchase signs | recoverable |
+| `after_sign` (new) | `paid`, signatures made but not recorded | the resumed purchase signs the same values again (a blind signature is deterministic) | recoverable |
+| `after_deliver_commit` | `delivered` with the signatures | the reply is repeated | recoverable |
+| a desk wallet write cut between its files, or any database write | whatever the last completed write left | as the step before it | recoverable |
+
+Outside the contract: a payment first shown after `expires + pay_grace` is refused (the order is kept, `stuck`); a desk
+that never comes back keeps the money (no refund path); the library path (`buy_stamps` with a caller's own `save`)
+is only as durable as that `save`.
+
+`tests/test_stamp_crash_sweep.py` turns every row into a test: the real `sigil.cli buy-stamps` against real desk
+servers, the buyer killed at every event of a whole run (each atomic wallet write, each desk request before it leaves
+and after the desk answered, each seal request before and after), a desk killed at each crash point and before each of
+its writes, each request lost once, a payment bound at only some witnesses, the clock moved past the quote and the
+pledge, and random fault sequences from a seed. After each fault the killed side is rebuilt from its files alone,
+`--resume` runs, and the test requires: no paid order unfinished, the buyer charged exactly the price of the stamps it
+holds, each desk's income equal to the stamps it signed for this buyer.
+
 ## 10. Implementation task list
 
 Each task is independently reviewable; order is dependency order. "T" = tests
@@ -809,6 +851,11 @@ completed while implementing it.
   first is the unstamped payment home (a desk needs somewhere to be paid that does not
   need stamps itself); `--no-desks` keeps the older all-stamped flavour. Preflight
   asks each desk for a quote, which leaves an unpaid row (`--no-desk-quote` skips it).
+* **Crash sweep and one open observation.** Section 9.1 and `tests/test_stamp_crash_sweep.py` cover every crash point
+  of the buyer and of the desk (and a new desk crash point, `after_sign`); the sweep found no defect. One chaos run
+  (`--tls --stamps --bonds`, seed 1) ended with a paid order unfinished after the faults stopped; it did not
+  recur in 3 reruns and 15 earlier runs, nor in 28 runs on this head, and its cause is **not known** (docs/VERIFICATION.md section 4c). The chaos
+  violation now records where an order stopped, so a recurrence can be read.
 * **Not done.** No refund path: a payment refused after the grace period, or to a desk
   that is gone, is returned by the operator by hand (section 12, question 5). The
   buyer does not prove to a desk when it sealed (no trusted time in a transition).

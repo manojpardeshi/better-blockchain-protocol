@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- A crash sweep of paid stamps (`tests/test_stamp_crash_sweep.py`, fault injection in `tests/stamp_sweep.py`): the real `sigil.cli buy-stamps` against real desk servers, the buyer killed at every event of a whole run (each atomic wallet write, each desk request before it leaves and after the desk answered, each witness seal request before and after; plain and encrypted wallets), each desk killed at each crash point and before each of its wallet-file and database writes, every request lost once, a payment bound at only some witnesses, the clock moved past the quote and the pledge, three orders at one desk, and random fault sequences from a seed. The killed side is rebuilt from its files, `--resume` runs, and the sweep requires: no paid order unfinished, charged once, desk income equal to the stamps held. Two mutants show it fails. It found no defect. `docs/design/PAID_STAMPS.md` section 9.1 lists every crash point with its verdict.
+- Desk crash point `after_sign` (blind signatures made, not yet recorded), in `sigil.desk.CRASH_POINTS`, the chaos stamps mode and the real-process crash matrix (`tests/integration/test_desk_crash.py`); `Desk.crash_hook` lets a test die at a crash point without SIGKILL.
+- Chaos stamps mode: `STAMPS-paid-order-lost` now carries the buyer's record of the order and its payment, each desk's row for the purchase and 12 kB of the client's log; new `STAMPS-delivered-stamps-mismatch` (a CLI buyer holds what its finished orders delivered); the final resume makes at least five rounds and reports `settle-rounds`, `settle-cli-failed-runs` and `settle-seconds`.
 - Durability evidence: a Rust crash sweep (`rust/sigil-witness/tests/crash_sweep.rs`, `crash_sweep_init.rs`) with
   test-only failpoints (feature `failpoints`, absent from release builds, which a test checks) at every store write
   and commit, three crash models (process kill, power loss dropping unsynced writes, a random torn subset) and
@@ -76,6 +79,7 @@ All notable changes to this project are documented in this file. The format is b
   the tables and AUDIT_PACKAGE section 8 the limits.
 
 ### Fixed
+- Chaos stamps mode: a CLI buyer's driver thread could start one more `buy-stamps` just after healing began (a window of microseconds), leaving a process that held the wallet lock while the final resume ran; it now refuses under a lock (`StampsBuyerDriver` tests).
 - Chaos harness, after a failed succession: a successor some standby member had signed is now deferred and
   completed after the faults heal instead of being abandoned (SPEC §5.5; it left the old home unable to collect its
   acknowledgement quorum, seen as `pledge-unsettled` at `--tls` seed 4), reporting `succession-unfinished` if it

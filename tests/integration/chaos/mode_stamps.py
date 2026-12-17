@@ -23,7 +23,9 @@ Checked after the faults stopped and every order was resumed (``check``)
     * ``STAMPS-buyer-charged-wrongly``: the DESKCOIN a buyer lost equals the prices of the orders it recorded as paid;
     * ``STAMPS-desk-income-mismatch``: per buyer and desk, what the desk recorded as paid equals what the buyer recorded;
       ``STAMPS-desk-lost-payment``: every paid purchase's parcel is in the desk's wallet; ``STAMPS-unknown-purchase``;
-    * ``STAMPS-paid-order-lost``: every order the buyer paid completed (never "paid, lost");
+    * ``STAMPS-paid-order-lost``: every order the buyer paid completed (never "paid, lost"); its detail holds the
+      buyer's record of the order and its payment, each desk's row for the purchase, and the end of the client's log;
+      ``STAMPS-delivered-stamps-mismatch``: a CLI buyer holds as many stamps as its finished orders delivered;
     * ``STAMPS-desk-over-issued``: the blind signatures a witness made for its desk (distinct blinded values) never
       exceed the stamps paid for plus the starter allowance the desk granted;
     * ``STAMPS-starter-exceeded``: starter stamps granted per desk never exceed the allowance of one client (all buyers
@@ -55,11 +57,12 @@ PASSPHRASE = "chaos stamps passphrase"
 PRICE = 1
 LOW, TARGET = 5, 16                 # a wallet tops its pool up when a witness's stamps fall below LOW, to about TARGET
 STARTER = 3
+SETTLE_ROUNDS = 5                   # attempts the final resume makes at least, whatever the time
 RECOVERY_POOL = 64                  # stamps per witness a wallet is given once the faults stop
 FUND = 4000                         # DESKCOIN each workload wallet starts with
 CLI_COINS = (700, 700, 700)         # one coin each per CLI buyer, so purchases do not wait for each other's change
 CRASH_POINTS = ("after_quote_address", "after_quote_insert", "after_bind", "after_receive_save", "after_paid",
-                "after_deliver_commit", "starter_after_commit")
+                "after_sign", "after_deliver_commit", "starter_after_commit")
 
 
 def _env() -> dict:
@@ -120,6 +123,7 @@ class Buyer:
         self.funded = 0
         self.thread = None
         self.rng = mode.rng
+        self.guard = threading.Lock()   # a run of the driver thread is started, or refused once healing began, under it
 
     def argv(self, *argv) -> list:
         m = self.mode
@@ -137,20 +141,24 @@ class Buyer:
         return self.state().get("stamp_orders") or {}
 
     def run_once(self, count: int, *, starter: bool = False, resume: bool = False, kill: str | None = None,
-                 timeout: float = 120.0) -> int | None:
-        """One ``buy-stamps``; ``kill`` is ``"random"``, ``"quoted"`` or ``"paid"`` (SIGKILL at that moment)."""
+                 timeout: float = 120.0, driver: bool = False) -> int | None:
+        """One ``buy-stamps``; ``kill`` is ``"random"``, ``"quoted"`` or ``"paid"`` (SIGKILL at that moment).
+        ``driver``: a run of the buyer's own thread, which is never started once healing began (``heal_begin``)."""
         m = self.mode
         argv = ["buy-stamps", m.S, str(count), "--change-home", m.D]
         if starter:
             argv.append("--starter")
         if resume:
             argv.append("--resume")
-        self.runs += 1
         with open(os.path.join(m.dir, f"{self.name}.log"), "ab") as log:   # what the client said, for a failed run
-            log.write(f"--- {time.strftime('%H:%M:%S')} {' '.join(argv)}\n".encode())
-            log.flush()
-            self.proc = subprocess.Popen(self.argv(*argv), cwd=ROOT, env=_env(), stdout=log,
-                                         stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            with self.guard:
+                if driver and m.stop.is_set():
+                    return None
+                self.runs += 1
+                log.write(f"--- {time.strftime('%H:%M:%S')} {' '.join(argv)}\n".encode())
+                log.flush()
+                self.proc = subprocess.Popen(self.argv(*argv), cwd=ROOT, env=_env(), stdout=log,
+                                             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
         deadline = time.monotonic() + timeout
         kill_at = time.monotonic() + self.rng.uniform(0.4, 8.0) if kill == "random" else None
         while self.proc.poll() is None:
@@ -180,7 +188,7 @@ class Buyer:
         while not m.stop.is_set():
             kill = r.choice([None, "random", "quoted", "paid", "paid"])
             starter = r.random() < 0.2
-            self.run_once(r.choice([2, 4, 8]), starter=starter, kill=kill)
+            self.run_once(r.choice([2, 4, 8]), starter=starter, kill=kill, driver=True)
             m.stop.wait(r.uniform(0.2, 2.0))
 
     def unfinished(self) -> list:
@@ -478,8 +486,9 @@ class StampsMode(Mode):
     def heal_begin(self) -> None:
         self.stop.set()
         for b in self.buyers:
-            if b.proc is not None and b.proc.poll() is None:
-                b.proc.kill()
+            with b.guard:   # a run that was being started either got its process (killed below) or sees ``stop`` and does not start
+                if b.proc is not None and b.proc.poll() is None:
+                    b.proc.kill()
         for b in self.buyers:
             if b.thread is not None:
                 b.thread.join(30)
@@ -505,23 +514,35 @@ class StampsMode(Mode):
             self.stats["pool-min-at-heal"] = low
 
     def settle(self, deadline: float) -> None:
-        """Every order a buyer paid completes: resume them all, in process and through the CLI, until none is left."""
+        """Every order a buyer paid completes: resume them all, in process and through the CLI, until none is left.
+
+        The CLI buyers go first (their orders are the oldest), and each round is one attempt; a run that fails for a
+        reason that clears by itself (a desk that only just restarted, a witness still catching up) must not use up the
+        whole budget, so the loop makes at least ``SETTLE_ROUNDS`` rounds whatever the time. The invariant is not
+        relaxed: an order still unfinished after the last round is a violation (``STAMPS-paid-order-lost``)."""
         run = self.run
         end = max(deadline, time.monotonic()) + 60
-        while time.monotonic() < end:
+        rounds = left = bad = 0
+        began = time.monotonic()
+        while True:
+            rounds += 1
             left = 0
+            for b in self.buyers:
+                if b.unfinished():
+                    rc = b.run_once(1, resume=True, timeout=150)
+                    bad += rc != 0
+                left += len(b.unfinished())
             for name, w in run.wallets.items():
                 with run._locked(name):
                     self._buy(w, 1, resume=True)
                     left += sum(1 for o in w.stamp_orders.values() if o.get("state") != "done" and "serials" in o)
-            for b in self.buyers:
-                if b.unfinished():
-                    b.run_once(1, resume=True, timeout=150)
-                left += len(b.unfinished())
-            if not left:
+            if not left or (time.monotonic() >= end and rounds >= SETTLE_ROUNDS):
                 break
             time.sleep(1.0)
         self.count("settle-left", left)
+        self.count("settle-rounds", rounds)
+        self.count("settle-cli-failed-runs", bad)
+        self.stats["settle-seconds"] = round(time.monotonic() - began, 1)
 
     # ---------------------------------------------------------------- checks
 
@@ -543,6 +564,35 @@ class StampsMode(Mode):
     def _dc_balance(self, w) -> int:
         return w.balance(self.dc)
 
+    def _lost_detail(self, name: str, w, pid: str, o: dict) -> dict:
+        """Everything needed to tell, from the violation alone, where a paid order stopped: the buyer's record of the
+        order and of its payment, what each desk's own books say of this purchase, and the end of the client's log."""
+        tid = o.get("payment_tid")
+        q = o.get("quote") or {}
+        pledge = [list(p) for p in w.pledged.values() if p[1] == tid]
+        detail = {"order": {"count": o.get("count"), "payment_tid": tid[:16], "ref": o.get("ref"),
+                            "quote_expires": q.get("expires"), "quote_amount": q.get("amount")},
+                  "payment": {"pending": tid in w.pending, "completed": tid in w.completed,
+                              "in_dossier": tid in w.dossier.transitions, "pledges": pledge,
+                              "now": int(w.clock())}}
+        rows = []
+        for i in self.desks:
+            d = self.c.witnesses[i]
+            try:
+                rows += [{"desk": d["name"], "state": r["state"], "count": r["count"]}
+                         for r in self._rows(d) if r["purchase_id"] == pid]
+            except sqlite3.Error as e:
+                rows.append({"desk": d["name"], "error": repr(e)[:100]})
+        detail["desk_rows"] = rows
+        tail = ""
+        try:
+            with open(os.path.join(self.dir, f"{name}.log"), "rb") as f:   # the CLI buyers' own log
+                tail = f.read()[-12000:].decode("utf-8", "replace")
+        except OSError:
+            pass
+        detail["client_log_tail"] = tail
+        return detail
+
     def check(self) -> list:
         run, c = self.run, self.c
         out: list = self.tap_failures()
@@ -559,6 +609,12 @@ class StampsMode(Mode):
             wl = wallet_store.load(b.dir, net, PASSPHRASE)
             buyers[b.name] = {"orders": dict(wl.stamp_orders), "funded": b.funded, "balance": self._dc_balance(wl),
                               "wallet": wl}
+            # A CLI buyer never spends a stamp: what its finished orders say it was given is what it holds.
+            given = sum(o.get("count", 0) for o in wl.stamp_orders.values() if o.get("state") == "done")
+            have = sum(len(v) for v in wl.stamps.values())
+            if given != have:
+                out.append({"kind": "STAMPS-delivered-stamps-mismatch", "buyer": b.name, "orders_done_stamps": given,
+                            "stamps_in_wallet": have})
         order_of: dict = {}
         for name, info in buyers.items():
             for pid, o in info["orders"].items():
@@ -573,14 +629,9 @@ class StampsMode(Mode):
                     recorded[(name, o["witness"])] += amount
                     total_recorded[name] += amount
                 if o.get("state") != "done" and "serials" in o and paid:
-                    tail = ""
-                    try:
-                        with open(os.path.join(self.dir, f"{name}.log"), "rb") as f:   # the CLI buyers' own log
-                            tail = f.read()[-700:].decode("utf-8", "replace")
-                    except OSError:
-                        pass
                     out.append({"kind": "STAMPS-paid-order-lost", "buyer": name, "purchase_id": pid[:16],
-                                "state": o.get("state"), "witness": o["witness"][:12], "client_log_tail": tail})
+                                "state": o.get("state"), "witness": o["witness"][:12],
+                                **self._lost_detail(name, info["wallet"], pid, o)})
         for name, info in buyers.items():
             lost = info["funded"] - info["balance"]
             if lost != total_recorded[name]:

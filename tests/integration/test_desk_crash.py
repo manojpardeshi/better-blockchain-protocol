@@ -42,11 +42,11 @@ def _case(point):
 
 
 for _point in ("after_quote_address", "after_quote_insert", "after_bind", "after_receive_save", "after_paid",
-               "after_deliver_commit"):
+               "after_sign", "after_deliver_commit"):
     setattr(DeskCrashTests, f"test_crash_at_{_point}", _case(_point))
 
 # One payment for several desks, every desk killed at the same point: the payment is final, each desk's order resumes.
-for _point in ("after_receive_save", "after_paid"):
+for _point in ("after_receive_save", "after_paid", "after_sign"):
     setattr(DeskCrashTests, f"test_three_desks_crash_at_{_point}", lambda self, p=_point: self.crash_case(p, ["python"] * 3))
 
 

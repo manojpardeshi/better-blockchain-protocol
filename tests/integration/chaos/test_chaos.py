@@ -1261,7 +1261,26 @@ class StampsMode(ChaosCase):
         run = self.stamps_run(stamps_mutant="forgetpaid")
         self.crash_and_buy(run, "after_receive_save")
         self.resume_all(run)
-        self.assertIn("STAMPS-paid-order-lost", kinds_of(self.check(run)))
+        found = self.check(run)
+        self.assertIn("STAMPS-paid-order-lost", kinds_of(found))
+        # The violation says where the order stopped: the buyer's record, its payment, and what each desk's books say.
+        lost = next(v for v in found if v["kind"] == "STAMPS-paid-order-lost")
+        self.assertEqual(set(lost["order"]), {"count", "payment_tid", "ref", "quote_expires", "quote_amount"})
+        self.assertTrue(lost["payment"]["in_dossier"] or lost["payment"]["completed"], lost["payment"])
+        self.assertEqual({r["state"] for r in lost["desk_rows"]}, {"quoted"}, lost["desk_rows"])   # the mutant forgot it
+        self.assertIn("client_log_tail", lost)
+
+    def test_a_cli_buyer_whose_finished_orders_exceed_the_stamps_it_holds_is_caught(self):
+        run = self.stamps_run()
+        m = run.modes[0]
+        b = m.buyers[0]
+        from sigil import cli, wallet_store
+        w = wallet_store.load(b.dir, cli._network(m.dir_all), "chaos stamps passphrase")
+        w.stamp_orders["ab" * 32] = {"state": "done", "count": 3, "witness": "x", "desk": "u", "starter": False,
+                                     "payment_tid": None, "purchase_id": "ab" * 32}
+        wallet_store.save(w, b.dir)
+        found = self.check(run)
+        self.assertIn("STAMPS-delivered-stamps-mismatch", kinds_of(found))
 
     def test_mutant_desk_that_marks_paid_before_keeping_the_payment_is_caught(self):
         run = self.stamps_run(stamps_mutant="nowalletsave")
@@ -1314,6 +1333,37 @@ class StampsMode(ChaosCase):
                         pass
                 found = kinds_of(self.check(run))
                 self.assertEqual("STAMPS-stamp-redeemed-twice" in found, caught, found)
+
+
+class StampsBuyerDriver(unittest.TestCase):
+    """A CLI buyer's driver thread never starts a run once healing began; the settle phase's own runs still do."""
+
+    def mode(self, d):
+        return SimpleNamespace(dir=d, rng=random.Random(1), S="s" * 64, D="d" * 64, stop=threading.Event(),
+                               pass_file=os.path.join(d, "pw"), dir_all=os.path.join(d, "dir.json"),
+                               count=lambda *a, **k: None)
+
+    def test_no_run_is_started_after_healing_began(self):
+        from .mode_stamps import Buyer
+        with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as popen:
+            m = self.mode(d)
+            b = Buyer(m, "b")
+            m.stop.set()
+            self.assertIsNone(b.run_once(2, driver=True))
+            popen.assert_not_called()
+            self.assertEqual(b.runs, 0)
+
+    def test_the_settle_phase_still_runs_the_cli_after_healing_began(self):
+        from .mode_stamps import Buyer
+        with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as popen:
+            popen.return_value.poll.return_value = 0
+            popen.return_value.returncode = 0
+            m = self.mode(d)
+            b = Buyer(m, "b")
+            m.stop.set()
+            self.assertEqual(b.run_once(1, resume=True), 0)
+            popen.assert_called_once()
+            self.assertIn("--resume", popen.call_args.args[0])
 
 
 class BondsMode(ChaosCase):
