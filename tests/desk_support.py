@@ -245,6 +245,9 @@ class MultiDeskWorld:
     def remote_witnesses(self) -> list:
         return [RemoteWitness(ws.url, admin_token=TOKEN) for ws in self.wsrv]
 
+    def net(self) -> "_SNet":
+        return _SNet(self)
+
     def buyer(self, name: str = "bob", funds: int = 1000) -> Wallet:
         w = Wallet(name, _SNet(self), self.H, clock=self.clock)
         self.alice.pay(w, self.asset, funds)

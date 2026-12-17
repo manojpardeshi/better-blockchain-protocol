@@ -55,11 +55,14 @@ PURCHASE_ID = re.compile(r"[0-9a-f]{64}")
 
 # Points where SIGIL_DESK_CRASH_AT makes the desk kill itself (tests/integration/test_desk_crash.py).
 CRASH_POINTS = ("after_quote_address", "after_quote_insert", "after_bind", "after_receive_save",
-                "after_paid", "after_deliver_commit", "starter_after_commit")
+                "after_paid", "after_sign", "after_deliver_commit", "starter_after_commit")
 
-
-def _crash(point: str) -> None:
-    if os.environ.get("SIGIL_DESK_CRASH_AT") == point:
+def _crash(point: str, desk=None) -> None:
+    """Die here if ``SIGIL_DESK_CRASH_AT`` names ``point``; tests set ``desk.crash_hook(point)`` instead (it may raise)."""
+    hook = getattr(desk, "crash_hook", None)
+    if hook is not None:
+        hook(point)
+    elif os.environ.get("SIGIL_DESK_CRASH_AT") == point:
         os.kill(os.getpid(), signal.SIGKILL)
 
 
@@ -269,6 +272,7 @@ class Desk:
         if not (_is_int(pay_grace) and 0 <= pay_grace < UNPAID_RETENTION):
             raise ValueError("pay_grace must be from 0 to less than the unpaid-quote retention (the key is forgotten then)")
         self.pay_grace = pay_grace
+        self.crash_hook = None   # tests: called with the name of each crash point; it may raise
         self.wallet, self.wallet_dir, self.store, self.witness, self.key = wallet, wallet_dir, store, witness, key
         self.asset, self.price, self.payment_home, self.public_url = asset, price, payment_home, public_url.rstrip("/")
         self.max_batch, self.quote_ttl = max_batch, quote_ttl
@@ -386,12 +390,12 @@ class Desk:
                 with self._wallet_lock:
                     address = self.wallet.address(self.payment_home)
                     self._save()  # the key and the issued sigil are durable before the address leaves (Q1)
-                _crash("after_quote_address")
+                _crash("after_quote_address", self)
                 self.store.insert({"purchase_id": purchase_id, "client": client, "count": count, "asset": self.asset,
                                    "amount": count * self.price, "address": json.dumps(address, sort_keys=True),
                                    "sigil": model.sigil_of(address), "expires": now + self.quote_ttl, "created": now,
                                    "updated": now, "state": "quoted"})
-            _crash("after_quote_insert")
+            _crash("after_quote_insert", self)
             return self._quote_of(self.store.get(purchase_id))
 
     # ---------------------------------------------------------- purchase
@@ -499,9 +503,10 @@ class Desk:
             if row["state"] == "quoted":
                 row = self._take_payment(row, dossier, refs, blinded_hex, bound, now)
             sigs = self._signatures(json.loads(row["blinded"]))
+            _crash("after_sign", self)   # signed, not yet recorded: a retry signs the same values again
             self.store.transition(purchase_id, "delivered", now=int(self.clock()), frm=("paid",),
                                   signatures=json.dumps(sigs))
-            _crash("after_deliver_commit")
+            _crash("after_deliver_commit", self)
             return {"purchase_id": purchase_id, "signatures": sigs}
 
     def _take_payment(self, row: dict, dossier: Dossier, refs: list, blinded_hex: list, bound: str, now: int) -> dict:
@@ -551,7 +556,7 @@ class Desk:
             # P1: bind the blinded list before anything is taken.
             self.store.transition(pid, "paying", now=now, frm=("quoted",), blinded=json.dumps(blinded_hex),
                                   blinded_hash=bound)
-            _crash("after_bind")
+            _crash("after_bind", self)
             try:
                 self.wallet.receive(dossier, [ref], deep=True)
             except InvalidDossier as e:
@@ -563,9 +568,9 @@ class Desk:
                 self._unbind(pid)
                 raise Refused(f"invalid payment: malformed dossier ({type(e).__name__})") from None
             self._save()  # P2: custody is durable before the purchase is marked paid
-            _crash("after_receive_save")
+            _crash("after_receive_save", self)
             self.store.transition(pid, "paid", now=int(self.clock()), frm=("paying",))  # P3
-            _crash("after_paid")
+            _crash("after_paid", self)
         return self.store.get(pid)
 
     def _unbind(self, pid: str) -> None:
@@ -584,7 +589,7 @@ class Desk:
         ok, remaining, retry = self.store.starter_take(client, len(vals), now, self.starter_count, self.starter_window)
         if not ok:
             raise Refused(f"starter allowance used ({remaining} left in this window)", retry_after=retry)
-        _crash("starter_after_commit")  # S1: the allowance is spent before anything is signed
+        _crash("starter_after_commit", self)  # S1: the allowance is spent before anything is signed
         return {"signatures": self._signatures([_hex(v) for v in vals]), "remaining": remaining}
 
 

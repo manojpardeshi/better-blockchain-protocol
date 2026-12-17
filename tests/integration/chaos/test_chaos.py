@@ -1136,7 +1136,26 @@ class StampsMode(ChaosCase):
         run = self.stamps_run(stamps_mutant="forgetpaid")
         self.crash_and_buy(run, "after_receive_save")
         self.resume_all(run)
-        self.assertIn("STAMPS-paid-order-lost", kinds_of(self.check(run)))
+        found = self.check(run)
+        self.assertIn("STAMPS-paid-order-lost", kinds_of(found))
+        # The violation says where the order stopped: the buyer's record, its payment, and what each desk's books say.
+        lost = next(v for v in found if v["kind"] == "STAMPS-paid-order-lost")
+        self.assertEqual(set(lost["order"]), {"count", "payment_tid", "ref", "quote_expires", "quote_amount"})
+        self.assertTrue(lost["payment"]["in_dossier"] or lost["payment"]["completed"], lost["payment"])
+        self.assertEqual({r["state"] for r in lost["desk_rows"]}, {"quoted"}, lost["desk_rows"])   # the mutant forgot it
+        self.assertIn("client_log_tail", lost)
+
+    def test_a_cli_buyer_whose_finished_orders_exceed_the_stamps_it_holds_is_caught(self):
+        run = self.stamps_run()
+        m = run.modes[0]
+        b = m.buyers[0]
+        from sigil import cli, wallet_store
+        w = wallet_store.load(b.dir, cli._network(m.dir_all), "chaos stamps passphrase")
+        w.stamp_orders["ab" * 32] = {"state": "done", "count": 3, "witness": "x", "desk": "u", "starter": False,
+                                     "payment_tid": None, "purchase_id": "ab" * 32}
+        wallet_store.save(w, b.dir)
+        found = self.check(run)
+        self.assertIn("STAMPS-delivered-stamps-mismatch", kinds_of(found))
 
     def test_mutant_desk_that_marks_paid_before_keeping_the_payment_is_caught(self):
         run = self.stamps_run(stamps_mutant="nowalletsave")
