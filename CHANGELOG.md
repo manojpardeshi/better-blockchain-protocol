@@ -83,6 +83,8 @@ All notable changes to this project are documented in this file. The format is b
 - Final-head verification recorded in `docs/VERIFICATION.md` (section 4c) and `docs/AUDIT_PACKAGE.md` (section 8): 120
   plain chaos runs with no safety violation, the mode runs, three suites; two liveness entries remain open
   (`pledge-unsettled` at `--tls` seed 4, `status-sweep-failed`), neither with a safety consequence.
+- `tests/integration/test_admission.py`: the "wallet over its own limit" test failed intermittently (about 2 runs in 3 under CPU load). Payer and payee share one rate bucket, so the empty bucket could meet the payee's unspent check instead of the payer's seal; the payee then refused closed ("not now", as documented) and the test, which expected only `SealFailed`, errored. The test now accepts either, delivers the refused payments after the documented refill (burst / rate), and checks the refusal took nothing. No product change.
+- Test support: `MultiDeskWorld` and `DeskWorld` no longer fail with `EADDRINUSE` when a picked desk port is taken before it is bound; the desk is moved to a fresh port and its advert rebuilt (restarts keep their port).
 - **A payee accepted a seal for another transition.** `Verifier._check_spend` did not check `seal.sigil` and
   `seal.tid` against the spend it validated, so a valid seal of T2 filed under `(s, T')` made a never-sealed `T'`
   acceptable to a payee that does not deep-confirm. It now refuses (SPEC §6 rule 4; `tests/test_seal_redteam.py`).
