@@ -731,6 +731,37 @@ wallets over HTTP. They are not part of the default `unittest discover`; CI's
   persisting before answering, not checking expiry) and Byzantine faults
   beyond *f* are caught, which shows the invariants are not vacuous.
 
+**Final-head verification (commit 473b4ed, one 4-core machine, one run at a time, `SIGIL_CHAOS_KEEP_FAILED=1`).**
+
+| Group | Runs | Violations | Anomalies | Liveness entries | Other |
+|---|---|---|---|---|---|
+| plain, seed 3 repeated | 70 | 0 | 0 | `known:swap-unfinishable` 73 entries in 16 runs; `status-sweep-failed` 5 entries in 2 runs | `S6-vote-order-uncertain` 5 entries in 1 run |
+| plain, seeds 1 to 50 once | 50 | 0 | 0 | `known:swap-unfinishable` 57 entries in 11 runs | none |
+| `--tls`, seeds 1 to 5 | 5 | 0 | 0 | `known:swap-unfinishable` 4 (1 run); `pledge-unsettled` 3 (1 run, seed 4) | none |
+| `--stamps`, seeds 1 to 5 | 5 | 0 | 0 | `known:swap-unfinishable` 8 (1 run) | none |
+| `--bonds`, seeds 1 to 5 | 5 | 0 | 0 | none | none |
+| `--tls --stamps --bonds`, seeds 1 to 10 | 10 | 0 | 0 | `known:swap-unfinishable` 4 (1 run); `bond-unclaimed` 1 (seed 9) | none |
+| controls: seed 4 plain; seed 4 `--tls`; seed 9 all modes | 3 | 0 | 0 | seed 9: `bond-unclaimed` again | none |
+| seed 9 all modes with the harness fix | 1 | 0 | 0 | none | none |
+
+Plain total: 120 runs, 3,298 SIGKILLs, 5,856 operations, no `S`-class violation. The S6 invariant
+(`S6-release-despite-prior-vote`) showed about one hit per 130 plain runs before the fail-closed fix; with none in 120
+the chance of that under an unchanged 1-in-130 rate is about 40%, so this **supports but does not establish** that the
+rate fell (about 400 clean runs would be needed for 95% confidence). `STAMPS-paid-order-lost` and the 19
+`payment-undelivered` of `--bonds` seed 1 did not recur (so no control run of the latter was made). A vote-order
+`uncertain` entry (not a violation) appeared once; the evidence in the entry (no vote at any member at the wallet's
+sweep, vote first seen after the renewal, one-second clock) is consistent with a legitimate later vote but does not
+prove it. Findings: (1) `bond-unclaimed` for seed 9 of the combined mode, 2 of 2 runs, was a **harness gap**: that seed
+draws no clock faults, so no shim was loaded and the mode could not warp the auditors' and claimers' clocks past three
+claims each signed by one auditor (BOND-4); the shim is now built whenever bonds is on, pinned by
+`BondsMode.test_bonds_without_clock_faults_can_still_warp_past_a_blocking_claim`. The fixed rerun passed without needing
+a warp. (2) `pledge-unsettled` at `--tls` seed 4 (one of two runs): three pledges of one wallet got no vote from a
+5-witness home for over 100 recovery passes after a failed succession and a recovery rotation under rogue
+certificates; no safety violation; the cause is **not found** (the repeat with `--tls` and the plain control were
+clean). (3) `status-sweep-failed` (2 runs, seed 3): a successor-committee member that never activated was swept as
+an honest active process; not diagnosed. Suites: `unittest discover` 917 OK; `discover -s tests/integration -t .` 200
+OK, 3 skipped; `tests.integration.chaos.test_chaos` 50 OK, 1 skipped. Everything here is one machine and statistical.
+
 **Opt-in chaos modes** (`chaos/mode_tls.py`, `mode_stamps.py`, `mode_bonds.py`; `--tls`, `--stamps`, `--bonds`,
 combinable, default off so every seed of a plain run keeps its meaning; none is drawn by `Config.random`, and each mode
 has its own seeded RNG so enabling one does not reshuffle the faults of the others). They add what the plain runs left

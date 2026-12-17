@@ -447,6 +447,7 @@ SIGIL_REQUIRE_RUST=1 SIGIL_SOAK_SECONDS=180 python -m unittest discover -v -s te
 SIGIL_SOAK_SECONDS=1800 python -m unittest tests.integration.test_soak                               # long soak
 python -m tests.integration.chaos.run --seeds 1-10 --minutes 60 --out chaos-stats.json               # chaos.yml's long run
 python -m tests.integration.chaos.run --seeds 1-70                                                   # a longer run
+for i in $(seq 1 40); do python -m tests.integration.chaos.run --seeds 3 --out s3-$i.json; done      # the S6 soak (one file per run, resumable)
 python -m tests.integration.chaos.run --seeds 1-5 --tls --out chaos-tls.json                          # opt-in modes: HTTPS everywhere, rogue certificate
 python -m tests.integration.chaos.run --seeds 1-5 --stamps --out chaos-stamps.json                    #   stamp desks, purchases under kills
 python -m tests.integration.chaos.run --seeds 1-5 --bonds --out chaos-bonds.json                      #   bonded witnesses, auditors, an equivocator, claims
@@ -557,8 +558,42 @@ not infer that it works.
   because `--unsafe-memory-store` witnesses had stopped joining a constellation,
   is measured again.
 * **A chaos run, a full integration run and the formal run on the candidate
-  commit** have to be produced by the release coordinator; the figures in
-  VERIFICATION §4c are from earlier commits.
+  commit** have to be produced by the release coordinator. The chaos and suite figures for head 473b4ed
+  are in the next bullet (and VERIFICATION §4c, "Final-head verification"); the formal run is not part of it.
+* **Final-head chaos soak and suites (commit 473b4ed plus one harness fix; one machine, 4 cores, runs one at a
+  time, no suite in parallel).** 120 plain runs (seed 3 seventy times, seeds 1 to 50 once each, so seed 3 71
+  times; 3,298 SIGKILLs, 5,856 operations): **0 violations, 0 anomalies, 0 `S-` kinds**, in particular no
+  `S6-release-despite-prior-vote`. Statistical reading: that invariant fired once in about 130 plain runs before
+  the fail-closed `unpledge_if_unbound`, and its original path is unproven. With 0 hits in 120 runs, a base rate of
+  1 in 130 would still give 0 hits about 40% of the time (0.992^120), so this is **weak evidence the rate fell,
+  not proof**; it would take about 400 clean runs to be 95% sure a 1-in-130 rate is gone. The deterministic
+  coverage is `tests/test_pledge_release_currency.py`. Liveness entries (not violations): `known:swap-unfinishable`
+  in 27 of the 120 runs (all of the documented class; no payment lost); `status-sweep-failed`
+  (`Rejected('witness not active')` from a successor-committee member that never activated, in 2 seed-3 runs
+  where the succession did not complete, one of them "succession gave up: unknown constellation"; the harness
+  sweeps those processes as if honest and active; **not diagnosed to root cause, no safety consequence seen**);
+  one `uncertain` entry `S6-vote-order-uncertain` in one run (five records, one release): the vote was first observed
+  after the owner's renewed authorisation and the wallet's own STATUS sweep showed no vote at any of the five
+  members, and the clock has one-second resolution, so the order is consistent with a legitimate later vote but
+  is not proven from the log. Modes: `--tls` seeds 1 to 5, `--stamps` 1 to 5, `--bonds` 1 to 5 and `--tls
+  --stamps --bonds` 1 to 10: 0 violations and 0 anomalies in 25 runs. `--bonds` 1 to 5 were all clean (the 19
+  `payment-undelivered` once seen on seed 1 did not recur, so no control was needed), and `STAMPS-paid-order-lost`
+  did not recur. Two non-`known` liveness entries remain open: **`pledge-unsettled`, `--tls` seed 4** (one run
+  of two; three pledges of alice at one 5-witness home that returned no vote for more than 100 recovery passes
+  after a failed succession and a recovery rotation under rogue certificates; the repeat of the same seed with
+  `--tls` and the same seed without it were both clean, so whether it is TLS-specific is **unknown**; the kept
+  logs show nothing beyond a wallet registry that held one version; open) and **`bond-unclaimed`, seed 9 of
+  `--tls --stamps --bonds`** (2 of 2 runs): root cause found, a harness gap, not a product defect. Seed 9 draws
+  `skew="none"`, so no clock shim was built, so the mode could not move the auditors' clocks past the unfinished
+  claims (`warps` 0) after three claimers got one auditor each to sign three different claims (a three-way split,
+  BOND-4 by design: 12 minutes). Fixed in the harness (the shim is built whenever `bonds` is on; no skew is applied
+  unless the run draws one) with `BondsMode.test_bonds_without_clock_faults_can_still_warp_past_a_blocking_claim`
+  (fails without the fix); the rerun of seed 9 with the fix was clean but did not need a warp, so the warp path
+  itself is not re-exercised by it. Suites on 473b4ed: `python3 -m unittest discover` 917 tests OK (851 s);
+  `python3 -m unittest discover -s tests/integration -t .` 200 tests OK, 3 skipped (2,183 s);
+  `python3 -m unittest tests.integration.chaos.test_chaos` 50 tests OK, 1 skipped (1,116 s). Not done: runs on a
+  second machine or with other CPU counts, more than 120 plain runs, a root cause for `pledge-unsettled` and
+  `status-sweep-failed`.
 * **Disk exhaustion (found by chaos, fixed; no longer open).** A local 56-minute chaos run
   recorded no safety violation, but seed 1 often ended with `final-payment-failed`: two Python
   members of the five-witness constellation held no vote for the last payments. Root cause: their

@@ -1200,6 +1200,16 @@ class BondsMode(ChaosCase):
     def ledger_kinds(self, run) -> set:
         return {v["kind"] for v in run.modes[0].ledger.violations}
 
+    def test_bonds_without_clock_faults_can_still_warp_past_a_blocking_claim(self):
+        """Seed 9 of ``--tls --stamps --bonds`` draws ``skew="none"``; without the clock shim the mode could not
+        release a claim blocked by an unfinished one (BOND-4) and ended with ``bond-unclaimed`` (twice in a row)."""
+        with tempfile.TemporaryDirectory() as directory:
+            run = ChaosRun(Config(seed=9, skew="none", bonds=True), workdir=directory)
+            self.assertIsNotNone(run.skew_so)
+        with tempfile.TemporaryDirectory() as directory:
+            run = ChaosRun(Config(seed=9, skew="none"), workdir=directory)
+            self.assertIsNone(run.skew_so)
+
     def test_smoke_equivocation_attacks_and_a_claim_with_a_killed_claimer(self):
         """An equivocation observed by an honest wallet; forged proofs, wrong payouts and an early unbond are all
         refused; a claimer killed once an auditor signed, an auditor SIGKILLed; the claim still completes once, with

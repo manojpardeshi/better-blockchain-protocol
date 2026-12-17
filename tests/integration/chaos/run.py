@@ -148,7 +148,9 @@ class ChaosRun:
         self.tmp = workdir or tempfile.mkdtemp(prefix=f"sigil-chaos-{cfg.seed}-")
         self.log_fn = log
         self.obs = invariants.Observer()
-        self.skew_so = build_skew_shim(self.tmp) if cfg.skew != "none" else None
+        # The bonds mode moves the auditors' and claimers' clocks past an unfinished claim (BOND-4), which
+        # needs the shim even when the run draws no clock faults (``skew="none"``: every offset stays 0).
+        self.skew_so = build_skew_shim(self.tmp) if cfg.skew != "none" or cfg.bonds else None
         self.c = ChaosCluster(os.path.join(self.tmp, "cluster"), self.obs, cfg.seed, skew_so=self.skew_so,
                               client_timeout=cfg.client_timeout + 0.5)
         self.no_rotate: set = set()      # constellations the modes keep out of rotations (their processes are not replaceable)
