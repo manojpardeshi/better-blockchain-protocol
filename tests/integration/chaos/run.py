@@ -445,6 +445,13 @@ class ChaosRun:
                     raise
                 # Only the payer holds the death proofs of coins it aborted: show them again.
                 self.ops["releases-represented"] += payer.represent_releases([tid])
+                # A coin of this history may have been aborted by an earlier payer (a payment passed
+                # on): only that wallet holds the proof, and ``represent_releases`` reads (never
+                # writes) the wallet, against the dossier the payee refused.
+                history = self.kept.get(tid) or payer.dossier.ancestry([tid])
+                for other in list(self.wallets.values()):
+                    if other is not payer and other.aborted:
+                        self.ops["releases-represented-by-earlier-payer"] += other.represent_releases([tid], history)
                 payee.receive(self.kept.get(tid) or payer.dossier.ancestry([tid]), refs)
             return True
         except (TypeError, KeyError, AttributeError, IndexError) as e:
