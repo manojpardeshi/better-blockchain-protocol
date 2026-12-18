@@ -943,6 +943,26 @@ resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about
   `payment-undelivered`, 0 violations, 0 anomalies (`known:swap-unfinishable` in four). A control on the previous code
   (`--bonds` seed 1 ten times) also had none, so **these counts do not show the mitigation changed the chaos rate**: the
   event was 1 run in 12 before. The unit test shows the mechanism only.
+  **Wallet rule 3a (SPEC §4), the change that answers the late vote.** `Wallet._bound_elsewhere` sets a report aside only for a
+  transition the wallet itself released (`unpledge_if_unbound`: every member answered "not bound", and the authorisation had
+  expired with margin), under the charter that was current at the release, when the members that reported anything plus those
+  that did not answer are at most `f`; any other report, a contested record, a charter change since, or more than `f`
+  reports/silences blocks as before. Evidence: `tests/test_byzantine_late_vote.py` (the late vote no longer freezes the coin,
+  and a payment then completes; a save and load keep the record, a malformed record is forgotten; each case that must still
+  block: a live pledge, a transition with no record, a backup older than the authorisation, more than `f` reports, `f`
+  reports and one silent member, a second unrecorded transition, a release made under an earlier charter, a contested
+  record; a wrong record cannot hide a sealed transition; real witness objects with `f` Byzantine members at n = 4, 7 and 10
+  and late delivery never give two seals), and the wallet model (`MC_wallet_guard`, `_cli`, `_swap` hold; the three mutants and
+  the residual are caught). Chaos on this head: `--bonds` seed 1 twenty times, plain seed 3 twenty times and plain seeds 1 to
+  20 once: 0 violations, 0 uncertain (S6) entries, 0 `final-payment-failed`, 0 occurrences of "already bound to another
+  transition", and no `delayed_expiry:ValueError` in the twenty `--bonds` runs (the signature of the late vote before); the
+  only liveness entries were the known `swap-unfinishable` (8, 5 and 17 runs of the three groups). That is a negative result
+  from 60 runs against a rate of about 1 in 12 before: it is evidence, not proof, and the unit test is the mechanism. **Not
+  fixed:** a faulty member that answers STATUS with a binding or vote for a transition the wallet *never signed* still blocks
+  the coin, because a lone report of an unknown transition may come from an honest member bound by an authorisation the wallet
+  lost (SPEC §4 rule 3a, step 5); closing it needs STATUS to carry the authorisation so the wallet can check its own signature
+  and expiry (a witness-side format change, not made). A report of a released transition after a rotation or succession also
+  blocks, as does `f` reports with one silent member.
 
 The honest reading: the hit is **not explained**. The windows that can lose a paid order in the product are covered and
 none loses one; the remaining candidates are outside what a one-machine unit sweep reaches (the concurrency of real

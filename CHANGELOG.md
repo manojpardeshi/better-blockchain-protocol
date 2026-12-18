@@ -17,7 +17,8 @@ All notable changes to this project are documented in this file. The format is b
   (`formal/SigilWallet.tla`) gained the rule with `MC_wallet_guard*` and three mutants. What it does not fix: a faulty member
   that answers STATUS with a transition the wallet never signed still blocks (indistinguishable from an honest binding of a
   lost authorisation, SPEC §4 rule 3a step 5). `tests/test_byzantine_late_vote.py` now pins the new behaviour and each case
-  that must still block.
+  that must still block. Chaos on it: `--bonds` seed 1 20 runs, plain seed 3 20 runs and seeds 1-20 once: 0 violations,
+  0 uncertain, 0 `final-payment-failed`.
 
 ### Added
 - Chaos S6 decided by event order: the fault proxies stamp request arrival and reply end in the same sequence as
