@@ -10,7 +10,7 @@ import time
 from collections import OrderedDict, defaultdict
 
 from . import locks, model
-from .charter import faults, quorum, taken_over
+from .charter import charter_hash, faults, quorum, taken_over
 from .crypto import KeyPair
 from .exposure import cap_for, held_at
 from .locks import keys_in, sign_unlock
@@ -138,6 +138,7 @@ class Wallet:
     # aborted a few times before the limit.
     # How many death proofs of spent sigils the wallet keeps (``represent_releases``).
     ABORTED_KEPT = 256
+    RELEASED_KEPT = 1024   # sigils whose released authorisations are remembered (``_bound_elsewhere``)
     REFRESH_GEN = MAX_GEN - 4
     VOTE_INDEX_MAX = 100_000  # votes remembered to spot equivocation (oldest dropped first)
 
@@ -194,6 +195,10 @@ class Wallet:
         # any witness that still holds the old binding (it missed the RELEASE, or a
         # successor inherited it because the committee missed it, SPEC §5.5).
         self.aborted: dict[str, dict] = {}
+        # sigil -> {gen: {tid: charter hash}}: authorisations of ours that ``unpledge_if_unbound``
+        # released (SPEC §4 rule 3), with the home's charter at that moment. Only these may be
+        # outvoted by a short report in ``_bound_elsewhere``; forgetting one is the safe direction.
+        self.released: OrderedDict[str, dict] = OrderedDict()
         # Called after every authorisation, before any witness sees it: save the
         # wallet here so a crash can never forget a pledge (wallet_store.save).
         self.on_pledge = on_pledge
@@ -900,6 +905,7 @@ class Wallet:
             # the pledge lasts until the latest one we ever signed expires.
             keep = prior[2] if prior is not None and prior[:2] == (g, tid) else expires
             self.pledged[s] = (g, tid, max(keep, expires))
+            self._forget_release(s, g, tid)  # signed again: live, no longer a released one
         if ours:
             prev = self.pending.get(tid, {})
             self.pending[tid] = {"header": header, "body": body, "extra": extra,
@@ -911,17 +917,58 @@ class Wallet:
                 self.on_pledge(self)
         return unlocks
 
+    def _forget_release(self, sigil: str, gen: int, tid: str) -> None:
+        rec = self.released.get(sigil)
+        if rec is not None and tid in rec.get(gen, {}):
+            del rec[gen][tid]
+            if not rec[gen]:
+                del rec[gen]
+            if not rec:
+                del self.released[sigil]
+
     def _bound_elsewhere(self, h: dict, tid: str) -> bool:
-        """Does any member of the home report a binding or vote at our generation for another tid?"""
+        """Is our coin bound, at our generation, to a transition other than ``tid``? (SPEC §4 rule 3)
+
+        Asked when we hold no pledge for it (a pledge lost in a crash, a backup, a release). Any
+        report of a binding or vote for another transition blocks, with one exception. A report of
+        a transition we released ourselves (``unpledge_if_unbound``: its authorisation had expired
+        with margin and every member answered "not bound") is set aside when all of these hold:
+        the home's charter is the one the release was made under (a rotation or succession can hand
+        the binding to new members); every reported transition is such a released one; and the
+        members that reported anything, plus the members that did not answer, number at most f.
+        No honest member can newly bind a released transition, so the reports are then from faulty
+        members, at most f of them, and they cannot make a seal alone (SPEC §4 rule 3). A report of
+        a transition we have no record of, a contested record, or more than f reports/silences
+        blocks as before: the binding may be honest and the transition may still seal.
+        """
         s, g = h["sigil"], h["gen"]
-        for w in self.network.witnesses(h["parcel"]["home"]):
-            st = self._status(w, s)
+        home = h["parcel"]["home"]
+        reporters: set = set()
+        others: set = set()
+        answered: set = set()
+        for w in self.network.all_witnesses(home):
+            st = None if w.pk in self.network.down else self._status(w, s)
             if st is None:
                 continue
-            if (st["gen"] == g and st["tid"] not in (None, tid)) or any(
-                    v["gen"] == g and v["tid"] != tid for v in st["votes"]):
-                return True
-        return False
+            answered.add(w.pk)
+            seen = set()
+            if st["gen"] == g and st["tid"] not in (None, tid):
+                seen.add(st["tid"])
+            seen |= {v["tid"] for v in st["votes"] if v["gen"] == g and v["tid"] != tid}
+            if seen:
+                reporters.add(w.pk)
+                others |= seen
+        if not reporters:
+            return False
+        charter = self.network.registry.latest(home)
+        if charter is None or CONTESTED in others:
+            return True
+        here = charter_hash(charter)
+        released = self.released.get(s, {}).get(g, {})
+        if any(released.get(t) != here for t in others):
+            return True
+        silent = set(charter["witnesses"]) - answered
+        return len(reporters) + len(silent) > faults(len(charter["witnesses"]))
 
     def seal(self, header: dict, body: dict, unlocks: dict, only=None) -> list:
         """Seal the inputs of a transition (all of them, or the sigils in ``only``)."""
@@ -1133,6 +1180,7 @@ class Wallet:
             # A consumed sigil can never be signed for again (it is no longer held, and
             # ``spent`` keeps it from being credited): its pledge has nothing left to guard.
             self.pledged.pop(s, None)
+            self.released.pop(s, None)
         for i, o in enumerate(body["outputs"]):
             if model.sigil_of(o) in self.issued:
                 r = model.ref(tid, i)
@@ -1288,6 +1336,14 @@ class Wallet:
         if self.pledged.get(sigil) != pledge:
             return False
         del self.pledged[sigil]
+        # Remember what was released and under which charter: the members answered "no binding" and
+        # none can newly bind it (expiry + skew), so a later report of it by a few members is not
+        # evidence of an honest binding (``_bound_elsewhere``). A rotation or succession since voids it.
+        rec = self.released.setdefault(sigil, {})
+        rec.setdefault(gen, {})[tid] = charter_hash(charter)
+        self.released.move_to_end(sigil)
+        while len(self.released) > self.RELEASED_KEPT:
+            self.released.popitem(last=False)
         return True
 
     # -------------------------------------------------------------- recovery

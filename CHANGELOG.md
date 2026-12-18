@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+- **SPEC §4 rule 3a: a lone late report of a transition the wallet released no longer freezes the coin.** Before authorising a
+  spend with no pledge, the wallet asks the home's members for a binding or vote at its generation for another transition
+  (`Wallet._bound_elsewhere`) and refused on any report, so one faulty member that voted a released transition late (it
+  ignores expiry) froze the coin for good (chaos `--bonds` seed 1 `final-payment-failed`). The wallet now remembers each
+  authorisation it released (`Wallet.released`, kept in `state.json`, with the home's charter hash) and sets a report of
+  such a transition aside when the charter is unchanged, every reported transition is a released one, and the members that
+  reported plus those that did not answer number at most f. A report of any other transition, a contested record, a report
+  under another charter, or more than f reports/silences blocks as before. Safety argument in SPEC §4 rule 3a; the wallet model
+  (`formal/SigilWallet.tla`) gained the rule with `MC_wallet_guard*` and three mutants. What it does not fix: a faulty member
+  that answers STATUS with a transition the wallet never signed still blocks (indistinguishable from an honest binding of a
+  lost authorisation, SPEC §4 rule 3a step 5). `tests/test_byzantine_late_vote.py` now pins the new behaviour and each case
+  that must still block. Chaos on it: `--bonds` seed 1 20 runs, plain seed 3 20 runs and seeds 1-20 once: 0 violations,
+  0 uncertain, 0 `final-payment-failed`.
+
 ### Added
 - Chaos S6 decided by event order: the fault proxies stamp request arrival and reply end in the same sequence as
   the wallets' sweep, release and renewal events, record every authorisation (`unlock.expires`) and every STATUS

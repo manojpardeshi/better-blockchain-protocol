@@ -27,7 +27,7 @@ import os
 import re
 import tempfile
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
@@ -296,6 +296,7 @@ def save(wallet: Wallet, wallet_dir: str) -> None:
         "legacy_keys": sorted(wallet.legacy_keys),
         "spent": sorted(wallet.spent),
         "aborted": wallet.aborted,
+        "released": wallet.released,
         "stamps": {pk: list(v) for pk, v in wallet.stamps.items() if v},
         "stamp_orders": wallet.stamp_orders,
         # What keys.json must hold (public keys only), and whether it was encrypted: a keys.json that
@@ -326,6 +327,24 @@ def load(wallet_dir: str, network, passphrase: str | None = None, *, keys: bool 
     """Load a wallet. ``keys=False`` skips the seeds of an encrypted wallet (no passphrase
     needed): the result can be read but never saved."""
     return _restore(wallet_dir, network, _read_state(wallet_dir), passphrase, keys)
+
+
+def _restore_released(raw) -> OrderedDict:
+    """The released-authorisation record (``Wallet.released``); anything malformed is forgotten,
+    which only means a lone report blocks again (the safe direction). JSON turns generations into strings."""
+    out: OrderedDict = OrderedDict()
+    if not isinstance(raw, dict):
+        return out
+    for s, gens in raw.items():
+        if not isinstance(gens, dict):
+            continue
+        for g, tids in gens.items():
+            if not isinstance(tids, dict) or not str(g).isdigit():
+                continue
+            for t, ch in tids.items():
+                if isinstance(t, str) and isinstance(ch, str):
+                    out.setdefault(s, {}).setdefault(int(g), {})[t] = ch
+    return out
 
 
 def _restore(wallet_dir: str, network, state: dict, passphrase: str | None = None, keys: bool = True) -> Wallet:
@@ -410,6 +429,7 @@ def _restore(wallet_dir: str, network, state: dict, passphrase: str | None = Non
         w.pledged.pop(s, None)
     w.kill_switches = set(state.get("kill_switches", []))
     w.aborted = state.get("aborted", {})
+    w.released = _restore_released(state.get("released", {}))
     w.stamps = defaultdict(list, {pk: list(v) for pk, v in state["stamps"].items()})
     orders = state.get("stamp_orders", {})   # wallets saved before the stamp desk have none
     if not isinstance(orders, dict):
