@@ -790,17 +790,36 @@ uncertain. Evidence: any `violations` or `uncertain` entry keeps the full run di
 writes `evidence/ledger.json` (every vote with its sequence numbers, STATUS answers, authorisations, release events)
 and the wallets' files, names the directory in the result (`kept_dir`) and on stderr (`SAFETY EVIDENCE KEPT`); tested.
 
-*Soak on this head* (wallet.py changed, so the earlier 120 runs do **not** count): 103 plain runs (seed 3: 52, 51
-other seeds once each), 2,781 SIGKILLs, 5,158 operations, 224 pledge releases each ordered by the sharpened check:
-**0 violations, 0 uncertain, 0 anomalies**. Liveness only: `known:swap-unfinishable` 97 entries; `payment-undelivered`
-2 entries in one seed-3 run (`InvalidDossier: deep confirmation failed`, the succession area owned elsewhere, no safety
-consequence; directory kept). Arithmetic: at the old rate of 1 in 130, 0 hits in 103 runs has probability
-(1 - 1/130)^103 = 0.45, so this is **not** evidence the rate fell (about 400 runs would give 0.05). The statistical
-question was not closed by the soak (the loop is resumable: one `--out` per run, 400 not reached because runs took
-1 to 4 minutes each under shared load); what the run adds is that every release is now ordered definitely, so a
-future hit cannot be ambiguous or lose its evidence. Suites: `tests.integration.chaos.test_chaos` + `test_s6_ordering`
-65 tests, 1 skipped, one start-up error (a witness exited while the machine was loaded, `BondsMode.test_control_early_unbond_is_refused`) that
-passes alone; `tests.test_pledge_drop_paths` 13 OK.
+*Soak on this head* (wallet.py changed, so the earlier 120 runs do **not** count): **400 plain runs, 200 of seed 3 and
+the rest spread over 121 distinct seeds (seeds 1 to 121), 10,592 SIGKILLs, 20,125 operations, 800 pledge releases, each
+ordered by the sharpened check: 0 violations, 0 `uncertain`, no `S`-class entry.** By code version: runs 1 to 103 on
+bc3c622; runs 104 to 400 on d332b2a, whose `sigil/` differs from bc3c622 only in two error messages (`network.py`,
+`server.py`) and `desk.py` (stamps, not exercised by plain runs); none on efd976a, which later added the payer
+seal top-up to `wallet.py` (the soak does not cover it). The harness changed twice during the soak (an earlier payer's
+wallet re-presents death proofs on a refused delivery; the seal diagnostic reads each STATUS once), both only in liveness
+reporting. Liveness entries: `known:swap-unfinishable` 394; `payment-undelivered` 4 in two runs (below); one harness
+anomaly (run 170, below). Arithmetic: at the old rate of 1 in 130 the chance of 0 hits in 400 runs is
+(1 - 1/130)^400 = 0.046, so the old rate is rejected at about 95%; a rate of 1 in 400 would still give 0 hits
+about 37% of the time (e^-1), so this bounds the rate (upper 95% bound about 1 in 133), it does not prove it is zero.
+Combined with the path enumeration (one hole found and closed, the original hit's path not proven) this is
+reasoned-plus-statistical evidence, not a proof. Suites: `tests.integration.chaos.test_chaos` +
+`test_s6_ordering` on efd976a, run alone: 73 tests OK, 1 skipped.
+
+*Run 43 (seed 3, `payment-undelivered` x2, `InvalidDossier: deep confirmation failed`).* From the kept stores
+(not the wallets, which the harness does not keep): the home had taken over to v1 by a dead-man succession; a
+swap (fee546, four inputs) died and was aborted, and the release reached only some members. After the takeover three
+of four v1 members hold two coins of the payment's ancestry (gen 1) as contested with the dead swap as a gen-0 candidate;
+one member holds them bound to the payment's seal. The refusal is correct (SPEC §5.4: a contested record is refused
+until someone shows the death proof) and heals only when the wallet that aborted the swap shows its proof. The
+harness asked only the current payer; `test_an_intermediate_payer_cannot_help_but_the_original_aborter_can` pins the
+mechanism (the payer who merely received the coin returns 0, the aborter's `represent_releases(tid, dossier)` heals it) and
+the harness now also asks every other wallet that holds proofs. **Cause: inferred, not proven**: the wallets were gone, so
+I could not show which wallet held the proofs or that the aborter's re-presentation would have healed this very run; a
+harness limitation plus a documented design property (only the aborter holds the proof), not a safety defect. Seed 86
+(run 170): `payment-undelivered` x2, `seal lacks a quorum of valid votes`, with a convicted Byzantine member in the
+seal (`convicted_among` 1 of 4): the payee's policy correctly refuses a seal that is short of a quorum without the
+convicted member's vote; not diagnosed further. Its harness anomaly (`Unreachable ... malformed STATUS reply` from the
+diagnostic itself, a Byzantine member answering differently on a second read) is fixed (one read per member).
 
 **Opt-in chaos modes** (`chaos/mode_tls.py`, `mode_stamps.py`, `mode_bonds.py`; `--tls`, `--stamps`, `--bonds`,
 combinable, default off so every seed of a plain run keeps its meaning; none is drawn by `Config.random`, and each mode
