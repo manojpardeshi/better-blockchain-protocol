@@ -1444,11 +1444,15 @@ class ChaosRun:
                    "members": len(members), "known_charter": ch is not None}
             if ch is not None and len(good - set(conv)) < quorum(len(members)):
                 # Short of a quorum for the payee: what the home's current members hold of it.
+                nows = []
+                for w in rw.network.all_witnesses(seal["constellation"]):
+                    try:  # one read per member: a Byzantine one may answer differently the second time
+                        st = w.status(seal["sigil"])
+                        nows.append([w.pk[:6], st.get("gen"), (st.get("tid") or "")[:8]])
+                    except Exception:  # noqa: BLE001 - diagnosis only
+                        continue
                 row["short"] = {"sigil": seal["sigil"][:8], "gen": seal["gen"], "tid": seal["tid"][:8],
-                                "now": [[w.pk[:6], (st := w.status(seal["sigil"])).get("gen"),
-                                         (st.get("tid") or "")[:8]]
-                                        for w in rw.network.all_witnesses(seal["constellation"])
-                                        if self._safe_status(w, seal["sigil"])]}
+                                "now": nows}
             out.append(row)
         return out
 
