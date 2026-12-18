@@ -575,9 +575,13 @@ not infer that it works.
   is not proven from the log. **Follow-up (head after bc3c622):** the harness now orders S6 by event sequence and
   attributes each vote to the authorisation that created it, keeps the whole run directory on any safety entry, and
   a read of every path that drops or loses a pledge found one hole (a renewal during the release sweep was deleted with
-  the old pledge), fixed fail-closed with a test that fails before. 103 further plain runs (224 pledge releases, each
-  ordered): 0 violations, 0 uncertain; 0 hits in 103 runs is 45% likely at the old 1-in-130 rate, so it still does not
-  show the old hit is gone (VERIFICATION §4c). Modes: `--tls` seeds 1 to 5, `--stamps` 1 to 5, `--bonds` 1 to 5 and `--tls
+  the old pledge), fixed fail-closed with a test that fails before. 400 further plain runs (200 of seed 3, 121 distinct
+  seeds, 800 pledge releases, each ordered; 103 on bc3c622, 297 on d332b2a whose `sigil/` differs only in two error
+  messages and the stamp desk; none on the later payer seal top-up): 0 violations, 0 uncertain. (1 - 1/130)^400 =
+  0.046, so a rate of 1 in 130 is rejected at about 95%; the soak bounds the rate, it does not prove the original hit
+  gone, and that hit's path stays unproven. Run 43 (`payment-undelivered`, deep confirmation refused on a contested record
+  after a succession) is the documented "only the aborter holds the proof" property (inferred, wallets not kept);
+  run 170's seal short of a quorum had a convicted member (correct refusal). VERIFICATION §4c has the detail. Modes: `--tls` seeds 1 to 5, `--stamps` 1 to 5, `--bonds` 1 to 5 and `--tls
   --stamps --bonds` 1 to 10: 0 violations and 0 anomalies in 25 runs. `--bonds` 1 to 5 were all clean (the 19
   `payment-undelivered` once seen on seed 1 did not recur, so no control was needed), and `STAMPS-paid-order-lost`
   did not recur. One non-`known` liveness entry was open when that run ended (`pledge-unsettled` at `--tls` seed 4, above: since found to be a harness bug and fixed) besides **`bond-unclaimed`, seed 9 of

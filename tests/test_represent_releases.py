@@ -111,6 +111,26 @@ class RepresentReleases(unittest.TestCase):
         with self.assertRaisesRegex(InvalidDossier, "deep confirmation failed"):
             Wallet("erin", w.net, w.X).deep_confirm(dossier, [tid])
 
+    def test_an_intermediate_payer_cannot_help_but_the_original_aborter_can(self):
+        """Chaos run-43's shape: alice aborted and spent the coin to bob, bob pays carol. Carol's deep
+        confirmation of bob's payment fails on alice's old record; bob holds no proof for it (he
+        never aborted), alice does, and she can show it against bob's dossier."""
+        w = World()
+        tid = w.pay_and_take_over()
+        w.bob.receive(w.alice.dossier.ancestry([tid]), [model.ref(tid, 0)], deep=False)  # bob did not confirm deeply
+        carol = Wallet("carol", w.net, w.X)
+        refs, outs = w.bob.payment_outputs(w.usd, 100, carol.address())
+        tid2 = w.bob.transact(refs, outs)
+        dossier = w.bob.dossier.ancestry([tid2])
+        with self.assertRaisesRegex(InvalidDossier, "deep confirmation failed"):
+            carol.receive(dossier, [model.ref(tid2, 0)], deep=True)
+        self.assertEqual(w.bob.represent_releases([tid2], dossier), 0)
+        with self.assertRaisesRegex(InvalidDossier, "deep confirmation failed"):
+            carol.receive(dossier, [model.ref(tid2, 0)], deep=True)
+        self.assertEqual(w.alice.represent_releases([tid2], dossier), 1)
+        carol.receive(dossier, [model.ref(tid2, 0)], deep=True)
+        self.assertEqual(carol.balance(w.usd), 100)
+
     def test_the_proof_survives_spending_and_a_saved_wallet(self):
         w = World()
         w.pay_and_take_over()

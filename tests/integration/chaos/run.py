@@ -445,6 +445,13 @@ class ChaosRun:
                     raise
                 # Only the payer holds the death proofs of coins it aborted: show them again.
                 self.ops["releases-represented"] += payer.represent_releases([tid])
+                # A coin of this history may have been aborted by an earlier payer (a payment passed
+                # on): only that wallet holds the proof, and ``represent_releases`` reads (never
+                # writes) the wallet, against the dossier the payee refused.
+                history = self.kept.get(tid) or payer.dossier.ancestry([tid])
+                for other in list(self.wallets.values()):
+                    if other is not payer and other.aborted:
+                        self.ops["releases-represented-by-earlier-payer"] += other.represent_releases([tid], history)
                 payee.receive(self.kept.get(tid) or payer.dossier.ancestry([tid]), refs)
             return True
         except (TypeError, KeyError, AttributeError, IndexError) as e:
@@ -1457,11 +1464,15 @@ class ChaosRun:
                    "members": len(members), "known_charter": ch is not None}
             if ch is not None and len(good - set(conv)) < quorum(len(members)):
                 # Short of a quorum for the payee: what the home's current members hold of it.
+                nows = []
+                for w in rw.network.all_witnesses(seal["constellation"]):
+                    try:  # one read per member: a Byzantine one may answer differently the second time
+                        st = w.status(seal["sigil"])
+                        nows.append([w.pk[:6], st.get("gen"), (st.get("tid") or "")[:8]])
+                    except Exception:  # noqa: BLE001 - diagnosis only
+                        continue
                 row["short"] = {"sigil": seal["sigil"][:8], "gen": seal["gen"], "tid": seal["tid"][:8],
-                                "now": [[w.pk[:6], (st := w.status(seal["sigil"])).get("gen"),
-                                         (st.get("tid") or "")[:8]]
-                                        for w in rw.network.all_witnesses(seal["constellation"])
-                                        if self._safe_status(w, seal["sigil"])]}
+                                "now": nows}
             out.append(row)
         return out
 
