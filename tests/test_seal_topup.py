@@ -182,7 +182,8 @@ class Interleavings(unittest.TestCase):
 
     def test_the_thin_seals_are_memory_only_and_gone_after_a_restart(self):
         from sigil import wallet_store
-        self.assertNotIn("_thin_seals", open(wallet_store.__file__).read())
+        with open(wallet_store.__file__) as f:
+            self.assertNotIn("_thin_seals", f.read())
 
 
 if __name__ == "__main__":
