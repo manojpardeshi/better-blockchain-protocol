@@ -1374,6 +1374,7 @@ class ChaosRun:
                                       "coins": self._resurrected(w)})
             elif not ok:
                 self.liveness.append({"kind": "final-payment-failed", "wallet": name, "error": err,
+                                      "holdings": self._holding_view(w),
                                       "pledges": [{"sigil": s, "gen": g, "tid": t, **self._diagnose(w, s, g, t)}
                                                   for s, (g, t, _e) in self._live_pledges(w).items()]})
         # deliveries of the final payments
@@ -1399,6 +1400,25 @@ class ChaosRun:
             return True
         except Exception:  # noqa: BLE001
             return False
+
+    def _holding_view(self, w: Wallet) -> list:
+        """Per coin of ``w``: what each member of its home holds of the sigil (diagnosis of a refused spend)."""
+        out = []
+        for h in list(w.holdings.values()):
+            said = []
+            try:
+                for m in w.network.all_witnesses(h["parcel"]["home"]):
+                    try:
+                        st = m.status(h["sigil"])
+                        said.append([m.pk[:6], st.get("gen"), (st.get("tid") or "")[:8],
+                                     sorted({(v["gen"], v["tid"][:8]) for v in st.get("votes", ())})])
+                    except Exception as e:  # noqa: BLE001
+                        said.append([m.pk[:6], repr(e)[:40]])
+            except Exception as e:  # noqa: BLE001
+                said.append(repr(e)[:60])
+            out.append({"sigil": h["sigil"][:8], "gen": h["gen"], "pledged": (w.pledged.get(h["sigil"]) or ("",))[:2],
+                        "aborted": h["sigil"] in w.aborted, "members": said})
+        return out
 
     def _seal_view(self, payer: str, payee: str, tid: str) -> list:
         """Per seal of the payment's ancestry: how many votes the payee's policy counts (diagnosis)."""

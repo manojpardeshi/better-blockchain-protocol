@@ -883,8 +883,41 @@ resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about
   `paid` and 269 when one was `quoted`; 672 desk SIGKILLs and 110 desk crash points in the first 22 runs; every settle
   ended with 0 orders left, in about 3 s). Liveness entries: `known:swap-unfinishable` only, plus 28
   `payment-undelivered` in one combined run (workload wallets at the bonded constellation, `seal lacks a quorum of
-  valid votes`; not a stamps payment, not diagnosed here). With one hit in the 19 earlier runs, 28 clean runs would
+  valid votes`; not a stamps payment: diagnosed below). With one hit in the 19 earlier runs, 28 clean runs would
   be expected about 20% of the time even if the cause were still there.
+* **`payment-undelivered` with `seal lacks a quorum of valid votes` on the bonded constellation (`--bonds` seed 1 and
+  the combined mode): diagnosed, mitigated, residual stays.** The kept run directory shows it. The bonded home has
+  four members, one of them the Byzantine `equivocate,always` double: quorum 3. One transition (three inputs) was sealed
+  at 20:30:05 by the Byzantine member and two honest ones while the third honest member, a Rust witness, was being
+  restarted by the harness (its log restarts at 20:30:05; its store holds no binding of any of the three sigils, the
+  other three members' do). The pledge life in the harness is 4 s, so that member could never bind them afterwards (SPEC
+  §5.1). When the payee learnt of the equivocation (the bond claim's proof), the seal held two counted votes of three, and
+  every later payment of that coin's descendants (28 payments, one ancestor) was refused: the documented residual
+  (OPERATOR_TESTNET, "A payment the payee keeps refusing"), which the remedy there, a rotation, cannot clear because the
+  harness never rotates the bonded constellation (a bond names its members). Product or harness: product, a known limit
+  of the strict rule, not a different-validity-rule bug (payer and payee apply the same `verify_seal` with their own
+  convicted sets) and not a stale dossier. A relaxed payee rule (accept `q - c` votes for `c` convicted members, sound if at
+  most `f` members are faulty in all) was rejected: it would accept a seal without a quorum of members not convicted
+  (SPEC §3.6, defence in depth when the bound is broken) and would flip what `tests/test_seal_reinforcement.py` pins.
+  Mitigation (`Wallet.top_up_seals`, `tests/test_seal_topup.py`): a payer keeps a seal that lacks a member's vote and asks
+  the missing members again while the authorisation is live (at its next payment and in `release_expired_pledges`), so a
+  member that was only restarting adds its vote and the seal then survives a conviction. A member away for longer than the
+  authorisation lives still leaves the residual. Chaos on this head: `--bonds` seed 1:
+  `final-payment-failed` (a wallet refused its last payment: `refusing to equivocate: sigil is already bound to another
+  transition`, no pledge held). Attributed, not to the top-up: in the two kept runs with the harness diagnostic the only
+  trace on the coin is a single vote of the Byzantine member for an abandoned transition (no honest member holds a
+  binding), every such run had a `delayed_expiry:ValueError`, and the scenario reproduces deterministically without any
+  top-up (`tests/test_byzantine_late_vote.py`): the held requests are delivered after the pledge was released, the
+  `equivocate` member votes whatever the expiry, and `Wallet._bound_elsewhere` refuses the coin on that one report. A
+  lone vote can never form a seal, so this is safe but one faulty member can freeze a coin (open: counting only reports
+  of more than `f` members would be a change to a safety check, not made here). The top-up is also limited to the
+  authorisation's life with no skew margin and to a held pledge or a completed transition (tests in
+  `tests/test_seal_topup.py`, `Interleavings`). Counts: the final rule 20 `--bonds` seed 1 runs (two in parallel): 0 `payment-undelivered`, 0 violations, 0 S6 entries, 2
+  `final-payment-failed` and one `bond-unclaimed` (not examined); earlier forms of the change 34 runs: 2
+  `final-payment-failed`; 10 control runs on the previous code: none. That is not enough to tell the rates apart; the combined mode seed 1 ten times: 0
+  `payment-undelivered`, 0 violations, 0 anomalies (`known:swap-unfinishable` in four). A control on the previous code
+  (`--bonds` seed 1 ten times) also had none, so **these counts do not show the mitigation changed the chaos rate**: the
+  event was 1 run in 12 before. The unit test shows the mechanism only.
 
 The honest reading: the hit is **not explained**. The windows that can lose a paid order in the product are covered and
 none loses one; the remaining candidates are outside what a one-machine unit sweep reaches (the concurrency of real
