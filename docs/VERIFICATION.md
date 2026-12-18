@@ -902,11 +902,19 @@ resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about
   Mitigation (`Wallet.top_up_seals`, `tests/test_seal_topup.py`): a payer keeps a seal that lacks a member's vote and asks
   the missing members again while the authorisation is live (at its next payment and in `release_expired_pledges`), so a
   member that was only restarting adds its vote and the seal then survives a conviction. A member away for longer than the
-  authorisation lives still leaves the residual. Chaos on this head: `--bonds` seed 1 twenty-four times (two batches, 10 and 14): 0 `payment-undelivered`, 0 violations, 0 anomalies, and one
+  authorisation lives still leaves the residual. Chaos on this head: `--bonds` seed 1:
   `final-payment-failed` (a wallet refused its last payment: `refusing to equivocate: sigil is already bound to another
-  transition`, no pledge held; the same entry once in 10 runs of an earlier form of the change without the aborted-transition
-  guard, and 0 in 10 control runs of the previous code, so **it is not attributed**: a binding with no pledge is the S6
-  family's signature, the harness now records what each member holds of the wallet's coins to pin it); the combined mode seed 1 ten times: 0
+  transition`, no pledge held). Attributed, not to the top-up: in the two kept runs with the harness diagnostic the only
+  trace on the coin is a single vote of the Byzantine member for an abandoned transition (no honest member holds a
+  binding), every such run had a `delayed_expiry:ValueError`, and the scenario reproduces deterministically without any
+  top-up (`tests/test_byzantine_late_vote.py`): the held requests are delivered after the pledge was released, the
+  `equivocate` member votes whatever the expiry, and `Wallet._bound_elsewhere` refuses the coin on that one report. A
+  lone vote can never form a seal, so this is safe but one faulty member can freeze a coin (open: counting only reports
+  of more than `f` members would be a change to a safety check, not made here). The top-up is also limited to the
+  authorisation's life with no skew margin and to a held pledge or a completed transition (tests in
+  `tests/test_seal_topup.py`, `Interleavings`). Counts: the final rule 20 `--bonds` seed 1 runs (two in parallel): 0 `payment-undelivered`, 0 violations, 0 S6 entries, 2
+  `final-payment-failed` and one `bond-unclaimed` (not examined); earlier forms of the change 34 runs: 2
+  `final-payment-failed`; 10 control runs on the previous code: none. That is not enough to tell the rates apart; the combined mode seed 1 ten times: 0
   `payment-undelivered`, 0 violations, 0 anomalies (`known:swap-unfinishable` in four). A control on the previous code
   (`--bonds` seed 1 ten times) also had none, so **these counts do not show the mitigation changed the chaos rate**: the
   event was 1 run in 12 before. The unit test shows the mechanism only.

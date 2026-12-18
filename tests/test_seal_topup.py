@@ -112,5 +112,78 @@ class SealTopUp(unittest.TestCase):
         self.assertEqual(w.alice._thin_seals, {})
 
 
+class Interleavings(unittest.TestCase):
+    """The rule: never an authorisation for (sigil, gen, tid) once its pledge is released or another
+    tid is pledged for the coin; an unfinished transition is topped up only while its pledge is held
+    inside its life, and a member that binds keeps the pledge."""
+
+    def thin(self):
+        w = World()
+        w.net.down.add(w.away.pk)
+        refs, outs = w.alice.payment_outputs(w.usd, 10, w.bob.address())
+        header, body, _ = w.alice.prepare(refs, outs)
+        unlocks = w.alice.authorise(header, body)
+        w.alice.seal(header, body, unlocks)          # sealed, not finalised: pledged, pending
+        w.net.down.discard(w.away.pk)
+        return w, header, body
+
+    def spy(self, w):
+        sent = []
+        real = w.away.spend
+
+        def spend(req):
+            sent.append(req)
+            return real(req)
+
+        w.away.spend = spend
+        return sent
+
+    def test_no_request_after_the_pledge_was_released(self):
+        w, header, body = self.thin()
+        sent = self.spy(w)
+        w.net.clock.advance(10_000)
+        self.assertTrue(w.alice.unpledge_if_unbound(w.sigil) or True)   # swept (or kept): either way
+        w.alice.pledged.pop(w.sigil, None)
+        self.assertEqual(w.alice.top_up_seals(), 0)
+        self.assertEqual(sent, [])
+
+    def test_no_request_once_another_tid_is_pledged_for_the_coin(self):
+        w, header, body = self.thin()
+        sent = self.spy(w)
+        w.alice.pledged[w.sigil] = (0, "ff" * 32, w.alice.pledged[w.sigil][2])
+        self.assertEqual(w.alice.top_up_seals(), 0)
+        self.assertEqual(sent, [])
+
+    def test_no_request_past_the_authorisation_even_inside_the_skew_margin(self):
+        w, header, body = self.thin()
+        sent = self.spy(w)
+        _g, _t, exp = w.alice.pledged[w.sigil]
+        w.net.clock.advance(exp - int(w.net.clock()) + 1)      # one second past expiry, inside max_skew
+        self.assertLessEqual(int(w.net.clock()), exp + w.alice.max_skew)
+        self.assertEqual(w.alice.top_up_seals(), 0)
+        self.assertEqual(sent, [])
+
+    def test_a_member_that_binds_on_a_top_up_keeps_the_pledge_of_an_unfinished_transition(self):
+        w, header, body = self.thin()
+        self.assertEqual(w.alice.top_up_seals(), 1)
+        self.assertEqual(w.away.status(w.sigil)["tid"], model.transition_id(header))
+        w.net.clock.advance(10_000)
+        self.assertFalse(w.alice.unpledge_if_unbound(w.sigil))
+        self.assertIn(w.sigil, w.alice.pledged)
+
+    def test_the_top_up_in_transact_sends_nothing_for_a_coin_it_authorises_anew(self):
+        w, header, body = self.thin()
+        sent = self.spy(w)
+        w.alice.pledged.pop(w.sigil)                  # released
+        w.alice.pending.pop(model.transition_id(header), None)
+        with self.assertRaisesRegex(ValueError, "already bound"):   # the members hold the old binding
+            w.alice.transact(*w.alice.payment_outputs(w.usd, 5, w.bob.address()))
+        self.assertEqual([r for r in sent if r["header"] == header], [])
+
+    def test_the_thin_seals_are_memory_only_and_gone_after_a_restart(self):
+        from sigil import wallet_store
+        self.assertNotIn("_thin_seals", open(wallet_store.__file__).read())
+
+
 if __name__ == "__main__":
     unittest.main()

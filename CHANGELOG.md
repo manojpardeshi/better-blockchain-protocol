@@ -134,10 +134,11 @@ All notable changes to this project are documented in this file. The format is b
   rule is unchanged (a relaxed payee rule was rejected: it would accept a seal without a quorum of members not convicted).
   `Wallet.top_up_seals` makes the payer ask the members that missed a seal to vote again while the authorisation is live (at its
   next `transact`, in `release_expired_pledges`), only for a completed transition or a live pledge, never one aborted
-  (`tests/test_seal_topup.py`, which also pins the residual after expiry). Chaos on this head: 24 `--bonds` seed 1 runs and 10
-  combined seed 1 runs with no `payment-undelivered`; one `final-payment-failed` ("already bound to another transition", no pledge)
-  in 34 runs of the change against none in 10 control runs, not attributed (the harness now records each member's view of the
-  wallet's coins in that entry). These counts do not show the rate fell (1 run in 12 before).
+  (`tests/test_seal_topup.py`, which also pins the residual after expiry). The top-up is limited to the authorisation's life (no skew margin) and to a held pledge or a completed transition. Chaos with the final rule:
+  `--bonds` seed 1 20 runs (and the combined mode 10 runs on the earlier form) with no `payment-undelivered`, violation or S6 entry; 2
+  `final-payment-failed` ("already bound to another transition", no pledge; 2 more in 34 runs of earlier forms, none in 10 control runs),
+  attributed to a Byzantine member's late vote after a `delayed_expiry` scenario, which the wallet refuses on one report
+  (`tests/test_byzantine_late_vote.py`, reproducible without the top-up), and one `bond-unclaimed` (not examined). These counts do not show the rate fell (1 run in 12 before).
 - **Three wallet and witness liveness gaps behind the chaos seed-3 failures** (`payment-undelivered`, `final-payment-failed`,
   `pledge-unsettled`; about one run in seven before; none in 34 runs afterwards, ten of them consecutive on the final code, and seeds 1-10 clean; no safety violation in either case). The
   harness's `last_error` field and a new per-payment seal/registry diagnosis found them:

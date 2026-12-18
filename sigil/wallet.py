@@ -986,7 +986,14 @@ class Wallet:
             # aborted (a death proof moved the coin on a generation) must never gain a binding.
             live = seal is not None and (seal["tid"] in self.dossier.transitions
                                          or (pledge is not None and pledge[:2] == (seal["gen"], seal["tid"])))
-            if not live or now > req["unlock"].get("expires", 0) + self.max_skew:
+            # Strictly inside the authorisation's life on our own clock (no skew margin): a request
+            # sent now is then no later than the original one could have been, so the sweep of
+            # ``unpledge_if_unbound`` (which waits for ``expires + max_skew``) always sees its
+            # binding, and the pledge is held for as long as one could still be made.
+            life = req["unlock"].get("expires", 0)
+            if pledge is not None and pledge[:2] == (seal["gen"], seal["tid"]):
+                life = min(life, pledge[2])
+            if not live or now > life:
                 del self._thin_seals[key]
                 continue
             have = {v["witness"] for v in seal["votes"]}
