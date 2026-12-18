@@ -608,8 +608,11 @@ not infer that it works.
   about 20% of the time, so this is **not evidence the cause is gone**. Not done: the cause; runs on a second machine;
   sweeps that put real TLS and Rust witnesses under the same single-point faults. The same twelve combined runs showed
   `payment-undelivered` (28 entries, one run, `InvalidDossier: seal lacks a quorum of valid votes`, workload wallets at
-  the bonded constellation, not a stamps payment): the one seen before on `--bonds` seed 1, reproduced; not
-  diagnosed here.
+  the bonded constellation, not a stamps payment): the one seen before on `--bonds` seed 1, reproduced. Diagnosed
+  afterwards (VERIFICATION §4c): one three-input transition was sealed by the Byzantine member and two honest ones while
+  the third honest member restarted; with the harness's 4 s pledge life it could never bind, and once the payee knew
+  the equivocation proof the seal had two counted votes of three for ever, on a home the harness never rotates (the
+  documented residual below). Mitigated, not removed (`Wallet.top_up_seals`).
 * **Disk exhaustion (found by chaos, fixed; no longer open).** A local 56-minute chaos run
   recorded no safety violation, but seed 1 often ended with `final-payment-failed`: two Python
   members of the five-witness constellation held no vote for the last payments. Root cause: their
@@ -644,7 +647,9 @@ not infer that it works.
   still contested and never sealed; a witness now binds to the lone survivor under the ADOPT
   rule (Python and Rust, SPEC §5.2; golden vectors extended). Residual: a home that never
   rotated whose missing honest member is past its authorisation expiry stays refused until a
-  rotation (OPERATOR_TESTNET, "A payment the payee keeps refusing"); the rotation and succession TLA+ models and proofs now contain the lone-survivor rule
+  rotation (OPERATOR_TESTNET, "A payment the payee keeps refusing"; it was seen in chaos on the bonded constellation,
+  which the harness never rotates, and the payer now asks the members that missed a seal to vote again while their
+  authorisation is live, `Wallet.top_up_seals`, which narrows the window without closing it); the rotation and succession TLA+ models and proofs now contain the lone-survivor rule
   (VERIFICATION §1b, §1c; the rebuilt tlapm caveat there applies). A fourth, rare finding of the same
   runs (one in about 130), `S6-release-despite-prior-vote`, is **pre-existing** and was only
   partly closed by the charter refresh; the wallet now fails closed on a failed refresh, a

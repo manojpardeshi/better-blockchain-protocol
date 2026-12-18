@@ -317,7 +317,11 @@ what it does and what an operator can do when it cannot.
   version never rotated and the members that missed the vote are past the authorisation's expiry
   (they cannot bind any more): the home has to rotate to a new version first (`rotate`, members
   adopt the binding), then the payee retries `receive`. A payer or payee that does not know the
-  proof is not affected.
+  proof is not affected. The payer lowers the odds: it keeps a seal that lacks a member's vote and
+  asks that member again at its next payment and in `release_expired_pledges` while the
+  authorisation lives (`Wallet.top_up_seals`), so a member that was only restarting still adds its
+  vote. A home that cannot rotate (a bonded one: a bond names its members) and a member away for
+  longer than the authorisation (default 600 s) leave the payment refused.
 - **"deep confirmation failed"** after a dead-man takeover of the payer's home. If a coin's release
   never reached the standby committee, the successor holds the record contested. Only the payer
   has the death proof; its wallet keeps it after spending and shows it again before handing a

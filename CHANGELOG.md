@@ -111,6 +111,19 @@ All notable changes to this project are documented in this file. The format is b
   private CA it reported "no reachable auditor of this bond" and no bond could be claimed over TLS (found by
   the chaos harness's `--tls --bonds` run; regression test `BondCliTlsAuditorTests`).
 - `Wallet.unpledge_if_unbound` learns the newest charter (`refresh_charters`) before its all-member STATUS sweep: a wallet that had missed a rotation freed a pledge after asking only the retired members (chaos `S6-release-despite-prior-vote`, once in about 130 runs; `tests/test_review_fixes.py`).
+- **A seal one vote short after a conviction, on a home that cannot rotate (chaos `--bonds` and `--tls --stamps --bonds` seed 1:
+  `payment-undelivered`, `seal lacks a quorum of valid votes`).** Root cause (kept run directory): a three-input transition of
+  the four-member bonded home was sealed by the Byzantine member and two honest ones while the third honest member restarted;
+  its authorisation (4 s in the harness) expired before that member came back, so it could never bind; once the payee knew the
+  equivocation proof the seal had two counted votes of three for ever, and 28 later payments descending from it were refused.
+  The documented residual (OPERATOR_TESTNET) applies and the remedy, a rotation, is off for the bonded constellation. The strict
+  rule is unchanged (a relaxed payee rule was rejected: it would accept a seal without a quorum of members not convicted).
+  `Wallet.top_up_seals` makes the payer ask the members that missed a seal to vote again while the authorisation is live (at its
+  next `transact`, in `release_expired_pledges`), only for a completed transition or a live pledge, never one aborted
+  (`tests/test_seal_topup.py`, which also pins the residual after expiry). Chaos on this head: 24 `--bonds` seed 1 runs and 10
+  combined seed 1 runs with no `payment-undelivered`; one `final-payment-failed` ("already bound to another transition", no pledge)
+  in 34 runs of the change against none in 10 control runs, not attributed (the harness now records each member's view of the
+  wallet's coins in that entry). These counts do not show the rate fell (1 run in 12 before).
 - **Three wallet and witness liveness gaps behind the chaos seed-3 failures** (`payment-undelivered`, `final-payment-failed`,
   `pledge-unsettled`; about one run in seven before; none in 34 runs afterwards, ten of them consecutive on the final code, and seeds 1-10 clean; no safety violation in either case). The
   harness's `last_error` field and a new per-payment seal/registry diagnosis found them:

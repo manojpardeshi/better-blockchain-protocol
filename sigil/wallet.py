@@ -184,6 +184,9 @@ class Wallet:
         # locked to exactly sig(pk) for one of them is ours (each address had its own key).
         self.legacy_keys: set[str] = set()
         self.spent: set[str] = set()          # sigils we held and consumed: never credited again
+        # seal key -> request of a seal that holds fewer votes than the home has members, kept until
+        # the authorisation expires: ``top_up_seals`` asks the members that missed it (memory only).
+        self._thin_seals: OrderedDict[str, dict] = OrderedDict()
         self.auto_prune = True                # pay() drops history it no longer needs (see prune)
         self.auto_settle = True               # completed transitions are SETTLEd at their homes (SPEC §5.7)
         self.kill_switches: set[str] = set()  # sigils of kill-switch parcels (multi-party transitions)
@@ -621,6 +624,7 @@ class Wallet:
         """
         now = int(self.clock())
         freed, retried = [], set()
+        self.top_up_seals()
         for s, (_g, tid, exp) in list(self.pledged.items()):
             if s not in self.pledged:
                 continue
@@ -936,6 +940,7 @@ class Wallet:
             try:
                 seals.append(request_seal(self.network, req, self._stamp_for, self.policy.convicted))
                 self.note_seals(seals[-1:])
+                self._note_thin(seals[-1], req)
             except SealFailed as e:
                 self.note_votes(e.votes + e.conflicts)
                 # Go on with the other inputs, and fail at the end: binding the inputs we can
@@ -950,6 +955,68 @@ class Wallet:
         for seal in seals:
             self.dossier.add_seal(seal)
         return seals
+
+    THIN_KEPT = 64   # seals ``top_up_seals`` keeps track of
+
+    def _note_thin(self, seal: dict, req: dict) -> None:
+        """Remember a seal that some member of its version did not vote for yet."""
+        ch = self.network.registry.charter(seal["constellation"], seal["version"])
+        if ch is None or len(seal["votes"]) >= len(ch["witnesses"]):
+            return
+        self._thin_seals[model.seal_key(seal["sigil"], seal["tid"])] = req
+        while len(self._thin_seals) > self.THIN_KEPT:
+            self._thin_seals.popitem(last=False)
+
+    def top_up_seals(self) -> int:
+        """Ask the members that missed a seal of ours to vote while their authorisation is live.
+
+        A seal is valid with a quorum, but a quorum that needed a member's vote later convicted
+        of equivocation (SPEC §3.6) is no seal for a holder that knows the proof, and a member that
+        missed the vote cannot bind once the authorisation expired (SPEC §5.1): on a home that
+        never rotates the payment is then refused for ever (chaos ``--bonds`` seed 1). A member
+        that was only restarting is back within the authorisation's life, so the missing votes
+        are collected here, member by member, never replacing a vote already in the seal.
+        Returns the number of votes added. Best effort, bounded, memory only.
+        """
+        added, now = 0, int(self.clock())
+        for key, req in list(self._thin_seals.items()):
+            seal = self.dossier.seals.get(key)
+            pledge = self.pledged.get(req["sigil"])
+            # Only for a transition we still stand behind: completed, or our live pledge. One we
+            # aborted (a death proof moved the coin on a generation) must never gain a binding.
+            live = seal is not None and (seal["tid"] in self.dossier.transitions
+                                         or (pledge is not None and pledge[:2] == (seal["gen"], seal["tid"])))
+            if not live or now > req["unlock"].get("expires", 0) + self.max_skew:
+                del self._thin_seals[key]
+                continue
+            have = {v["witness"] for v in seal["votes"]}
+            new = []
+            for w in self.network.witnesses(req["home"]):
+                if w.pk in have:
+                    continue
+                r = dict(req)
+                stamp = self._stamp_for(w)
+                if stamp is not None:
+                    r["stamp"] = stamp
+                try:
+                    v = w.spend(r)
+                except Rejected:
+                    continue
+                if (verify_vote(v) and v["sigil"] == seal["sigil"] and v["tid"] == seal["tid"]
+                        and v["gen"] == seal["gen"] and v["constellation"] == seal["constellation"]
+                        and v["version"] == seal["version"]):
+                    new.append(v)
+            if new:
+                fuller = dict(seal, votes=seal["votes"] + [{"witness": v["witness"], "time": v["time"],
+                                                           "sig": v["sig"]} for v in new])
+                if verify_seal(fuller, self.network.registry):
+                    self.dossier.seals[key] = fuller
+                    added += len(new)
+                    self.note_seals([fuller])
+            ch = self.network.registry.charter(seal["constellation"], seal["version"])
+            if ch is None or len(have) + len(new) >= len(ch["witnesses"]):
+                del self._thin_seals[key]
+        return added
 
     # The most seals one receipt may ask the home's witnesses to vote for again.
     REINFORCE_MAX = 32
@@ -1111,6 +1178,7 @@ class Wallet:
         # Witnesses attest only sigils and a body hash. Validate what that hash
         # commits to before any owner signature or irreversible binding leaves.
         check_transfer_values(self.dossier, refs, outputs)
+        self.top_up_seals()   # members that missed an earlier seal of ours are back by now, perhaps
         header, body, _ = self.prepare(refs, outputs, memo)
         unlocks = self.authorise(header, body, extra_unlocks)
         try:
