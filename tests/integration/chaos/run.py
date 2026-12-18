@@ -45,7 +45,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 
-from sigil import Wallet, locks, model
+from sigil import Wallet, locks, model, wallet_store
 from sigil.charter import Registry, charter_hash, faults, quorum
 from sigil.proofs import verify_vote
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
@@ -362,7 +362,7 @@ class ChaosRun:
                             reply["in_release_roster"] = reply["client_pk"] in expected[reply["role"]]
                     self.released.append(invariants.ReleasedPledge(
                         sigil, pledge[0], pledge[1], cur["version"] if cur else 0,
-                        began, ended, began_clock, ended_clock, _w.max_skew,
+                        began, ended, began_clock, ended_clock, _w.max_skew, expires=pledge[2],
                         status_sweep=sweep))
                     self.faults["pledges-released"] += 1
                     hook = getattr(_w, "_chaos_on_release", None)
@@ -1681,13 +1681,55 @@ class ChaosRun:
             self.result["diagnostic_notes"] = [line[:300] for line in self.notes[-40:]]
             if len(self.notes) > 40:
                 self.result["diagnostic_notes_omitted"] = len(self.notes) - 40
+        # A safety finding must never lose its evidence, whatever flags the run had: the whole run
+        # directory (witness stores, logs) is kept, and the observer's ledger and the wallets' files are
+        # written into it first.
+        safety = bool(self.violations or self.uncertain)
+        if safety:
+            self.result["kept_dir"] = self.tmp
+            self.result["evidence"] = self._write_evidence()
+            print(f"SAFETY EVIDENCE KEPT: seed {self.cfg.seed}: {self.tmp}", file=sys.stderr, flush=True)
         try:
             self.c.teardown()
         finally:
             failed = self.violations or self.anomalies or [x for x in self.liveness
                                                           if not x["kind"].startswith("known:")]
-            if not self.keep and not (failed and os.environ.get("SIGIL_CHAOS_KEEP_FAILED")):
+            if not safety and not self.keep and not (failed and os.environ.get("SIGIL_CHAOS_KEEP_FAILED")):
                 shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_evidence(self) -> dict:
+        """Dump the observer's ledger and every wallet into ``<run dir>/evidence``; returns what was written."""
+        out = os.path.join(self.tmp, "evidence")
+        written: dict = {"dir": out}
+        try:
+            os.makedirs(out, exist_ok=True)
+            obs = self.obs
+            with obs.lock:
+                ledger = {
+                    "released": [asdict(r) for r in self.released],
+                    "violations": self.violations, "uncertain": self.uncertain,
+                    "votes": [{"seen_order": obs.vote_seen.get(k), "existed_by_order": obs.vote_window.get(k), **v}
+                              for k, v in obs.votes.items()],
+                    "status_log": [{"pk": k[0], "sigil": k[1], "in": a, "out": b, "held": sorted(map(list, h))}
+                                   for k, rows in obs.status_log.items() for a, b, h in rows],
+                    "requests": [{"pk": k[0], "sigil": k[1], "tid": k[2], "in": a, "out": b, "expires": e, "status": st}
+                                 for k, rows in obs.req_log.items() for a, b, e, st in rows],
+                    "order_ns": obs.order_ns, "notes": obs.notes[-200:],
+                }
+            with open(os.path.join(out, "ledger.json"), "w") as f:
+                json.dump(ledger, f, indent=1, default=str)
+            written["ledger"] = "ledger.json"
+        except Exception as e:  # noqa: BLE001 - evidence collection must not hide the finding
+            written["ledger_error"] = repr(e)
+        wallets = {}
+        for name, w in list(getattr(self, "wallets", {}).items()):
+            try:
+                wallet_store.save(w, os.path.join(out, "wallets", name))
+                wallets[name] = "saved"
+            except Exception as e:  # noqa: BLE001
+                wallets[name] = f"not saved: {e!r}"
+        written["wallets"] = wallets
+        return written
 
 
 def summarize(results: list) -> dict:

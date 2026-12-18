@@ -572,7 +572,12 @@ not infer that it works.
   (`Rejected('witness not active')` from a successor-committee member that never activated, in 2 seed-3 runs where the succession did not complete) was a **harness bug**, now fixed (the operator client lacked the verified local chain, so a give-up left the successor members unretired; a restart racing the retirement could revive one; VERIFICATION §4c); `pledge-unsettled` once at `--tls` seed 4 after a failed succession was also a harness bug (the harness abandoned a successor some standby members had signed, which SPEC §5.5 says must be completed; the wallet's fail-closed release was correct). Both reproduced deterministically in `test_chaos.FailedSuccession`; plain seed 3 20 runs and `--tls` seeds 3 and 4 three runs each afterwards: none recurred; state and operator guidance for a halted home are in SPEC §5.5; one `uncertain` entry `S6-vote-order-uncertain` in one run (five records, one release): the vote was first observed
   after the owner's renewed authorisation and the wallet's own STATUS sweep showed no vote at any of the five
   members, and the clock has one-second resolution, so the order is consistent with a legitimate later vote but
-  is not proven from the log. Modes: `--tls` seeds 1 to 5, `--stamps` 1 to 5, `--bonds` 1 to 5 and `--tls
+  is not proven from the log. **Follow-up (head after bc3c622):** the harness now orders S6 by event sequence and
+  attributes each vote to the authorisation that created it, keeps the whole run directory on any safety entry, and
+  a read of every path that drops or loses a pledge found one hole (a renewal during the release sweep was deleted with
+  the old pledge), fixed fail-closed with a test that fails before. 103 further plain runs (224 pledge releases, each
+  ordered): 0 violations, 0 uncertain; 0 hits in 103 runs is 45% likely at the old 1-in-130 rate, so it still does not
+  show the old hit is gone (VERIFICATION §4c). Modes: `--tls` seeds 1 to 5, `--stamps` 1 to 5, `--bonds` 1 to 5 and `--tls
   --stamps --bonds` 1 to 10: 0 violations and 0 anomalies in 25 runs. `--bonds` 1 to 5 were all clean (the 19
   `payment-undelivered` once seen on seed 1 did not recur, so no control was needed), and `STAMPS-paid-order-lost`
   did not recur. One non-`known` liveness entry was open when that run ended (`pledge-unsettled` at `--tls` seed 4, above: since found to be a harness bug and fixed) besides **`bond-unclaimed`, seed 9 of

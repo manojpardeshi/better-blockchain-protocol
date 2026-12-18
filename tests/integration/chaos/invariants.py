@@ -24,6 +24,7 @@ can be resolved to the inputs it consumes), and which process emitted which vote
 """
 
 import threading
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -48,6 +49,7 @@ class ReleasedPledge:
     reauthorised_order: int | None = None
     reauthorised_clock: int | None = None
     status_sweep: dict | None = None
+    expires: int | None = None      # the released authorisation's expiry (a later one is a renewal)
 
 
 def _vote_key(v: dict) -> tuple:
@@ -61,6 +63,13 @@ class Observer:
         self.vote_seen: dict[tuple, int] = {}        # first observation in the event order
         self.registry_broadcasts: dict[tuple, dict] = {}  # (cid, version) -> first post-install registry broadcast
         self.order = 0
+        # Event ordering finer than the one-second wall clock: ``order`` is one sequence number
+        # shared by the proxies (request arrival, reply end) and the wallets (sweep start,
+        # release, renewal); ``order_ns`` is the monotonic clock at the same instant, for logs.
+        self.order_ns: dict[int, int] = {}
+        self.vote_window: dict[tuple, int] = {}      # vote key -> earliest sequence number at which it existed
+        self.status_log: dict[tuple, list] = defaultdict(list)   # (pk, sigil) -> [(in, out, {(gen, tid)})]
+        self.req_log: dict[tuple, list] = defaultdict(list)      # (pk, sigil, tid) -> [(in, out, expires, http status or None)]
         self.headers: dict[str, dict] = {}          # tid -> header (from SPEND / MIRROR requests)
         self.expires: dict[tuple, int] = {}         # (sigil, tid) -> latest unlock.expires requested
         self.emitted: dict[str, set] = defaultdict(set)   # proxy name -> vote keys it relayed from its process
@@ -114,6 +123,7 @@ class Observer:
         """Order a wallet event against votes observed by the fault proxies."""
         with self.lock:
             self.order += 1
+            self.order_ns[self.order] = time.monotonic_ns()
             return self.order
 
     def record_registry_broadcast(self, cid: str, version: int, body_hash: str) -> None:
@@ -132,10 +142,17 @@ class Observer:
         with self.lock:
             self.headers.setdefault(tid, header)
 
-    def record(self, source: str, method: str, req, status, rep) -> None:
+    def record(self, source: str, method: str, req, status, rep, t_in: int | None = None) -> None:
+        """``t_in``: the sequence number taken (``mark``) when the proxy received the request."""
         with self.lock:
             self.methods[method] += 1
             self.replies[f"{method}:{status}"] += 1
+        t_out = self.mark()
+        if t_in is None:
+            t_in = t_out
+        pk = self.pk_of.get(source)
+        if pk is not None and isinstance(req, dict):
+            self._log_exchange(pk, method, req, rep, t_in, t_out, status)
         for tap in self.taps:
             try:
                 tap(source, method, req, status, rep)
@@ -156,12 +173,42 @@ class Observer:
             found: list = []
             self._scan(req, found)
             for v in found:
-                self.add_vote(v)
+                if self.add_vote(v):
+                    self._window(v, t_in)   # it existed before this request reached the witness
         if rep is not None:
             found = []
             self._scan(rep, found)
             for v in found:
-                self.add_vote(v, source)
+                if self.add_vote(v, source):
+                    self._window(v, t_out)  # it existed when this reply left the witness
+
+    def _window(self, v: dict, upper: int) -> None:
+        """Keep the earliest sequence number at which the vote is known to have existed."""
+        with self.lock:
+            k = _vote_key(v)
+            if k not in self.vote_window or upper < self.vote_window[k]:
+                self.vote_window[k] = upper
+
+    def _log_exchange(self, pk: str, method: str, req: dict, rep, t_in: int, t_out: int, status) -> None:
+        """Keep what orders a vote's creation: every authorisation that reached the witness, and
+        every STATUS answer (a vote absent from one was created after it was read)."""
+        try:
+            if method == "spend":
+                r = req.get("request")
+                sigil, exp = r["sigil"], r["unlock"]["expires"]
+                if isinstance(exp, int) and not isinstance(exp, bool):
+                    with self.lock:
+                        self.req_log[(pk, sigil, transition_id(r["header"]))].append((t_in, t_out, exp, status))
+            elif method == "status" and rep is not None and status == 200:
+                st = rep.get("ok") if isinstance(rep, dict) else None
+                if isinstance(st, dict) and isinstance(st.get("votes"), list):
+                    held = {(v["gen"], v["tid"]) for v in st["votes"] if isinstance(v, dict)}
+                    if st.get("tid") is not None:
+                        held.add((st.get("gen"), st["tid"]))
+                    with self.lock:
+                        self.status_log[(pk, req["sigil"])].append((t_in, t_out, held))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return
 
     # ------------------------------------------------------------ analysis
 
@@ -183,6 +230,51 @@ class Observer:
             if verify_seal(seal, registry):
                 out[(seal["sigil"], seal["gen"])][seal["tid"]].append((seal["constellation"], seal["version"]))
         return out
+
+
+def _last_absent_read(reads, v: dict, existed: int | None) -> int | None:
+    """Sequence number at which the witness was last *asked* for the sigil and its answer held no
+    vote or binding for the vote's (gen, tid), before the vote was first seen to exist. The answer
+    reflects the witness's state at some instant after the request arrived, so the vote was
+    created later than this number."""
+    best = None
+    for t_in, _t_out, held in reads:
+        if existed is not None and t_in >= existed:
+            continue
+        if (v["gen"], v["tid"]) in held:
+            continue
+        if best is None or t_in > best:
+            best = t_in
+    return best
+
+
+def _ordered_verdict(v: dict, r, absent_read: int | None, existed: int | None, requests) -> str:
+    """Order one vote against one released pledge by event sequence, not wall clock.
+
+    ``legitimate``: the vote was created after the wallet's own STATUS sweep began (a STATUS read
+    of the same witness that began after the sweep started did not hold it), by a request that
+    carried a *renewed* authorisation of the same transition (an expiry beyond the released one),
+    which the wallet signed after the release. ``violation``: created after the sweep began and no
+    renewed authorisation reached the witness in the window, so the only authorisation it could
+    have been created under is the released one. ``unknown``: no read after the sweep began.
+    """
+    if absent_read is None or absent_read < r.sweep_started_order or existed is None:
+        return "unknown"
+    # Created in (absent_read, existed]: by a SPEND whose reply came back after absent_read and
+    # whose request arrived before the vote was first seen.
+    window = [q for q in requests if q[0] < existed and (q[1] > absent_read) and q[3] in (200, None)]
+    if r.reauthorised_order is not None and r.expires is None:
+        return "unknown"
+    renewed = [q for q in window if r.reauthorised_order is not None and q[2] > r.expires
+               and q[0] > r.reauthorised_order]
+    if any(q[3] == 200 for q in renewed):
+        if isinstance(v["time"], int) and r.reauthorised_clock is not None and \
+                v["time"] < r.reauthorised_clock - r.max_skew - 1:
+            return "violation"   # signed before the renewal existed, whatever carried it
+        return "legitimate"
+    if renewed or not window:
+        return "unknown"         # a renewed request may have made it, or nothing is attributable
+    return "violation"
 
 
 def check(obs: Observer, registry, *, honest: set, clocked: set, released: list, final_status: dict,
@@ -263,6 +355,10 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
     rel = defaultdict(list)
     for r in released:
         rel[(r.sigil, r.gen, r.tid)].append(r)
+    with obs.lock:
+        vote_window = dict(obs.vote_window)
+        status_log = {k: list(x) for k, x in obs.status_log.items()}
+        req_log = {k: list(x) for k, x in obs.req_log.items()}
     for v in votes:
         k = (v["sigil"], v["gen"], v["tid"])
         if v["witness"] not in honest or v["witness"] not in clocked:
@@ -271,11 +367,14 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
         for r in rel[k]:
             if not isinstance(v["version"], int) or v["version"] < r.version:
                 continue
+            existed = vote_window.get(_vote_key(v), seen)
+            absent_read = _last_absent_read(status_log.get((v["witness"], v["sigil"]), ()), v, existed)
             detail = {"witness": v["witness"], "sigil": v["sigil"], "gen": v["gen"],
                       "tid": v["tid"], "time": v["time"], "version": v["version"],
                       "vote_constellation": v["constellation"],
                       "operator_registry_broadcast": broadcasts.get((v["constellation"], v["version"])),
-                      "release_version": r.version, "vote_seen_order": seen,
+                      "release_version": r.version, "vote_seen_order": seen, "vote_existed_by_order": existed,
+                      "absent_status_read_order": absent_read,
                       "sweep_started_order": r.sweep_started_order, "released_order": r.released_order,
                       "sweep_started_clock": r.sweep_started_clock, "released_clock": r.released_clock,
                       "reauthorised_order": r.reauthorised_order, "reauthorised_clock": r.reauthorised_clock,
@@ -297,6 +396,15 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
                     v["time"] > r.reauthorised_clock + r.max_skew + 1):
                 # Definitely signed after the owner renewed this same tid.
                 continue
+            verdict = _ordered_verdict(v, r, absent_read, existed,
+                                       req_log.get((v["witness"], v["sigil"], v["tid"]), ()))
+            if verdict == "legitimate":
+                continue
+            if verdict == "violation":
+                violations.append({"kind": "S6-vote-after-pledge-release", "ordering": "sequence", **detail})
+                break
+            # No STATUS read of this witness is known after the sweep started: fall back to the
+            # signed one-second clock, whose margins leave some orders unproven.
             if (isinstance(v["time"], int) and
                     v["time"] > r.released_clock + r.max_skew + 1 and
                     (r.reauthorised_clock is None or

@@ -37,6 +37,7 @@ import io
 import json
 import os
 import random
+import shutil
 import tempfile
 import threading
 import time
@@ -405,6 +406,9 @@ class ChaosCase(unittest.TestCase):
         base.update(over)
         cfg = Config(seed=seed, **base)
         run = ChaosRun(cfg, log=_log)
+        # A run that records a safety finding keeps its directory (that is the point); the tests that
+        # provoke findings on purpose remove it themselves.
+        self.addCleanup(shutil.rmtree, run.tmp, True)
         self.addCleanup(run.finish)
         run.setup()
         return run
