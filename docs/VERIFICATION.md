@@ -339,6 +339,11 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_wallet_crash_mutant` | `SigilWallet.tla` | library `Wallet.pay` (no save between authorise and the first request): bug W7 | as `MC_wallet` | **violated (expected)** | — |
 | `MC_wallet_expiry_mutant`, `…_status_mutant`, `…_noproof_mutant` | `SigilWallet.tla` | unpledge without expiry / trusting one member's STATUS / abort without a death proof | as `MC_wallet` | **violated (expected)** | — |
 | `MC_wallet_witness`, `…_witness2` | `SigilWallet.tla` | non-vacuity: a payment completes after an abort / after an expired pledge is dropped | as `MC_wallet` | **violated (expected)** | — |
+| `MC_wallet_guard` | `SigilWallet.tla` | **rule 3a** (`Wallet._bound_elsewhere` with the release record), library saves (a crash loses the pledge), no swaps: `GuardSound` (no signing after an answering honest member showed a transition that holds a seal), `GuardNoLive` (nor one the wallet has not released), `OneComplete`; the adversary picks up to *f* silent members and which Byzantine members answer | n=4 q=3 (1 Byz), 3 tids, gens 0..1, TTL 2, time 0..5 + FOREVER | hold | 113,482 |
+| `MC_wallet_guard_cli` | `SigilWallet.tla` | as above with the CLI's save points, plus `NoSelfEquiv`, `UnpledgeSound`, `AbortSound` | as `MC_wallet_guard` | hold | 1,141 |
+| `MC_wallet_guard_swap` | `SigilWallet.tla` | as `MC_wallet_guard` with a swap (a counter-party can send a released header again, leaving a stale record after a crash): `GuardSound` and `OneComplete` | 3 tids (1 swap) | hold | 700,071 |
+| `MC_wallet_guard_margin_mutant`, `…_norecord_mutant`, `…_nocheck_mutant` | `SigilWallet.tla` | set aside up to *f*+1 reports (`GuardSound`); set aside any transition without a release record (`GuardNoLive`); no check at all, library saves (`GuardSound`) | as `MC_wallet_guard(_swap)` | **violated (expected)** | — |
+| `MC_wallet_guard_stale_witness`, `…_pass_witness` | `SigilWallet.tla` | the residual (a stale record after a re-signed swap header: `GuardNoLive` fails, `GuardSound` holds); non-vacuity: the exception is used | as above | **violated (expected)** | — |
 
 What the rotation model covers (SPEC §5.4): FREEZE then ADOPT over two charter
 versions with evidence logs (bind/release entries), the **contested** state,
@@ -928,8 +933,9 @@ resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about
   binding), every such run had a `delayed_expiry:ValueError`, and the scenario reproduces deterministically without any
   top-up (`tests/test_byzantine_late_vote.py`): the held requests are delivered after the pledge was released, the
   `equivocate` member votes whatever the expiry, and `Wallet._bound_elsewhere` refuses the coin on that one report. A
-  lone vote can never form a seal, so this is safe but one faulty member can freeze a coin (open: counting only reports
-  of more than `f` members would be a change to a safety check, not made here). The top-up is also limited to the
+  lone vote can never form a seal, so this was safe but one faulty member could freeze a coin. **Partly resolved by SPEC §4
+  rule 3a** (see "Wallet rule 3a" below): a report of a transition the wallet itself released is set aside, under the same
+  charter, when the members that reported plus those that did not answer are at most `f`; every other report still blocks. The top-up is also limited to the
   authorisation's life with no skew margin and to a held pledge or a completed transition (tests in
   `tests/test_seal_topup.py`, `Interleavings`). Counts: the final rule 20 `--bonds` seed 1 runs (two in parallel): 0 `payment-undelivered`, 0 violations, 0 S6 entries, 2
   `final-payment-failed` and one `bond-unclaimed` (not examined); earlier forms of the change 34 runs: 2

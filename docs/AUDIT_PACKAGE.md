@@ -622,6 +622,16 @@ not infer that it works.
   the third honest member restarted; with the harness's 4 s pledge life it could never bind, and once the payee knew
   the equivocation proof the seal had two counted votes of three for ever, on a home the harness never rotates (the
   documented residual below). Mitigated, not removed (`Wallet.top_up_seals`).
+* **One faulty member freezing a coin through a late vote (chaos `--bonds` seed 1 `final-payment-failed`): partly resolved.**
+  A member that votes a released transition late (it ignores authorisation expiry) made `Wallet._bound_elsewhere` refuse the
+  coin on that single report, for good (`tests/test_byzantine_late_vote.py`). SPEC §4 rule 3a now sets a report aside only for
+  a transition the wallet itself released, under the charter current at the release, when the reporting members plus the
+  silent ones number at most *f*; the argument is in the SPEC and the rule is in the wallet model (`MC_wallet_guard*`, with
+  mutants; the TLAPS proofs are untouched, the wallet model has none). **Still open:** a faulty member that answers STATUS
+  with a binding or vote for a transition the wallet never signed blocks the coin as before (it cannot be told from an honest
+  member bound by an authorisation the wallet lost; STATUS carries no authorisation to check), and so does a report of a
+  released transition after a rotation or succession, or while *f* members report and one is silent. Nothing here changes a
+  seal rule: at most one transition per `(sigil, generation)` can be sealed whatever the wallet signs (SPEC §8 Lemma 1).
 * **Disk exhaustion (found by chaos, fixed; no longer open).** A local 56-minute chaos run
   recorded no safety violation, but seed 1 often ended with `final-payment-failed`: two Python
   members of the five-witness constellation held no vote for the last payments. Root cause: their
