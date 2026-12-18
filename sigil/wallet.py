@@ -991,7 +991,7 @@ class Wallet:
             # ``unpledge_if_unbound`` (which waits for ``expires + max_skew``) always sees its
             # binding, and the pledge is held for as long as one could still be made.
             life = req["unlock"].get("expires", 0)
-            if pledge is not None and pledge[:2] == (seal["gen"], seal["tid"]):
+            if seal is not None and pledge is not None and pledge[:2] == (seal["gen"], seal["tid"]):
                 life = min(life, pledge[2])
             if not live or now > life:
                 del self._thin_seals[key]

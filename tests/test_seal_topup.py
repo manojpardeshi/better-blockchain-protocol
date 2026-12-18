@@ -180,6 +180,12 @@ class Interleavings(unittest.TestCase):
             w.alice.transact(*w.alice.payment_outputs(w.usd, 5, w.bob.address()))
         self.assertEqual([r for r in sent if r["header"] == header], [])
 
+    def test_a_pruned_seal_is_forgotten_without_error(self):
+        w, header, body = self.thin()
+        w.alice.dossier.seals.clear()
+        self.assertEqual(w.alice.top_up_seals(), 0)
+        self.assertEqual(w.alice._thin_seals, {})
+
     def test_the_thin_seals_are_memory_only_and_gone_after_a_restart(self):
         from sigil import wallet_store
         with open(wallet_store.__file__) as f:
