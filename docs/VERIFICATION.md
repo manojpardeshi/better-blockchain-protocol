@@ -344,6 +344,12 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_wallet_guard_swap` | `SigilWallet.tla` | as `MC_wallet_guard` with a swap (a counter-party can send a released header again, leaving a stale record after a crash): `GuardSound` and `OneComplete` | 3 tids (1 swap) | hold | 700,071 |
 | `MC_wallet_guard_margin_mutant`, `…_norecord_mutant`, `…_nocheck_mutant` | `SigilWallet.tla` | set aside up to *f*+1 reports (`GuardSound`); set aside any transition without a release record (`GuardNoLive`); no check at all, library saves (`GuardSound`) | as `MC_wallet_guard(_swap)` | **violated (expected)** | — |
 | `MC_wallet_guard_stale_witness`, `…_pass_witness` | `SigilWallet.tla` | the residual (a stale record after a re-signed swap header: `GuardNoLive` fails, `GuardSound` holds); non-vacuity: the exception is used | as above | **violated (expected)** | — |
+| `MC_wallet_evid` | `SigilWallet.tla` | **rule 3b** (STATUS evidence, home evidence-required): the adversary also picks the evidence a Byzantine member attaches (valid only for a transition the wallet really signed, invalid, or none) and honest members that hold a sealed transition as a checkpointed record have none (`CkptOn`): `FabNeverBlocks` (reports of invented transitions alone never stop a signature, every member answering), `GuardSound`, `GuardNoLive`, `OneComplete` | as `MC_wallet_guard` | hold | 113,482 |
+| `MC_wallet_evid_transition` | `SigilWallet.tla` | the default posture (evidence read, not required: an evidence-less report blocks): `GuardSound`, `GuardNoLive`, `OneComplete` | as `MC_wallet_guard` | hold | 113,482 |
+| `MC_wallet_evid_residual_witness` | `SigilWallet.tla` | **the residual**: without `evidence_required` a Byzantine member claiming "unavailable" for an invented tid blocks the wallet (`FabNeverBlocks` fails) | as `MC_wallet_guard` | **violated (expected)** | — |
+| `MC_wallet_evid_noverify_mutant` | `SigilWallet.tla` | the guard ignores evidence validity: an invented tid blocks (`FabNeverBlocks`) | as `MC_wallet_guard` | **violated (expected)** | — |
+| `MC_wallet_evid_legacy_mutant`, `…_nocount_mutant` | `SigilWallet.tla` | `evidence_required` while an honest member holds a binding without evidence (a home not yet migrated): a live honest binding is set aside (`GuardNoLive`); evidence-less reports set aside without counting toward the margin, with the sealed transition checkpointed everywhere (`GuardSound`) | as `MC_wallet_guard` | **violated (expected)** | — |
+| `MC_wallet_evid_pass_witness` | `SigilWallet.tla` | non-vacuity: with evidence required a report is set aside and the wallet signs | 2 tids | **violated (expected)** | — |
 
 What the rotation model covers (SPEC §5.4): FREEZE then ADOPT over two charter
 versions with evidence logs (bind/release entries), the **contested** state,
@@ -958,11 +964,32 @@ resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about
   transition", and no `delayed_expiry:ValueError` in the twenty `--bonds` runs (the signature of the late vote before); the
   only liveness entries were the known `swap-unfinishable` (8, 5 and 17 runs of the three groups). That is a negative result
   from 60 runs against a rate of about 1 in 12 before: it is evidence, not proof, and the unit test is the mechanism. **Not
-  fixed:** a faulty member that answers STATUS with a binding or vote for a transition the wallet *never signed* still blocks
-  the coin, because a lone report of an unknown transition may come from an honest member bound by an authorisation the wallet
-  lost (SPEC §4 rule 3a, step 5); closing it needs STATUS to carry the authorisation so the wallet can check its own signature
-  and expiry (a witness-side format change, not made). A report of a released transition after a rotation or succession also
-  blocks, as does `f` reports with one silent member.
+  fixed by 3a:** a faulty member that answers STATUS with a binding or vote for a transition the wallet *never signed* still
+  blocked the coin, because a lone report of an unknown transition may come from an honest member bound by an authorisation the
+  wallet lost (SPEC §4 rule 3a, step 5). A report of a released transition after a rotation or succession also blocks, as does
+  `f` reports with one silent member.
+  **Wallet rule 3b (SPEC §4, §5.3), STATUS evidence.** A witness now returns, with a STATUS for a generation (`{sigil, gen}`),
+  the owner authorisation that bound each transition it shows there: the `bind` entry its record log has always held
+  (so no store schema or migration; a checkpointed record has no log and reports none, never an invented one). The wallet
+  verifies it as a witness would at binding. A report with valid evidence blocks as before; one whose evidence does not
+  verify is dropped and kept in `Wallet.false_reports` (proof of a faulty member); one with no evidence blocks by default and,
+  for a home the owner declares evidence-required (`cli evidence --require`, `Wallet.evidence_required`), is set aside under
+  rule 3a's count. The argument, with its assumptions, is in SPEC §4 rule 3b. Evidence: `tests/test_status_evidence.py`
+  (fabricated binding and vote, with none, bad-signature, wrong-tid, wrong-generation and another coin's evidence, no longer
+  freeze a coin and a payment completes; a genuine lost pledge still blocks in every posture, also with one honest member
+  bound among f fabricators for n = 4 and 7; invalid evidence is never counted; evidence-less blocks until required; replay
+  of a returned authorisation before and after a release; wire cases, an older-format reply, a Python store restarted and a
+  legacy record without a log), `tests/integration/chaos/test_chaos.py::StatusEvidence` (real Rust and Python daemons, a
+  Byzantine double that fabricates STATUS, a genuinely lost pledge on real daemons), Rust `tests/status_evidence.rs` (the
+  stored authorisation, restart, legacy record, bad `gen`, cap and scan bound), golden vectors regenerated with STATUS cases
+  (a binding, a released vote, contested candidates, an ADOPTed record, a checkpointed record, bad `gen`) and 24 wire cases
+  twin-compared, the differential fuzzer and the `witness_ops` fuzz checker (every returned authorisation is valid for what it
+  names), and the wallet model (`MC_wallet_evid*`, table above). **Residual, stated plainly:** at the default posture a faulty
+  member that claims "unavailable" still freezes the coin (an honest older witness has no evidence either), so closing the
+  freeze needs the owner to require evidence of a home once all of its members run the new build; an evidence-required home with
+  an honest member that has not been upgraded can have a live binding set aside (the wallet may then sign a second transition
+  while the first may still seal: no second seal, Lemma 1, but possibly neither completes until a death proof). The standby
+  members' STATUS (`bindings`, rule 3's check before releasing a pledge) carries no evidence and is unchanged.
 
 The honest reading: the hit is **not explained**. The windows that can lose a paid order in the product are covered and
 none loses one; the remaining candidates are outside what a one-machine unit sweep reaches (the concurrency of real

@@ -281,7 +281,13 @@ pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
         .iter()
         .zip(found)
         .filter_map(|((g, t), a)| {
-            a.map(|a| obj([("gen", Json::Int(*g)), ("tid", Json::str(t)), ("auth", a.clone())]))
+            a.map(|a| {
+                obj([
+                    ("gen", Json::Int(*g)),
+                    ("tid", Json::str(t)),
+                    ("auth", a.clone()),
+                ])
+            })
         })
         .take(MAX_STATUS_AUTHS)
         .collect()
@@ -1072,7 +1078,9 @@ impl Witness {
             Some(Json::Int(g)) if (0..(1i128 << 62)).contains(g) => Some(*g),
             Some(_) => {
                 return (
-                    Err(Error::BadRequest("gen must be an integer below 2**62".into())),
+                    Err(Error::BadRequest(
+                        "gen must be an integer below 2**62".into(),
+                    )),
                     0,
                 )
             }

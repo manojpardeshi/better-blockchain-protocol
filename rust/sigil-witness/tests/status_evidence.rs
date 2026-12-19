@@ -5,9 +5,12 @@
 use sigil_witness::charter::Registry;
 use sigil_witness::crypto::KeyPair;
 use sigil_witness::json::{obj, Json};
+use sigil_witness::model::transition_id;
 use sigil_witness::store::Store;
 use sigil_witness::testkit::{genesis, spend_request};
-use sigil_witness::witness::{system_clock, Error, Witness, MAX_STATUS_AUTHS};
+use sigil_witness::witness::{
+    status_auths, system_clock, Error, Record, Witness, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
+};
 
 struct TempDir(std::path::PathBuf);
 
@@ -87,13 +90,16 @@ fn a_status_for_a_generation_carries_the_stored_authorisation() {
         assert_eq!(st.get(k), plain.get(k), "{k}");
     }
     let other = w.status_at(&s, Some(&Json::Int(1))).0.unwrap();
-    assert_eq!(other.get("auths"), Some(&Json::Arr(vec![])), "nothing at gen 1");
+    assert_eq!(
+        other.get("auths"),
+        Some(&Json::Arr(vec![])),
+        "nothing at gen 1"
+    );
     let unknown = w
         .status_at(&Json::str("nope"), Some(&Json::Int(0)))
         .0
         .unwrap();
     assert_eq!(unknown.get("auths"), Some(&Json::Arr(vec![])));
-    assert!(MAX_STATUS_AUTHS >= 1);
 
     // The evidence is the log, so it survives a restart.
     w.store.close();
@@ -168,7 +174,11 @@ fn a_record_without_a_stored_authorisation_reports_none() {
         .status_at(&Json::str(&sigil), Some(&Json::Int(0)))
         .0
         .unwrap();
-    assert_eq!(st.get("tid"), Some(&Json::str(&tid)), "still reports the binding");
+    assert_eq!(
+        st.get("tid"),
+        Some(&Json::str(&tid)),
+        "still reports the binding"
+    );
     assert_eq!(st.get("votes"), Some(&Json::Arr(vec![vote])));
     assert_eq!(
         st.get("auths"),
@@ -176,4 +186,50 @@ fn a_record_without_a_stored_authorisation_reports_none() {
         "evidence unavailable, never invented"
     );
     w.store.close();
+}
+
+#[test]
+fn a_reply_carries_at_most_the_cap_and_reads_a_bounded_log() {
+    // A record with many bindings and votes at one generation (what ADOPT evidence from a
+    // Byzantine predecessor can build): the reply holds MAX_STATUS_AUTHS entries, in report order,
+    // found among the first MAX_STATUS_SCAN bind entries.
+    let sigil = "ab".repeat(32);
+    let mk = |k: usize| {
+        obj([
+            (
+                "inputs",
+                Json::Arr(vec![Json::Arr(vec![Json::str(&sigil), Json::Int(0)])]),
+            ),
+            ("body", Json::str(format!("{k:064x}"))),
+        ])
+    };
+    let n = MAX_STATUS_SCAN + 10;
+    let mut rec = Record::default();
+    for k in 0..n {
+        let h = mk(k);
+        rec.log.push(obj([
+            ("kind", "bind".into()),
+            ("gen", Json::Int(7)), // the key is a hint ADOPT keeps as received: never trusted
+            ("auth", obj([("header", h.clone())])),
+        ]));
+        rec.votes.push(obj([
+            ("gen", Json::Int(0)),
+            ("tid", Json::str(transition_id(&h))),
+        ]));
+    }
+    let out = status_auths(&sigil, &rec, 0);
+    assert_eq!(out.len(), MAX_STATUS_AUTHS);
+    for (k, a) in out.iter().enumerate() {
+        assert_eq!(a.get("tid"), Some(&Json::str(transition_id(&mk(k)))));
+    }
+    // A vote whose authorisation is beyond the scanned prefix has no entry: "unavailable".
+    let late = Record {
+        log: rec.log.clone(),
+        votes: vec![obj([
+            ("gen", Json::Int(0)),
+            ("tid", Json::str(transition_id(&mk(n - 1)))),
+        ])],
+        ..Record::default()
+    };
+    assert!(status_auths(&sigil, &late, 0).is_empty());
 }

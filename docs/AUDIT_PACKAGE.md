@@ -622,16 +622,24 @@ not infer that it works.
   the third honest member restarted; with the harness's 4 s pledge life it could never bind, and once the payee knew
   the equivocation proof the seal had two counted votes of three for ever, on a home the harness never rotates (the
   documented residual below). Mitigated, not removed (`Wallet.top_up_seals`).
-* **One faulty member freezing a coin through a late vote (chaos `--bonds` seed 1 `final-payment-failed`): partly resolved.**
+* **One faulty member freezing a coin through a late vote or a fabricated report (chaos `--bonds` seed 1 `final-payment-failed`): resolved for evidence-required homes, partly resolved by default.**
   A member that votes a released transition late (it ignores authorisation expiry) made `Wallet._bound_elsewhere` refuse the
-  coin on that single report, for good (`tests/test_byzantine_late_vote.py`). SPEC §4 rule 3a now sets a report aside only for
-  a transition the wallet itself released, under the charter current at the release, when the reporting members plus the
-  silent ones number at most *f*; the argument is in the SPEC and the rule is in the wallet model (`MC_wallet_guard*`, with
-  mutants; the TLAPS proofs are untouched, the wallet model has none). **Still open:** a faulty member that answers STATUS
-  with a binding or vote for a transition the wallet never signed blocks the coin as before (it cannot be told from an honest
-  member bound by an authorisation the wallet lost; STATUS carries no authorisation to check), and so does a report of a
-  released transition after a rotation or succession, or while *f* members report and one is silent. Nothing here changes a
-  seal rule: at most one transition per `(sigil, generation)` can be sealed whatever the wallet signs (SPEC §8 Lemma 1).
+  coin on that single report, for good (`tests/test_byzantine_late_vote.py`). SPEC §4 rule 3a sets a report aside for a
+  transition the wallet itself released, under the charter current at the release, when the reporting members plus the
+  silent ones number at most *f*. Rule 3b (STATUS evidence, `tests/test_status_evidence.py`, chaos `StatusEvidence` on real
+  daemons) closes the other half: witnesses return the owner authorisation behind a binding or vote, the wallet checks it, drops a
+  report whose evidence does not verify and keeps it (`Wallet.false_reports`), and for a home declared evidence-required
+  (`cli evidence --require`) sets an evidence-less report aside under the same count. The argument is SPEC §4 rule 3b; the wallet
+  model has it (`MC_wallet_evid*`, mutants and the residual; the TLAPS proofs are untouched, the wallet model has none).
+  **Still open:** (1) at the default posture a faulty member that claims "unavailable" (no evidence) for an invented transition
+  blocks the coin as before, because an honest member of an older build has no evidence either; (2) an evidence-required home
+  with an honest member not yet upgraded can have that member's live binding set aside, so the wallet may sign a second
+  transition while the first may still seal (no second seal, but possibly neither completes until a death proof); (3) the
+  evidence read is capped (4 authorisations per reply, the first 64 `bind` entries of a log), so a record padded beyond that
+  returns none for the surplus; (4) a report of a released transition after a rotation or succession, or while *f* members
+  report and one is silent, still blocks; (5) the standby members' STATUS (rule 3's release check) carries no evidence. Nothing
+  here changes a seal rule: at most one transition per `(sigil, generation)` can be sealed whatever the wallet signs (SPEC §8
+  Lemma 1).
 * **Disk exhaustion (found by chaos, fixed; no longer open).** A local 56-minute chaos run
   recorded no safety violation, but seed 1 often ended with `final-payment-failed`: two Python
   members of the five-witness constellation held no vote for the last payments. Root cause: their

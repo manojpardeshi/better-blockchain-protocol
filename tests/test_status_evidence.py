@@ -208,14 +208,20 @@ class EvidenceOnTheWire(unittest.TestCase):
             with self.assertRaises(TypeError):
                 sc.members[0].status(sc.sigil, bad)
 
-    def test_at_most_four_entries(self):
-        sc = Scene(4)
-        _t, deliver, _ = sc.authorise()
-        deliver(sc.members)
-        rec = sc.members[0].records[sc.sigil]
-        for k in range(6):   # junk votes at the generation: only tids with a stored authorisation get an entry
-            rec.votes.append({**rec.votes[0], "tid": f"{k:064x}"})
-        self.assertEqual(len(status_auths(sc.sigil, rec, 0)), 1)
+    def test_at_most_the_cap_and_a_bounded_scan(self):
+        # A record with many bindings and votes at one generation (what ADOPT evidence from a
+        # Byzantine predecessor can build): MAX_STATUS_AUTHS entries, in report order, found among the
+        # first MAX_STATUS_SCAN bind entries; the entry's own ``gen`` key is a hint nobody trusts.
+        from sigil import model
+        from sigil.witness import MAX_STATUS_AUTHS, MAX_STATUS_SCAN, Record
+        sigil = "ab" * 32
+        hs = [{"inputs": [[sigil, 0]], "body": f"{k:064x}"} for k in range(MAX_STATUS_SCAN + 10)]
+        rec = Record(log=[{"kind": "bind", "gen": 7, "auth": {"header": h}} for h in hs],
+                     votes=[{"gen": 0, "tid": model.transition_id(h)} for h in hs])
+        out = status_auths(sigil, rec, 0)
+        self.assertEqual([a["tid"] for a in out], [model.transition_id(h) for h in hs[:MAX_STATUS_AUTHS]])
+        late = Record(log=rec.log, votes=[{"gen": 0, "tid": model.transition_id(hs[-1])}])
+        self.assertEqual(status_auths(sigil, late, 0), [])      # beyond the scanned prefix: unavailable
 
     def test_an_old_witness_without_gen_support_is_asked_the_plain_question(self):
         sc = Scene(4)

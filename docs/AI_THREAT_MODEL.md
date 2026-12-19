@@ -322,6 +322,13 @@ timing maximises how often this happens.
 **Mitigation:**
 * **Done on main:** seal settlement of CONTESTED records (the BUG-2 fix proposed
   here and landed independently in `91269ff`/`eca6edd`, Python and Rust).
+* **Done (SPEC §4 rules 3a and 3b):** the wallet no longer takes a STATUS *report* of a binding or vote at face value.
+  A witness returns the owner-signed authorisation behind what it shows (`STATUS {sigil, gen}` adds `auths`), the wallet
+  verifies its own signature, a fabricated report cannot carry valid evidence and is dropped (and kept as
+  `Wallet.false_reports`), and a report of a transition the wallet released itself is set aside under a count of at most
+  *f*. This answers a lying STATUS that *invents* a binding. It does not make STATUS authoritative about what is *not* bound
+  (the release check of rule 3 still needs every member), and at the default posture a faulty member that claims "no
+  evidence" still blocks a coin until the owner requires evidence of that home (`cli evidence --require`).
 * **P2:** do not treat STATUS as authoritative for liveness decisions. For rule 3,
   prefer re-authorising the *same* tid over signing a new one, and keep the pledge
   unless the owner holds signed evidence (a death proof).
