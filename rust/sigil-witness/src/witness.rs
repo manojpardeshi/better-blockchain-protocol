@@ -212,7 +212,7 @@ pub fn authorises(
 /// The `(gen, tid)` a `bind` log entry binds, read from its own authorisation (never from the
 /// entry's `gen` key, which ADOPT keeps as it received it), or `None` (`witness._bind_key`).
 /// Entries in a log were verified when they were kept: this derives, it checks no signature.
-fn bind_key(sigil: &str, entry: &Json) -> Option<(i128, String)> {
+pub(crate) fn bind_key(sigil: &str, entry: &Json) -> Option<(i128, String)> {
     if entry.get("kind").and_then(Json::as_str) != Some("bind") {
         return None;
     }
@@ -1610,7 +1610,7 @@ impl Witness {
                     .map(StampKey::public_json)
                     .unwrap_or(Json::Null),
             ),
-            ("features", Json::Arr(vec![Json::str("checkpoint")])),
+            ("features", Json::Arr(vec![Json::str("checkpoint"), Json::str("evidence")])),
             ("desk", self.desk.clone().unwrap_or(Json::Null)),
         ])
     }

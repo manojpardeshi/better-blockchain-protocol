@@ -3,7 +3,7 @@
 //! ```text
 //! sigil-witness keygen  --out key.json
 //! sigil-witness genesis --name orion --keys k1.pub k2.pub k3.pub k4.pub --out registry.json \
-//!                       [--committee m1.pub m2.pub m3.pub m4.pub --dead-man SECONDS]
+//!                       [--committee m1.pub m2.pub m3.pub m4.pub --dead-man SECONDS] [--evidence]
 //! sigil-witness init-store --key key.json --registry registry.json --constellation <cid> \
 //!                       --store data.redb [--adopt] [--stamps]
 //! sigil-witness init-store --standby --key key.json --registry registry.json --constellation <cid> \
@@ -104,6 +104,9 @@ enum Cmd {
         /// Successor committee public keys (SPEC 5.5).
         #[arg(long, num_args = 1..)]
         committee: Vec<String>,
+        /// Declare that every member serves STATUS evidence (SPEC 3.7, 4 rule 3b); only if all do.
+        #[arg(long)]
+        evidence: bool,
         /// Dead-man period in seconds (with --committee).
         #[arg(long)]
         dead_man: Option<i64>,
@@ -339,7 +342,8 @@ fn main() {
             out,
             committee,
             dead_man,
-        } => genesis(&name, &keys, &out, &committee, dead_man),
+            evidence,
+        } => genesis(&name, &keys, &out, &committee, dead_man, evidence),
         Cmd::InitStore {
             key,
             registry,
@@ -504,6 +508,7 @@ fn genesis(
     out: &str,
     committee: &[String],
     dead_man: Option<i64>,
+    evidence: bool,
 ) -> Result<(), String> {
     let pks = keys
         .iter()
@@ -547,6 +552,11 @@ fn genesis(
         })?;
         if let Json::Obj(m) = &mut body {
             m.insert("successor".into(), succ);
+        }
+    }
+    if evidence {
+        if let Json::Obj(m) = &mut body {
+            m.insert("evidence".into(), Json::Bool(true));
         }
     }
     let cid = constellation_id(&body);
