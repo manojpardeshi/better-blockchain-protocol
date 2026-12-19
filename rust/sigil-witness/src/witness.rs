@@ -1610,7 +1610,10 @@ impl Witness {
                     .map(StampKey::public_json)
                     .unwrap_or(Json::Null),
             ),
-            ("features", Json::Arr(vec![Json::str("checkpoint"), Json::str("evidence")])),
+            (
+                "features",
+                Json::Arr(vec![Json::str("checkpoint"), Json::str("evidence")]),
+            ),
             ("desk", self.desk.clone().unwrap_or(Json::Null)),
         ])
     }

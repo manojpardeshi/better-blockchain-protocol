@@ -960,7 +960,10 @@ impl Standby {
             ("dead", Json::Bool(self.dead_locked(&st))),
             ("frozen", Json::Bool(false)),
             ("stamps", Json::Null),
-            ("features", Json::Arr(vec![Json::str("checkpoint"), Json::str("evidence")])),
+            (
+                "features",
+                Json::Arr(vec![Json::str("checkpoint"), Json::str("evidence")]),
+            ),
         ])
     }
 }
