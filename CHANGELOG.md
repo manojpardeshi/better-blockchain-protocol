@@ -21,8 +21,10 @@ All notable changes to this project are documented in this file. The format is b
   aside under rule 3a's count (at most f members that reported or are silent). Operators: upgrade every witness (Python and
   Rust) of a constellation before anyone requires evidence of it; nothing else to do (no store step). The wallet model gained
   the rule (`MC_wallet_evid*`: reports of invented tids never block, safety invariants hold; mutants and the residual are
-  caught); the chaos Byzantine double gained `fabricate` and `fabricate_bad` STATUS behaviours. The safety argument is in
-  SPEC §4 rule 3b; nothing changes how a seal is formed.
+  caught); the chaos Byzantine double gained `fabricate` and `fabricate_bad` STATUS behaviours (in the default modes; chaos
+  wallets require evidence of every home). The safety argument is in SPEC §4 rule 3b; nothing changes how a seal is formed.
+  Chaos on it: `--bonds` seed 1 20 runs, plain seed 3 20 runs, plain seeds 1-20 once: 0 violations, 0 uncertain, 0 anomalies,
+  no `final-payment-failed`.
 - **SPEC §4 rule 3a: a lone late report of a transition the wallet released no longer freezes the coin.** Before authorising a
   spend with no pledge, the wallet asks the home's members for a binding or vote at its generation for another transition
   (`Wallet._bound_elsewhere`) and refused on any report, so one faulty member that voted a released transition late (it

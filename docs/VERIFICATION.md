@@ -990,6 +990,13 @@ resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about
   an honest member that has not been upgraded can have a live binding set aside (the wallet may then sign a second transition
   while the first may still seal: no second seal, Lemma 1, but possibly neither completes until a death proof). The standby
   members' STATUS (`bindings`, rule 3's check before releasing a pledge) carries no evidence and is unchanged.
+  Chaos on this head (real Rust and Python daemons, the Byzantine double now also `fabricate` / `fabricate_bad` in the default
+  modes, wallets with every home evidence-required): `--bonds` seed 1 twenty times, plain seed 3 twenty times and plain seeds 1
+  to 20 once: **0 violations, 0 uncertain (S6), 0 anomalies** in all 60 runs, no `final-payment-failed` and no "already bound
+  to another transition"; the only liveness entries were the known `swap-unfinishable` (36 entries in the seed 3 runs, 13
+  in seeds 1 to 20) and, in one `--bonds` run, `payment-undelivered` (`InvalidDossier: seal lacks a quorum of valid votes`, the
+  documented residual above). The seed 3 and seeds 1 to 20 logs hold 96 lines of a wallet dropping a report whose evidence did
+  not verify, so the fabricating member was really answering. Not a proof: a negative result from 60 runs.
 
 The honest reading: the hit is **not explained**. The windows that can lose a paid order in the product are covered and
 none loses one; the remaining candidates are outside what a one-machine unit sweep reaches (the concurrency of real
