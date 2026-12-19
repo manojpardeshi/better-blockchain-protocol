@@ -225,9 +225,11 @@ class Wallet:
         # released (SPEC §4 rule 3), with the home's charter at that moment. Only these may be
         # outvoted by a short report in ``_bound_elsewhere``; forgetting one is the safe direction.
         self.released: OrderedDict[str, dict] = OrderedDict()
-        # Homes whose members are all known to serve STATUS evidence (SPEC §4 rule 3b): a report of a
+        # Homes the holder declares evidence-required (SPEC §4 rule 3b), in addition to the homes whose
+        # charter says so (``evidence: true``, SPEC §3.7, which needs no setting here): a report of a
         # binding or vote that carries none is then set aside under the same count as rule 3a. Off by
-        # default: until every member of a home is upgraded, an honest member may have none.
+        # default for a charter without the flag: until every member of a home is upgraded, an honest
+        # member may have none.
         self.evidence_required: set[str] = set()
         # Reports a member made that its own evidence disproves (bounded, newest last, memory only).
         self.false_reports: list[dict] = []

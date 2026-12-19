@@ -206,6 +206,8 @@ class Cluster:
                   "--port", str(w["port"])]
         if w.get("listen", self.host) not in ("127.0.0.1", "::1", "localhost"):
             common.append("--insecure-http")  # a non-loopback test bind: plain HTTP must be asked for
+        if w["kind"] == "rust_old":   # a build from before a protocol change (SIGIL_OLD_WITNESS_BIN), for compatibility tests
+            return [*self.wrap, os.environ["SIGIL_OLD_WITNESS_BIN"], *common, *w["args"]]
         if w["kind"] == "rust":
             return [*self.wrap, RUST_BIN, *common, *w["args"]]
         return [*self.wrap, sys.executable, "-m", "sigil.witnessd", *common, *w["args"]]
@@ -221,6 +223,8 @@ class Cluster:
         else:
             cmd += (["--adopt"] if "--adopt" in w["args"] else []) + (
                 ["--stamps"] if "--stamps" in w["args"] and "--init-stamps" not in w["args"] else [])
+        if w["kind"] == "rust_old":
+            return [os.environ["SIGIL_OLD_WITNESS_BIN"], *cmd]
         if w["kind"].startswith("rust"):   # "rust", and the mutated binaries "rustm:<name>"
             return [RUST_BIN, *cmd]
         return [sys.executable, "-m", "sigil.witnessd", *cmd]

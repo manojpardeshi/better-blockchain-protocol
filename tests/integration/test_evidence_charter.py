@@ -9,9 +9,11 @@ the flag (an older build ignores unknown charter keys) still pays, as before.
 import os
 import subprocess
 import sys
+import unittest
 
 from sigil.charter import serves_evidence
-from sigil.server import RemoteNetwork, RemoteWitness
+from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness
+from sigil.wallet import Wallet
 from tests.integration.compat_harness import RUST_BIN, requires_rust, witnessd
 from tests.integration.harness import MIXED, IntegrationCase
 
@@ -65,3 +67,35 @@ class EvidenceCharterTests(IntegrationCase):
         for i in new:
             c.witnesses[i]["pending"] = False
         return c.urls(new)
+
+
+@requires_rust
+@unittest.skipUnless(os.environ.get("SIGIL_OLD_WITNESS_BIN"),
+                     "set SIGIL_OLD_WITNESS_BIN to a Rust witness built before the evidence flag (e.g. commit 9bf00b4)")
+class AgainstAnOlderDaemon(IntegrationCase):
+    """A new wallet against a witness and a standby member of the build before this change."""
+
+    def test_a_flagged_home_with_an_older_member_and_an_older_standby(self):
+        c = self.c
+        R, idx = c.constellation("oldmix", ["rust"] * 4, committee=["rust"] * 4, dead_man=3600, start=False,
+                                 evidence=True)
+        old_w, old_s = idx[0], [i for i, w in enumerate(c.witnesses) if w.get("role") == "standby"][0]
+        for i in (old_w, old_s):
+            c.witnesses[i]["kind"] = "rust_old"       # the pre-change binary serves this member
+        c.start_all(idx + [i for i, w in enumerate(c.witnesses) if w.get("role") == "standby"])
+        urls = c.urls(idx)
+        self.write_directory({R: urls})
+        # the older witness already serves witness evidence; the older standby member ignores `gen` and sends none
+        # (the wallet then reads its claims as having no evidence, which holds the pledge as before)
+        st = RemoteWitness(urls[0]).status("00" * 32, 0)
+        self.assertEqual(st["auths"], [])
+        sb = RemoteStandby(c.url(old_s)).status("00" * 32, 0)
+        self.assertEqual(sb, {"bindings": []})
+        # a flagged charter is accepted by the older daemons (they ignore the key) and the new wallet reads their
+        # replies: the standby's has no evidence for the claim, which holds a pledge as before
+        surls = [c.url(i) for i, w in enumerate(c.witnesses) if w.get("role") == "standby"]
+        net = RemoteNetwork({R: urls}, committees={R: surls}, timeout=10)
+        self.assertTrue(serves_evidence(net.registry.latest(R)))
+        wallet = Wallet("alice", net, R)
+        reply = wallet._status(RemoteStandby(c.url(old_s)), "00" * 32, 0)
+        self.assertEqual(reply, {"bindings": []})
