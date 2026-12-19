@@ -5,7 +5,7 @@
 //! {"op":"init","registry":{..},"cid":"..","py_seed":"<hex>"}       -> {"ok":true}
 //! {"op":"spend","now":N,"args":[request]}                           -> outcome
 //! {"op":"release","now":N,"args":[sigil, proof]}                    -> outcome
-//! {"op":"status","now":N,"args":[sigil]}                            -> outcome
+//! {"op":"status","now":N,"args":[sigil, gen?]}                      -> outcome
 //! {"op":"canonical","args":[text]}       -> {"ok": canonical text} | {"error":"bad_request"}
 //! outcome = {"ok":x} | {"error":"conflict","vote":v} | {"error":"rejected","message":m}
 //!         | {"error":"bad_request"} | {"error":"panic","message":m}
@@ -94,7 +94,7 @@ fn main() {
                 }
                 "spend" => outcome(w.as_ref().expect("init first").spend(&arg(0)).0),
                 "release" => outcome(w.as_ref().expect("init first").release(&arg(0), &arg(1)).0),
-                "status" => outcome(w.as_ref().expect("init first").status(&arg(0)).0),
+                "status" => outcome(w.as_ref().expect("init first").status_at(&arg(0), args.get(1)).0),
                 "canonical" => match arg(0).as_str().map(|t| parse(t.as_bytes())) {
                     Some(Ok(v)) => obj([("ok", Json::Str(v.canonical_string()))]),
                     _ => obj([("error", Json::str("bad_request"))]),

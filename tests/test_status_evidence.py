@@ -1,0 +1,251 @@
+"""STATUS evidence: a faulty member cannot freeze a coin by inventing a binding (SPEC §4 rule 3b).
+
+Rule 3a only set aside reports of transitions the wallet itself released. A member could still
+*fabricate* a binding or vote for a transition nobody signed, and the wallet could not tell that
+from an honest member bound by an authorisation it had lost. Witnesses now return, with a STATUS
+for a generation (``{sigil, gen}``), the owner authorisation behind each binding or vote they
+report (``auths``), and the wallet verifies it: valid evidence = a real authorisation exists and
+the report blocks as before; evidence that does not verify = a faulty member, the report counts
+for nothing; no evidence blocks unless the home is in ``Wallet.evidence_required``, where it is
+set aside under rule 3a's count (at most f members that reported or are silent).
+"""
+
+import unittest
+
+from sigil import Network, Wallet
+from sigil.charter import faults, quorum
+from sigil.witness import CONTESTED, status_auths
+from tests.adversary import fabricator
+
+
+class Scene:
+    """A home of ``n`` members (``byz``: index -> witness class), alice with one coin."""
+
+    def __init__(self, n=4, byz=None, required=False):
+        self.net = Network()
+        self.X = self.net.create_constellation("x", n, byzantine=byz or {})
+        self.members = self.net.all_witnesses(self.X)
+        self.alice, self.bob = Wallet("alice", self.net, self.X), Wallet("bob", self.net, self.X)
+        self.usd = self.alice.issue("USD", 100)
+        h = next(iter(self.alice.holdings.values()))
+        self.sigil, self.parcel = h["sigil"], h["parcel"]
+        self.refs = [h["ref"] for h in self.alice.holdings.values()]
+        if required:
+            self.alice.evidence_required.add(self.X)
+        for m in self.members:
+            if hasattr(m, "coin"):
+                m.coin = {"home": self.X, "lock": self.parcel["lock"], "salt": self.parcel["salt"]}
+
+    def authorise(self, amount=10, w=None):
+        w = w or self.alice
+        refs, outs = w.payment_outputs(self.usd, amount, self.bob.address())
+        header, body, tid = w.prepare(refs, outs)
+        unlocks = w.authorise(header, body)
+        req = {"sigil": self.sigil, "header": header, "home": self.X, "unlock": unlocks[self.sigil],
+               **{k: w.dossier.output(refs[0])[k] for k in ("lock", "salt")}}
+
+        def deliver(members):
+            for m in members:
+                try:
+                    m.spend(req)
+                except Exception:  # noqa: BLE001
+                    pass
+        return tid, deliver, req
+
+    def lose_pledge(self):
+        self.alice.pledged.clear()
+        self.alice.pending.clear()
+
+    def next_payment(self, w=None, amount=5):
+        w = w or self.alice
+        return w.prepare(*w.payment_outputs_many(self.usd, [(self.bob.address(), amount)], refs=self.refs))[:2]
+
+    def pays(self):
+        """Does alice's next payment of 10 complete, end to end?"""
+        self.alice.pay(self.bob, self.usd, 10)
+        return self.bob.balance(self.usd) == 10
+
+
+BLOCKED = "already bound to another transition"
+
+
+class FabricationNoLongerFreezes(unittest.TestCase):
+    def test_a_fabricated_binding_and_vote_without_evidence_do_not_freeze_a_required_home(self):
+        for mode in ("none", "legacy"):
+            with self.subTest(mode=mode):
+                sc = Scene(4, {0: fabricator(mode)}, required=True)
+                self.assertTrue(sc.pays())
+
+    def test_evidence_that_does_not_verify_is_not_counted_in_any_mode(self):
+        for mode in ("badsig", "wronggen", "wrongtid", "othercoin"):
+            with self.subTest(mode=mode):
+                sc = Scene(4, {0: fabricator(mode)})
+                other = Wallet("carol", sc.net, sc.X)
+                # a real authorisation, of another transition of this coin / of another coin
+                refs, outs = other.payment_outputs(other.issue("EUR", 1), 1, sc.bob.address())
+                hd, bd, _ = other.prepare(refs, outs)
+                other_req = {**{k: other.dossier.output(refs[0])[k] for k in ("lock", "salt")}, "home": sc.X,
+                             "unlock": other.authorise(hd, bd)[next(s for s, _ in hd["inputs"])], "header": hd}
+                _, _, real = sc.authorise(7)
+                sc.lose_pledge()
+                sc.alice.released.clear()
+                # alice's own authorisation is real but unbound on honest members: nothing blocks them
+                m = sc.members[0]
+                m.coin = {"home": sc.X, "lock": sc.parcel["lock"], "salt": sc.parcel["salt"]}
+                m.replayed = {k: real[k] for k in ("home", "lock", "salt", "unlock", "header")}
+                m.other = other_req
+                self.assertFalse(sc.alice._bound_elsewhere(next(iter(sc.alice.holdings.values())), "f" * 64))
+                self.assertTrue(sc.alice.false_reports)
+                self.assertEqual({r["witness"] for r in sc.alice.false_reports}, {m.pk})
+
+    def test_evidence_less_reports_block_until_the_home_is_required(self):
+        # the documented residual: a faulty member that claims "unavailable" still freezes a coin
+        sc = Scene(4, {0: fabricator("none")})
+        with self.assertRaisesRegex(ValueError, BLOCKED):
+            sc.alice.authorise(*sc.next_payment())
+        sc.alice.evidence_required.add(sc.X)
+        sc.alice.authorise(*sc.next_payment())
+
+    def test_a_fabrication_by_f_members_and_a_silent_member_blocks_a_required_home(self):
+        sc = Scene(4, {0: fabricator("none")}, required=True)
+        sc.net.down.add(sc.members[3].pk)             # f + 1 uncounted
+        with self.assertRaisesRegex(ValueError, BLOCKED):
+            sc.alice.authorise(*sc.next_payment())
+        sc.net.down.discard(sc.members[3].pk)
+        sc.alice.authorise(*sc.next_payment())
+
+    def test_more_than_f_fabricators_block_a_required_home(self):
+        sc = Scene(4, {0: fabricator("none"), 1: fabricator("none")}, required=True)
+        with self.assertRaisesRegex(ValueError, BLOCKED):
+            sc.alice.authorise(*sc.next_payment())
+
+    def test_fabricators_of_every_size_in_the_fault_budget_pay_end_to_end(self):
+        for n in (4, 7, 10):
+            with self.subTest(n=n):
+                f = faults(n)
+                sc = Scene(n, {i: fabricator("none" if i % 2 else "badsig") for i in range(f)}, required=True)
+                self.assertTrue(sc.pays())
+
+
+class GenuineEvidenceStillBlocks(unittest.TestCase):
+    def test_a_lost_pledge_blocks_whatever_the_mode(self):
+        for required in (False, True):
+            with self.subTest(required=required):
+                sc = Scene(4, required=required)
+                tid, deliver, _ = sc.authorise()
+                deliver(sc.members)                         # honest members bind it
+                sc.lose_pledge()
+                with self.assertRaisesRegex(ValueError, BLOCKED):
+                    sc.alice.authorise(*sc.next_payment())
+                self.assertFalse(sc.alice.false_reports)
+
+    def test_a_lost_pledge_known_to_one_honest_member_blocks_a_required_home(self):
+        # the case rule 3b exists for: one honest member bound, the rest not (yet), and the report
+        # is not set aside because it carries the evidence, even though it is a single report
+        sc = Scene(4, {0: fabricator("none")}, required=True)
+        _tid, deliver, _ = sc.authorise()
+        deliver(sc.members[1:2])                            # one honest member binds it
+        sc.lose_pledge()
+        with self.assertRaisesRegex(ValueError, BLOCKED):
+            sc.alice.authorise(*sc.next_payment())
+
+    def test_an_expired_lost_authorisation_still_blocks(self):
+        sc = Scene(4, required=True)
+        _tid, deliver, _ = sc.authorise()
+        deliver(sc.members)
+        sc.lose_pledge()
+        sc.net.clock.advance(10_000)                        # a member bound before it expired stays bound
+        with self.assertRaisesRegex(ValueError, BLOCKED):
+            sc.alice.authorise(*sc.next_payment())
+
+    def test_the_evidence_of_a_released_transition_is_set_aside_by_rule_3a(self):
+        sc = Scene(4)
+        tid, deliver, req = sc.authorise()
+        sc.net.clock.advance(10_000)
+        self.assertTrue(sc.alice.unpledge_if_unbound(sc.sigil))
+        sc.members[0].__class__ = fabricator("replay")      # a member that replays the real authorisation
+        sc.members[0].replayed = {k: req[k] for k in ("home", "lock", "salt", "unlock", "header")}
+        sc.alice.authorise(*sc.next_payment())              # a valid report of a released tid: one member
+
+    def test_a_valid_report_of_an_unreleased_transition_blocks_even_beside_a_released_one(self):
+        sc = Scene(4, {0: fabricator("replay")}, required=True)
+        _tid, _deliver, req = sc.authorise()
+        sc.lose_pledge()                                    # no release record
+        sc.members[0].replayed = {k: req[k] for k in ("home", "lock", "salt", "unlock", "header")}
+        with self.assertRaisesRegex(ValueError, BLOCKED):
+            sc.alice.authorise(*sc.next_payment())
+
+
+class EvidenceOnTheWire(unittest.TestCase):
+    def test_status_without_gen_is_unchanged(self):
+        sc = Scene(4)
+        _t, deliver, _ = sc.authorise()
+        deliver(sc.members)
+        st = sc.members[0].status(sc.sigil)
+        self.assertEqual(sorted(st), ["gen", "tid", "votes"])
+        self.assertEqual(sorted(sc.members[0].status(sc.sigil, 0)), ["auths", "gen", "tid", "votes"])
+
+    def test_the_evidence_is_the_stored_authorisation(self):
+        sc = Scene(4)
+        tid, deliver, req = sc.authorise()
+        deliver(sc.members)
+        (a,) = sc.members[0].status(sc.sigil, 0)["auths"]
+        self.assertEqual((a["gen"], a["tid"]), (0, tid))
+        self.assertEqual(a["auth"], {k: req[k] for k in ("home", "lock", "salt", "unlock", "header")})
+        self.assertEqual(sc.members[0].status(sc.sigil, 1)["auths"], [])    # another generation: nothing
+        self.assertEqual(sc.members[0].status("nope", 0)["auths"], [])
+
+    def test_a_released_vote_keeps_its_evidence(self):
+        sc = Scene(4)
+        tid, deliver, _ = sc.authorise()
+        deliver(sc.members)
+        st = sc.members[0].status(sc.sigil, 0)
+        self.assertEqual([a["tid"] for a in st["auths"]], [tid])
+
+    def test_a_bad_gen_is_a_bad_request(self):
+        sc = Scene(4)
+        for bad in (-1, 1 << 62, "0", 1.5, True):
+            with self.assertRaises(TypeError):
+                sc.members[0].status(sc.sigil, bad)
+
+    def test_at_most_four_entries(self):
+        sc = Scene(4)
+        _t, deliver, _ = sc.authorise()
+        deliver(sc.members)
+        rec = sc.members[0].records[sc.sigil]
+        for k in range(6):   # junk votes at the generation: only tids with a stored authorisation get an entry
+            rec.votes.append({**rec.votes[0], "tid": f"{k:064x}"})
+        self.assertEqual(len(status_auths(sc.sigil, rec, 0)), 1)
+
+    def test_an_old_witness_without_gen_support_is_asked_the_plain_question(self):
+        sc = Scene(4)
+        for m in sc.members[:1]:
+            real = m.status
+            m.status = lambda s, _real=real: _real(s)       # an older implementation: no gen
+        _t, deliver, _ = sc.authorise()
+        deliver(sc.members)
+        sc.lose_pledge()
+        with self.assertRaisesRegex(ValueError, BLOCKED):
+            sc.alice.authorise(*sc.next_payment())
+
+    def test_a_contested_record_is_judged_by_the_evidence_of_its_candidates(self):
+        sc = Scene(4, required=True)
+        tid, deliver, _ = sc.authorise()
+        deliver(sc.members)
+        sc.lose_pledge()
+        rec = sc.members[1].records[sc.sigil]
+        rec.candidates = [[0, rec.tid, rec.header]]
+        rec.tid = CONTESTED
+        st = sc.members[1].status(sc.sigil, 0)
+        self.assertEqual([a["tid"] for a in st["auths"]][:1], [tid])
+        with self.assertRaisesRegex(ValueError, BLOCKED):
+            sc.alice.authorise(*sc.next_payment())
+
+
+class Compat(unittest.TestCase):
+    def test_quorum_arithmetic_is_unchanged(self):
+        self.assertEqual((faults(4), quorum(4)), (1, 3))
+
+
+if __name__ == "__main__":
+    unittest.main()

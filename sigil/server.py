@@ -40,7 +40,7 @@ from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CO
                         ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
 from .network import plan_checkpoint, settled_answers
 from .stamps import parse_hex
-from .witness import Conflict, Rejected, Witness
+from .witness import MAX_STATUS_AUTHS, Conflict, Rejected, Witness
 
 MAX_BODY = 1 << 20
 MAX_ADMIN_BODY = 256 << 20  # ADOPT carries every predecessor's evidence; read only once authorised
@@ -421,7 +421,7 @@ class WitnessServer:
             if method == "release":
                 return w.release(body["sigil"], body["proof"])
             if method == "status":
-                return w.status(body["sigil"])
+                return w.status(body["sigil"], body.get("gen"))
             if method == "settle":
                 return w.settle(body["settlement"])
             if method == "heartbeat":
@@ -630,6 +630,13 @@ def _vote_shaped(v) -> bool:
     """A vote object with the fields of the right types (its signature is checked elsewhere)."""
     return (isinstance(v, dict) and _is_int(v.get("gen")) and _is_int(v.get("version")) and _is_int(v.get("time"))
             and all(isinstance(v.get(k), str) for k in ("constellation", "witness", "sigil", "tid", "sig")))
+
+
+def _auth_shaped(a) -> bool:
+    """One entry of a STATUS ``auths``: ``{gen, tid, auth}`` with an object ``auth``. Whether the
+    authorisation is any good is the wallet's to check (``verify_status_auth``)."""
+    return (isinstance(a, dict) and _is_int(a.get("gen")) and isinstance(a.get("tid"), str)
+            and isinstance(a.get("auth"), dict))
 
 
 def _info_shaped(i) -> bool:
@@ -924,16 +931,27 @@ class RemoteWitness:
             raise self._malformed("RELEASE")
         return gen
 
-    def status(self, sigil: str) -> dict:
+    def status(self, sigil: str, gen: int | None = None) -> dict:
         # A reply of the wrong shape counts as no answer, and votes that are not well-formed vote
-        # objects are dropped (the rest are still verified by whoever uses them).
-        st = self._call("status", {"sigil": sigil})
+        # objects are dropped (the rest are still verified by whoever uses them). With ``gen`` the
+        # witness also returns the owner authorisations behind what it reports (SPEC §5.3,
+        # ``auths``); an older witness ignores ``gen`` and sends none, and a malformed ``auths``
+        # is dropped like a malformed vote: either way the report simply has no evidence.
+        body = {"sigil": sigil} if gen is None else {"sigil": sigil, "gen": gen}
+        st = self._call("status", body)
         if not (isinstance(st, dict) and _is_int(st.get("gen")) and st["gen"] >= 0
                 and (st.get("tid") is None or isinstance(st.get("tid"), str))
                 and isinstance(st.get("votes"), list)):
             raise self._malformed("STATUS")
         votes = [v for v in st["votes"][:MAX_STATUS_VOTES] if _vote_shaped(v)]
-        return dict(st, votes=votes)
+        st = dict(st, votes=votes)
+        if gen is None:
+            st.pop("auths", None)
+        elif isinstance(st.get("auths"), list):
+            st["auths"] = [a for a in st["auths"][:MAX_STATUS_AUTHS] if _auth_shaped(a)]
+        else:
+            st.pop("auths", None)
+        return st
 
     def retired(self) -> bool:
         """Does the witness say (``/v0/info``, asked afresh) it has frozen for a successor? A reply

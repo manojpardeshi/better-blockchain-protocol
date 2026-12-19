@@ -297,7 +297,7 @@ impl Who {
             Member::W(w) => match op {
                 "spend" => w.spend(&a[0]),
                 "release" => w.release(&a[0], &a[1]),
-                "status" => w.status(&a[0]),
+                "status" => w.status_at(&a[0], a.get(1)),
                 "heartbeat" => w.heartbeat(&a[0]),
                 "freeze" => w.freeze_with(&a[0], a.get(1)),
                 "adopt" => w.adopt_with(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3)),

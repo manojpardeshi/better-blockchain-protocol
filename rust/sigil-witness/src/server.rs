@@ -7,7 +7,7 @@
 //! | GET    | `/v0/charters/<cid>` | —              | `[charter, …]`, `[]` if unknown |
 //! | POST   | `/v0/spend`     | `{request}`         | vote                   |
 //! | POST   | `/v0/release`   | `{sigil, proof}`    | new generation         |
-//! | POST   | `/v0/status`    | `{sigil}`           | `{gen, tid, votes}`    |
+//! | POST   | `/v0/status`    | `{sigil, gen?}`    | `{gen, tid, votes, auths?}` |
 //! | POST   | `/v0/sell_stamp`| `{blinded: hex}` (admin or stamp token) | blind signature (hex)  |
 //! | GET    | `/v0/proofs`    | —                   | `{proofs, forks}`      |
 //! | GET    | `/v0/bonds`     | —                   | the signed bonds document, or `null` (docs/design/BONDS.md) |
@@ -499,7 +499,7 @@ async fn call(
             }
             (Err(r), _) | (_, Err(r)) => Err(r),
         },
-        "status" => field(&body, "sigil").map(|s| w.status(s)),
+        "status" => field(&body, "sigil").map(|s| w.status_at(s, body.get("gen"))),
         "settle" => match field(&body, "settlement") {
             Ok(c) => {
                 let c = c.clone();

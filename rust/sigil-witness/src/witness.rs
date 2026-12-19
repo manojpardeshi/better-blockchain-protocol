@@ -47,6 +47,10 @@ pub const MAX_PROOF_BYTES: usize = 128 << 10;
 pub const MAX_GEN: i128 = 16;
 /// `enc(settlement)` of a SETTLE (`witness.MAX_SETTLE_BYTES`, SPEC §5.7).
 pub const MAX_SETTLE_BYTES: usize = 512 << 10;
+/// Authorisations one STATUS reply carries as evidence (`witness.MAX_STATUS_AUTHS`, SPEC §5.3).
+pub const MAX_STATUS_AUTHS: usize = 4;
+/// `bind` entries of a record's log one STATUS reads to find them (`witness.MAX_STATUS_SCAN`).
+pub const MAX_STATUS_SCAN: usize = 64;
 
 /// `Record.settled` (SPEC §5, §5.7): a certificate showed the binding complete.
 pub const SETTLED: i128 = 1;
@@ -203,6 +207,84 @@ pub fn authorises(
         return Ok(None);
     }
     Ok(Some((gen, tid)))
+}
+
+/// The `(gen, tid)` a `bind` log entry binds, read from its own authorisation (never from the
+/// entry's `gen` key, which ADOPT keeps as it received it), or `None` (`witness._bind_key`).
+/// Entries in a log were verified when they were kept: this derives, it checks no signature.
+fn bind_key(sigil: &str, entry: &Json) -> Option<(i128, String)> {
+    if entry.get("kind").and_then(Json::as_str) != Some("bind") {
+        return None;
+    }
+    let header = entry.get("auth")?.get("header")?;
+    let mut gens = Vec::new();
+    for inp in header.get("inputs")?.as_arr()? {
+        let [s, g] = <&[Json; 2]>::try_from(inp.as_arr()?.as_slice()).ok()?;
+        if s.as_str() == Some(sigil) {
+            gens.push(g.as_int()?);
+        }
+    }
+    match gens.as_slice() {
+        [g] => Some((*g, transition_id(header))),
+        _ => None,
+    }
+}
+
+/// The evidence a STATUS for generation `gen` returns (`witness.status_auths`, SPEC §5.3): for
+/// the transitions the record reports at `gen` (its binding if it is at `gen`, every candidate if
+/// it is contested, and every vote it cast at `gen`, in that order, each once) the entry
+/// `{gen, tid, auth}` with the owner authorisation from its own log. At most
+/// [`MAX_STATUS_AUTHS`] entries, found among the first [`MAX_STATUS_SCAN`] `bind` entries of the
+/// log. A transition whose authorisation is not there (a checkpointed record) has no entry.
+pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
+    let mut wanted: Vec<(i128, String)> = Vec::new();
+    let mut want = |g: i128, t: &str| {
+        if !wanted.iter().any(|(wg, wt)| *wg == g && wt == t) {
+            wanted.push((g, t.to_string()));
+        }
+    };
+    if rec.tid.as_deref() == Some(CONTESTED) {
+        for (g, t, _) in &rec.candidates {
+            want(*g, t);
+        }
+    } else if let Some(t) = &rec.tid {
+        if rec.gen == gen {
+            want(gen, t);
+        }
+    }
+    for v in &rec.votes {
+        if v.get("gen").and_then(Json::as_int) == Some(gen) {
+            if let Some(t) = v.get("tid").and_then(Json::as_str) {
+                want(gen, t);
+            }
+        }
+    }
+    let mut found: Vec<Option<&Json>> = vec![None; wanted.len()];
+    let mut scanned = 0;
+    for e in &rec.log {
+        if scanned >= MAX_STATUS_SCAN || found.iter().all(Option::is_some) {
+            break;
+        }
+        if e.get("kind").and_then(Json::as_str) != Some("bind") {
+            continue;
+        }
+        scanned += 1;
+        if let Some((g, t)) = bind_key(sigil, e) {
+            if let Some(i) = wanted.iter().position(|(wg, wt)| *wg == g && *wt == t) {
+                if found[i].is_none() {
+                    found[i] = e.get("auth");
+                }
+            }
+        }
+    }
+    wanted
+        .iter()
+        .zip(found)
+        .filter_map(|((g, t), a)| {
+            a.map(|a| obj([("gen", Json::Int(*g)), ("tid", Json::str(t)), ("auth", a.clone())]))
+        })
+        .take(MAX_STATUS_AUTHS)
+        .collect()
 }
 
 pub type Clock = Box<dyn Fn() -> i128 + Send + Sync>;
@@ -973,17 +1055,35 @@ impl Witness {
         ])
     }
 
-    /// STATUS (SPEC §5.3): `{gen, tid, votes}`.
+    /// STATUS without evidence: `{gen, tid, votes}` (a request with no `gen`).
     pub fn status(&self, sigil: &Json) -> Outcome {
+        self.status_at(sigil, None)
+    }
+
+    /// STATUS (SPEC §5.3): `{gen, tid, votes}`; with `gen` also `auths`, the owner authorisations
+    /// behind what is reported at that generation ([`status_auths`]). A `gen` that is null counts
+    /// as absent; any other value that is not an integer in `[0, 2**62)` is a bad request.
+    pub fn status_at(&self, sigil: &Json, gen: Option<&Json>) -> Outcome {
         if matches!(sigil, Json::Arr(_) | Json::Obj(_)) {
             return (Err(Error::BadRequest("unhashable sigil".into())), 0);
         }
+        let gen = match gen {
+            None | Some(Json::Null) => None,
+            Some(Json::Int(g)) if (0..(1i128 << 62)).contains(g) => Some(*g),
+            Some(_) => {
+                return (
+                    Err(Error::BadRequest("gen must be an integer below 2**62".into())),
+                    0,
+                )
+            }
+        };
         let st = self.state.lock().expect("state lock");
         // A witness that has not joined (awaiting ADOPT) answers nothing (witness.py status).
         if st.member.is_none() {
             return (Err(Error::Rejected("witness not active".into())), 0);
         }
-        let out = match sigil.as_str().and_then(|s| st.records.get(s)) {
+        let rec = sigil.as_str().and_then(|s| st.records.get(s));
+        let mut out = match rec {
             None => obj([
                 ("gen", Json::Int(0)),
                 ("tid", Json::Null),
@@ -995,6 +1095,13 @@ impl Witness {
                 ("votes", Json::Arr(r.votes.clone())),
             ]),
         };
+        if let (Some(g), Json::Obj(m)) = (gen, &mut out) {
+            let auths = match (rec, sigil.as_str()) {
+                (Some(r), Some(s)) => status_auths(s, r, g),
+                _ => vec![],
+            };
+            m.insert("auths".to_string(), Json::Arr(auths));
+        }
         let seq = self.store.last_submitted();
         drop(st);
         (Ok(out), seq)
