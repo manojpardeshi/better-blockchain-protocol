@@ -120,6 +120,9 @@ fn urls_on_which_parsers_disagree_are_refused_by_the_probe_validator() {
         "http://::1:80",
         "http://127.0.0.1:80/../../x",
         "http://127.0.0.1:80/%2e%2e/",
+        "https://b\u{fc}cher.example:80",
+        "http://good.example..:80",
+        "http://127.0.0.1.:80",
     ] {
         assert!(validate_probe_url(url).is_err(), "{url:?} was accepted");
     }

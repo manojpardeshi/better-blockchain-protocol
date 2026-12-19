@@ -19,7 +19,7 @@ from unittest import mock
 
 from sigil import Network
 from sigil.server import (RemoteNetwork, RemoteStandby, RemoteWitness, Unreachable, WitnessServer,
-                          tls_client_context)
+                          split_member_url, tls_client_context, tls_server_name)
 from tests.tls_forge import forge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -88,6 +88,27 @@ class NameTable(unittest.TestCase):
         verdicts = {c["expect"] for c in CASES}
         self.assertEqual(verdicts, {"accept", "reject"})
         self.assertGreater(sum(c["expect"] == "accept" for c in CASES), 8)
+
+
+class ServerNameTable(unittest.TestCase):
+    """``tls_server_name`` over the same table the Rust twin reads (IDN and trailing-dot policy)."""
+
+    def test_table(self):
+        with open(os.path.join(HERE, "tls_name_cases.json")) as f:
+            rows = json.load(f)["server_names"]["cases"]
+        for host, want in rows:
+            with self.subTest(host=host):
+                if want is None:
+                    with self.assertRaises(ValueError):
+                        tls_server_name(host)
+                else:
+                    self.assertEqual(tls_server_name(host), want)
+
+    def test_urls_with_refused_hosts_do_not_parse(self):
+        for url in ("https://b\u00fccher.example:1", "http://good.example..:1", "https://127.0.0.1.:1"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                split_member_url(url)
+        self.assertEqual(split_member_url("https://good.example.:8443").hostname, "good.example.")
 
 
 class WeakCrypto(unittest.TestCase):

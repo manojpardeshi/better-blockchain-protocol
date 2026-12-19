@@ -5,7 +5,7 @@
   slower, logged) or refuses to open; the fallback is crash-swept like the default mode.
 * On Darwin ``fsync`` does not reach the drive: files use ``fcntl(F_FULLFSYNC)``, SQLite
   ``fullfsync``/``checkpoint_fullfsync``. The Darwin branches are tested here by mocking
-  ``sys.platform`` and ``fcntl``. THEY HAVE NOT BEEN RUN ON A REAL MAC.
+  ``sys.platform`` and ``fcntl``. ``tests/test_durability_darwin.py`` runs the real primitives on a Mac (CI job ``macos``; its first result is only known from CI).
 """
 
 import errno
@@ -192,7 +192,9 @@ class Darwin(unittest.TestCase):
                 self.assertEqual(db.execute("PRAGMA checkpoint_fullfsync").fetchone()[0], 1)
                 db.close()
             db = sqlite3.connect(os.path.join(d, "b.db"))
-            configure_sqlite(db, "b.db", "test store")  # not Darwin: the pragmas are left alone
+            # not Darwin (pinned, so that this also holds on a real Mac): the pragmas are left alone
+            with mock.patch.object(sys, "platform", "linux"):
+                configure_sqlite(db, "b.db", "test store")
             self.assertEqual(db.execute("PRAGMA fullfsync").fetchone()[0], 0)
             db.close()
 

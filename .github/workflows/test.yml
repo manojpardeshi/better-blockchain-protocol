@@ -160,6 +160,42 @@ jobs:
       - name: Interop (Python wallet against Rust witness processes)
         run: python bench/interop.py
 
+  # Real macOS, kept small: the durability code paths that are only mocked on Linux (F_FULLFSYNC for
+  # files and directories, PRAGMA fullfsync, std's File::sync_all/sync_data on Darwin). Production
+  # witnesses are Linux only (docs/OPERATOR_TESTNET.md); this job checks that the Darwin branches work
+  # on a Mac. docs/VERIFICATION.md section 4d.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - name: Python store and durability tests (real Darwin primitives)
+        run: >
+          python -m unittest -v
+          tests.test_durability_darwin
+          tests.test_durability_platform.JournalMode
+          tests.test_durability_platform.Darwin
+          tests.test_durability
+          tests.test_store_full
+          tests.test_tls_names.ServerNameTable
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+      - name: Rust store and flush tests
+        run: >
+          cargo test --release --locked --manifest-path rust/Cargo.toml -p sigil-witness
+          --test durability --test file_flush --test init_store --test legacy_store
+          --test tls_names
+
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 50

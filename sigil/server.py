@@ -22,6 +22,7 @@ listener; the clients verify server certificates (system trust, or ``cafile``) a
 have no option to skip that.
 """
 
+import ipaddress
 import hmac
 import http.client
 import json
@@ -97,6 +98,39 @@ def tls_client_context(cafile: str | None = None) -> ssl.SSLContext:
     return ctx
 
 
+def tls_server_name(host: str) -> str:
+    """The name a client's TLS handshake verifies for URL host ``host`` (text, no brackets).
+
+    One rule, the same in the Rust prober (``client::tls_server_name``), pinned by
+    ``tests/tls_name_cases.json``:
+
+    * **A-labels only.** A host with a non-ASCII character is refused. RFC 6125 / 9525 compare
+      A-labels; mapping a U-label to one is IDNA, and the two stacks' tables differ (Python's built-in
+      codec is IDNA 2003, which turns ``stra\u00dfe`` into ``strasse``), so a mapping would let one stack
+      accept a name the other refuses. A Sigil URL is machine configuration: write ``xn--...``.
+    * **One trailing dot is the root label** (RFC 1034 3.1) and is dropped, so ``good.example.`` is
+      verified as ``good.example`` (what browsers do). Two dots, or a dot alone, are refused; a
+      dotted-quad IPv4 with a trailing dot is refused rather than read as an address.
+    * A certificate name with a trailing dot never matches (unchanged).
+
+    Raises ``ValueError``."""
+    if not host.isascii():
+        raise ValueError(f"host is not ASCII (write internationalised names as xn-- A-labels): {host!r}")
+    if host.endswith("."):
+        host = host[:-1]
+        if not host or host.endswith(".") or _is_ipv4(host):
+            raise ValueError(f"malformed absolute host name: {host + '.'!r}")
+    return host
+
+
+def _is_ipv4(host: str) -> bool:
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        return False
+
+
 def split_member_url(url: str):
     """``urlsplit`` of a witness, standby or desk URL, refusing every spelling on which parsers differ.
 
@@ -112,6 +146,7 @@ def split_member_url(url: str):
         raise ValueError(f"not an http(s) URL: {url!r}")
     if "@" in u.netloc or "%" in u.netloc or u.netloc.endswith(":"):
         raise ValueError(f"URL with user information, a zone id or an empty port: {url!r}")
+    tls_server_name(u.hostname)   # raises ValueError for a non-ASCII or malformed absolute host
     if u.port == 0:
         raise ValueError(f"URL with port 0: {url!r}")   # ``.port`` itself raises for 65536 and non-numbers
     return u
@@ -831,7 +866,7 @@ class RemoteWitness:
                 raw = socket.create_connection((u.hostname, u.port or 443), self.timeout)
                 dups.append(raw.dup())
                 held.append(dups[0])
-                conn.sock = tls_client_context(self.cafile).wrap_socket(raw, server_hostname=u.hostname)
+                conn.sock = tls_client_context(self.cafile).wrap_socket(raw, server_hostname=tls_server_name(u.hostname))
             else:
                 conn.connect()
             held.append(conn.sock)
