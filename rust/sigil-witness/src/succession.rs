@@ -27,15 +27,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
-use crate::charter::{charter_hash, quorum, short, Registry, Successor, MAX_CHARTER_BYTES, MAX_WITNESSES};
-use crate::witness::checkpoint_for;
+use crate::charter::{
+    charter_hash, quorum, short, Registry, Successor, MAX_CHARTER_BYTES, MAX_WITNESSES,
+};
 use crate::crypto::{verify, KeyPair};
 use crate::gossip::{check_message, CowRegistry, GossipStore};
 use crate::json::{obj, Json};
 use crate::model::{ack_payload, transition_id};
 use crate::proofs::{proves_dead, verify_heartbeat};
 use crate::store::{charter_entries, charter_entry, restore_charters, Entry, Loaded, Store};
-use crate::witness::{authorises, classify_evidence, Clock, Error, Outcome, MAX_AUTH_BYTES, MAX_GEN, MAX_PROOF_BYTES};
+use crate::witness::checkpoint_for;
+use crate::witness::{
+    authorises, classify_evidence, Clock, Error, Outcome, MAX_AUTH_BYTES, MAX_GEN, MAX_PROOF_BYTES,
+};
 
 /// Distinct transitions a member mirrors per (sigil, generation) (`succession.MAX_MIRROR_TIDS`).
 /// Only the owner can authorise its sigil, so the cap only ever limits an owner flooding its own
@@ -120,7 +124,10 @@ fn bindings(mirror: &HashMap<String, Vec<Json>>, batch: bool) -> HashSet<(String
             if e.get("kind").and_then(Json::as_str) != Some("bind") {
                 continue;
             }
-            let auth = e.get("auth").cloned().unwrap_or(Json::Obj(Default::default()));
+            let auth = e
+                .get("auth")
+                .cloned()
+                .unwrap_or(Json::Obj(Default::default()));
             if let Ok(Some((g, t))) = authorises(&sigil_j, &auth, None, batch) {
                 out.insert((sigil.clone(), g, t));
             }
@@ -135,7 +142,7 @@ fn bindings(mirror: &HashMap<String, Vec<Json>>, batch: bool) -> HashSet<(String
 pub(crate) fn well_formed_body(b: &Json) -> bool {
     let Some(m) = b.as_obj() else { return false };
     const KEYS: [&str; 4] = ["name", "version", "witnesses", "prev"];
-    if !KEYS.iter().all(|k| m.contains_key(*k)) {
+    if !KEYS.iter().all(|k| m.contains_key(k)) {
         return false;
     }
     for (k, v) in m {
@@ -146,7 +153,9 @@ pub(crate) fn well_formed_body(b: &Json) -> bool {
             return false;
         }
     }
-    let Some(ws) = m["witnesses"].as_arr() else { return false };
+    let Some(ws) = m["witnesses"].as_arr() else {
+        return false;
+    };
     let mut keys = Vec::with_capacity(ws.len());
     for w in ws {
         match w.as_str() {
@@ -171,8 +180,11 @@ pub struct Standby {
     pub store: Arc<Store>,
     clock: Clock,
     /// Use Ed25519 batch verification for death proofs and gossip.
-    pub batch_verify: bool,    /// The constellations the registry file names: only their chains are persisted.
+    pub batch_verify: bool,
+    /// The constellations the registry file names: only their chains are persisted.
     keep: HashSet<String>,
+    /// TLS settings for probing `https://` members; `None`: the system trust roots.
+    probe_tls: RwLock<Option<crate::client::TlsConfig>>,
 }
 
 impl Standby {
@@ -180,7 +192,15 @@ impl Standby {
     /// fresh store stands by for version 0 at once if the key is in version 0's committee and
     /// the constellation has not rotated; otherwise (or with `wait`) it waits for `/v0/standby`
     /// with the handover of a later version.
-    pub fn open(kp: KeyPair, mut registry: Registry, cid: &str, store: Arc<Store>, loaded: Loaded, clock: Clock, wait: bool) -> Result<Standby, String> {
+    pub fn open(
+        kp: KeyPair,
+        mut registry: Registry,
+        cid: &str,
+        store: Arc<Store>,
+        loaded: Loaded,
+        clock: Clock,
+        wait: bool,
+    ) -> Result<Standby, String> {
         // Charter chains learned before the restart: the registry file may predate them.
         let keep: HashSet<String> = registry.ids().map(str::to_string).collect();
         restore_charters(&mut registry, &loaded.charters);
@@ -208,9 +228,18 @@ impl Standby {
             checkpoint: Json::Arr(vec![]),
         };
         if let Some(sb) = &loaded.standby {
-            let c = sb.get("constellation").and_then(Json::as_str).ok_or("corrupt standby entry")?;
-            let v = sb.get("version").and_then(Json::as_int).ok_or("corrupt standby entry")?;
-            let since = sb.get("since").and_then(Json::as_int).ok_or("corrupt standby entry")?;
+            let c = sb
+                .get("constellation")
+                .and_then(Json::as_str)
+                .ok_or("corrupt standby entry")?;
+            let v = sb
+                .get("version")
+                .and_then(Json::as_int)
+                .ok_or("corrupt standby entry")?;
+            let since = sb
+                .get("since")
+                .and_then(Json::as_int)
+                .ok_or("corrupt standby entry")?;
             if c != cid {
                 return Err(format!("store belongs to constellation {c}, not {cid}"));
             }
@@ -219,13 +248,18 @@ impl Standby {
             let prefix = format!("{v}|");
             for (k, log) in &loaded.mirror {
                 if let Some(sigil) = k.strip_prefix(&prefix) {
-                    st.mirror.insert(sigil.to_string(), log.as_arr().ok_or("corrupt mirror entry")?.clone());
+                    st.mirror.insert(
+                        sigil.to_string(),
+                        log.as_arr().ok_or("corrupt mirror entry")?.clone(),
+                    );
                 }
             }
             let binds = bindings(&st.mirror, true);
             st.set_mirrored(binds);
             if let Some(f) = &loaded.fenced {
-                if f.get("constellation").and_then(Json::as_str) == Some(c) && f.get("version").and_then(Json::as_int) == Some(v) {
+                if f.get("constellation").and_then(Json::as_str) == Some(c)
+                    && f.get("version").and_then(Json::as_int) == Some(v)
+                {
                     st.fenced_for = f.get("charter").and_then(Json::as_str).map(str::to_string);
                 }
             }
@@ -243,18 +277,29 @@ impl Standby {
             state: Mutex::new(st),
             store,
             clock,
-            batch_verify: true,
+            batch_verify: false,
             keep,
+            probe_tls: RwLock::new(None),
         };
         if fresh && !wait {
             let reg = s.registry();
             let chain = reg.chain(cid);
-            let in_committee = chain.first().and_then(|c| c.successor.as_ref()).is_some_and(|k| k.is_member(&s.pk));
+            let in_committee = chain
+                .first()
+                .and_then(|c| c.successor.as_ref())
+                .is_some_and(|k| k.is_member(&s.pk));
             if !in_committee {
-                return Err(format!("{} is not in the successor committee of {} version 0", short(&s.pk), short(cid)));
+                return Err(format!(
+                    "{} is not in the successor committee of {} version 0",
+                    short(&s.pk),
+                    short(cid)
+                ));
             }
             if chain.len() > 1 {
-                return Err(format!("{} has rotated past version 0: start with --wait for /v0/standby", short(cid)));
+                return Err(format!(
+                    "{} has rotated past version 0: start with --wait for /v0/standby",
+                    short(cid)
+                ));
             }
             let (r, seq) = s.enter(&Json::str(cid), &Json::Int(0), &[], None);
             r.map_err(|e| format!("{e:?}"))?;
@@ -287,20 +332,47 @@ impl Standby {
     /// acts for one version at a time; a retry for the version it stands by for changes nothing.
     /// With a checkpoint in the version's charter, `checkpoint` must be its set (SPEC §5.7); it
     /// is kept for the extension rule and handed on with nothing else.
-    pub fn enter(&self, cid: &Json, version: &Json, snapshots: &[Json], checkpoint: Option<&Json>) -> Outcome {
+    pub fn enter(
+        &self,
+        cid: &Json,
+        version: &Json,
+        snapshots: &[Json],
+        checkpoint: Option<&Json>,
+    ) -> Outcome {
         let r = self.enter_inner(cid, version, snapshots, checkpoint);
         (r, self.store.last_submitted())
     }
 
-    fn enter_inner(&self, cid: &Json, version: &Json, snapshots: &[Json], checkpoint: Option<&Json>) -> Result<Json, Error> {
-        let Json::Int(version) = *version else { return bad("version must be an integer") };
-        let Some(cid) = cid.as_str() else { return bad("not a member of this version's successor committee") };
+    fn enter_inner(
+        &self,
+        cid: &Json,
+        version: &Json,
+        snapshots: &[Json],
+        checkpoint: Option<&Json>,
+    ) -> Result<Json, Error> {
+        let Json::Int(version) = *version else {
+            return bad("version must be an integer");
+        };
+        let Some(cid) = cid.as_str() else {
+            return bad("not a member of this version's successor committee");
+        };
         let registry = self.registry();
-        let body = registry.charter(cid, version).filter(|c| c.successor.as_ref().is_some_and(|k| k.is_member(&self.pk)));
-        let Some(body) = body else { return bad("not a member of this version's successor committee") };
+        let body = registry
+            .charter(cid, version)
+            .filter(|c| c.successor.as_ref().is_some_and(|k| k.is_member(&self.pk)));
+        let Some(body) = body else {
+            return bad("not a member of this version's successor committee");
+        };
         let ck = checkpoint_for(body.body.get("checkpoint"), checkpoint)?;
-        let ck_json = if ck.is_empty() { Json::Arr(vec![]) } else { checkpoint.cloned().expect("non-empty") };
-        let answer = obj([("constellation", Json::str(cid)), ("version", Json::Int(version))]);
+        let ck_json = if ck.is_empty() {
+            Json::Arr(vec![])
+        } else {
+            checkpoint.cloned().expect("non-empty")
+        };
+        let answer = obj([
+            ("constellation", Json::str(cid)),
+            ("version", Json::Int(version)),
+        ]);
         let mut st = self.state.lock().expect("state lock");
         if let Some((c, v)) = &st.member {
             if c == cid && *v == version {
@@ -313,12 +385,16 @@ impl Standby {
         // Like ADOPT, the handover keeps every verifiable entry whatever its size (dropping
         // evidence could lose a sealed binding), and nothing else: junk a Byzantine predecessor
         // added would otherwise be handed on to every later committee.
-        let members: HashSet<String> =
-            registry.charter(cid, version).map(|c| c.witnesses.iter().cloned().collect()).unwrap_or_default();
+        let members: HashSet<String> = registry
+            .charter(cid, version)
+            .map(|c| c.witnesses.iter().cloned().collect())
+            .unwrap_or_default();
         let mirror: HashMap<String, Vec<Json>> = snapshot_union(snapshots)
             .into_iter()
             .filter_map(|(s, log)| {
-                let kept = classify_evidence(&s, log, cid, &registry, self.batch_verify, None, &members).kept;
+                let kept =
+                    classify_evidence(&s, log, cid, &registry, self.batch_verify, None, &members)
+                        .kept;
                 (!kept.is_empty()).then_some((s, kept))
             })
             .collect();
@@ -332,12 +408,22 @@ impl Standby {
         entries.push((
             "standby".into(),
             String::new(),
-            obj([("constellation", Json::str(cid)), ("version", Json::Int(version)), ("since", Json::Int(since))]),
+            obj([
+                ("constellation", Json::str(cid)),
+                ("version", Json::Int(version)),
+                ("since", Json::Int(since)),
+            ]),
         ));
         if !ck.is_empty() {
             entries.push(("checkpoint".into(), version.to_string(), ck_json.clone()));
         }
-        entries.extend(mirror.iter().map(|(s, log)| ("mirror".to_string(), format!("{version}|{s}"), Json::Arr(log.clone()))));
+        entries.extend(mirror.iter().map(|(s, log)| {
+            (
+                "mirror".to_string(),
+                format!("{version}|{s}"),
+                Json::Arr(log.clone()),
+            )
+        }));
         self.store.submit(entries);
         let binds = bindings(&mirror, self.batch_verify);
         st.member = Some((cid.to_string(), version));
@@ -352,7 +438,9 @@ impl Standby {
 
     /// `_active`: standing by, and not fenced.
     fn active(st: &State) -> Result<(String, i128), Error> {
-        let Some(m) = st.member.clone() else { return rejected("not standing by") };
+        let Some(m) = st.member.clone() else {
+            return rejected("not standing by");
+        };
         if st.fenced_for.is_some() {
             return rejected("fenced: this member signed a successor of the version");
         }
@@ -372,12 +460,15 @@ impl Standby {
         if req.as_obj().is_none() {
             return rejected("malformed request");
         }
-        if req.get("home").and_then(Json::as_str) != Some(cid.as_str()) || !matches!(req.get("version"), Some(Json::Int(v)) if *v == version) {
+        if req.get("home").and_then(Json::as_str) != Some(cid.as_str())
+            || !matches!(req.get("version"), Some(Json::Int(v)) if *v == version)
+        {
             return rejected("not standing by for this constellation version");
         }
         let null = Json::Null;
         let sigil_v = req.get("sigil").unwrap_or(&null);
-        let auth = obj(["home", "lock", "salt", "unlock", "header"].map(|k| (k, req.get(k).cloned().unwrap_or(Json::Null))));
+        let auth = obj(["home", "lock", "salt", "unlock", "header"]
+            .map(|k| (k, req.get(k).cloned().unwrap_or(Json::Null))));
         if auth.canonical().len() > MAX_AUTH_BYTES {
             return rejected("authorisation too large");
         }
@@ -385,7 +476,10 @@ impl Standby {
         let Ok(Some((gen, tid))) = authorises(sigil_v, &auth, None, self.batch_verify) else {
             return rejected("malformed request or lock not satisfied");
         };
-        let sigil = sigil_v.as_str().expect("authorised sigil is a string").to_string();
+        let sigil = sigil_v
+            .as_str()
+            .expect("authorised sigil is a string")
+            .to_string();
         let mut st = self.state.lock().expect("state lock");
         if Self::active(&st)? != (cid.clone(), version) {
             return rejected("not standing by for this constellation version"); // moved on since we looked
@@ -399,9 +493,17 @@ impl Standby {
                 return rejected("too many transitions mirrored at this generation");
             }
             let mut log = st.mirror.get(&sigil).cloned().unwrap_or_default();
-            log.push(obj([("kind", "bind".into()), ("gen", Json::Int(gen)), ("auth", auth)]));
+            log.push(obj([
+                ("kind", "bind".into()),
+                ("gen", Json::Int(gen)),
+                ("auth", auth),
+            ]));
             // Durable before the ack leaves (the caller waits).
-            self.store.submit(vec![("mirror".into(), format!("{version}|{sigil}"), Json::Arr(log.clone()))]);
+            self.store.submit(vec![(
+                "mirror".into(),
+                format!("{version}|{sigil}"),
+                Json::Arr(log.clone()),
+            )]);
             st.mirror.insert(sigil.clone(), log);
             st.add_mirrored(sigil.clone(), gen, tid.clone());
         }
@@ -414,7 +516,9 @@ impl Standby {
             ("gen", Json::Int(gen)),
             ("tid", Json::str(&tid)),
         ]);
-        let sig = self.kp.sign("mirror", &ack_payload(&a).expect("complete ack"));
+        let sig = self
+            .kp
+            .sign("mirror", &ack_payload(&a).expect("complete ack"));
         if let Json::Obj(m) = &mut a {
             m.insert("sig".into(), Json::Str(sig));
         }
@@ -432,10 +536,14 @@ impl Standby {
     fn release_inner(&self, sigil: &Json, entry: &Json) -> Result<Json, Error> {
         let (cid, version) = Self::active(&self.state.lock().expect("state lock"))?;
         let invalid = || rejected("invalid release evidence");
-        let (Some(h), Some(t), Some(proof)) = (entry.get("header"), entry.get("tid"), entry.get("proof")) else {
+        let (Some(h), Some(t), Some(proof)) =
+            (entry.get("header"), entry.get("tid"), entry.get("proof"))
+        else {
             return invalid();
         };
-        let (Some(sigil), Some(Json::Int(gen)), Some(t)) = (sigil.as_str(), entry.get("gen"), t.as_str()) else {
+        let (Some(sigil), Some(Json::Int(gen)), Some(t)) =
+            (sigil.as_str(), entry.get("gen"), t.as_str())
+        else {
             return invalid();
         };
         let gen = *gen;
@@ -443,8 +551,16 @@ impl Standby {
             .get("inputs")
             .and_then(Json::as_arr)
             .is_some_and(|ins| ins.contains(&Json::Arr(vec![Json::str(sigil), Json::Int(gen)])));
-        let held = self.state.lock().expect("state lock").mirrored.contains(&(sigil.to_string(), gen, t.to_string()));
-        if entry.get("kind").and_then(Json::as_str) != Some("release") || transition_id(h) != t || !listed || !held {
+        let held = self.state.lock().expect("state lock").mirrored.contains(&(
+            sigil.to_string(),
+            gen,
+            t.to_string(),
+        ));
+        if entry.get("kind").and_then(Json::as_str) != Some("release")
+            || transition_id(h) != t
+            || !listed
+            || !held
+        {
             return invalid();
         }
         if proof.canonical().len() > MAX_PROOF_BYTES {
@@ -458,11 +574,20 @@ impl Standby {
             return rejected("not standing by for this constellation version");
         }
         let mut log = st.mirror.get(sigil).cloned().unwrap_or_default();
-        let is_rel = |e: &Json| e.get("kind").and_then(Json::as_str) == Some("release") && e.get("tid").and_then(Json::as_str) == Some(t);
+        let is_rel = |e: &Json| {
+            e.get("kind").and_then(Json::as_str) == Some("release")
+                && e.get("tid").and_then(Json::as_str) == Some(t)
+        };
         let null = Json::Null;
         let registry = self.registry();
         if log.iter().filter(|e| is_rel(e)).any(|e| {
-            proves_dead(e.get("header").unwrap_or(&null), t, e.get("proof").unwrap_or(&null), &registry, self.batch_verify)
+            proves_dead(
+                e.get("header").unwrap_or(&null),
+                t,
+                e.get("proof").unwrap_or(&null),
+                &registry,
+                self.batch_verify,
+            )
         }) {
             return Ok(Json::Bool(false));
         }
@@ -475,18 +600,28 @@ impl Standby {
             ("header", h.clone()),
             ("proof", proof.clone()),
         ]));
-        self.store.submit(vec![("mirror".into(), format!("{version}|{sigil}"), Json::Arr(log.clone()))]);
+        self.store.submit(vec![(
+            "mirror".into(),
+            format!("{version}|{sigil}"),
+            Json::Arr(log.clone()),
+        )]);
         st.mirror.insert(sigil.to_string(), log);
         Ok(Json::Bool(true))
     }
 
     /// Record a member's answer to our `challenge`; true if it counted.
     pub fn observe(&self, heartbeat: &Json, challenge: &str) -> bool {
-        let Some((cid, version)) = self.member() else { return false };
+        let Some((cid, version)) = self.member() else {
+            return false;
+        };
         let registry = self.registry();
-        let Some(body) = registry.charter(&cid, version) else { return false };
+        let Some(body) = registry.charter(&cid, version) else {
+            return false;
+        };
         let str_is = |k: &str, want: &str| heartbeat.get(k).and_then(Json::as_str) == Some(want);
-        let Some(witness) = heartbeat.get("witness").and_then(Json::as_str) else { return false };
+        let Some(witness) = heartbeat.get("witness").and_then(Json::as_str) else {
+            return false;
+        };
         let ok = str_is("constellation", &cid)
             && matches!(heartbeat.get("version"), Some(Json::Int(v)) if *v == version)
             && str_is("challenge", challenge)
@@ -494,7 +629,11 @@ impl Standby {
             && verify_heartbeat(heartbeat);
         if ok {
             let now = self.now();
-            self.state.lock().expect("state lock").heard.insert(witness.to_string(), now);
+            self.state
+                .lock()
+                .expect("state lock")
+                .heard
+                .insert(witness.to_string(), now);
         }
         ok
     }
@@ -507,10 +646,16 @@ impl Standby {
     }
 
     fn dead_locked(&self, st: &State) -> bool {
-        let Some((cid, version)) = &st.member else { return false };
+        let Some((cid, version)) = &st.member else {
+            return false;
+        };
         let registry = self.registry();
-        let Some(body) = registry.charter(cid, *version) else { return false };
-        let Some(d) = body.successor.as_ref().map(|k| k.dead_man) else { return false };
+        let Some(body) = registry.charter(cid, *version) else {
+            return false;
+        };
+        let Some(d) = body.successor.as_ref().map(|k| k.dead_man) else {
+            return false;
+        };
         let now = self.now();
         let alive = st.heard.values().filter(|t| now - **t <= d).count();
         now - st.since >= d && alive < quorum(body.witnesses.len())
@@ -527,15 +672,31 @@ impl Standby {
         (r, self.store.last_submitted())
     }
 
-    fn succeed_inner(&self, next: &Json, sigs: Option<&Json>, checkpoint: Option<&Json>) -> Result<Json, Error> {
+    fn succeed_inner(
+        &self,
+        next: &Json,
+        sigs: Option<&Json>,
+        checkpoint: Option<&Json>,
+    ) -> Result<Json, Error> {
         let mut st = self.state.lock().expect("state lock");
-        let Some((cid, version)) = st.member.clone() else { return rejected("not standing by") };
+        let Some((cid, version)) = st.member.clone() else {
+            return rejected("not standing by");
+        };
         let registry = self.registry();
-        let cur = registry.charter(&cid, version).ok_or_else(|| Error::Rejected("own charter version unknown".into()))?;
+        let cur = registry
+            .charter(&cid, version)
+            .ok_or_else(|| Error::Rejected("own charter version unknown".into()))?;
         if !well_formed_body(next) {
             return bad("malformed charter body");
         }
-        if obj([("body", next.clone()), ("sigs", Json::Obj(Default::default()))]).canonical().len() > MAX_CHARTER_BYTES {
+        if obj([
+            ("body", next.clone()),
+            ("sigs", Json::Obj(Default::default())),
+        ])
+        .canonical()
+        .len()
+            > MAX_CHARTER_BYTES
+        {
             // Never valid (SPEC §3.7): fencing for it would leave us unable to sign any successor.
             return rejected("charter too large");
         }
@@ -559,7 +720,10 @@ impl Standby {
                     .and_then(Json::as_obj)
                     .map(|m| {
                         m.iter()
-                            .filter(|(pk, sig)| cur.is_member(pk) && sig.as_str().is_some_and(|s| verify(pk, "charter", next, s)))
+                            .filter(|(pk, sig)| {
+                                cur.is_member(pk)
+                                    && sig.as_str().is_some_and(|s| verify(pk, "charter", next, s))
+                            })
                             .count()
                     })
                     .unwrap_or(0);
@@ -569,25 +733,43 @@ impl Standby {
                 }
                 if !cooperative && nxt.len() != mine.len() {
                     // Alone, the committee cannot check settlements: only the version's checkpoint.
-                    return rejected("a dead-man successor carries exactly the version's checkpoint");
+                    return rejected(
+                        "a dead-man successor carries exactly the version's checkpoint",
+                    );
                 }
                 self.store.submit(vec![(
                     "fenced".into(),
                     String::new(),
-                    obj([("constellation", Json::str(&cid)), ("version", Json::Int(version)), ("charter", Json::str(&h))]),
+                    obj([
+                        ("constellation", Json::str(&cid)),
+                        ("version", Json::Int(version)),
+                        ("charter", Json::str(&h)),
+                    ]),
                 )]);
                 st.fenced_for = Some(h);
             }
         }
         let snapshot = Json::Obj(
-            st.mirror.iter().filter(|(s, _)| !nxt.contains_key(*s)).map(|(s, log)| (s.clone(), Json::Arr(log.clone()))).collect(),
+            st.mirror
+                .iter()
+                .filter(|(s, _)| !nxt.contains_key(*s))
+                .map(|(s, log)| (s.clone(), Json::Arr(log.clone())))
+                .collect(),
         );
         drop(st);
-        Ok(obj([("sig", Json::str(self.kp.sign("charter", next))), ("snapshot", snapshot)]))
+        Ok(obj([
+            ("sig", Json::str(self.kp.sign("charter", next))),
+            ("snapshot", snapshot),
+        ]))
     }
 
     fn snapshot_locked(st: &State) -> Json {
-        Json::Obj(st.mirror.iter().map(|(s, log)| (s.clone(), Json::Arr(log.clone()))).collect())
+        Json::Obj(
+            st.mirror
+                .iter()
+                .map(|(s, log)| (s.clone(), Json::Arr(log.clone())))
+                .collect(),
+        )
     }
 
     /// Our mirror log, in FREEZE snapshot format (SPEC §5.4).
@@ -595,10 +777,20 @@ impl Standby {
         Self::snapshot_locked(&self.state.lock().expect("state lock"))
     }
 
+    /// Trust only the CA bundle in `path` (PEM) when probing `https://` members, in place of the
+    /// system roots (`--ca-file`). The chain and host name are verified either way.
+    pub fn set_probe_ca_file(&self, path: &str) -> Result<(), String> {
+        let config = crate::client::tls_config(Some(path))?;
+        *self.probe_tls.write().expect("probe tls lock") = Some(config);
+        Ok(())
+    }
+
     /// Challenge each member at `urls` for a heartbeat (outside any lock); count valid answers.
     /// Members are asked at once and each answer is recorded as it arrives, so a member that
     /// stalls its reply (up to the client deadline) never delays hearing the others.
     pub fn probe(&self, urls: &[String]) -> usize {
+        let tls = self.probe_tls.read().expect("probe tls lock").clone();
+        let tls = tls.as_ref();
         let mut seen = std::collections::BTreeSet::new();
         let urls: Vec<&String> = urls.iter().filter(|u| seen.insert(u.as_str())).collect();
         std::thread::scope(|scope| {
@@ -608,7 +800,13 @@ impl Standby {
                     scope.spawn(move || {
                         let challenge = hex::encode(rand::random::<[u8; 16]>());
                         let body = obj([("challenge", Json::str(&challenge))]);
-                        match crate::client::post(url, "heartbeat", &body, std::time::Duration::from_secs(5)) {
+                        match crate::client::post_with(
+                            url,
+                            "heartbeat",
+                            &body,
+                            std::time::Duration::from_secs(5),
+                            tls,
+                        ) {
                             Ok(hb) => self.observe(&hb, &challenge) as usize,
                             Err(_) => 0,
                         }
@@ -627,7 +825,9 @@ impl Standby {
         let mut g = self.gossip.lock().expect("gossip lock");
         let base = self.registry();
         let mut reg = CowRegistry::new(&base);
-        let out = g.merge(&mut reg, msg, self.batch_verify).map_err(Error::BadRequest);
+        let out = g
+            .merge(&mut reg, msg, self.batch_verify)
+            .map_err(Error::BadRequest);
         let mut seq = 0;
         if let Some(changed) = reg.into_changed() {
             let entries = charter_entries(&base, &changed, &self.keep);
@@ -652,12 +852,20 @@ impl Standby {
             return (Err(Error::BadRequest("unhashable sigil".into())), 0);
         }
         let st = self.state.lock().expect("state lock");
-        let mut binds: Vec<(i128, String)> =
-            sigil.as_str().and_then(|s| st.by_sigil.get(s)).map(|b| b.iter().cloned().collect()).unwrap_or_default();
+        let mut binds: Vec<(i128, String)> = sigil
+            .as_str()
+            .and_then(|s| st.by_sigil.get(s))
+            .map(|b| b.iter().cloned().collect())
+            .unwrap_or_default();
         binds.sort();
         let out = obj([(
             "bindings",
-            Json::Arr(binds.into_iter().map(|(g, t)| Json::Arr(vec![Json::Int(g), Json::str(&t)])).collect()),
+            Json::Arr(
+                binds
+                    .into_iter()
+                    .map(|(g, t)| Json::Arr(vec![Json::Int(g), Json::str(&t)]))
+                    .collect(),
+            ),
         )]);
         let seq = self.store.last_submitted();
         (Ok(out), seq)
@@ -666,7 +874,10 @@ impl Standby {
     /// SETTLED (SPEC §5.7): a standby member only knows its version's checkpoint.
     pub fn settled_records(&self) -> Json {
         let st = self.state.lock().expect("state lock");
-        obj([("settled", Json::Arr(vec![])), ("checkpointed", st.checkpoint.clone())])
+        obj([
+            ("settled", Json::Arr(vec![])),
+            ("checkpointed", st.checkpoint.clone()),
+        ])
     }
 
     /// `/v0/info`, as the reference's `StandbyServer.info`.

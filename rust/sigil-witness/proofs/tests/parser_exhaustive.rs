@@ -7,7 +7,8 @@
 use std::panic;
 
 const ALPHABET: [u8; 20] = [
-    b'"', b'\\', b'u', b'0', b'1', b'a', b'[', b']', b'{', b'}', b':', b',', b'-', b'n', b' ', b'.', 0xc3, 0xa9, 0xe2, 0x82,
+    b'"', b'\\', b'u', b'0', b'1', b'a', b'[', b']', b'{', b'}', b':', b',', b'-', b'n', b' ',
+    b'.', 0xc3, 0xa9, 0xe2, 0x82,
 ];
 
 fn panics(input: &[u8]) -> bool {
@@ -69,6 +70,10 @@ fn parse_never_panics_after_unicode_escape() {
         }
     });
     panic::set_hook(hook);
-    eprintln!("RESULT: {n} inputs, {} panics, e.g. {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    eprintln!(
+        "RESULT: {n} inputs, {} panics, e.g. {:?}",
+        bad.len(),
+        &bad[..bad.len().min(3)]
+    );
     assert!(bad.is_empty(), "{} of {n} inputs panic", bad.len());
 }

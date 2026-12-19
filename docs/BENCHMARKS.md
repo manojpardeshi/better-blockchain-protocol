@@ -1,71 +1,76 @@
-# Benchmarks: Rust witness vs Python reference
+# Benchmarks and measured costs
 
-Phase 2 (#9) adds a second witness implementation in Rust (`rust/sigil-witness`). It speaks
-the v0 wire protocol of [WIRE.md](WIRE.md) and is byte-compatible with the Python reference.
-This page shows what it costs to run a witness and to verify what witnesses produce, and how
-those numbers were measured.
+This page reports what it costs to run a witness, a stamp desk and a wallet, and how those
+numbers were measured. It covers the Rust witness (`rust/sigil-witness`) against the Python
+reference, plain HTTP and TLS, the stamp desk, the reject path, the holder-side dossier check,
+store growth, cold start and the auditor. The economics that follow from it are in
+[design/PAID_STAMPS.md](design/PAID_STAMPS.md) section 14 and [design/BONDS.md](design/BONDS.md)
+section 12.
 
-**Headline results on one machine using localhost**
+> **Read this first. These are noisy lower bounds from a shared sandbox, not target-hardware
+> figures.**
+>
+> * The machine is a 4-vCPU cloud sandbox (Intel Xeon @ 2.30 GHz, Firecracker microVM) that
+>   other heavy jobs were using the whole time: **load average 9.8 / 15.8 / 13.6 (1, 5, 15 min)
+>   when the final run started and 12.7 / 15.7 / 15.0 when it ended, all four CPUs 93% busy over
+>   the run, steal 0.4%, iowait 0.6%** (recorded in `costs.environment` of the JSON). The machine
+>   never became quiet, so there is no quiet-machine pass. Throughput figures (requests per
+>   second) fell by up to 3x between an earlier trial and this run for the same code; **CPU
+>   microseconds per request moved by under 10%**, so those are the figures the economics use.
+> * A calibration (a fixed Ed25519 verify loop and a Python loop) is taken at the start, middle
+>   and end of the cost suite: the Rust verify read 34.0, 36.4 and 36.5 µs and the Python loop
+>   85.8, 93.4 and 91.3 ms. That drift is small, but a shared vCPU can lose more to a neighbour
+>   than a calibration loop shows.
+> * "Median [min to max]" is over the repetitions of one configuration (3 for the throughput
+>   matrix, 2 for committee sizes and payment latency, 3 to 20 for microbenchmarks). With 2 or 3
+>   repetitions the range is the honest summary, not a confidence interval.
+> * Nothing here is a claim about production hardware, a real network, or an operator's disk.
+>   Every figure is for one core of this sandbox over loopback. A real deployment needs the
+>   same suite on its own hardware (RELEASE_GATES B2).
+> * The raw data (every run, every sample set, the machine and load description) is in
+>   [`bench/results.json`](../bench/results.json). The run was started from the working tree
+>   that adds the cost suite (`dirty: true` at commit 3be1757 in the JSON); the suite itself is
+>   committed with it.
 
-| | Python reference | Rust | Ratio |
-|---|---:|---:|---:|
-| Votes/s per core, in-process, CPU only (no store) | 2 792 | 9 911 | 3.6× |
-| Votes/s, in-process, 4 threads, CPU only | (GIL: 1 core) | 24 419 | 8.7× |
-| Votes/s, in-process, durable, 1 request at a time | 1 013 | 1 114 | 1.1× (fsync-bound) |
-| Votes/s, in-process, durable, 32 concurrent requests | (serial) | 6 454 | 6.4× (group commit) |
-| Votes/s over HTTP, witness pinned to 1 core, durable, 16 clients | 602 | 2 916 | 4.8× |
-| Votes/s over HTTP, 1 core, no store (CPU bound) | — | 6 941 | — |
-| Payment latency, Python wallet with 4 witnesses, p50 | 19.2 ms | 14.5 ms | 1.3× |
-| Seal verification, n = 31 (q = 21) | 2.58 ms | 0.65 ms (batch) | 4.0× |
+## What changed since the previous version of this page
 
-Ratios use the unrounded measurements. On one core, the Rust witness processed 3.6× as
-many votes per second in memory and 4.8× as many durable votes per second over HTTP with
-16 clients. The Python wallet's median payment time fell from 19.2 ms to 14.5 ms. It
-contacts witnesses sequentially, verifies each vote, and the recipient verifies the dossier.
+The previous page predated TLS, the `ed25519-dalek` 3 upgrade, single (non-batch) verification
+by default, the validation limits, and the store-init changes, and had no number for stamps, the
+desk, the reject path or cold start. Every table below was re-measured with the current tree.
+Figures from the old page are **not** repeated as results; where a comparison is useful it names
+its origin. The old page's 6 941 votes/s "memory store over HTTP" row is re-measured (below): a
+regression had made `--unsafe-memory-store` witnesses report `constellation: null` (after
+`init-store` took over joining, the memory store, which has no marker, waited for ADOPT); it
+joins the constellation on its command line again.
 
 ## Machine
 
 | | |
 |---|---|
-| CPU | Intel Xeon (Cascade Lake, AVX-512), 4 vCPUs, reported at 2.10 GHz (2.80 GHz in an earlier session on the same image) |
-| Virtualisation | container inside a Firecracker microVM (kernel 6.18.44-fc), shared host |
-| Disk | virtio block device, ext4; raw `fdatasync` p50 0.17 ms, p99 0.5–1.2 ms during the run (it was bimodal at times, with p50 up to 4 ms between runs) |
-| Software | Python 3.13.16, `cryptography` 50.0.1 on OpenSSL 3.0.13; rustc 1.97.0, `ed25519-dalek` 2.2 (AVX2 backend), `blake2b_simd` 1, `redb` 2.6, `axum` 0.7 / `tokio` 1 |
-
-The raw data is in [`bench/results.json`](../bench/results.json). It holds every run, the
-fsync probes taken before and after, and the machine description. Both published probes
-used `/tmp` on the ext4 filesystem mounted at `/`. The historical results did not
-record the temporary directories selected by the Python workloads.
+| CPU | Intel Xeon (virtualised) @ 2.30 GHz, 4 vCPUs; witness pinned to CPU 0, load generator to CPUs 1-3 |
+| Kernel / virtualisation | 6.18.44-fc (Firecracker microVM), container, shared host |
+| Disk | virtio block, ext4 on `/`; raw `fdatasync` p50 0.107 and 0.115 ms, p99 0.43 and 1.90 ms (the two probes taken before and after the run) |
+| Software | Python 3.13.18, `cryptography` 50.0.1 on OpenSSL 3.5.9; rustc 1.97.0, `ed25519-dalek` 3.0.0 on `curve25519-dalek` 5.1.0, `redb` 2.6.4, `axum` 0.7.9, `tokio` 1.54.1, `rustls` 0.23.49 with `ring` 0.17.14 (versions from `Cargo.lock`) |
+| Date, commit | 2026-12-16, 3be1757 plus the uncommitted suite |
 
 ## How to reproduce
 
 ```sh
-cargo build --release --manifest-path rust/Cargo.toml
-python3 bench/run_all.py            # ~15 min; --quick for a smoke run; writes bench/results.json
-python3 bench/interop.py            # wire-compatibility check (not a benchmark)
+cargo build --release --locked --manifest-path rust/Cargo.toml
+python3 bench/run_all.py                    # about 15 min on this machine; writes bench/results.json
+python3 bench/run_all.py --quick            # about 1 min, every section at toy sizes
+python3 bench/run_all.py --suite costs      # only the cost suite (about 9 min)
+python3 bench/run_all.py --suite classic    # only the throughput and latency suite (about 6 min)
+python3 bench/economics_report.py bench/results.json     # the economics of section 14 / section 12
+python3 bench/interop.py                    # wire-compatibility check (not a benchmark)
 ```
 
-To select the filesystem for a new run, set `TMPDIR` to an existing writable directory
-on that filesystem, for example `TMPDIR=/mnt/bench python3 bench/run_all.py --quick --out trial.json`.
-The suite uses Python's resolved temporary directory for the in-process databases, HTTP
-and latency witness stores, both fsync probes and the machine's filesystem description.
-Each fsync result records that directory. The `--out` path selects where to save the JSON.
-
-The full runner requires Linux with readable `/proc/cpuinfo`, `taskset`, both release
-executables (`sigil-witness` and `sigil-bench`), and CPUs 0–3 in the process's allowed
-affinity set. The result records the kernel's CPU model name. When ARM implementer
-and part identifiers are present, it records those for each distinct CPU type.
-Containers and shared hosts often expose a different CPU set; the runner
-now stops before measuring in that case, since its fixed witness and load-generator
-pinning would not reproduce these numbers. It also rejects missing build artifacts and
-invalid `--reps` values before measuring. Use `--out PATH` to keep a new run separate
-from the checked-in results. The runner checks that it can create a temporary file
-in the output directory before measuring, though later filesystem failures remain
-possible. A measurement or serialization failure leaves any existing output file
-intact; the runner replaces it only after every measurement succeeds.
-For HTTP measurements, the load generator counts only a successful response containing
-a vote for the requested sigil and transition. The full runner rejects any HTTP run
-with failed requests or inconsistent counts before writing results.
+`--out PATH` keeps a run separate from the checked-in results. `TMPDIR=/mnt/bench` selects the
+filesystem for stores and probes. The runner needs Linux, `taskset`, CPUs 0-3 in its affinity
+set, both release executables (`sigil-witness`, `sigil-bench`) and `/proc`; it stops before
+measuring when they are missing, and a failed measurement leaves an existing results file intact.
+The unit suite runs the whole cost suite at toy sizes (`tests/test_benchmark_costs.py`) and
+checks only that it runs and that the JSON has the expected shape, never a timing.
 
 Individual pieces:
 
@@ -73,173 +78,353 @@ Individual pieces:
 rust/target/release/sigil-bench inproc --n 20000 --threads 1 --store memory|redb
 rust/target/release/sigil-bench seal   --sizes 4,7,10,31,100
 rust/target/release/sigil-bench http   --url http://127.0.0.1:7000 --n 20000 --concurrency 16 [--new-conn]
-rust/target/release/sigil-bench micro  # cost of each primitive
+rust/target/release/sigil-bench http   --url https://localhost:7000 --tls-ca ca.pem ...     # TLS
+rust/target/release/sigil-bench http   --url ... --bodies requests.jsonl --path /v0/spend   # recorded bodies, tally of statuses
+rust/target/release/sigil-bench micro  [--stamp-key stamps.json]                           # cost of each primitive
 rust/target/release/sigil-bench fsync  --dir /tmp
-python3 bench/bench_python.py inproc [--store] | seal | dossier --lengths 1,10,100,1000 | latency --kind rust|python
+python3 bench/bench_python.py inproc [--store] | seal | dossier --lengths 1,10,100,1000 --witnesses 31 | latency --kind rust|python
+python3 bench/bench_costs.py stampkey|corpus|stampmicro|desk|storegrowth|fillstore|auditor ...
 ```
 
 ## Methodology
 
-* **What one vote costs.** Each spend request is a fresh one-input transition with a
-  `sig(pk)` lock and an owner signature in the `{sigil, tid, expires}` format. Requests are
-  **pre-generated**, because owner signing is client work. A timed vote includes, for both
-  implementations:
-  * parsing the JSON request bytes;
-  * the authorisation check (sigil hash, header checks, transition id, one Ed25519 verify);
-  * the record update;
-  * signing the vote (one Ed25519 signature);
-  * persisting the record, when a store is used;
-  * encoding the reply.
-* **In-process.**
-  * Python: `sigil.witness.Witness`, run with no store or with `sigil.store.WitnessStore`
-    (SQLite, WAL, `synchronous=FULL`).
-  * Rust: `Witness` with the in-memory store or with the redb store (`Durability::Immediate`).
-  * Each run uses a new store file.
-  * "1 thread, durable" waits for each vote to be durable before submitting the next request.
-    That is the latency-bound case, and it measures fsync more than code.
-* **HTTP.**
-  * The witness process is pinned to CPU 0 (`taskset -c 0`); the Rust witness also runs with
-    `--threads 1`.
-  * The load generator (`sigil-bench http`, Rust, blocking sockets) is pinned to CPUs 1–3, so
-    the result is per witness core.
-  * It uses keep-alive connections. `--new-conn` opens a TCP connection per request, as
-    Python's `urllib` does. The Python server is HTTP/1.0, so it closes the connection every
-    time either way.
-  * Latencies are per request, measured at the client.
-* **Payment latency.**
-  * A Python `Wallet` (alice) pays another (bob) one unit, 200 times, through
-    `RemoteNetwork`. The constellation is 4 witness processes on localhost (unpinned), all
-    Rust or all Python.
-  * The time covers everything `Wallet.pay` does:
-    * selecting coins, building the transition, authorising it;
-    * one `spend` round trip to each of the 4 witnesses, sequentially, with vote and seal
-      verification;
-    * bob's full receive: dossier verification, plus `status` at all 4 witnesses.
-  * "Seal only" times just the witness round trips.
-* **Repetition.** The in-process and HTTP throughput figures are medians of three runs
-  per configuration. Each headline payment latency is the median of the three runs'
-  p50 values. The runner invokes the seal benchmark once per implementation. Each
-  reported seal time is the mean per verification within a timed loop. The dossier
-  benchmark also runs once, averaging cold verification time at each history length
-  and timing one additional hop for the warm measurement.
-* **Holder-side verification (Python only).**
-  * One coin is passed back and forth L times between two wallets. Each hop has 1 input and
-    1 output, so the parcel's ancestry has L + 1 transitions and L seals.
-  * A fresh `Verifier` (nothing cached) verifies the received parcel from its dossier.
-  * "Warm one hop" is a verifier that already accepted the history checking one more hop.
+* **What one vote costs.** Each spend is a fresh one-input transition with a `sig(pk)` lock and
+  an owner signature over `{sigil, tid, expires}`, pre-generated (owner signing is client
+  work). A timed vote includes parsing the request, the authorisation check (one Ed25519
+  verify), the record update, signing the vote, persisting the record when there is a store,
+  and encoding the reply.
+* **A witness does not see the dossier.** A SPEND request is 750 B at every history depth and
+  every committee size (measured, `spend_request_bytes` in the dossier rows), and a witness
+  keeps one record per input. Witness cost is therefore O(1) in history depth. Committee size
+  matters to a witness only through registry lookups, and to the wallet through the number of
+  votes it must collect and verify.
+* **In-process.** Python `Witness` with no store or the SQLite store (WAL, `synchronous=FULL`);
+  Rust `Witness` with the memory store or redb (`Durability::Immediate`); a fresh store per run.
+* **HTTP and TLS.** The witness process is pinned to CPU 0 (the Rust one with `--threads 1`) and
+  the load generator `sigil-bench http` (Rust, blocking sockets) to CPUs 1-3, so a result is per
+  witness core. TLS runs use a throwaway CA and `--tls-cert/--tls-key` on the witness. Every
+  run uses a fresh witness and a fresh store, and counts only responses that carry the
+  requested vote; a run with failed requests aborts the suite. `c1` is one client, `c16` sixteen
+  keep-alive clients, `newconn` a new TCP (and TLS) connection per request.
+* **Witness CPU per request** is the witness process's `utime + stime` from `/proc/<pid>/stat`
+  across the run, divided by the requests. Ticks are 10 ms, so a figure is exact to a few
+  percent only over a run of thousands of requests. It is a better measure than requests per
+  second on a shared machine.
+* **Reject path.** Recorded request bodies are replayed verbatim through the same pinned
+  witness: `ok_stamped` (valid stamp, valid spend), `replay` (a stamp already redeemed),
+  `no_stamp`, `bad_stamp` (a forged signature), `burn` (a valid stamp on a spend for a wrong
+  home: the stamp is redeemed and persisted before the spend is checked, so the request is
+  rejected but the stamp is gone), `garbage` (not JSON) and `rate_limited` (a witness started
+  with `--rate-limit` so the 429 comes before the body is read).
+* **Stamp desk.** `bench/bench_costs.py desk` runs a real `StampDesk` in the harness process
+  against a real witness process (Rust or Python) over HTTP with the home constellation
+  in-process. It records the desk process's CPU time and wall time per call, the phases of a
+  purchase (`verify_parcel`, `receive` with custody and STATUS, wallet save, signatures from
+  the witness) and the bytes of each request. Buyer cost is the time the `Buyer` spends paying,
+  blinding, and unblinding/verifying.
+* **Dossier.** One coin is passed back and forth L times between two wallets of an n-witness
+  constellation; a fresh `Verifier` verifies the received parcel from its dossier. Reported:
+  median of `max(3, min(15, 400/L))` verifications, tracemalloc peak and process RSS around it.
+* **Payment latency.** A Python `Wallet` pays another through `RemoteNetwork` to n Rust (or 4
+  Python) witnesses over HTTP, sequentially, 30 payments, 2 runs. It covers selecting coins,
+  signing, one SPEND round trip per witness with vote and seal verification, and the recipient's
+  full receive.
+* **Store growth** appends N realistic inputs through the real store code and reads the file
+  size; the figure is the slope between sizes. **Cold start** fills a store with N records
+  (10^3 to 10^5), restarts the witness, and times until `/v0/info` answers.
+* **Auditor.** `Auditor.sign` on a real bond claim in the in-process bond world: CPU and wall
+  per claim, with the STATUS calls counted (they are in-process here, so their network time is
+  not in the figure).
 
 ## Results
 
-### Votes per second, in-process
+### Votes per second, in-process (CPU only, and durable)
+
+Median [min to max], votes/s; 3 runs.
 
 | Configuration | Python | Rust |
 |---|---:|---:|
-| No store, 1 thread | 2 792 (358 µs/vote) | 9 911 (98–160 µs/vote) |
-| No store, 4 threads | — (GIL) | 24 419 |
-| Durable, 1 thread, one request at a time | 1 013 | 1 114 |
-| Durable, 32 threads (group commit) | — | 6 454 |
+| No store, 1 thread | 2 499 [2 385 to 2 509] | 10 145 [9 787 to 10 473] |
+| No store, 4 threads | (GIL) | 9 877 [9 504 to 14 521] (the other three vCPUs were busy; this is not scaling data) |
+| Durable, 1 thread, one request at a time | 1 185 [1 067 to 1 381] (SQLite WAL) | 2 285 [2 157 to 2 826] (redb) |
+| Durable, 32 threads (group commit) | (serial) | 3 396 [3 076 to 6 179] |
 
-Where a Rust vote's time goes (`sigil-bench micro`, callgrind on `inproc`):
+The earlier page's in-process figures (9 911 and 24 419 votes/s for Rust without a store) were
+taken on an idle machine; the 4-thread row here cannot reproduce them while three of four CPUs
+are taken by other jobs. A durable one-at-a-time vote is bound by the flush (0.1 ms p50 on this
+disk): Rust is 1.9x Python with a durable store and 4.1x without one.
 
-* About 80% is Ed25519: one verify (≈ 40–53 µs) and one sign (≈ 25 µs).
-* Key decompression is ≈ 5 µs.
-* JSON parsing, canonical encoding and BLAKE2b together are under 10 µs.
+### Votes per second over HTTP and TLS (witness pinned to one core, durable, fresh store per run)
 
-Python spends about 160 µs per verify and 55 µs per sign, including key loading and
-canonical encoding.
+Rust `sigil-witness` (redb) and Python `sigil.witnessd` (SQLite), SPEND of one input, no
+stamp (the stamp rows are in the reject-path table). Median [min to max] of 3 runs; CPU is
+the witness process's microseconds per request.
 
-**Durable, one at a time.** Both implementations are bound by the disk flush here: SQLite
-in WAL mode needs one fsync per commit, and redb needs one (its 1PC + checksum commit). They
-come out level.
+| Witness | Transport | Clients | Votes/s | CPU per vote |
+|---|---|---:|---:|---:|
+| Rust | HTTP | 1 | 1 147 [960 to 1 405] | 410 µs |
+| Rust | HTTP | 16 | 3 577 [2 877 to 4 351] | 202 µs |
+| Rust | HTTP | 16, new connection each | 2 551 [2 153 to 3 217] | 233 µs |
+| Rust | TLS | 1 | 873 [851 to 1 252] | 440 µs |
+| Rust | TLS | 16 | 3 262 [2 537 to 3 313] | 210 µs |
+| Rust | TLS | 16, new connection each | 527 [393 to 546] | 1 033 µs |
+| Rust `--batch-verify` | HTTP | 1 | 1 076 [949 to 1 768] | 400 µs |
+| Rust `--batch-verify` | HTTP | 16 | 3 378 [2 787 to 4 340] | 197 µs |
+| Rust `--batch-verify` | TLS | 16 | 3 369 [2 442 to 3 622] | 207 µs |
+| Python | HTTP | 1 | 419 [379 to 543] | 1 000 µs |
+| Python | HTTP | 16 | 692 [587 to 774] | 967 µs |
+| Python | TLS | 1 | 276 [258 to 308] | 1 500 µs |
+| Python | TLS | 16 | 435 [432 to 552] | 1 400 µs |
 
-**Group commit.**
+* **Memory store over HTTP** (`--unsafe-memory-store`, benchmarks only: no store file, a restart
+  forgets every vote, and the flag is refused on a non-loopback host or next to an existing
+  store): 8 162 votes/s [7 948 to 8 260], 16 clients, one pinned core, 3 runs. In the same
+  session the durable (redb) witness did 5 106 [5 065 to 5 346] on the same configuration,
+  so the flush costs about 40 percent of the HTTP rate there. This was measured separately from
+  the table above (`bench/run_all.py`'s `http_server`/`rust` helpers, configuration
+  `rust_memory`, now back in its HTTP list), on the same loaded 4-core sandbox (load average
+  about 8), so the durable figure differs from the table's 3 577; compare only the pair.
+* **TLS costs the Rust witness little on a kept-alive connection** (3 262 against 3 577 votes/s,
+  inside the run-to-run spread) and **a full handshake about 0.8 ms of CPU** (1 033 against
+  233 µs per request when every request opens a connection): a TLS witness takes about 0.5k
+  new connections per second per core, against about 2.5k plain. Clients should keep
+  connections alive; an attacker that opens connections costs the witness 0.8 ms each and
+  itself about as much.
+* **`--batch-verify` makes no difference to SPEND.** Batch verification applies to death and
+  equivocation proofs only (table below); the three figures per row are within each other's
+  spread.
+* **Committee size does not change a witness's SPEND cost** (below).
+* TLS costs the Python witness about a third of its throughput (1.0 to 1.4 ms of CPU per vote at 16 clients).
+* The classic suite (in-process 16-client runs over plain HTTP, 3 runs, fresh stores) gave the
+  same picture: Rust 1 300 [1 222 to 1 522] at 1 client, 4 308 [4 278 to 4 778] at 16,
+  5 131 [4 745 to 5 293] at 64, 3 599 [2 740 to 4 060] at 16 with a new connection each;
+  Python 547 [520 to 722] and 817 [802 to 830]. The previous page's 951, 2 916, 3 149, 537 and
+  602 came from a different session of the same image and are not comparable one for one.
 
-* The Rust witness verifies requests concurrently.
-* It submits each record update to a single writer thread while holding the state lock.
-* The writer commits everything that has queued up in **one redb transaction with one
-  fsync**.
-* Every reply waits until all writes submitted before it read state are durable, so the
-  persist-before-answering rule of SPEC §5 holds.
-* With 32 concurrent requests this gives about 6× the durable throughput of one-at-a-time.
+### Committee size
 
-**Scaling with threads (no store):** 1 thread 8 458, 2 threads 15 440, 4 threads 22 131 votes/s
-in a separate run. An earlier version signed the vote while holding the state lock and only
-reached 1.2× with 4 threads. The vote's contents are fixed before the lock is taken (sigil,
-generation, tid, time), so it is now signed outside the lock. Scaling is still sub-linear: the
-remaining serial work is cloning the record under the lock, plus allocator and lock traffic.
+Rust and Python witnesses, plain HTTP, 16 clients, one core; median [min to max] of 2 runs.
 
-### Votes per second over HTTP (witness pinned to one core)
+| Committee size | Rust votes/s | Python votes/s |
+|---:|---:|---:|
+| 4 | 4 077 [3 982 to 4 172] | 934 [788 to 1 080] |
+| 7 | 3 413 [3 393 to 3 433] | 810 [792 to 828] |
+| 16 | 4 112 [3 889 to 4 336] | 808 [776 to 840] |
+| 31 | 3 859 [3 787 to 3 931] | 759 [687 to 830] |
 
-| Witness | Store | Clients | Votes/s | p50 | p99 |
-|---|---|---:|---:|---:|---:|
-| Python `sigil.witnessd` | SQLite | 1 | 537 | 1.6 ms | 3.6 ms |
-| Python `sigil.witnessd` | SQLite | 16 | 602 | 24.6 ms | 50.9 ms |
-| Rust `sigil-witness` | redb | 1 | 951 | 1.0 ms | 3.7 ms |
-| Rust `sigil-witness` | redb | 16 | 2 916 | 5.4 ms | 9.8 ms |
-| Rust `sigil-witness` | redb | 16, new TCP connection per request | 2 401 | 6.4 ms | 12.5 ms |
-| Rust `sigil-witness` | redb | 64 | 3 149 | 19.0 ms | 40.6 ms |
-| Rust `sigil-witness` | memory (benchmark only) | 16 | 6 941 | 2.3 ms | 4.5 ms |
+A witness serves its own votes; it does not talk to its peers on SPEND. The differences are
+inside the noise. Committee size changes what the wallet pays (next sections), not what a
+witness pays.
 
-* The Python witness serialises its calls under one lock and the GIL, so more clients only
-  queue.
-* On one core, the Rust witness's durable throughput is limited by CPU (HTTP and crypto)
-  more than by fsync. Without a store it reaches 6 941 votes/s, about 70% of its in-process
-  rate; the gap is HTTP and tokio overhead.
+### End-to-end payment latency (Python wallet, localhost)
 
-### End-to-end payment latency (Python wallet, 4 witnesses, localhost)
+| Witnesses | `pay` p50, median [min to max] |
+|---|---:|
+| 4 x Python | 33.1 ms [30.5 to 42.7] (3 runs) |
+| 4 x Rust | 23.2 ms [19.1 to 25.0] (3 runs) |
+| 4 x Rust (cost suite) | 21.2 ms [16.8 to 25.7] (2 runs) |
+| 7 x Rust | 29.1 ms (2 runs) |
+| 16 x Rust | 83.0 ms (2 runs) |
+| 31 x Rust | 292 ms (2 runs) |
 
-| Witnesses | `pay` p50 | `pay` p99 | seal only p50 | seal only p99 |
-|---|---:|---:|---:|---:|
-| 4 × Python | 19.2 ms | 26.3 ms | 12.4 ms | 18.3 ms |
-| 4 × Rust | 14.5 ms | 20.4 ms | 9.6 ms | 13.6 ms |
-
-* Most of a payment is wallet-side Python:
-  * about 7 sequential HTTP requests through `urllib`;
-  * 4 + 3 vote verifications at roughly 160 µs each;
-  * the recipient's receive, which verifies the new transition and its seal, then queries
-    STATUS at every witness.
-* A wallet that asked all witnesses in parallel would pay one round trip instead of four,
-  about 2–3 ms with Rust witnesses.
-* Finality latency is set by the client, not by the witness.
+The wallet contacts witnesses sequentially and verifies every vote, so latency grows with the
+committee. These are wallet-side Python costs; a parallel client would pay about one round
+trip. The seal-only part (the witness round trips) was 6.0 ms p50 at 4 Rust witnesses.
 
 ### Seal and death-proof verification
 
-| n (quorum) | Python `verify_seal` | Rust single | Rust batch | Rust death proof single | Rust death proof batch |
+Mean per verification, microseconds; rustc 1.97.0 on `ed25519-dalek` 3.0.0.
+
+| n (quorum) | Python `verify_seal` | Rust seal, single (default) | Rust seal, batch | Rust death proof, single | Rust death proof, batch |
 |---|---:|---:|---:|---:|---:|
-| 4 (3) | 354 µs | 147 µs | 96 µs | 133 µs | 117 µs |
-| 7 (5) | 591 µs | 287 µs | 136 µs | 219 µs | 137 µs |
-| 10 (7) | 883 µs | 284 µs | 187 µs | 332 µs | 184 µs |
-| 31 (21) | 2 578 µs | 942 µs | 652 µs | 1 098 µs | 554 µs |
-| 100 (67) | 8 066 µs | 3 056 µs | 1 944 µs | 3 190 µs | 1 748 µs |
+| 4 (3) | 352 | 112 | 82 | 123 | 88 |
+| 7 (5) | 538 | 207 | 131 | 216 | 133 |
+| 10 (7) | 726 | 292 | 168 | 280 | 162 |
+| 31 (21) | 2 269 | 886 | 521 | 948 | 554 |
+| 100 (67) | 8 004 | 3 184 | 1 719 | 3 128 | 1 662 |
 
-* Batch verification (`ed25519_dalek::verify_batch`) saves 30–50% at realistic quorum sizes.
-* If a batch fails, every signature is checked again individually. One bad vote therefore
-  costs a full single pass on top of the batch.
-* The witness uses batching for death proofs (RELEASE) and for equivocation proofs inside
-  `equivocation` locks. `--no-batch-verify` turns it off.
+Single verification is the default and is what a witness does for seals it checks; `--batch-verify`
+opts death and equivocation proofs into the batch path and saves about 40% at realistic quorum
+sizes. A failed batch is re-checked one signature at a time.
 
-### Holder-side dossier verification (Python reference), by history length
+### Holder-side dossier verification (Python reference), by history and committee size
 
-| History (hops) | Transitions | Dossier size | Cold verify | Per transition |
-|---:|---:|---:|---:|---:|
-| 1 | 2 | 3.4 KB | 0.73 ms | 364 µs |
-| 10 | 11 | 25 KB | 7.7 ms | 699 µs |
-| 100 | 101 | 243 KB | 66 ms | 654 µs |
-| 1 000 | 1 001 | 2.4 MB | 718 ms | 718 µs |
+Cold verification of a received coin by a fresh `Verifier`. Median of the repetitions
+(range in brackets for the deepest rows); one seal per hop.
 
-* Cost and size grow **linearly** with history: about 0.7 ms and 2.4 KB per hop with
-  n = 4. Each hop carries a 3-vote seal plus the owner's unlock.
-* Most of the cost is Ed25519 verification: q = 3 vote signatures and 1 owner signature per
-  spend.
-* A holder that already verified the history pays only for what is new: one extra hop costs
-  2.9 ms warm. That includes `ancestry()` on the sender's side and charter checks, not only
-  the 4 signatures.
-* This linear growth is the "dossier growth" open problem of the whitepaper, and the reason
-  recursive proofs are on the roadmap.
-* Porting the verifier to Rust would cut the constant by roughly 3–4×, going by the seal
-  numbers above. It would not change the slope.
+| Committee n | Depth 1 | Depth 10 | Depth 100 | Depth 1000 | Dossier at depth 1000 |
+|---:|---:|---:|---:|---:|---:|
+| 4 | 0.6 ms | 5.8 ms | 71 ms [65 to 82] | 698 ms [671 to 707] | 2.4 MB |
+| 7 | 0.9 ms | 9.3 ms | 102 ms [98 to 110] | 1 005 ms [990 to 1 015] | 3.1 MB |
+| 16 | 2.3 ms | 20.8 ms | 207 ms [194 to 218] | not run (about 2.1 s by linearity) | 5.3 MB (extrapolated) |
+| 31 | 3.6 ms | 36.5 ms | 336 ms [328 to 340] | not run (about 3.4 s by linearity) | 8.9 MB (extrapolated) |
 
-### State growth under load: settlement, checkpoints and delta dossiers (soak, 600 s)
+* Verification is **linear in depth** (0.70 ms per hop at n = 4, 3.3 ms per hop at n = 31) and
+  roughly linear in committee size, because every hop carries q vote signatures plus the
+  owner's.
+* **Wallet memory.** The extra memory while verifying is small: the tracemalloc peak is 5.6 KB
+  at depth 1 and 321 KB at depth 1000 (n = 4), 15 KB and 127 KB at depth 1 and 100 for n = 31.
+  Process RSS goes from 34 MB to 50 MB (n = 4) and 58 MB (n = 7) at depth 1000, which is
+  mostly the parsed dossier. Memory is not the limit; time and bytes are.
+* **Witness-side cost is independent of depth**: the SPEND request is 750 B at every depth and
+  committee size.
+* A holder that already verified the history pays only for what is new: one more hop costs
+  2.1 ms warm at n = 4.
+* Depths 16 and 31 at 1000 were left out of the default run because they take minutes to
+  build and the linearity is established at n = 4 and 7. An earlier run under heavier load
+  measured 1.97 s and 4.13 s there, which agrees with the extrapolation to within the load.
+
+### Stamp primitives
+
+`sigil-bench micro --stamp-key` and `bench/bench_costs.py stampmicro`, 2048-bit blind
+RSA-FDH, microseconds. Signing is plain `pow(m, d, n)` without CRT.
+
+| | Rust | Python |
+|---|---:|---:|
+| Sign a blinded value (witness side, per stamp sold) | 4 612 (3 250 in an earlier, less loaded trial) | 23 216 (19 500 earlier) |
+| Verify a valid stamp | 175 (124 earlier) | 151 |
+| Verify a forged stamp | 171 | 151 |
+| Redeem a replayed serial (set lookup only) | n/a | 0.12 |
+| Blind / unblind (buyer) | n/a | 166 / 276 |
+| Full-domain hash | 1.6 | 3.2 |
+
+A stamp is 566 bytes of JSON (32 hex serial plus 512 hex signature). **Selling a stamp costs
+the witness 13x (Rust) to 18x (Python) the CPU of honouring one**; see section 14 of
+PAID_STAMPS.md for what that means for price and capacity.
+
+### The reject path: what an attacker's request costs the witness
+
+Plain HTTP unless noted, 16 clients, one core, fresh store, recorded bodies, 3 runs. CPU is the
+witness's microseconds per request. "Core ceiling" is 10^6 / CPU, the rate one core absorbs if the
+load generator could keep up; the measured rate is lower on this machine because the generator
+shares it with other jobs. The status codes were checked on every run.
+
+| Request class | Reply | Rust CPU | Rust core ceiling | Rust measured req/s [min to max] | Python CPU | Python measured req/s |
+|---|---|---:|---:|---:|---:|---:|
+| valid spend with valid stamp | 200 | 352 µs | 2 840/s | 1 989 [1 590 to 2 017] | 1 260 µs | 558 |
+| replayed stamp | 403 | 36 µs | 28 000/s | 9 996 [9 312 to 10 743] | 260 µs | 1 898 |
+| no stamp | 403 | 32 µs | 31 000/s | 10 571 [9 439 to 17 058] | 260 µs | 1 984 |
+| forged stamp | 403 | 140 µs | 7 100/s | 4 790 [3 881 to 4 816] | 400 µs | 1 481 |
+| valid stamp, wrong home ("burn") | 403 | 248 µs | 4 000/s | 2 799 [2 687 to 3 416] | 660 µs | 1 042 |
+| not JSON | 400 | 20 µs | 50 000/s | 15 827 [13 385 to 19 044] | 240 µs | 2 500 |
+| over the rate limit | 429 | 20 µs | 50 000/s | 11 754 [9 921 to 16 556] | 240 µs | 2 928 |
+| no stamp, new connection each | 403 | 60 µs | 16 700/s | 5 701 [5 193 to 6 536] | 301 µs | 1 226 |
+
+* The same classes over TLS cost the Rust witness 36 to 40 µs (replay, no stamp), 144 µs
+  (forged), 240 µs (burn), 28 µs (garbage), 20 µs (429), 380 µs (valid); an unauthenticated
+  TLS handshake costs 708 µs and the rate over new TLS connections is 479/s. Python over TLS:
+  760 to 880 µs for every reject class but burn (1 160 µs), and 1 800 µs for a valid spend.
+* A valid stamped spend stores about 3.2 KB (Rust) or 4.3 KB (Python) permanently. A "burn"
+  stores 100 B (the redeemed serial) and costs the attacker a whole stamp.
+* The rejected classes with no stamp never reach a signature check, so the **replay and
+  no-stamp paths cost the witness about a tenth of a valid spend**, and the invalid-stamp path
+  about 40%.
+* Request and reply bytes per class are in the JSON (`bytes_in_per_request`,
+  `bytes_out_per_request`): a rejected request is about 200 B in and 840 B out over plain
+  HTTP.
+
+### Stamp desk
+
+`bench/bench_costs.py desk`, desk and buyer in one process against a real witness over HTTP;
+4 home witnesses; price 5; `median` over 20 quotes and 5 orders. "Rust witness" and "Python
+witness" name the stamp witness the desk sells for.
+
+| Operation | Rust witness | Python witness |
+|---|---:|---:|
+| Quote (new), desk time | 3.4 ms | 2.3 ms |
+| Quote, replay of the same request | 0.04 ms | 0.04 ms |
+| Starter allowance (3 stamps), desk time | 21.6 ms | 81.4 ms |
+| Order of 1 stamp: desk CPU / wall | 3.2 ms / 13.1 ms | 4.0 ms / 47.5 ms |
+| Order of 8: desk CPU / wall | 8.9 ms / 74.5 ms | 9.7 ms / 278 ms |
+| Order of 64: desk CPU / wall | 47.0 ms / 493 ms | 56.2 ms / 2 380 ms |
+| of which the witness's signatures, order of 64 | 483 ms (7.5 ms per stamp) | 2 372 ms (37 ms per stamp) |
+| of which payment verification, wallet save | 0.7 ms, 2.9 ms | 0.7 ms, 4.6 ms |
+| Buyer, order of 64: pay / blind / unblind and verify | 6.1 / 19.0 / 44.0 ms | 7.5 / 14.7 / 53.6 ms |
+| Buyer, order of 1: pay / blind / unblind and verify | 5.1 / 0.2 / 0.5 ms | 7.6 / 0.2 / 0.5 ms |
+| Order of 64: request / reply bytes | 69.8 KB / 33.1 KB | 69.8 KB / 33.1 KB |
+| Order of 1: request / reply bytes | 9.95 KB / 0.62 KB | 9.95 KB / 0.62 KB |
+| Stamp as delivered / quote reply bytes | 566 B / 661 B | 566 B / 661 B |
+
+* **The desk's own CPU is small; the witness's signatures dominate wall time.** The desk sends
+  one HTTP `sell_stamp` per stamp, in sequence. An order of 64 costs the desk 47 ms of CPU and
+  the witness 483 ms, so one desk against one Rust witness delivers about 130 stamps/s, one
+  against a Python witness about 27 stamps/s. A single-stamp order is CPU-bound on the desk at
+  about 300 orders/s if the witness's signature (7 ms) were overlapped; it was not measured
+  concurrently.
+* The payment the desk verifies is cheap when the buyer's coin has little history: 0.7 ms
+  verification, 24 STATUS calls to the home for deep confirmation of a fresh chain.
+* **A payment with deep history is expensive for the desk** (columns are the
+  Rust-witness desk; the Python-witness run is within 10%):
+
+| Payer's coin history (hops) | Transitions in the payment | Payment size | Accepted order: desk CPU / wall | `verify_parcel` | STATUS calls | Wrong-amount refusal: desk CPU | Second refusal, same history |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 19 | 50 KB | 6.6 ms / 26.6 ms | 0.7 ms | 24 | 2.0 ms | 0.83 ms |
+| 10 | 24 | 64 KB | 9.6 ms / 37.6 ms | 0.7 ms | 40 | 4.5 ms | 0.81 ms |
+| 100 | 31 | 80 KB | 18.7 ms / 40.7 ms | 12.1 ms | 64 | 7.8 ms | 6.6 ms |
+| 1 000 | 122 | 301 KB | 121 ms / 174 ms | 77.5 ms | 424 | 62.5 ms | 57.7 ms |
+
+  The desk's limits (2 000 transitions, 16 MiB) are not reached by these. **A payment with
+  the wrong amount costs the desk the whole verification before it is refused** (62 ms
+  at depth 1 000), and a repeated submission of the same history costs about the same, so the
+  verification cache does not bound it at depth. The price of building that history is borne
+  by the attacker, one real hop per transition, so the amplification is about 1:1 per hop, not
+  a multiple; the rate limit (20 requests/s per client) is what bounds the desk's CPU.
+* **Quote cost grows with the number of open quotes**, because every quote saves the whole
+  wallet (with an fsync) plus a SQLite row. Median of the last 20 quotes with N open:
+
+| Open quotes | Rust witness | Python witness | Wallet file |
+|---:|---:|---:|---:|
+| 1 | 4.3 ms | 3.4 ms | 0.9 KB |
+| 100 | 2.5 ms | 2.8 ms | 28 KB |
+| 500 | 6.4 ms | 2.8 ms | 137 KB |
+| 1 000 | 4.6 ms | 3.8 ms | 273 KB |
+| 2 000 | 11.5 ms | 7.0 ms | 545 KB |
+
+  The wallet file grows by about 272 B per open quote and the cap is 10 000 open quotes
+  (`MAX_OPEN_TOTAL`), so at the cap the file is about 2.7 MB and a quote takes tens of
+  milliseconds (extrapolated, not measured: the largest run was 2 000). The per-client cap of
+  8 stops one address from getting there; many addresses (an IPv6 /48 has 65 536 /64s) can.
+  See section 14.5 of PAID_STAMPS.md.
+
+### Storage: growth per payment and cold start
+
+| | Rust (redb) | Python (SQLite) |
+|---|---:|---:|
+| Growth per stamped input (record, plus the redeemed serial) | 3 158 B | 4 252 B |
+| Growth per input, no stamps | not run separately | 2 144 B |
+| Desk store | n/a | wallet file 62 KB and database 504 KB after 15 delivered orders (365 stamps sold) |
+
+The Python store grows by 2.1 KB more per input when a stamp serial is stored with it, for a
+36-byte payload; the cause (page packing of the stamp rows) was not investigated. The redb
+slope is over 1 000, 6 000 and 21 000 inputs; redb grows its file in steps.
+
+Cold start: a store filled with N realistic records, the witness restarted, time until it
+answers `/v0/info` and the resident memory after it loaded (median of the runs):
+
+| Records | Rust ready | Rust RSS | Rust store | Python ready | Python RSS | Python store |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 000 | 36 ms | 23 MB | 4.8 MB | 154 ms | 44 MB | 2.2 MB |
+| 10 000 | 385 ms | 165 MB | 34 MB | 554 ms | 109 MB | 21 MB |
+| 100 000 | 3.5 s | 1.58 GB | 543 MB | 6.5 s | 757 MB | 215 MB |
+
+Start-up time is linear in records. **The Rust witness holds every record in memory: about
+16 KB of RSS per record at 100 000 records** (1.58 GB), twice the Python figure. An operator
+sizing memory for 10^6 records should expect on the order of 16 GB for the Rust witness; that
+is an extrapolation. An earlier trial measured the 100 000-record Rust store at 299 MB on disk
+against 543 MB here for the same fill; I did not find why (redb file growth steps are the
+suspect).
+
+### Auditor: cost of one claim check
+
+`Auditor.sign` on a bond claim whose dossier has 2 transitions: **1.7 ms of CPU, 1.9 ms wall**,
+8 STATUS calls per claim (counted, not waited for, in this in-process run) and a 6.3 KB
+claim request. On a network, add 8 sequential round trips (or fewer in parallel). The CPU cost
+is negligible; the claim's time is detection and round trips.
+
+### State growth under load: settlement, checkpoints and delta dossiers (soak, 600 s) -- STALE
+
+> **Stale, kept for its origin.** This soak was run on an earlier tree (before TLS, the dalek 3 upgrade and the store-init changes) and was **not re-run** for this revision: it takes 10 minutes of a quiet machine and the sandbox had none. Treat the figures as a record of what the settlement and delta-dossier change did at that commit, not as current numbers.
+
 
 `SIGIL_SOAK_SECONDS=600 SIGIL_REQUIRE_RUST=1 python -m unittest tests.integration.test_soak`
 (seed 1; `vega` rotates every 60 s, `heir` is taken over at 300 s; SPEC §5.7, §6.1,
@@ -276,24 +461,34 @@ full records; rotating to the same keys would compact them.
 * Every completed transition costs one SETTLE per witness of each input's home, in which the
   witness checks *q* signatures per input.
 
+
+## Not measured
+
+* Anything on target hardware, a real network or a real disk with a volatile cache. Network
+  round trips here are about 0.1 ms.
+* A quiet machine. See the box at the top.
+* Concurrent desk orders, and a desk against several witnesses at once. The desk is measured
+  one order at a time. The multi-desk payment (one payment output per desk inside one
+  transition) is implemented but was merged after these measurements: the buyer's figures
+  here are for one desk, where it is the same single payment; with several desks it changes
+  the buyer's payment figure (one `pay` for all desks instead of one per desk) and the size of
+  the desk's payment dossier, not any witness figure (PAID_STAMPS 14.6).
+* Quote cost at 10 000 open quotes (the run stops at 2 000).
+* Committee-16 and -31 dossier verification at depth 1 000 (extrapolated).
+* The Rust witness at 10^6 records.
+* Recursion / compaction proofs (not implemented).
+
 ## Caveats
 
-* **One machine, localhost.**
-  * Network round trips are about 0.1 ms.
-  * The load generator shares the VM with the witness. It runs on other cores, but the
-    hypervisor is shared.
-  * Real deployments add WAN latency to every round trip: a payment costs about 1 RTT per
-    witness with the reference wallet (sequential), or about 1 RTT with a parallel client.
-* **The disk is virtual.** `fdatasync` latency on this VM moved between about 0.2 ms and
-  about 4 ms from one minute to the next. On local NVMe without a volatile write cache,
-  expect durable single-stream rates to be bound by the device's flush latency in the same
-  way, for both implementations.
-* **CPU frequency** reported by the guest changed between sessions (2.8 → 2.1 GHz). All
-  numbers in the tables come from the same run.
-* **Python numbers include interpreter overhead** that a C-accelerated JSON or crypto path
-  could reduce. The reference was not written for speed.
-* The in-memory store exists only for benchmarks (`--unsafe-memory-store`). A witness
-  without durable state can equivocate after a restart.
+* **One machine, localhost, loopback.** A real payment adds a round trip to every witness;
+  the reference wallet does them sequentially.
+* **The disk is virtual**; `fdatasync` here is 0.1 ms p50 with a 0.4 to 1.9 ms p99.
+* **Python numbers include interpreter overhead.** The reference was not written for speed.
+* **The in-memory store exists only for benchmarks** (`--unsafe-memory-store`); a witness
+  without durable state can equivocate after a restart. The flag is refused on a non-loopback
+  host and next to an existing store file, and `witnessd` has none.
+* **The classic suite uses short runs** (hundreds to thousands of requests). CPU per request
+  is the reliable column; requests per second move with the neighbours.
 
 ## The Rust witness
 
@@ -302,7 +497,8 @@ full records; rotating to the same keys would compact them.
 * is a library plus the `sigil-witness` binary;
 * uses the same files and flags as `python -m sigil.witnessd`;
 * `run` takes `--key`, `--registry`, `--constellation`, `--store`, `--host`, `--port`,
-  `--stamps`, `--admin-token FILE` and `--adopt`;
+  `--stamps`, `--admin-token FILE`, `--tls-cert`/`--tls-key` and the admin listener flags;
+  a store is created once by `init-store` (with `--adopt` for a witness that joins by rotation);
 * also provides `keygen` and `genesis`;
 * reads key files `{"seed", "pk"}` and charter registries `{cid: [charter…]}` written by the
   Python daemon, and the reverse works too.
@@ -325,10 +521,10 @@ full records; rotating to the same keys would compact them.
   own votes; ADOPT is the reference's fixed rule (a lone live binding is inherited only without
   a sibling at its generation, otherwise CONTESTED with `candidates`; a re-used key abstains
   where it already voted); RELEASE of a CONTESTED record removes the candidates a proof kills.
-  A new member is started with `--adopt` and waits for `/v0/adopt`.
+  A new member is initialised with `init-store --adopt` (the harness does it) and waits for `/v0/adopt`.
 * §3.10 stamps: blind RSA-FDH selling (`/v0/sell_stamp`), one redemption per serial on SPEND,
   redeemed serials in the store, the key in `<store>.stamps.json` (the reference's file and
-  format, created on first use).
+  format, created by `init-store --stamps`, or by `run --init-stamps` on an existing store).
 * Gossip storage (WIRE.md "Gossip"): chains extend the witness's registry, fork evidence and
   equivocation proofs are kept with the reference's admission rules and caps.
 
@@ -418,7 +614,8 @@ abstain, which the protocol tolerates.
     own key, so it attests the same fact. Accepting it does not affect safety (Lemma 2 counts
     Byzantine votes as votes), but such an edge-case proof could be accepted by Rust and
     refused by Python.
-  * `--no-batch-verify` gives exact parity.
+  * Single verification, the default, gives exact parity; `--batch-verify` opts into the
+    faster path and this exception.
 * **Concurrency.**
   * Calls are served concurrently.
   * Signature checks run outside the state lock.

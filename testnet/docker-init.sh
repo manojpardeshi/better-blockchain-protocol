@@ -1,9 +1,20 @@
 #!/bin/sh
 # One-shot setup for docker-compose.yml: keys, genesis charter and directory
-# for a constellation of $N witnesses, written once to the shared /net volume.
+# for a constellation of $N witnesses, written once to the shared /net volume,
+# and each witness's store, created once in its own data volume (mounted here
+# under $STORES/w<i>; the witness containers mount the same volumes at /data).
+#
+# The stores are created ONLY on the pass that also writes $NET/cid, i.e. at
+# the constellation's creation. A later `docker compose up` finds cid and
+# exits at once, so a data volume that was lost (while the net volume was not)
+# stays empty and its witness refuses to start (docs/OPERATOR_TESTNET.md "Lost
+# store") instead of being quietly re-initialised. An init interrupted before
+# cid was written is simply run again: init-store completes what is missing and
+# does nothing to a store it already initialised.
 set -eu
 N="${N:-4}"
 NET="${NET:-/net}"
+STORES="${STORES:-/stores}"
 if [ -f "$NET/cid" ]; then
     echo "constellation $(cat "$NET/cid") already set up"
     exit 0
@@ -48,6 +59,17 @@ PY
 done
 # shellcheck disable=SC2086
 cid=$(python3 -m sigil.witnessd genesis --name "${NAME:-orion}" --keys $pubs --out "$NET/registry.json")
+
+# One store per witness, in the data volume that witness will serve from. Skipped for a witness whose
+# volume is not mounted here (STORES/w<i> missing), e.g. when running this script outside the compose file.
+i=1
+while [ "$i" -le "$N" ]; do
+    if [ -d "$STORES/w$i" ]; then
+        python3 -m sigil.witnessd init-store --key "$NET/keys/w$i.json" --registry "$NET/registry.json" \
+            --constellation "$cid" --store "$STORES/w$i/witness.db" > /dev/null
+    fi
+    i=$((i + 1))
+done
 
 # Directory for clients on the host (ports published by docker-compose.yml)
 # and for clients on the compose network (service names).

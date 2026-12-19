@@ -37,19 +37,139 @@ pub fn client_key(ip: IpAddr) -> String {
         IpAddr::V4(v4) => v4.to_string(),
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
             Some(v4) => v4.to_string(),
-            None => format!("{}/64", std::net::Ipv6Addr::from(u128::from(v6) >> 64 << 64)),
+            None => format!(
+                "{}/64",
+                std::net::Ipv6Addr::from(u128::from(v6) >> 64 << 64)
+            ),
         },
     }
 }
 
 /// [`client_key`] of a textual address; anything that is not an IP address is its own key.
 pub fn client_key_str(host: &str) -> String {
-    host.parse::<IpAddr>().map(client_key).unwrap_or_else(|_| host.to_string())
+    host.parse::<IpAddr>()
+        .map(client_key)
+        .unwrap_or_else(|_| host.to_string())
 }
 
 /// Does a listen address only accept connections from this machine?
 pub fn is_loopback(host: &str) -> bool {
     host == "localhost" || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Entries of `X-Forwarded-For` read; a longer chain is not trusted at all.
+pub const MAX_FORWARDED: usize = 32;
+
+/// An IP address from `text` (an IPv6 one may be bracketed); IPv4-mapped IPv6 becomes IPv4.
+fn parse_ip(text: &str) -> Option<IpAddr> {
+    let text = text.trim();
+    let text = text
+        .strip_prefix('[')
+        .and_then(|t| t.strip_suffix(']'))
+        .unwrap_or(text);
+    let ip: IpAddr = text.parse().ok()?;
+    Some(match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    })
+}
+
+/// Reverse proxies whose `X-Forwarded-For` the daemon believes (`--trusted-proxy CIDR`), exactly
+/// `sigil.ratelimit.TrustedProxies`: the header is read only when the connection's peer is inside a
+/// listed network, from the right, skipping trusted proxies; the first address outside them is the
+/// client. An absent, over-long or unparseable header is not guessed at: the client is the proxy.
+/// A network of every address (`/0`) is refused.
+#[derive(Debug, Default, Clone)]
+pub struct TrustedProxies {
+    nets: Vec<(IpAddr, u8)>,
+}
+
+impl TrustedProxies {
+    pub fn new<S: AsRef<str>>(cidrs: &[S]) -> Result<TrustedProxies, String> {
+        let mut nets = vec![];
+        for c in cidrs {
+            let c = c.as_ref();
+            let bad = |why: &str| format!("--trusted-proxy {c:?}: {why}");
+            let (addr, len) = c
+                .split_once('/')
+                .ok_or_else(|| bad("expected an IP network such as 10.0.0.0/8"))?;
+            let ip: IpAddr = addr.parse().map_err(|_| bad("not an IP address"))?;
+            let max = if ip.is_ipv4() { 32 } else { 128 };
+            let len: u8 = len
+                .parse()
+                .ok()
+                .filter(|l| *l <= max)
+                .ok_or_else(|| bad("bad prefix length"))?;
+            if len == 0 {
+                return Err(bad(
+                    "a network of every address would let any client choose its identity",
+                ));
+            }
+            if mask(ip, len) != ip {
+                return Err(bad("host bits set"));
+            }
+            nets.push((ip, len));
+        }
+        Ok(TrustedProxies { nets })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nets.is_empty()
+    }
+
+    fn trusted(&self, ip: IpAddr) -> bool {
+        self.nets
+            .iter()
+            .any(|(net, len)| net.is_ipv4() == ip.is_ipv4() && mask(ip, *len) == *net)
+    }
+
+    /// Is `ip` (as the socket reports it, IPv4-mapped IPv6 counting as IPv4) a trusted proxy?
+    pub fn is_proxy(&self, ip: IpAddr) -> bool {
+        let ip = parse_ip(&ip.to_string()).unwrap_or(ip);
+        self.trusted(ip)
+    }
+
+    /// The host a request from `peer` is counted against, given its `X-Forwarded-For` values.
+    pub fn client(&self, peer: IpAddr, forwarded: &[&str]) -> IpAddr {
+        let peer_ip = parse_ip(&peer.to_string()).unwrap_or(peer);
+        if !self.trusted(peer_ip) {
+            return peer;
+        }
+        let entries: Vec<&str> = forwarded.iter().flat_map(|v| v.split(',')).collect();
+        if entries.is_empty() || entries.len() > MAX_FORWARDED {
+            return peer;
+        }
+        for entry in entries.iter().rev() {
+            let Some(hop) = parse_ip(entry) else {
+                return peer;
+            };
+            if !self.trusted(hop) {
+                return hop;
+            }
+        }
+        peer
+    }
+}
+
+fn mask(ip: IpAddr, len: u8) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => {
+            let m = if len == 0 {
+                0
+            } else {
+                u32::MAX << (32 - len as u32)
+            };
+            IpAddr::V4((u32::from(v4) & m).into())
+        }
+        IpAddr::V6(v6) => {
+            let m = if len == 0 {
+                0
+            } else {
+                u128::MAX << (128 - len as u32)
+            };
+            IpAddr::V6((u128::from(v6) & m).into())
+        }
+    }
 }
 
 struct Bucket {
@@ -74,6 +194,7 @@ pub struct RateLimiter {
     max_clients: usize,
     start: Instant,
     inner: Mutex<Buckets>,
+    proxies: TrustedProxies,
 }
 
 impl RateLimiter {
@@ -81,11 +202,33 @@ impl RateLimiter {
         RateLimiter::with_max_clients(rate, burst, MAX_CLIENTS)
     }
 
-    pub fn with_max_clients(rate: f64, burst: u32, max_clients: usize) -> Result<RateLimiter, String> {
-        if !(rate > 0.0) || burst < 1 {
+    pub fn with_max_clients(
+        rate: f64,
+        burst: u32,
+        max_clients: usize,
+    ) -> Result<RateLimiter, String> {
+        if rate.is_nan() || rate <= 0.0 || burst < 1 {
             return Err("rate must be positive and burst at least 1".into());
         }
-        Ok(RateLimiter { rate, burst: burst as f64, max_clients, start: Instant::now(), inner: Mutex::default() })
+        Ok(RateLimiter {
+            rate,
+            burst: burst as f64,
+            max_clients,
+            start: Instant::now(),
+            inner: Mutex::default(),
+            proxies: TrustedProxies::default(),
+        })
+    }
+
+    /// Believe `X-Forwarded-For` from these proxies when naming a request's client ([`RateLimiter::key_for`]).
+    pub fn with_proxies(mut self, proxies: TrustedProxies) -> RateLimiter {
+        self.proxies = proxies;
+        self
+    }
+
+    /// The key a request from `peer` carrying these `X-Forwarded-For` values is counted against.
+    pub fn key_for(&self, peer: IpAddr, forwarded: &[&str]) -> String {
+        client_key(self.proxies.client(peer, forwarded))
     }
 
     /// Take one token for `key` now. Returns 0 if admitted, else the seconds to wait.
@@ -112,10 +255,19 @@ impl RateLimiter {
         } else {
             wait = (((1.0 - tokens) / self.rate).ceil() as u64).max(1);
         }
-        b.by_key.insert(key.to_string(), Bucket { tokens, last: now, seen: tick });
+        b.by_key.insert(
+            key.to_string(),
+            Bucket {
+                tokens,
+                last: now,
+                seen: tick,
+            },
+        );
         b.order.insert(tick, key.to_string());
         while b.by_key.len() > self.max_clients {
-            let Some((_, oldest)) = b.order.pop_first() else { break };
+            let Some((_, oldest)) = b.order.pop_first() else {
+                break;
+            };
             b.by_key.remove(&oldest);
         }
         wait
@@ -136,6 +288,23 @@ pub struct ConnectionLimiter {
     total: usize,
     per_client: Option<usize>,
     open: Mutex<(usize, HashMap<String, usize>)>,
+}
+
+impl ConnectionLimiter {
+    /// [`ConnectionLimiter::acquire`] for a connection from a trusted proxy: all its clients share
+    /// its address, so the per-client cap is skipped (never the total).
+    pub fn acquire_proxy(self: &Arc<Self>, key: &str) -> Option<ConnectionGuard> {
+        let mut o = self.open.lock().expect("connection lock");
+        if o.0 >= self.total {
+            return None;
+        }
+        o.0 += 1;
+        *o.1.entry(key.to_string()).or_insert(0) += 1;
+        Some(ConnectionGuard {
+            limiter: self.clone(),
+            key: key.to_string(),
+        })
+    }
 }
 
 /// Holds one connection slot; the slot is released when it is dropped.
@@ -159,7 +328,11 @@ impl Drop for ConnectionGuard {
 
 impl ConnectionLimiter {
     pub fn new(total: usize, per_client: Option<usize>) -> Arc<ConnectionLimiter> {
-        Arc::new(ConnectionLimiter { total, per_client, open: Mutex::default() })
+        Arc::new(ConnectionLimiter {
+            total,
+            per_client,
+            open: Mutex::default(),
+        })
     }
 
     /// A slot for a connection from `key`, or `None` if a cap is reached.
@@ -171,7 +344,10 @@ impl ConnectionLimiter {
         }
         o.0 += 1;
         o.1.insert(key.to_string(), mine + 1);
-        Some(ConnectionGuard { limiter: self.clone(), key: key.to_string() })
+        Some(ConnectionGuard {
+            limiter: self.clone(),
+            key: key.to_string(),
+        })
     }
 
     /// Open connections now.
@@ -187,7 +363,14 @@ mod tests {
     #[test]
     fn bucket_refills_and_evicts_least_recent() {
         let r = RateLimiter::with_max_clients(2.0, 3, 2).unwrap();
-        assert_eq!([r.admit_at("a", 0.0), r.admit_at("a", 0.0), r.admit_at("a", 0.0)], [0, 0, 0]);
+        assert_eq!(
+            [
+                r.admit_at("a", 0.0),
+                r.admit_at("a", 0.0),
+                r.admit_at("a", 0.0)
+            ],
+            [0, 0, 0]
+        );
         assert_eq!(r.admit_at("a", 0.0), 1);
         assert_eq!(r.admit_at("a", 0.5), 0); // one token back after 0.5 s at 2/s
         r.admit_at("b", 1.0);
@@ -203,8 +386,69 @@ mod tests {
         assert_eq!(client_key_str("::ffff:10.1.2.3"), "10.1.2.3");
         assert_eq!(client_key_str("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::/64");
         assert_eq!(client_key_str("example"), "example");
-        assert!(is_loopback("127.0.0.1") && is_loopback("::1") && is_loopback("localhost") && is_loopback("127.9.9.9"));
-        assert!(!is_loopback("0.0.0.0") && !is_loopback("::") && !is_loopback("10.0.0.1") && !is_loopback("host"));
+        assert!(
+            is_loopback("127.0.0.1")
+                && is_loopback("::1")
+                && is_loopback("localhost")
+                && is_loopback("127.9.9.9")
+        );
+        assert!(
+            !is_loopback("0.0.0.0")
+                && !is_loopback("::")
+                && !is_loopback("10.0.0.1")
+                && !is_loopback("host")
+        );
+    }
+
+    #[test]
+    fn trusted_proxies_name_the_client_from_the_right() {
+        let p = TrustedProxies::new(&["10.0.0.0/8", "fd00::/8"]).unwrap();
+        let ip = |s: &str| -> IpAddr { s.parse().unwrap() };
+        // from an untrusted peer the header is ignored, however it is written
+        assert_eq!(p.client(ip("203.0.113.9"), &["1.2.3.4"]), ip("203.0.113.9"));
+        // from a trusted peer: the rightmost entry outside the trusted networks
+        assert_eq!(
+            p.client(ip("10.0.0.5"), &["198.51.100.7"]),
+            ip("198.51.100.7")
+        );
+        assert_eq!(
+            p.client(ip("10.0.0.5"), &["6.6.6.6, 198.51.100.7, 10.1.1.1"]),
+            ip("198.51.100.7")
+        );
+        assert_eq!(
+            p.client(ip("10.0.0.5"), &["6.6.6.6", "198.51.100.7"]),
+            ip("198.51.100.7")
+        );
+        assert_eq!(
+            p.client(ip("::ffff:10.0.0.5"), &["[2001:db8::1]"]),
+            ip("2001:db8::1")
+        );
+        // absent, malformed, over-long or all-trusted: the proxy itself
+        assert_eq!(p.client(ip("10.0.0.5"), &[]), ip("10.0.0.5"));
+        assert_eq!(p.client(ip("10.0.0.5"), &["unknown"]), ip("10.0.0.5"));
+        assert_eq!(
+            p.client(ip("10.0.0.5"), &["1.2.3.4, garbage"]),
+            ip("10.0.0.5")
+        );
+        assert_eq!(p.client(ip("10.0.0.5"), &["10.2.2.2"]), ip("10.0.0.5"));
+        assert_eq!(
+            p.client(ip("10.0.0.5"), &[&vec!["1.1.1.1"; 33].join(",")]),
+            ip("10.0.0.5")
+        );
+        assert!(
+            p.is_proxy(ip("10.9.9.9")) && p.is_proxy(ip("fd12::1")) && !p.is_proxy(ip("11.0.0.1"))
+        );
+        for bad in [
+            "0.0.0.0/0",
+            "::/0",
+            "10.0.0.1/8",
+            "10.0.0.0/33",
+            "10.0.0.0",
+            "nope/8",
+            "10.0.0.0/x",
+        ] {
+            assert!(TrustedProxies::new(&[bad]).is_err(), "{bad}");
+        }
     }
 
     #[test]

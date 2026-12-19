@@ -1,0 +1,312 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is based on
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [Unreleased]
+
+### Changed
+- **WIRE CHANGE (additive): STATUS returns the authorisation behind a binding or vote (SPEC §4 rule 3b, §5.3, WIRE.md).**
+  `POST /v0/status` takes an optional `gen` and then also returns `auths: [{gen, tid, auth}]` (at most 4, `auth` = the stored
+  `{home, lock, salt, unlock, header}` of the `bind` log entry, byte for byte); without `gen` the reply is unchanged, and a
+  witness that predates this ignores `gen`, so old wallets and old witnesses keep working (their reports read as having no
+  evidence). Python and Rust answer identically (golden vectors regenerated, 24 STATUS steps in the golden scripts and 17 twin-compared HTTP cases added). **No store
+  migration**: the evidence is the `bind` entry every record has always logged; a checkpointed record (§5.7) has no log and
+  reports none, and a witness never invents one. The wallet (`Wallet._bound_elsewhere`) verifies the evidence, so a faulty
+  member that *invents* a binding or vote for a transition nobody signed (with evidence that does not verify) no longer
+  freezes a coin; it is dropped and kept in `Wallet.false_reports`. A genuine report (valid evidence) still blocks. A report
+  with **no** evidence still blocks by default, because an honest member of an older build has none, so a faulty member
+  claiming "unavailable" can still freeze a coin until the owner declares the constellation evidence-required once every
+  member is upgraded (`cli evidence --require CID`, `Wallet.evidence_required`, kept in `state.json`); the report is then set
+  aside under rule 3a's count (at most f members that reported or are silent). Operators: upgrade every witness (Python and
+  Rust) of a constellation before anyone requires evidence of it; nothing else to do (no store step). The wallet model gained
+  the rule (`MC_wallet_evid*`: reports of invented tids never block, safety invariants hold; mutants and the residual are
+  caught); the chaos Byzantine double gained `fabricate` and `fabricate_bad` STATUS behaviours (in the default modes; chaos
+  wallets require evidence of every home). The safety argument is in SPEC §4 rule 3b; nothing changes how a seal is formed.
+  Chaos on it: `--bonds` seed 1 20 runs, plain seed 3 20 runs, plain seeds 1-20 once: 0 violations, 0 uncertain, 0 anomalies,
+  no `final-payment-failed`.
+- **SPEC §4 rule 3a: a lone late report of a transition the wallet released no longer freezes the coin.** Before authorising a
+  spend with no pledge, the wallet asks the home's members for a binding or vote at its generation for another transition
+  (`Wallet._bound_elsewhere`) and refused on any report, so one faulty member that voted a released transition late (it
+  ignores expiry) froze the coin for good (chaos `--bonds` seed 1 `final-payment-failed`). The wallet now remembers each
+  authorisation it released (`Wallet.released`, kept in `state.json`, with the home's charter hash) and sets a report of
+  such a transition aside when the charter is unchanged, every reported transition is a released one, and the members that
+  reported plus those that did not answer number at most f. A report of any other transition, a contested record, a report
+  under another charter, or more than f reports/silences blocks as before. Safety argument in SPEC §4 rule 3a; the wallet model
+  (`formal/SigilWallet.tla`) gained the rule with `MC_wallet_guard*` and three mutants. What it does not fix: a faulty member
+  that answers STATUS with a transition the wallet never signed still blocks (indistinguishable from an honest binding of a
+  lost authorisation, SPEC §4 rule 3a step 5). `tests/test_byzantine_late_vote.py` now pins the new behaviour and each case
+  that must still block. Chaos on it: `--bonds` seed 1 20 runs, plain seed 3 20 runs and seeds 1-20 once: 0 violations,
+  0 uncertain, 0 `final-payment-failed`.
+
+### Added
+- Chaos S6 decided by event order: the fault proxies stamp request arrival and reply end in the same sequence as
+  the wallets' sweep, release and renewal events, record every authorisation (`unlock.expires`) and every STATUS
+  answer per witness, and the check attributes a vote to the authorisation that created it, so a run gives a
+  definite violation or pass instead of `S6-vote-order-uncertain` (an order that still cannot be shown stays
+  `uncertain`, never a pass). Any `violations` or `uncertain` entry now keeps the whole run directory whatever the
+  flags, writes `evidence/ledger.json` and the wallets' files into it, names it in the result (`kept_dir`) and on
+  stderr. Tests: `tests/integration/chaos/test_s6_ordering.py` (mutations, controls, a real-process mutant wallet),
+  `tests/test_pledge_drop_paths.py` (every path that drops, forgets or loses a pledge). A 400-run plain soak on
+  it: 0 violations, 0 uncertain ((1 - 1/130)^400 = 0.046).
+- Chaos: on a refused delivery every wallet holding death proofs (not only the payer) re-presents them against
+  the payee's dossier; `tests/test_represent_releases.py` pins the intermediate-payer case.
+- A crash sweep of paid stamps (`tests/test_stamp_crash_sweep.py`, fault injection in `tests/stamp_sweep.py`): the real `sigil.cli buy-stamps` against real desk servers, the buyer killed at every event of a whole run (each atomic wallet write, each desk request before it leaves and after the desk answered, each witness seal request before and after; plain and encrypted wallets), each desk killed at each crash point and before each of its wallet-file and database writes, every request lost once, a payment bound at only some witnesses, the clock moved past the quote and the pledge, three orders at one desk, and random fault sequences from a seed. The killed side is rebuilt from its files, `--resume` runs, and the sweep requires: no paid order unfinished, charged once, desk income equal to the stamps held. Two mutants show it fails. It found no defect. `docs/design/PAID_STAMPS.md` section 9.1 lists every crash point with its verdict.
+- Desk crash point `after_sign` (blind signatures made, not yet recorded), in `sigil.desk.CRASH_POINTS`, the chaos stamps mode and the real-process crash matrix (`tests/integration/test_desk_crash.py`); `Desk.crash_hook` lets a test die at a crash point without SIGKILL.
+- Chaos stamps mode: `STAMPS-paid-order-lost` now carries the buyer's record of the order and its payment, each desk's row for the purchase and 12 kB of the client's log; new `STAMPS-delivered-stamps-mismatch` (a CLI buyer holds what its finished orders delivered); the final resume makes at least five rounds and reports `settle-rounds`, `settle-cli-failed-runs` and `settle-seconds`.
+- Durability evidence: a Rust crash sweep (`rust/sigil-witness/tests/crash_sweep.rs`, `crash_sweep_init.rs`) with
+  test-only failpoints (feature `failpoints`, absent from release builds, which a test checks) at every store write
+  and commit, three crash models (process kill, power loss dropping unsynced writes, a random torn subset) and
+  mutants; stamp redemption added to the Python crash sweep; the sweep also runs the SQLite DELETE-journal fallback.
+- `sigil/durability.py`: SQLite journal mode and `synchronous` are read back at open (witness, desk, auditor
+  stores) and a store that is not WAL+FULL (or the logged DELETE+EXTRA fallback) is refused; `F_FULLFSYNC` and
+  `PRAGMA fullfsync` on macOS (mocked tests only; production witnesses are Linux only, OPERATOR_TESTNET).
+- `tests/test_docs_links.py`: every relative Markdown link and `#anchor` resolves (GitHub's slug rule), and no document repeats a section number. It found and fixed 15 dead anchors in `docs/AI_THREAT_MODEL.md`.
+- A cost suite (`python3 bench/run_all.py --suite costs`, folded into the default run; `--quick` for a
+  smoke run) and `bench/economics_report.py`. It measures, on one pinned core and with machine, load and
+  raw samples recorded in `bench/results.json`: SPEND over plain HTTP and TLS for both daemons (with and
+  without `--batch-verify`, 4 to 31 witnesses), the reject path by request class (valid, replayed,
+  missing, forged and burned stamps, garbage, 429), stamp primitives, the stamp desk (quote, order,
+  starter, payment depth, open quotes) and the buyer, holder-side dossier verification and memory by
+  depth and committee size, store growth per input, cold start at 10^3 to 10^5 records, payment latency
+  by committee size, and one auditor claim. `sigil-bench http` gained TLS (`--tls-ca`), a replay mode for
+  recorded bodies (`--bodies`) with a status tally, byte counts and more percentiles; `micro` gained stamp
+  primitives; `bench_python.py dossier` takes `--witnesses`. `tests/test_benchmark_costs.py` runs the
+  suite at toy sizes and checks only the shape of the JSON.
+- `docs/design/PAID_STAMPS.md` section 14 and `docs/design/BONDS.md` section 12: the stamp-pricing and
+  bond-sizing scenarios with measured costs, the break-even price, the starter allowance for N identities,
+  desk capacity, a worked bond scenario, and the verdict on the defaults (none changed). Assumptions about
+  the outside world are listed and are flags of `bench/economics_report.py`.
+- One payment for all stamp desks (docs/design/PAID_STAMPS.md section 9, test C9; it was a deviation): `buy-stamps` quotes every desk first, then makes ONE transition per asset with one output per desk and batch, saving the intent and the pledge before the seal, and shows each desk the payment so that it verifies only its own output. A desk that is down, refuses or answers late leaves only its own order unfinished (`--resume`, never a second payment); a payment's history is kept until every desk it paid has delivered, and `cli pay` does not hand it out as a file meanwhile. New: `buy-stamps --top-up`, `payments` in its output, `pay_grace` in `/v0/desk/info`. A desk now honours a payment for a quote that expired until `expires + pay_grace` (12 h by default) instead of refusing it (docs/WIRE.md "Payment after expiry").
+- `python -m testnet.up --stamps` (two or more constellations) starts a real `sigil.deskd` per stamped witness with the payment home, price asset (`STAMPCOIN`), funded treasury wallet and ports wired as docs/OPERATOR_TESTNET.md describes (restart keeps desk state; `--no-desks` keeps the old operator-token-only flavour); `testnet.preflight` checks each advertised desk (reachable, agrees with its witness, quote obtainable; `--no-desk-quote`); `testnet.drills` has a `paid_stamps` drill (starter, one payment for four desks, spend, a desk killed mid-purchase and resumed) whose commands are the runbook's.
+- Tests `tests/test_stamp_multidesk.py` and three mutants for the new checks.
+- Fuzz targets `server_router` (the real router with the admin/public listener gate, the admin and
+  stamp tokens and percent-encoded paths), `store_open` (the store-open and record-restore path on
+  arbitrary rows) and `bonds_body` (the `GET /v0/bonds` file read), and `rust/sigil-witness/proofs/kani.sh`.
+- `--trusted-proxy CIDR` (repeatable) on `witnessd run|standby`, `sigil-witness run|standby` and `sigil.deskd`: behind a proxy you operate, the client for the rate limit and the starter allowance is read from `X-Forwarded-For` (docs/WIRE.md, admission control).
+- Shared TLS name-case table run against both stacks, a dossier cost benchmark, and tests for hostile certificates, directories and a malicious stamp desk.
+- `containers` CI job: builds both Dockerfiles, runs the four-witness compose lifecycle (now also a deleted
+  data volume that is refused and not re-created, with quorum intact), the Rust image and the one-operator
+  compose template (TLS, admin listener, healthcheck, restart, SIGKILL, lost volume), and the Rust systemd unit
+  on a runner (`init-store`, start, restart, SIGKILL, lost store, preflight). Scripts in `deploy/tests/`
+  (`container_smoke.py`, `systemd_smoke.sh`, `https_smoke.py`, `fixture.py`).
+- Lint (ruff, clippy), dependency audit (pip-audit, cargo-audit) and nightly fuzz and Kani
+  workflows.
+- `SECURITY.md`, `CONTRIBUTING.md` and this changelog.
+- `docs/AUDIT_PACKAGE.md`: the hand-off index for an outside auditor (scope, architecture map, evidence and its limits, findings history, residual-risk ranking, reproduction commands, unexecuted items). Status documents (README, ROADMAP, PROJECT_ANALYSIS, V1_SCOPE, BENCHMARKS) updated to the current code; no code changed.
+- Witness bonds (docs/design/BONDS.md): `GET /v0/bonds` and `--bonds` in both daemons, `witnessd
+  bonds-sign`, `sigil/bonds.py`, the auditor service, and the CLI commands `bonds`, `gossip`,
+  `claim-bond` and `exposure`. Wallets now collect equivocation proofs from the votes they see.
+
+- The bond claim runs end to end with real processes: `tests/integration/test_bond_claim_daemons.py`
+  (Rust and Python daemons for the equivocator's constellation and the bond home, the chaos suite's
+  equivocating witness process, three auditor processes with the secure defaults, CLI wallets with encrypted
+  keys; forged proofs, wrong payouts, a withheld claim and a second claim are refused) and the `bond` drill
+  of `testnet.drills` (gate B2: post, publish, verify cover, equivocate, collect as a third party, JSON
+  evidence). The launcher can start auditors and per-witness extra arguments.
+- CLI: `bond-address` (an address locked as a witness bond) and `unbond` (the operator takes a bond back after
+  its unbond time; a retry after a refusal repeats the same transition). The chaos suite's Byzantine
+  process serves `--bonds`.
+
+- Chaos harness: three opt-in modes, `--tls`, `--stamps` and `--bonds` on `python -m tests.integration.chaos.run`
+  (combinable; off by default, so the seeds of a plain run keep their meaning; pass the flags to include them in a
+  seed sweep). `--tls`: the whole cluster over HTTPS under a throwaway CA with separate operator listeners, a
+  witness, desk or auditor restarted with a certificate from an untrusted CA (clients must treat it as down; it
+  rejoins), operator calls on the public listener never accepted. `--stamps`: a stamped constellation, real
+  `sigil.deskd` processes, wallets and CLI buyers killed mid-purchase (after the quote, after the payment, after the
+  blind signatures), desks killed at their crash points: no double charge, no paid order lost, no over-issue, no
+  stamp redeemed twice, the starter allowance never exceeded across restarts. `--bonds`: bonded witnesses (bond
+  parcels homed elsewhere, three auditor processes, secure defaults), an equivocator, claimers and auditors killed
+  mid-claim: a bond never paid out twice or to other shares, never claimable against an honest witness, never
+  unbonded early, gone from every holder's view after a claim, and an observed equivocation is claimed once the
+  faults stop. Every invariant has a mutation test in `chaos/test_chaos.py` (`TlsMode`, `StampsMode`,
+  `BondsMode`: desk, client, witness and auditor mutants) and each mode a smoke test; VERIFICATION section 4c has
+  the tables and AUDIT_PACKAGE section 8 the limits.
+
+### Fixed
+- `Wallet.unpledge_if_unbound` (and `abort`) dropped a pledge that had changed while the sweep ran: a renewal of the
+  same transition during the members' answers (a second thread, a re-entrant call) was deleted with the old pledge
+  while its new unlocks could already be on the wire. Both now compare the pledge to the one they judged and keep it
+  if it differs (`tests/test_pledge_drop_paths.py`, fails before). Whether this was the cause of the one
+  `S6-release-despite-prior-vote` seen in about 130 runs is not proven: that hit showed a vote already visible
+  before the sweep, which this race does not produce.
+- Chaos stamps mode: a CLI buyer's driver thread could start one more `buy-stamps` just after healing began (a window of microseconds), leaving a process that held the wallet lock while the final resume ran; it now refuses under a lock (`StampsBuyerDriver` tests).
+- Chaos harness, after a failed succession: a successor some standby member had signed is now deferred and
+  completed after the faults heal instead of being abandoned (SPEC §5.5; it left the old home unable to collect its
+  acknowledgement quorum, seen as `pledge-unsettled` at `--tls` seed 4), reporting `succession-unfinished` if it
+  cannot; successor members are retired before they are killed and `ChaosCluster.restart` refuses a retired
+  process under its lock; the operator client starts from the verified local chain (`unknown constellation` under a
+  partition); the final sweep skips retired processes. The two liveness observations were harness bugs
+  (`test_chaos.FailedSuccession`). `RemoteNetwork.succeed` and `Network.succeed` now say when members signed and
+  fenced and that the same successor must be completed.
+- Chaos harness: `--bonds` builds the clock shim even when the seed draws no clock faults, so the mode can move
+  the auditors' and claimers' clocks past a claim blocked by an unfinished one (BOND-4). Seed 9 of
+  `--tls --stamps --bonds` ended with `bond-unclaimed` twice before (regression test
+  `BondsMode.test_bonds_without_clock_faults_can_still_warp_past_a_blocking_claim`).
+- Final-head verification recorded in `docs/VERIFICATION.md` (section 4c) and `docs/AUDIT_PACKAGE.md` (section 8): 120
+  plain chaos runs with no safety violation, the mode runs, three suites; two liveness entries remain open
+  (`pledge-unsettled` at `--tls` seed 4, `status-sweep-failed`), neither with a safety consequence.
+- `tests/integration/test_admission.py`: the "wallet over its own limit" test failed intermittently (about 2 runs in 3 under CPU load). Payer and payee share one rate bucket, so the empty bucket could meet the payee's unspent check instead of the payer's seal; the payee then refused closed ("not now", as documented) and the test, which expected only `SealFailed`, errored. The test now accepts either, delivers the refused payments after the documented refill (burst / rate), and checks the refusal took nothing. No product change.
+- Test support: `MultiDeskWorld` and `DeskWorld` no longer fail with `EADDRINUSE` when a picked desk port is taken before it is bound; the desk is moved to a fresh port and its advert rebuilt (restarts keep their port).
+- **A payee accepted a seal for another transition.** `Verifier._check_spend` did not check `seal.sigil` and
+  `seal.tid` against the spend it validated, so a valid seal of T2 filed under `(s, T')` made a never-sealed `T'`
+  acceptable to a payee that does not deep-confirm. It now refuses (SPEC §6 rule 4; `tests/test_seal_redteam.py`).
+- **Pledge release (SPEC §4 rule 3) fails closed** (`S6-release-despite-prior-vote`, pre-existing; the charter refresh
+  closed only the plain case): `unpledge_if_unbound` keeps the pledge when the refresh fails, when a member or
+  standby reports it is retired (`frozen` / `fenced` in `/v0/info`, new `retired()` on the member clients), and when a
+  record is contested (`tests/test_pledge_release_currency.py`).
+- The rotation and succession TLA+ specs and TLAPS proofs contain the lone-survivor binding (SPEC §5.2), with a
+  reachability probe and three mutants (`formal/MC_rotp_lone_*`); golden vector scenario M pins that an unsealed
+  same-generation sibling stays contested.
+- `claim-bond` did not pass the directory's CA to the auditors it contacts, so with HTTPS auditors under a
+  private CA it reported "no reachable auditor of this bond" and no bond could be claimed over TLS (found by
+  the chaos harness's `--tls --bonds` run; regression test `BondCliTlsAuditorTests`).
+- `Wallet.unpledge_if_unbound` learns the newest charter (`refresh_charters`) before its all-member STATUS sweep: a wallet that had missed a rotation freed a pledge after asking only the retired members (chaos `S6-release-despite-prior-vote`, once in about 130 runs; `tests/test_review_fixes.py`).
+- **A seal one vote short after a conviction, on a home that cannot rotate (chaos `--bonds` and `--tls --stamps --bonds` seed 1:
+  `payment-undelivered`, `seal lacks a quorum of valid votes`).** Root cause (kept run directory): a three-input transition of
+  the four-member bonded home was sealed by the Byzantine member and two honest ones while the third honest member restarted;
+  its authorisation (4 s in the harness) expired before that member came back, so it could never bind; once the payee knew the
+  equivocation proof the seal had two counted votes of three for ever, and 28 later payments descending from it were refused.
+  The documented residual (OPERATOR_TESTNET) applies and the remedy, a rotation, is off for the bonded constellation. The strict
+  rule is unchanged (a relaxed payee rule was rejected: it would accept a seal without a quorum of members not convicted).
+  `Wallet.top_up_seals` makes the payer ask the members that missed a seal to vote again while the authorisation is live (at its
+  next `transact`, in `release_expired_pledges`), only for a completed transition or a live pledge, never one aborted
+  (`tests/test_seal_topup.py`, which also pins the residual after expiry). The top-up is limited to the authorisation's life (no skew margin) and to a held pledge or a completed transition. Chaos with the final rule:
+  `--bonds` seed 1 20 runs (and the combined mode 10 runs on the earlier form) with no `payment-undelivered`, violation or S6 entry; 2
+  `final-payment-failed` ("already bound to another transition", no pledge; 2 more in 34 runs of earlier forms, none in 10 control runs),
+  attributed to a Byzantine member's late vote after a `delayed_expiry` scenario, which the wallet refuses on one report
+  (`tests/test_byzantine_late_vote.py`, reproducible without the top-up), and one `bond-unclaimed` (not examined). These counts do not show the rate fell (1 run in 12 before).
+- **Three wallet and witness liveness gaps behind the chaos seed-3 failures** (`payment-undelivered`, `final-payment-failed`,
+  `pledge-unsettled`; about one run in seven before; none in 34 runs afterwards, ten of them consecutive on the final code, and seeds 1-10 clean; no safety violation in either case). The
+  harness's `last_error` field and a new per-payment seal/registry diagnosis found them:
+  1. *A seal that lost its quorum to a conviction.* A payer seals while one honest member is away: exactly a quorum, one vote
+     a Byzantine member's. When a holder later learns that member equivocated, its votes stop counting (SPEC §3.6), the seal
+     has no quorum for that holder and the payee refused the payment ("seal lacks a quorum of valid votes") for ever.
+     `Wallet.receive` now asks the home's current members for a fresh seal before refusing (`Wallet.reinforce_seals`: they hold
+     the binding, a successor's members adopted it, and an expired authorisation does not matter for a binding already held),
+     keeps it only if it verifies under its own policy, and lets it replace a weak seal it already held (`Dossier.merge` keeps
+     our own entries); a wallet that knows a proof no longer seals through the convicted vote. Only a seal that is valid without
+     the exclusion triggers a request, at most 32 per receipt.
+  2. *A contested record nobody could heal.* After a dead-man takeover the new members found a coin contested whenever its
+     release had never reached the standby committee, and a payee that deep-confirms the payment was refused for ever, because
+     only the payer holds the death proof and the wallet forgot it when it spent the coin. The wallet now keeps the proof of a
+     spent sigil (bounded, `ABORTED_KEPT`, saved with the wallet), `Wallet.represent_releases` shows it again (`pay` does before
+     it hands a payment over; the chaos harness does when a payee reports a failed deep confirmation) and the existing
+     re-presentation also reaches contested records.
+  3. *A contested record that stayed contested after its last rival died.* When the proof killed the old candidate and the
+     payment at the next generation was still unsealed, the record stayed contested and rejected every spend, so the payment
+     could never be sealed. RELEASE of a contested record now binds to the one live binding left when ADOPT would have inherited
+     it from the same evidence (the top of the evidence, no vote of our own above it; SPEC §5.2), in the Python and the Rust
+     witness (new golden-vector steps, `rotation` script, sigil L). The TLA+ models were not changed or re-run for this rule.
+  New tests: `tests/test_seal_reinforcement.py`, `tests/test_represent_releases.py`, the `rotation` golden vectors.
+- A stamp was burned in a commit of its own before the vote it paid for, so a crash between the two lost the stamp
+  without serving the request (Python and Rust). The burn is now in the same transaction as the vote; the promise
+  is documented as at most once (WIRE). A persistence failure un-redeems the stamp in memory so a retry can pay.
+- Key files, the stamp-key sidecar and `init-store`/`restore` renames were not followed by a directory flush, and
+  key files could be left half written by a crash; they are written to a temporary file, synced, linked and the
+  directory is flushed (both implementations). The wallet's atomic write also flushes its directory.
+- `sigil-witness run --unsafe-memory-store` (benchmarks only) waited for ADOPT instead of joining the
+  constellation on its command line since `init-store` took over joining (the memory store has no marker
+  row), so `/v0/info` reported `constellation: null`. It joins again, and is now also refused on a
+  non-loopback `--host` and when `--store` names an existing file, so it cannot replace a real witness by
+  accident (`witnessd` has no such flag). `sigil-bench http` exits with a clear message instead of
+  panicking when the witness has no constellation. Regression test in `tests/integration/test_daemon_ops.py`;
+  the memory-store HTTP row of docs/BENCHMARKS.md is measured again.
+- The nightly fuzz and Kani workflow was written without being run. Its commands were run on the
+  current tree (eight cargo-fuzz targets, no crash; the five completing Kani harnesses with Kani
+  0.68.0, all successful, the dalek 3 and TLS dependencies compile unchanged) and the workflow
+  corrected: pinned cargo-fuzz and Kani, caching, `fuzz/run.sh` and the new `proofs/kani.sh` exit
+  non-zero on a crash, timeout, out-of-memory or failed harness, crash and Kani logs are uploaded,
+  60 s per target on a pull request, and a temporary `pull_request` trigger (to be removed after
+  its first green run). `docs/VERIFY_RUST.md` records the measured Kani results (the harness
+  `quorum_of_empty_charter_is_one` was misnamed in the table; the `votes_of_seal`, lock and parser
+  harnesses still do not complete) and the fuzz results.
+- The Python TLS client context sets `VERIFY_X509_STRICT` and clears `VERIFY_X509_PARTIAL_CHAIN` explicitly (both were defaults only from Python 3.13): a lone leaf in the CA file is no longer a trust anchor on any supported Python, as in the Rust prober.
+- **A Python witness could stop voting for good on a small volume.** SQLite checkpoints its
+  write-ahead log after 1000 pages (4 MiB) and a checkpoint has to grow the database file, so a
+  store on a volume smaller than the log refused every write ("database or disk is full") for
+  ever, even after space was freed elsewhere, until restarted on a bigger disk. This was the
+  cause of the chaos harness's `final-payment-failed` liveness entries (two Python members of
+  the constellation on 2 MiB tmpfs stores held no vote for the last payments). The store now
+  checkpoints every 128 pages and rolls back whatever fails, including a failed COMMIT, which
+  could leave the connection inside a transaction. New `tests/test_store_full.py` (a full disk
+  injected at every write point of SPEND, RELEASE, FREEZE, SETTLE, ADOPT, and a 1 MiB tmpfs) and
+  `tests/integration/test_disk_full.py` (both daemons on a real tmpfs); the Rust witness already
+  aborted on a failed commit and starts again on the same store. The chaos harness gives its
+  store volumes 8 MiB and reports a store that outgrew its volume (`store-volume-exhausted`).
+  `docs/OPERATOR_TESTNET.md` has a disk-exhaustion section.
+- An auditor with the secure defaults refused every claim against a bond within 90 days of its unbond time,
+  even for an equivocation that happened while the bond had more. The horizon is now judged at the time
+  `f + 1` members other than the accused attest (`Auditor._attested_time`); an equivocation inside the last
+  90 days is still refused. BONDS.md section 11.
+- Red-team pass (docs/AI_THREAT_MODEL.md section 3.2): the buyer delivers a resumed paid order only to the desk whose key signed its quote (DESK-10); the Python clients no longer accept a certificate with only a common name (TLS-2); member URLs with user info, backslashes, whitespace, zone ids, empty ports, queries or fragments are refused in the Python clients and the Rust prober (NET-1); a directory refuses an `admin` entry that names no member, duplicates, or a plain-http admin URL for an https member, and an unusable `ca` (NET-2, NET-3). Regression tests for the first pass's fixes were strengthened where a mutation survived, and `tests/test_mutants.py` keeps the check.
+- `deploy/README.md`: the documented first start did not work as written (`/etc/sigil-witness` was 0750 root so
+  the service could not read `registry.json`; `init-store` ran as a user that cannot create `/var/lib/sigil-witness`
+  or read the root-only credentials). Steps corrected: the directory is 0755, the credentials directory 0700, and
+  `init-store` runs as root followed by a `chown` to the service account.
+- `deploy/compose/docker-compose.witness.yml`: the secrets and config directories are `SIGIL_SECRETS_DIR` /
+  `SIGIL_CONFIG_DIR` (defaults unchanged).
+- Red-team pass (docs/AI_THREAT_MODEL.md section 3.1): the desk caps concurrent quotes, no longer
+  learns stranger charters, prunes unpaid quote keys, bounds in-flight purchase bytes and uses the
+  validator limits; the buyer refuses to pay a quote about to expire or a history the desk does
+  not trust; bonds reject a home that shares operators with the witness's constellation; the vote
+  index only holds relevant votes; the Rust daemon answers 404 to a POST path containing `%`;
+  the wallet detects a swapped or stale `keys.json`, bounds `restore` archives, and the CLI
+  applies the policy limits to bond files.
+
+### Changed
+- Documentation facts corrected against the code and CI: the TLC version note in `docs/VERIFICATION.md` (counts recorded with 1.8.0, runner pins 1.7.4), the bug-table count in `docs/AUDIT_PACKAGE.md` (19 rows, not 18), the removed `nightly-verify.yml` pull-request trigger and its recorded GitHub run, the third red-team pass, stale "never built/never run/not yet drilled" statements (`README.md`, `PROJECT_ANALYSIS.md`, `docs/ROADMAP.md`, `docs/RELEASE_GATES.md`, `docs/design/PAID_STAMPS.md`), `cli bonds --export-dir`, the auditor's `--directory`, the `receive` size check in `docs/V1_SCOPE.md`, and the multi-desk payment note in `docs/BENCHMARKS.md`.
+- `CONTRIBUTING.md` documents the formatting policy (`cargo fmt --all --check` enforced in CI once the tree has had its one-time format pass; the CI step is not added yet).
+- The research RV32 guest (`research/rv32_cycles/guest`) moved from `ed25519-dalek` 2 / `curve25519-dalek` 4.1.3
+  (RUSTSEC-2026-0620) to `ed25519-dalek` 3 / `curve25519-dalek` 5.1: no source change was needed, all 10
+  vectors still match the Python digest, and Ed25519 verification is still 3.29 M instructions (the guest and
+  `plonky2_pcd` lockfiles also lost their yanked `serde` and vulnerable `serde_json` versions). No
+  `curve25519-dalek` 4 remains in any lockfile, and CI audits the research lockfiles too.
+  `research/results/rv32_cycles.json` was not regenerated (the counts moved by under 1 %).
+- Dependencies: the yanked `serde`, `serde_core`, `serde_derive` 1.0.229 and `pin-project-lite` 0.2.17 are
+  replaced by 1.0.228 and 0.2.19 in `rust/Cargo.lock` and in the proofs and fuzz lockfiles (all three audit
+  clean; the Rust 1.89 minimum and the Kani nightly still build). CI job `audit` now runs
+  `cargo audit --deny yanked` on all three lockfiles, so a yanked version fails it.
+- `docs/BENCHMARKS.md` was rewritten from a re-run on the current tree. It says at the top that the
+  figures are noisy lower bounds from a loaded shared sandbox, reports medians with ranges, replaces
+  the figures that predated TLS, `ed25519-dalek` 3, single verification by default, validation limits
+  and the store-init changes, and marks the 600 s soak table stale. `bench/run_all.py` gained
+  `--suite all|classic|costs`; the memory-store HTTP configuration is back (see Fixed).
+  `bench/economics_report.py` is the single place that turns the JSON into
+  dollars.
+- The Rust witness and standby verify each signature on its own by default, so they accept
+  exactly the signatures the Python reference accepts. `--batch-verify` opts into Ed25519
+  batch verification; `--no-batch-verify` is accepted and does nothing.
+- **A witness or standby never starts from a store it did not initialise (both daemons).** `run` and
+  `standby` refuse a missing, empty, deleted or foreign store (another key, constellation or role)
+  before opening a listener; a witness that restarted with no memory of its votes could equivocate.
+  A store is created only by the new one-time `init-store` subcommand (`--adopt` for a witness joining
+  by rotation, `--standby [--wait]` for a successor-committee member, `--stamps` to create the stamp
+  key), which writes the join and finally an `init` marker `{role, pk, constellation, join}`; it is
+  idempotent, so a crash during it is retried by running it again. Stores written before the marker
+  count as initialised when they hold a joined identity. `--require-existing-store` is now a no-op
+  (the default), and `--adopt` and `--wait` on `run`/`standby` are no-ops (`init-store` records them).
+  Launchers, the compose files, the systemd units and the test harnesses call `init-store` once; the
+  lost-store drill now asserts the refusal and records the explicit-re-init finding. See
+  docs/OPERATOR_TESTNET.md "Lost store".
+- Bond auditor, BOND-4: it no longer refuses every other claim of a bond for ever after signing one. `auditor.db` keeps the signed `expires` with the transition (older stores migrate in place and their rows keep blocking), and a different claim is signed once `now > expires + 120` s (`Auditor(max_skew=)`); the same claim may be signed again with a new expiry. A claim withheld by an equivocator can no longer block slashing until unbond.
+- The bond auditor is secure by default: it signs only for a bond with at least 90 days before its
+  unbond time, at least 3 auditors with k >= 2 and a deep-confirmed ancestry (the holder's defaults),
+  and refuses to start weaker unless `--allow-short-horizon`, `--allow-few-auditors` or
+  `--no-deep-confirm` (`Auditor(allow_short_horizon=, allow_few_auditors=, allow_shallow=)`) is given.
+  It used to verify with no horizon, one auditor, k = 1 and no deep confirmation.
+- Rust witness: `ed25519-dalek` 2 to 3 (`curve25519-dalek` 4.1.3 to 5.1.0), which removes
+  RUSTSEC-2026-0620; the `cargo audit --ignore` for it is gone. The minimum Rust version rises
+  from 1.75 to 1.89 (required by the new crates' dependencies). Verification verdicts are unchanged
+  and are pinned by new `ed25519_edge` golden vectors (non-canonical S, small-order and
+  mixed-order keys and R, bad lengths) checked against the reference for single and batch
+  verification.
+- Removed unused imports and variables flagged by the linter.
+- `TrustPolicy.convict` and gossip admit an equivocation proof only for a charter the holder
+  knows that lists the witness (`verify_equivocation(proof, registry)`); a lock still checks
+  signatures only.
+- `Wallet.authorise` takes an optional `expires`.
+
+## [0.1.0]
+
+- Initial research prototype: Python reference implementation, Rust witness, TLA+ models.

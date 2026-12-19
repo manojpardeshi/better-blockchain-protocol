@@ -51,7 +51,7 @@ MAX_MIRROR_TIDS = 4
 class StandbyStore(WitnessStore):
     """A standby member's durable state, in the witness store's append-only log.
 
-    Kinds: ``pk``; ``standby`` (``{constellation, version, since}``); ``fenced``
+    Kinds: ``pk``; ``init`` (the ``init-store`` marker, see ``store``); ``standby`` (``{constellation, version, since}``); ``fenced``
     (``{constellation, version, charter}``: the successor it signed); ``mirror``
     (key ``"<version>|<sigil>"``, value the mirror log of that sigil); ``checkpoint``
     (key ``"<version>"``, value that version's checkpoint set, SPEC §5.7); ``charter``
@@ -59,7 +59,8 @@ class StandbyStore(WitnessStore):
     """
 
     def load(self) -> dict:
-        state = {"pk": None, "standby": None, "fenced": None, "mirror": {}, "checkpoint": {}, "charters": {}}
+        state = {"pk": None, "standby": None, "fenced": None, "mirror": {}, "checkpoint": {}, "charters": {},
+                 "init": None}
         for kind, key, value in self.db.execute("SELECT kind, key, value FROM log ORDER BY seq"):
             v = json.loads(value)
             if kind == "mirror":
@@ -68,7 +69,7 @@ class StandbyStore(WitnessStore):
                 state["checkpoint"][key] = v
             elif kind == "charter":
                 state["charters"][key] = v
-            elif kind in ("pk", "standby", "fenced"):
+            elif kind in ("pk", "standby", "fenced", "init"):
                 state[kind] = v
         return state
 
@@ -438,6 +439,10 @@ class Standby:
     def settled_records(self) -> dict:
         """SETTLED (SPEC §5.7): a standby member only knows its version's checkpoint."""
         return {"settled": [], "checkpointed": [list(e) for e in self.checkpoint]}
+
+    def retired(self) -> bool:
+        """Has this standby member signed a successor (and so fenced)? See ``Witness.retired``."""
+        return self.fenced_for is not None
 
     def info(self) -> dict:
         return {"pk": self.pk, "role": "standby", "constellation": self.cid, "version": self.version,

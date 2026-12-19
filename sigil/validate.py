@@ -9,16 +9,56 @@ and you hand the relevant part to whoever you pay.
 
 import json
 from collections import Counter
+from dataclasses import dataclass
 
 from . import model
-from .charter import Registry
-from .locks import evaluate, well_formed
+from .charter import MAX_WITNESSES, Registry
+from .locks import evaluate, keys_in, well_formed
 from .model import MINT_PREFIX, SELF_ASSET, SELF_MINT, base_asset, resolve_asset
 from .proofs import verify_equivocation, verify_seal
 
 
 class InvalidDossier(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Resource bounds a holder puts on a dossier a stranger hands it (docs/V1_SCOPE.md §5.1).
+
+    They are checked while the dossier is walked, before the signature work they
+    bound, and every refusal is an ``InvalidDossier``. The defaults are far above
+    anything an honest payment needs (docs/BENCHMARKS.md, research/results/dossier_growth.md:
+    about 2.4 KB and 0.7 ms per hop at n = 4, a 512-hop chain is 1.2 MB) and bound a
+    hostile payer's cost to a few seconds of CPU. Pass ``Limits(...)`` to ``TrustPolicy``
+    to change them; there are no module-level knobs.
+
+    ``max_transitions`` and ``max_depth`` count only transitions new to the verifier: history
+    it already verified is cached and costs nothing, so a long-lived coin whose ancestry the
+    payee holds is never refused for its age.
+    """
+
+    max_bytes: int = 16 << 20            # encoded payment file / dossier, where the caller has bytes
+    max_transitions: int = 2000          # transitions one verification walks that are new to the verifier
+    max_depth: int = 2000                # longest chain of such transitions
+    max_inputs: int = 256                # inputs of one transition
+    max_outputs: int = 256               # outputs of one transition
+    max_votes_per_seal: int = MAX_WITNESSES  # a seal cannot honestly hold more votes than a charter has members
+    max_signature_checks: int = 50_000   # upper bound on signatures one verification may ask for
+    max_charter_chains: int = 64         # constellations a dossier carries (gossip.MAX_CHARTERS)
+    max_charter_versions: int = 1024     # versions of one chain (gossip.MAX_CHAIN)
+
+    def check_size(self, data) -> None:
+        """Refuse encoded input (``bytes`` or ``str``) over ``max_bytes`` before parsing it."""
+        self.check_size_of(len(data))
+
+    def check_size_of(self, size: int) -> None:
+        """The same check for a size known without reading (``os.stat`` of a payment file)."""
+        if size > self.max_bytes:
+            raise InvalidDossier(f"dossier exceeds max_bytes ({size} > {self.max_bytes})")
+
+
+DEFAULT_LIMITS = Limits()
 
 
 class Dossier:
@@ -95,8 +135,21 @@ class Dossier:
         return json.dumps({"transitions": self.transitions, "seals": self.seals, "charters": self.charters}, sort_keys=True)
 
     @classmethod
-    def from_json(cls, data: str) -> "Dossier":
-        obj, d = json.loads(data), cls()
+    def from_json(cls, data: str, limits: Limits | None = None) -> "Dossier":
+        """Parse a dossier. With ``limits``, input over ``max_bytes`` is refused before parsing and
+        anything unparseable is an ``InvalidDossier``; without, behaviour is as it always was
+        (the wallet's own store, which is trusted and may be large)."""
+        if limits is None:
+            return cls._from_obj(json.loads(data))
+        limits.check_size(data)
+        try:
+            return cls._from_obj(json.loads(data))
+        except (ValueError, TypeError, KeyError, RecursionError) as e:
+            raise InvalidDossier(f"malformed dossier: {type(e).__name__}") from e
+
+    @classmethod
+    def _from_obj(cls, obj) -> "Dossier":
+        d = cls()
         d.transitions, d.seals, d.charters = obj["transitions"], obj["seals"], obj["charters"]
         return d
 
@@ -112,8 +165,9 @@ class TrustPolicy:
     of witnesses convicted of equivocation whose votes no longer count.
     """
 
-    def __init__(self, registry: Registry | None = None, trusted=None):
+    def __init__(self, registry: Registry | None = None, trusted=None, limits: Limits | None = None):
         self.registry = registry or Registry()
+        self.limits = limits or DEFAULT_LIMITS
         self.trusted = set(trusted) if trusted is not None else None  # None: trust any known charter
         self.convicted: set[str] = set()
         self.epoch = 0
@@ -127,7 +181,9 @@ class TrustPolicy:
         self.epoch += 1
 
     def convict(self, proof: dict) -> bool:
-        if not verify_equivocation(proof):
+        # Only a proof about a charter we know that lists the witness: a key holder can sign
+        # two votes for a constellation it invented.
+        if not verify_equivocation(proof, self.registry):
             return False
         self.convicted.add(proof["a"]["witness"])
         self.epoch += 1
@@ -155,24 +211,43 @@ class Verifier:
         self.policy = policy
         self._ok: set[str] = set()
         self._epoch = policy.epoch
+        self._sig_budget = policy.limits.max_signature_checks
 
     def verify_parcel(self, dossier: Dossier, r: dict) -> dict:
+        self._sig_budget = self.policy.limits.max_signature_checks  # one budget per receive
         try:
-            for cid, chain in dossier.charters.items():
-                try:
-                    self.policy.registry.add_chain(cid, chain)  # ignores chains we already know
-                except ValueError as e:
-                    raise InvalidDossier(str(e)) from e
+            self._add_charters(dossier)
             self._verify(dossier, r["tx"])
             return dossier.output(r)
         except _MALFORMED as e:
             raise InvalidDossier(f"malformed dossier: {type(e).__name__}") from e
 
     def verify_transition(self, dossier: Dossier, tid: str) -> None:
+        self._sig_budget = self.policy.limits.max_signature_checks
         try:
             self._verify(dossier, tid)
         except _MALFORMED as e:
             raise InvalidDossier(f"malformed dossier: {type(e).__name__}") from e
+
+    def _charge(self, n: int) -> None:
+        """Spend ``n`` signature checks of this verification's budget, before doing the work."""
+        self._sig_budget -= n
+        if self._sig_budget < 0:
+            raise InvalidDossier(f"dossier exceeds max_signature_checks ({self.policy.limits.max_signature_checks})")
+
+    def _add_charters(self, dossier: Dossier) -> None:
+        lim, registry = self.policy.limits, self.policy.registry
+        if len(dossier.charters) > lim.max_charter_chains:
+            raise InvalidDossier(f"dossier exceeds max_charter_chains ({lim.max_charter_chains})")
+        for cid, chain in dossier.charters.items():
+            if len(chain) > lim.max_charter_versions:
+                raise InvalidDossier(f"charter chain exceeds max_charter_versions ({lim.max_charter_versions})")
+            if len(chain) > len(registry.chain(cid)):  # a chain we already know is not verified again
+                self._charge(sum(len(c["sigs"]) for c in chain))
+            try:
+                registry.add_chain(cid, chain)
+            except ValueError as e:
+                raise InvalidDossier(str(e)) from e
 
     def _verify(self, dossier: Dossier, tid: str) -> None:
         if self._epoch != self.policy.epoch:  # trust changed: re-verify from scratch
@@ -180,7 +255,9 @@ class Verifier:
             self._epoch = self.policy.epoch
         if not isinstance(tid, str):
             raise InvalidDossier("transition id must be a string")
+        lim = self.policy.limits
         stack, expanded, intact = [tid], set(), set()
+        depth: dict[str, int] = {}  # transitions new to us: length of the longest new chain ending there
 
         def check_intact(t: str) -> None:
             # The cache remembers *ids*. A dossier entry under a cached id is
@@ -212,6 +289,8 @@ class Verifier:
                 raise InvalidDossier("malformed inputs") from e
             if not all(isinstance(p, str) for p in parents):
                 raise InvalidDossier("malformed inputs")
+            if len(parents) > lim.max_inputs:
+                raise InvalidDossier(f"transition exceeds max_inputs ({lim.max_inputs})")
             for p in parents:
                 if p in self._ok:
                     check_intact(p)  # its outputs are read from this dossier
@@ -222,8 +301,15 @@ class Verifier:
                 if cur in expanded:
                     raise InvalidDossier(f"cyclic history at {cur[:12]}")
                 expanded.add(cur)
+                if len(expanded) > lim.max_transitions:
+                    raise InvalidDossier(f"dossier exceeds max_transitions ({lim.max_transitions})")
                 stack.extend(pending)
                 continue
+            depth[cur] = 1 + max((depth.get(p, 0) for p in parents), default=0)
+            if depth[cur] > lim.max_depth:
+                raise InvalidDossier(f"ancestry exceeds max_depth ({lim.max_depth})")
+            if len(depth) > lim.max_transitions:
+                raise InvalidDossier(f"dossier exceeds max_transitions ({lim.max_transitions})")
             self._check(dossier, cur, tx)
             self._ok.add(cur)
             stack.pop()
@@ -234,6 +320,8 @@ class Verifier:
             if model.transition_id(h) != tid or model.body_hash(b) != h["body"]:
                 raise InvalidDossier("transition does not match its id")
             outputs = b["outputs"]
+            if len(outputs) > self.policy.limits.max_outputs:
+                raise InvalidDossier(f"transition exceeds max_outputs ({self.policy.limits.max_outputs})")
             if not outputs or not all(self._parcel_ok(o) for o in outputs):
                 raise InvalidDossier("malformed output")
             if b["genesis"] is not None:
@@ -277,8 +365,17 @@ class Verifier:
                 raise InvalidDossier(f"input {s[:12]} is not sealed")
             if seal["gen"] != gen or seal["constellation"] != p["home"]:
                 raise InvalidDossier("seal does not match the input's home or generation")
+            # A seal is filed under the key it is for, but the key is the sender's word: the
+            # seal itself must be for this sigil and this transition (SPEC §6 rule 4), or a
+            # valid seal of another transition of the input would seal this one.
+            if seal["sigil"] != s or seal["tid"] != tid:
+                raise InvalidDossier("seal is for another transition")
             if not self.policy.trusts(p["home"]):
                 raise InvalidDossier(f"untrusted constellation {p['home'][:12]}")
+            votes = seal["votes"]
+            if len(votes) > self.policy.limits.max_votes_per_seal:
+                raise InvalidDossier(f"seal exceeds max_votes_per_seal ({self.policy.limits.max_votes_per_seal})")
+            self._charge(len(votes) + len(keys_in(p["lock"])))  # worst case for this input, before any signature
             if not verify_seal(seal, self.policy.registry, self.policy.convicted):
                 raise InvalidDossier("seal lacks a quorum of valid votes")
             # Witnesses cannot steal: even a fully corrupt quorum cannot

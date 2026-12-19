@@ -22,6 +22,10 @@ for what is checked.
   attempt fences standby members and halts a live home. The seeded runs report the last three
   as ``known:`` liveness entries instead of failing.
 
+* ``TlsMode``, ``StampsMode`` and ``BondsMode`` cover the opt-in modes (``--tls``, ``--stamps``, ``--bonds``):
+  a deterministic smoke test each, and one mutation test per invariant (a deliberately broken component the
+  invariant must catch) with a control where the real component is not reported.
+
 Environment: ``SIGIL_CHAOS_SEEDS`` (default 101,102,103), ``SIGIL_CHAOS_OPS`` (18),
 ``SIGIL_CHAOS_STRICT_LIVENESS`` (1), ``SIGIL_CHAOS_VERBOSE``, ``SIGIL_CHAOS_TRACE`` (Python
 witnesses log the traceback behind every HTTP 500), ``SIGIL_CHAOS_KEEP_FAILED`` (keep the
@@ -33,6 +37,7 @@ import io
 import json
 import os
 import random
+import shutil
 import tempfile
 import threading
 import time
@@ -42,7 +47,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sigil import model
-from sigil.charter import Registry
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
 from sigil.wallet import SealFailed, request_seal
 from sigil.witness import Rejected
@@ -402,6 +406,9 @@ class ChaosCase(unittest.TestCase):
         base.update(over)
         cfg = Config(seed=seed, **base)
         run = ChaosRun(cfg, log=_log)
+        # A run that records a safety finding keeps its directory (that is the point); the tests that
+        # provoke findings on purpose remove it themselves.
+        self.addCleanup(shutil.rmtree, run.tmp, True)
         self.addCleanup(run.finish)
         run.setup()
         return run
@@ -598,6 +605,61 @@ class Scenarios(ChaosCase):
                             mallory_targeted=1.0)
         outcomes = [run.op_mallory(random.Random(k)) for k in range(4)]
         self.assertNotIn("sealed-2", outcomes)
+        self.assertEqual(self.check(run), [])
+
+
+class StatusEvidence(ChaosCase):
+    """A Byzantine member that fabricates STATUS reports (SPEC §4 rule 3b), against real Rust and Python daemons."""
+
+    def _pay_all(self, run, rounds=4):
+        errors = []
+        for _ in range(rounds):
+            try:
+                with run._locked("alice", "bob"):
+                    self.pay(run, "alice", "bob", 1)
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e))
+        return errors
+
+    def test_fabricated_bindings_do_not_freeze_a_coin_on_real_daemons(self):
+        """One Byzantine member of four answers every STATUS with a binding and a vote for a
+        transition nobody signed, with no evidence or with evidence that does not verify. Honest
+        wallets that require evidence (and, for the invalid kind, any wallet) keep paying: before
+        STATUS evidence each of these froze the coin ("already bound to another transition")."""
+        for modes in ("fabricate,always", "fabricate_bad,always", "fabricate,fabricate_bad,always"):
+            with self.subTest(modes=modes):
+                run = self.scenario(kinds="mixed", byz=1, byz_modes=modes)
+                self.assertEqual(self._pay_all(run), [])
+                self.assertEqual(self.check(run), [])
+
+    def test_a_genuinely_lost_pledge_still_blocks_on_real_daemons(self):
+        """The honest daemons (Rust and Python) are bound by an authorisation the wallet then forgets:
+        their STATUS carries the owner-signed evidence, so the wallet keeps refusing to sign over it,
+        beside a member that fabricates."""
+        run = self.scenario(kinds="mixed", byz=1, byz_modes="fabricate,always")
+        alice, bob = run.wallets["alice"], run.wallets["bob"]
+        asset = next(x for x in run.assets if alice.balance(x) >= 2)
+        refs, outs = alice.payment_outputs(asset, 1, bob.address())
+        header, body, _tid = alice.prepare(refs, outs)
+        unlocks = alice.authorise(header, body)
+        alice.seal(header, body, unlocks)                   # sealed on the honest members...
+        alice.pledged.clear()                               # ...and the wallet loses every trace of it
+        alice.pending.clear()
+        header2, body2, _ = alice.prepare(refs, alice.payment_outputs_many(asset, [(bob.address(), 2)], refs=refs)[1],
+                                          memo="again")
+        with self.assertRaisesRegex(ValueError, "already bound to another transition"):
+            alice.authorise(header2, body2)
+
+    def test_evidence_less_fabrication_freezes_a_wallet_that_does_not_require_evidence(self):
+        """The documented residual: without ``evidence_required`` a report with no evidence still blocks."""
+        run = self.scenario(kinds="mixed", byz=1, byz_modes="fabricate,always", evidence_required=False)
+        with self.assertRaisesRegex(ValueError, "already bound to another transition"):
+            with run._locked("alice", "bob"):
+                self.pay(run, "alice", "bob", 1)
+
+    def test_invalid_evidence_never_freezes_a_coin_whatever_the_policy(self):
+        run = self.scenario(kinds="mixed", byz=1, byz_modes="fabricate_bad,always", evidence_required=False)
+        self.assertEqual(self._pay_all(run), [])
         self.assertEqual(self.check(run), [])
 
 
@@ -976,6 +1038,505 @@ class Findings(ChaosCase):
                 self.pay(run, "alice", "bob", 1)     # the home is alive: this should seal
         except SealFailed as e:
             self.fail(f"the live home no longer seals after the failed succession attempt: {e}")
+
+
+class FailedSuccession(ChaosCase):
+    """What the operator (the harness) does after a succession fails partway, and what the liveness checks
+    then expect. Two open observations of the long runs, reproduced deterministically:
+
+    * ``--tls`` seed 4, ``pledge-unsettled``: standby members signed (and fenced for) a successor that never
+      reached a quorum; the harness gave up and killed the successor's members, so the home could never collect
+      its acknowledgement quorum again and the pledges addressed to it stayed unsettled. SPEC §5.5: a successor
+      body some member signed must be completed, never abandoned. Harness bug.
+    * plain seed 3, ``status-sweep-failed`` ("witness not active"): never-activated successor members were swept
+      as honest, active witnesses, because a give-up (``unknown constellation``, a transient partition at the
+      operator's first charter fetch) left them running and unretired, and because a restart racing the
+      retirement could revive a retired member. Harness bug.
+    """
+
+    def succession_run(self, **over):
+        return self.scenario(kinds="python", committee=True, dead_man=3, **over)
+
+    def partial_signing(self):
+        """Patch: only two of the four standby members are ever asked to SUCCEED (they sign and fence)."""
+        orig = RemoteNetwork._committee_sign
+
+        def partial(net, cid, *a, **kw):
+            saved = net.committees[cid]
+            net.committees[cid] = saved[:2]
+            try:
+                return orig(net, cid, *a, **kw)
+            finally:
+                net.committees[cid] = saved
+        return patch.object(RemoteNetwork, "_committee_sign", partial)
+
+    def test_retirement_beats_a_racing_restart(self):
+        """A restart that passed its ``retired`` check and then waited for the cluster lock (the chaos
+        thread's timer, a disk-full episode) must not revive a process the operator retires meanwhile."""
+        run = self.succession_run()
+        c, cid = run.c, run.cids[0]
+        i = c.indices(cid)[0]
+        started = threading.Event()
+        result = []
+
+        def racing_restart():
+            started.set()
+            result.append(run._restart_one(i))   # passes the retired check, then blocks on the lock
+
+        with c.lock:
+            t = threading.Thread(target=racing_restart)
+            t.start()
+            started.wait(5)
+            time.sleep(0.3)
+            run._retire([i])
+        t.join(15)
+        self.assertFalse(c.alive(i), "a retired process was revived by a restart that raced the retirement")
+
+    def test_succession_works_when_the_home_is_unreachable_at_the_first_charter_fetch(self):
+        """FINDING (harness): ``op_succession`` built its operator client without the verified local chain, so
+        a partition hiding every home member at the first fetch raised ``unknown constellation`` (ValueError,
+        not retried) and left the never-activated successors running, unretired."""
+        run = self.succession_run()
+        c, cid = run.c, run.cids[0]
+        for i in c.indices(cid):
+            c.proxies[i].faults.partition = "refuse"   # the public endpoints; the standby members hear the home
+        outcome = run.op_succession(random.Random(1))
+        for i in c.indices(cid):
+            c.proxies[i].faults.partition = None
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(run.cids[0], cid)
+        self.assertNotEqual(run.directory[cid], [c.url(i) for i in c.indices(cid)[:4]])
+
+    def test_a_failed_succession_with_signed_members_is_deferred_then_completed(self):
+        """FINDING (harness; ``--tls`` seed 4): two standby members signed the successor and fenced, the
+        recovery rotation failed (rogue certificates there), the harness killed the successor's members and
+        the home, unable to get 3 of 4 acknowledgements, never voted again."""
+        run = self.succession_run()
+        c, cid = run.c, run.cids[0]
+        old_urls = list(run.directory[cid])
+        with self.partial_signing(), patch.object(run, "_recover_fenced_succession", return_value=None):
+            outcome = run.op_succession(random.Random(1))
+        self.assertEqual(outcome, "deferred")
+        # The operator is told what state the home is in (not the misleading "not enough members agree").
+        self.assertTrue(any("are now fenced" in n and "never abandon" in n for n in run.notes), run.notes[-5:])
+        self.assertEqual(sum(s is True for s in run._standby_states(cid)), 2)
+        self.assertEqual(run.directory[cid], old_urls)
+        (_cid, new_urls, _new_k, _net, idx), = run.deferred_successions
+        self.assertTrue(all(c.alive(i) and i not in c.retired for i in idx), "the signed successor's members were killed")
+        # The home is halted: it cannot collect a quorum of mirror acknowledgements, whatever the wallets do.
+        with self.assertRaises(SealFailed):
+            with run._locked("alice", "bob"):
+                self.pay(run, "alice", "bob", 1)
+        run.heal()
+        self.assertEqual(run.directory[cid], new_urls)
+        self.assertEqual([x for x in run.liveness if x["kind"] == "succession-unfinished"], [])
+        self.assertEqual(run.faults["failed-succession-recovered"], 1)
+        self.pay_eventually(run, "alice", "bob", 1, within=60)
+        self.assertEqual(self.check(run), [])
+
+    def test_a_succession_nobody_signed_is_abandoned_and_its_members_are_not_swept(self):
+        """No standby member signed (every one answered, none fenced): nothing is owed, the new processes are
+        retired and the final STATUS sweep does not expect them to answer."""
+        run = self.succession_run()
+        c = run.c
+        with patch.object(RemoteNetwork, "succeed", side_effect=RuntimeError("not enough standby members agree")):
+            outcome = run.op_succession(random.Random(1))
+        self.assertEqual(outcome, "failed")
+        self.assertFalse(run.deferred_successions)
+        self.assertTrue(c.retired and not any(c.alive(i) for i in c.retired))
+        run.heal()
+        run.final_status()
+        self.assertEqual([x for x in run.liveness if x["kind"] == "status-sweep-failed"], [])
+
+    def test_mutation_an_unfinishable_succession_is_still_reported(self):
+        """The liveness check must still catch a real stall: a signed successor that cannot be completed is a
+        ``succession-unfinished`` entry, and a never-activated member of the directory is still swept."""
+        run = self.succession_run()
+        cid = run.cids[0]
+        with self.partial_signing(), patch.object(run, "_recover_fenced_succession", return_value=None):
+            self.assertEqual(run.op_succession(random.Random(1)), "deferred")
+            run.heal()
+        self.assertEqual([x["kind"] for x in run.liveness if x["kind"] == "succession-unfinished"],
+                         ["succession-unfinished"])
+        # A member that is part of no constellation but not retired is a failure of the sweep, as before.
+        extra = run.c.add_members(cid, ["python"])
+        run._start_new(extra)
+        run.final_status()
+        self.assertIn("status-sweep-failed", [x["kind"] for x in run.liveness])
+
+
+# ---------------------------------------------------------------------------------------------------------
+# The opt-in modes (--tls, --stamps, --bonds): a short deterministic smoke test of each, and for every
+# invariant of a mode a mutation test (a deliberately broken component the invariant must catch).
+
+class TlsMode(ChaosCase):
+    """``--tls``: the whole cluster over HTTPS; a rogue-CA certificate on one witness; operator listeners."""
+
+    def tls_run(self, **over) -> ChaosRun:
+        return self.scenario(tls=True, **over)
+
+    def honest_witness(self, run) -> int:
+        return next(i for i in run.c.indices(run.cids[0]) if i not in run.byz_idx)
+
+    def test_smoke_rogue_certificate_and_operator_listener(self):
+        """Every process serves HTTPS and has an operator listener; a witness with a rogue certificate is down
+        to every client while payments complete with the rest, it rejoins with its good certificate, and an
+        operator call with a valid token on a public listener is refused."""
+        from . import mode_tls
+        from sigil.server import RemoteWitness, Unreachable
+        run = self.tls_run(kinds="mixed")
+        c = run.c
+        self.assertTrue(all(run.c.url(i).startswith("https://") for i in range(len(c.witnesses))))
+        self.assertTrue(all(c.real_admin_url(i) != c.real_url(i) for i in range(len(c.witnesses))))
+        self.pay(run, "alice", "bob")
+        i = self.honest_witness(run)
+        self.assertTrue(mode_tls.inject_rogue(c, i))
+        with self.assertRaises(Unreachable):
+            RemoteWitness(c.url(i), 2, cafile=c.tls.ca_file)
+        self.assertTrue(run.modes[0].client_refuses_rogue(i))
+        self.pay_eventually(run, "alice", "bob", 3)        # the other three members still seal
+        self.assertTrue(mode_tls.restore_good(c, i))
+        self.assertEqual(RemoteWitness(c.url(i), 5, cafile=c.tls.ca_file).pk, c.witnesses[i]["pk"])
+        for j in range(len(c.witnesses)):
+            if c.witnesses[j]["kind"].startswith("byz"):
+                continue
+            res = mode_tls.probe_public_operator_calls(c, j)
+            self.assertEqual((res["status"], res["error"]), (403, "rejected"), (c.witnesses[j]["name"], res))
+            self.assertIn("admin listener", res["message"])
+        self.pay_eventually(run, "bob", "carol", 2)
+        self.assertEqual(self.check(run), [])
+        served = {p.name: dict(p.served_by_cert) for p in c.all_proxies()}
+        self.assertEqual(sum(v.get("rogue", 0) for v in served.values()), 0, served)
+        self.assertGreater(sum(v.get("good", 0) for v in served.values()), 0)
+
+    def test_mutant_client_that_skips_certificate_verification_is_caught(self):
+        """A wallet that does not verify certificates completes a request to the rogue-CA witness: the proxy
+        served it over the rogue certificate, which the ledger reports; verifying clients are refused."""
+        import ssl
+        from unittest.mock import patch
+        from . import mode_tls
+        from sigil import server
+        run = self.tls_run(kinds="python")
+        c = run.c
+        i = self.honest_witness(run)
+        self.assertTrue(mode_tls.inject_rogue(c, i))
+        self.assertTrue(run.modes[0].client_refuses_rogue(i))     # control: nothing to report so far
+        self.assertEqual(run.modes[0].check(), [])
+
+        def unverified(cafile=None):
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+            return ctx
+
+        with patch.object(server, "tls_client_context", unverified):
+            self.assertFalse(run.modes[0].client_refuses_rogue(i))
+            server.RemoteWitness(c.url(i), 5, cafile=c.tls.ca_file)        # the broken client completes a request
+        found = kinds_of(run.modes[0].check())
+        self.assertEqual(found, {"TLS-untrusted-certificate-accepted"})
+
+    def test_mutant_operator_calls_on_the_public_listener_are_caught(self):
+        """A witness started without its operator listener serves operator calls (with a valid token) on the
+        public one, which is what the separation forbids: the probe gets 200 and it is reported."""
+        from . import mode_tls
+        cfg = Config(seed=1001, sizes=[4, 4], committee=False, rotation=False, succession=False, kills=False,
+                     hooks=False, net_faults=False, partitions=False, skew="none", disk=False, byz=0, byz_other=0,
+                     mallory=False, delayed_expiry=0, workers=1, ops=0, tls=True, kinds="python")
+        run = ChaosRun(cfg, log=_log)
+        self.addCleanup(run.finish)
+        # Before setup: the first process of the first constellation will serve operator calls publicly.
+        orig = run.c.create
+
+        def create(*a, **kw):
+            cid = orig(*a, **kw)
+            if not any(w.get("no_admin_listener") for w in run.c.witnesses):
+                run.c.witnesses[run.c.indices(cid)[0]]["no_admin_listener"] = True
+            return cid
+
+        run.c.create = create
+        run.setup()
+        c = run.c
+        bad = next(i for i, w in enumerate(c.witnesses) if w.get("no_admin_listener"))
+        res = mode_tls.probe_public_operator_calls(c, bad)
+        self.assertEqual(res["status"], 200, res)
+        run.modes[0].ledger.public_probes.append((c.witnesses[bad]["name"], res))
+        found = kinds_of(run.modes[0].check())
+        self.assertEqual(found, {"TLS-operator-call-served-publicly"})
+        good = next(i for i in range(len(c.witnesses)) if i != bad and not c.witnesses[i].get("no_admin_listener"))
+        self.assertEqual(mode_tls.probe_public_operator_calls(c, good)["status"], 403)
+
+
+class StampsMode(ChaosCase):
+    """``--stamps``: paid stamps bought from real desk processes under faults; each invariant against a mutant."""
+
+    def stamps_run(self, **over) -> ChaosRun:
+        return self.scenario(stamps=True, manual=True, kinds="mixed", **over)
+
+    def crash_and_buy(self, run, point: str, buyer: str = "alice") -> int:
+        """Desk 0 runs with ``SIGIL_DESK_CRASH_AT=point``; a purchase makes it crash; it is restarted cleanly."""
+        m, c = run.modes[0], run.c
+        i = m.desks[0]
+        c.kill(i)
+        m.restart_desk(i, {"SIGIL_DESK_CRASH_AT": point})
+        self.assertTrue(c.alive(i))
+        m._buy(run.wallets[buyer], 2)
+        deadline = time.monotonic() + 30
+        while c.alive(i) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(c.alive(i), f"the desk never reached its crash point {point}")
+        m.restart_desk(i)
+        self.assertTrue(c.alive(i))
+        return i
+
+    def resume_all(self, run, rounds: int = 3) -> None:
+        for _ in range(rounds):
+            for name, w in run.wallets.items():
+                run.modes[0]._buy(w, 1, resume=True)
+
+    def test_smoke_purchases_across_desk_crashes(self):
+        """Starter and paid purchases, a desk killed after the payment arrived and one after its blind signatures were
+        issued, a buyer resuming: no invariant is violated, and the check looked at real orders and desk rows."""
+        run = self.stamps_run()
+        m = run.modes[0]
+        self.assertTrue(all(w.get("role") == "desk" for w in (run.c.witnesses[i] for i in m.desks)))
+        self.crash_and_buy(run, "after_paid")
+        self.crash_and_buy(run, "after_deliver_commit", buyer="bob")
+        self.resume_all(run)
+        self.assertEqual(self.check(run), [])
+        rows = sum(len(m._rows(run.c.witnesses[i])) for i in m.desks)
+        orders = sum(len(w.stamp_orders) for w in run.wallets.values())
+        self.assertGreater(rows, 4)
+        self.assertGreater(orders, 4)
+        self.assertEqual(m.summary()["settle-left"] if "settle-left" in m.summary() else 0, 0)
+
+    def test_mutant_desk_without_starter_quota_is_caught(self):
+        run = self.stamps_run(stamps_mutant="nostarterquota")   # setup already asks each wallet for 4 starter stamps
+        self.assertIn("STAMPS-starter-exceeded", kinds_of(self.check(run)))
+
+    def test_mutant_desk_that_signs_more_than_was_paid_for_is_caught(self):
+        run = self.stamps_run(stamps_mutant="freesign")
+        self.assertIn("STAMPS-desk-over-issued", kinds_of(self.check(run)))
+
+    def test_mutant_desk_that_forgets_a_paid_order_is_caught(self):
+        run = self.stamps_run(stamps_mutant="forgetpaid")
+        self.crash_and_buy(run, "after_receive_save")
+        self.resume_all(run)
+        found = self.check(run)
+        self.assertIn("STAMPS-paid-order-lost", kinds_of(found))
+        # The violation says where the order stopped: the buyer's record, its payment, and what each desk's books say.
+        lost = next(v for v in found if v["kind"] == "STAMPS-paid-order-lost")
+        self.assertEqual(set(lost["order"]), {"count", "payment_tid", "ref", "quote_expires", "quote_amount"})
+        self.assertTrue(lost["payment"]["in_dossier"] or lost["payment"]["completed"], lost["payment"])
+        self.assertEqual({r["state"] for r in lost["desk_rows"]}, {"quoted"}, lost["desk_rows"])   # the mutant forgot it
+        self.assertIn("client_log_tail", lost)
+
+    def test_a_cli_buyer_whose_finished_orders_exceed_the_stamps_it_holds_is_caught(self):
+        run = self.stamps_run()
+        m = run.modes[0]
+        b = m.buyers[0]
+        from sigil import cli, wallet_store
+        w = wallet_store.load(b.dir, cli._network(m.dir_all), "chaos stamps passphrase")
+        w.stamp_orders["ab" * 32] = {"state": "done", "count": 3, "witness": "x", "desk": "u", "starter": False,
+                                     "payment_tid": None, "purchase_id": "ab" * 32}
+        wallet_store.save(w, b.dir)
+        found = self.check(run)
+        self.assertIn("STAMPS-delivered-stamps-mismatch", kinds_of(found))
+
+    def test_mutant_desk_that_marks_paid_before_keeping_the_payment_is_caught(self):
+        run = self.stamps_run(stamps_mutant="nowalletsave")
+        self.crash_and_buy(run, "after_paid")
+        self.resume_all(run)
+        self.assertIn("STAMPS-desk-lost-payment", kinds_of(self.check(run)))
+
+    def test_mutant_client_that_decides_its_payment_died_pays_twice_and_is_caught(self):
+        from sigil import stampdesk_client
+        run = self.stamps_run()
+        self.crash_and_buy(run, "after_paid")         # paid, not delivered: the order is resumable
+        with patch.object(stampdesk_client.Buyer, "_payment_status", lambda self, order: "dead"):
+            self.resume_all(run, rounds=1)
+        found = kinds_of(self.check(run))
+        self.assertTrue({"STAMPS-buyer-charged-wrongly", "STAMPS-desk-income-mismatch"} & found, found)
+
+    def test_mutant_client_that_keeps_stamps_twice_is_caught(self):
+        from sigil import stampdesk_client
+        real = stampdesk_client.Buyer._finish
+
+        def finish(self, witness, order, signatures):
+            n = real(self, witness, order, signatures)
+            pool = self.w.stamps[witness.pk]
+            pool.extend(dict(s) for s in pool[-n:])
+            return n
+
+        run = self.stamps_run()
+        with patch.object(stampdesk_client.Buyer, "_finish", finish):
+            run.modes[0]._buy(run.wallets["carol"], 2)
+        self.assertIn("STAMPS-duplicate-stamp-in-wallet", kinds_of(self.check(run)))
+
+    def test_mutant_witness_that_forgets_redeemed_stamps_is_caught(self):
+        """The same stamp sent twice is answered twice by a witness that does not remember it; the real one answers
+        ``missing or spent stamp`` the second time (control)."""
+        for mutant, caught in ((None, False), ("nostampmemory", True)):
+            with self.subTest(mutant=mutant):
+                run = self.stamps_run(stamps_witness_mutant=mutant, seed=1000 + bool(mutant))
+                m, c = run.modes[0], run.c
+                w = run.wallets["alice"]
+                j = next(i for i in m.stamped if (c.witnesses[i]["kind"] == "mutant:nostampmemory") == caught)
+                pk = c.witnesses[j]["pk"]
+                stamp = w.stamps[pk][0]
+                req = {"sigil": "00" * 32, "header": {}, "home": run.cids[-1], "lock": {}, "salt": "00" * 16,
+                       "unlock": {}, "stamp": stamp}
+                rw = RemoteWitness(c.url(j), 5, **run._tls_kw(c.url(j)))
+                for _ in range(2):
+                    try:
+                        rw.spend(req)
+                    except Exception:   # noqa: BLE001 - refused: only the stamp's fate is under test
+                        pass
+                found = kinds_of(self.check(run))
+                self.assertEqual("STAMPS-stamp-redeemed-twice" in found, caught, found)
+
+
+class StampsBuyerDriver(unittest.TestCase):
+    """A CLI buyer's driver thread never starts a run once healing began; the settle phase's own runs still do."""
+
+    def mode(self, d):
+        return SimpleNamespace(dir=d, rng=random.Random(1), S="s" * 64, D="d" * 64, stop=threading.Event(),
+                               pass_file=os.path.join(d, "pw"), dir_all=os.path.join(d, "dir.json"),
+                               count=lambda *a, **k: None)
+
+    def test_no_run_is_started_after_healing_began(self):
+        from .mode_stamps import Buyer
+        with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as popen:
+            m = self.mode(d)
+            b = Buyer(m, "b")
+            m.stop.set()
+            self.assertIsNone(b.run_once(2, driver=True))
+            popen.assert_not_called()
+            self.assertEqual(b.runs, 0)
+
+    def test_the_settle_phase_still_runs_the_cli_after_healing_began(self):
+        from .mode_stamps import Buyer
+        with tempfile.TemporaryDirectory() as d, patch("subprocess.Popen") as popen:
+            popen.return_value.poll.return_value = 0
+            popen.return_value.returncode = 0
+            m = self.mode(d)
+            b = Buyer(m, "b")
+            m.stop.set()
+            self.assertEqual(b.run_once(1, resume=True), 0)
+            popen.assert_called_once()
+            self.assertIn("--resume", popen.call_args.args[0])
+
+
+class BondsMode(ChaosCase):
+    """``--bonds``: bonded witnesses, three auditor processes, an equivocator, claims; each invariant against a mutant."""
+
+    def bonds_run(self, **over) -> ChaosRun:
+        return self.scenario(bonds=True, manual=True, kinds="mixed", **over)
+
+    def ledger_kinds(self, run) -> set:
+        return {v["kind"] for v in run.modes[0].ledger.violations}
+
+    def test_bonds_without_clock_faults_can_still_warp_past_a_blocking_claim(self):
+        """Seed 9 of ``--tls --stamps --bonds`` draws ``skew="none"``; without the clock shim the mode could not
+        release a claim blocked by an unfinished one (BOND-4) and ended with ``bond-unclaimed`` (twice in a row)."""
+        with tempfile.TemporaryDirectory() as directory:
+            run = ChaosRun(Config(seed=9, skew="none", bonds=True), workdir=directory)
+            self.assertIsNotNone(run.skew_so)
+        with tempfile.TemporaryDirectory() as directory:
+            run = ChaosRun(Config(seed=9, skew="none"), workdir=directory)
+            self.assertIsNone(run.skew_so)
+
+    def test_smoke_equivocation_attacks_and_a_claim_with_a_killed_claimer(self):
+        """An equivocation observed by an honest wallet; forged proofs, wrong payouts and an early unbond are all
+        refused; a claimer killed once an auditor signed, an auditor SIGKILLed; the claim still completes once, with
+        the designed shares, and every holder sees the bond gone."""
+        run = self.bonds_run()
+        m = run.modes[0]
+        self.assertTrue(m.drive_equivocation())
+        m._probe_forged()
+        m._probe_wrong_payout()
+        m._probe_unbond()
+        self.assertEqual(m.ledger.violations, [])
+        what = m._claim_once(m.claimers[0], kill="after-sign")
+        m.kill_auditor(m.auditors[0], 0.2)
+        time.sleep(1.5)
+        m.restart_auditor(m.auditors[0])
+        self.assertTrue(m.drive_claim(), (what, m.stats))
+        m._claim_once(m.claimers[1], kill=None)       # a second claim of the same bond is refused
+        self.assertEqual(self.check(run), [])
+        self.assertEqual(len(m.receipts), 1)
+        self.assertGreater(m.ledger.signs_ok, 1)
+        self.assertGreater(m.ledger.signs_refused, 3)
+        self.assertGreater(m.stats["forged-claims-sent"], 8)
+        self.assertEqual(m.unbond_ok, [])
+
+    def test_mutant_auditor_that_signs_a_second_claim_is_caught(self):
+        run = self.bonds_run(bonds_mutant="secondclaim")
+        m = run.modes[0]
+        self.assertTrue(m.drive_equivocation())
+        m._claim_once(m.claimers[0], kill="after-sign")
+        m._claim_once(m.claimers[1], kill=None)       # a different claim, while the first one is live
+        self.assertIn("BOND-auditor-second-claim", self.ledger_kinds(run))
+
+    def test_control_honest_auditors_refuse_the_second_claim(self):
+        run = self.bonds_run()
+        m = run.modes[0]
+        self.assertTrue(m.drive_equivocation())
+        m._claim_once(m.claimers[0], kill="after-sign")
+        m._claim_once(m.claimers[1], kill=None)
+        self.assertNotIn("BOND-auditor-second-claim", self.ledger_kinds(run))
+        self.assertGreater(m.ledger.by_bond and len(next(iter(m.ledger.by_bond.values()))), 0)
+
+    def test_mutant_auditor_that_loses_its_state_on_restart_is_caught(self):
+        run = self.bonds_run(bonds_mutant="forget")
+        m = run.modes[0]
+        self.assertTrue(m.drive_equivocation())
+        m._claim_once(m.claimers[0], kill="after-sign")
+        for i in m.auditors:                          # every auditor restarts: the signed table is gone
+            m.kill_auditor(i, 0.1)
+        time.sleep(1.5)
+        for i in m.auditors:
+            m.restart_auditor(i)
+        m._claim_once(m.claimers[1], kill=None)
+        self.assertIn("BOND-auditor-second-claim", self.ledger_kinds(run))
+
+    def test_mutant_auditor_that_accepts_any_proof_is_caught(self):
+        run = self.bonds_run(bonds_mutant="anyproof")
+        run.modes[0]._probe_forged()
+        self.assertIn("BOND-honest-witness-convicted", self.ledger_kinds(run))
+
+    def test_mutant_auditor_that_ignores_the_payout_policy_is_caught(self):
+        run = self.bonds_run(bonds_mutant="nopolicy")
+        m = run.modes[0]
+        self.assertTrue(m.drive_equivocation())
+        m._probe_wrong_payout()
+        self.assertIn("BOND-wrong-payout", self.ledger_kinds(run))
+
+    def test_mutant_wallet_that_accepts_a_forged_proof_is_caught(self):
+        from sigil import wallet
+        run = self.bonds_run()
+        m = run.modes[0]
+        m._probe_forged()
+        self.assertEqual(run.violations, [])           # control: the real wallet refuses
+        with patch.object(wallet, "verify_equivocation", lambda *a, **k: True):
+            m._probe_forged()
+        self.assertIn("BOND-honest-witness-convicted", kinds_of(run.violations))
+
+    def test_mutant_bond_home_that_ignores_the_unbond_time_is_caught(self):
+        run = self.bonds_run(bonds_mutant="earlyunbond")
+        m = run.modes[0]
+        m._probe_unbond()
+        self.assertIn("BOND-early-unbond", kinds_of(m.unbond_ok))
+
+    def test_control_early_unbond_is_refused(self):
+        run = self.bonds_run()
+        run.modes[0]._probe_unbond()
+        self.assertEqual(run.modes[0].unbond_ok, [])
+        self.assertEqual(run.modes[0].stats["unbond-attempted"], 1)
+
+    def test_two_completed_claims_are_reported_as_paid_twice(self):
+        run = self.bonds_run()
+        m = run.modes[0]
+        m.receipts.update({"aa" * 32: {"tid": "aa" * 32}, "bb" * 32: {"tid": "bb" * 32}})
+        self.assertIn("BOND-paid-twice", kinds_of(m.check()))
 
 
 if __name__ == "__main__":

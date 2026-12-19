@@ -23,7 +23,11 @@ fn vote_check(v: &Json, charter: Option<&Charter>) -> Option<SigCheck> {
         None => decode_pk(pk_str)?,
     };
     let sig = decode_sig(v.get("sig")?.as_str()?)?;
-    Some(SigCheck { pk, msg: signing_message("vote", &payload), sig })
+    Some(SigCheck {
+        pk,
+        msg: signing_message("vote", &payload),
+        sig,
+    })
 }
 
 /// `verify_vote`: the vote's signature by its own `witness` key is valid.
@@ -86,7 +90,10 @@ pub fn counted_witnesses<'r>(
     }
     for i in retry {
         let (pk, vs) = &by_pk[i];
-        if vs[1..].iter().any(|v| vote_check(v, Some(charter)).is_some_and(|c| verify_many(&[c], false)[0])) {
+        if vs[1..]
+            .iter()
+            .any(|v| vote_check(v, Some(charter)).is_some_and(|c| verify_many(&[c], false)[0]))
+        {
             counted.insert(pk.to_string());
         }
     }
@@ -106,7 +113,7 @@ pub fn votes_of_seal(seal: &Json) -> Option<Vec<Json>> {
     let mut out = Vec::with_capacity(entries.len());
     for e in entries {
         let e = e.as_obj()?;
-        if e.len() != 3 || !["witness", "time", "sig"].iter().all(|k| e.contains_key(*k)) {
+        if e.len() != 3 || !["witness", "time", "sig"].iter().all(|k| e.contains_key(k)) {
             return None;
         }
         let mut v = common.clone();
@@ -120,8 +127,15 @@ pub fn votes_of_seal(seal: &Json) -> Option<Vec<Json>> {
 
 /// `verify_seal`: at least a quorum of distinct, non-convicted members voted for exactly the
 /// seal's `(constellation, version, sigil, gen, tid)`.
-pub fn verify_seal(seal: &Json, registry: &Registry, convicted: &HashSet<String>, batch: bool) -> bool {
-    let Some(votes) = votes_of_seal(seal) else { return false };
+pub fn verify_seal(
+    seal: &Json,
+    registry: &Registry,
+    convicted: &HashSet<String>,
+    batch: bool,
+) -> bool {
+    let Some(votes) = votes_of_seal(seal) else {
+        return false;
+    };
     match counted_witnesses(&votes, registry, convicted, batch) {
         Some((counted, charter)) => counted.len() >= quorum(charter.witnesses.len()),
         None => false,
@@ -131,11 +145,20 @@ pub fn verify_seal(seal: &Json, registry: &Registry, convicted: &HashSet<String>
 /// `verify_equivocation`: two valid votes by one witness, same constellation, sigil and
 /// generation, different transitions.
 pub fn verify_equivocation(proof: &Json, batch: bool) -> bool {
-    let (Some(a), Some(b)) = (proof.get("a"), proof.get("b")) else { return false };
+    let (Some(a), Some(b)) = (proof.get("a"), proof.get("b")) else {
+        return false;
+    };
     let same_str = |k: &str| matches!((a.get(k), b.get(k)), (Some(Json::Str(x)), Some(Json::Str(y))) if x == y);
-    let same_gen = matches!((a.get("gen"), b.get("gen")), (Some(Json::Int(x)), Some(Json::Int(y))) if x == y);
-    let differ = matches!((a.get("tid"), b.get("tid")), (Some(Json::Str(x)), Some(Json::Str(y))) if x != y);
-    if !(same_str("witness") && same_str("constellation") && same_str("sigil") && same_gen && differ) {
+    let same_gen =
+        matches!((a.get("gen"), b.get("gen")), (Some(Json::Int(x)), Some(Json::Int(y))) if x == y);
+    let differ =
+        matches!((a.get("tid"), b.get("tid")), (Some(Json::Str(x)), Some(Json::Str(y))) if x != y);
+    if !(same_str("witness")
+        && same_str("constellation")
+        && same_str("sigil")
+        && same_gen
+        && differ)
+    {
         return false;
     }
     match (vote_check(a, None), vote_check(b, None)) {
@@ -146,9 +169,11 @@ pub fn verify_equivocation(proof: &Json, batch: bool) -> bool {
 
 /// `verify_ack`: a mirror ack's signature by its own `member` key (SPEC §5.5).
 pub fn verify_ack(a: &Json) -> bool {
-    let (Some(payload), Some(member), Some(sig)) =
-        (crate::model::ack_payload(a), a.get("member").and_then(Json::as_str), a.get("sig").and_then(Json::as_str))
-    else {
+    let (Some(payload), Some(member), Some(sig)) = (
+        crate::model::ack_payload(a),
+        a.get("member").and_then(Json::as_str),
+        a.get("sig").and_then(Json::as_str),
+    ) else {
         return false;
     };
     crate::crypto::verify(member, "mirror", &payload, sig)
@@ -156,9 +181,11 @@ pub fn verify_ack(a: &Json) -> bool {
 
 /// `verify_heartbeat`: a heartbeat's signature by its own `witness` key (SPEC §5.5).
 pub fn verify_heartbeat(h: &Json) -> bool {
-    let (Some(payload), Some(witness), Some(sig)) =
-        (crate::model::heartbeat_payload(h), h.get("witness").and_then(Json::as_str), h.get("sig").and_then(Json::as_str))
-    else {
+    let (Some(payload), Some(witness), Some(sig)) = (
+        crate::model::heartbeat_payload(h),
+        h.get("witness").and_then(Json::as_str),
+        h.get("sig").and_then(Json::as_str),
+    ) else {
         return false;
     };
     crate::crypto::verify(witness, "heartbeat", &payload, sig)
@@ -169,15 +196,29 @@ pub fn verify_heartbeat(h: &Json) -> bool {
 /// `4 * |committee| + 4` entries are looked at, only a member's first ack for this binding is
 /// verified (one signature check per member), and anything else (malformed entries, other
 /// bindings, keys outside the committee) is ignored.
-pub fn acked_by(acks: Option<&Json>, committee: &[String], cid: &str, version: i128, sigil: &str, gen: i128, tid: &str) -> HashSet<String> {
+pub fn acked_by(
+    acks: Option<&Json>,
+    committee: &[String],
+    cid: &str,
+    version: i128,
+    sigil: &str,
+    gen: i128,
+    tid: &str,
+) -> HashSet<String> {
     let mut out = HashSet::new();
-    let Some(Json::Arr(acks)) = acks else { return out };
+    let Some(Json::Arr(acks)) = acks else {
+        return out;
+    };
     let members: HashSet<&str> = committee.iter().map(String::as_str).collect();
     let mut tried: HashSet<&str> = HashSet::new();
-    let str_is = |a: &Json, k: &str, want: &str| matches!(a.get(k), Some(Json::Str(x)) if x == want);
-    let int_is = |a: &Json, k: &str, want: i128| matches!(a.get(k), Some(Json::Int(x)) if *x == want);
+    let str_is =
+        |a: &Json, k: &str, want: &str| matches!(a.get(k), Some(Json::Str(x)) if x == want);
+    let int_is =
+        |a: &Json, k: &str, want: i128| matches!(a.get(k), Some(Json::Int(x)) if *x == want);
     for a in acks.iter().take(4 * members.len() + 4) {
-        let Some(member) = a.get("member").and_then(Json::as_str) else { continue };
+        let Some(member) = a.get("member").and_then(Json::as_str) else {
+            continue;
+        };
         if members.contains(member)
             && !tried.contains(member)
             && str_is(a, "constellation", cid)
@@ -210,14 +251,18 @@ fn unverifiable_inner(header: &Json, tid: &str, proof: &Json, registry: &Registr
     let wanted = Json::Arr(vec![Json::str(target), Json::Int(gen)]);
     let p = proof.get("parcel")?;
     let home = p.get("home")?;
-    if !header.get("inputs")?.as_arr()?.iter().any(|x| *x == wanted)
+    if !header.get("inputs")?.as_arr()?.contains(&wanted)
         || sigil_of(home, p.get("lock")?, p.get("salt")?) != target
     {
         return Some(false);
     }
     let home = home.as_str()?;
     let str_is = |v: &Json, k: &str, want: &str| v.get(k).and_then(Json::as_str) == Some(want);
-    let other_tid = |v: &Json| v.get("tid").and_then(Json::as_str).is_some_and(|t| t != tid);
+    let other_tid = |v: &Json| {
+        v.get("tid")
+            .and_then(Json::as_str)
+            .is_some_and(|t| t != tid)
+    };
     let version = match proof.get("kind")?.as_str()? {
         "seal" => {
             let seal = proof.get("seal")?;
@@ -252,15 +297,27 @@ fn unverifiable_inner(header: &Json, tid: &str, proof: &Json, registry: &Registr
     Some(registry.charter(home, version).is_none())
 }
 
-pub fn proves_dead(header: &Json, tid: &str, proof: &Json, registry: &Registry, batch: bool) -> bool {
+pub fn proves_dead(
+    header: &Json,
+    tid: &str,
+    proof: &Json,
+    registry: &Registry,
+    batch: bool,
+) -> bool {
     proves_dead_inner(header, tid, proof, registry, batch).unwrap_or(false)
 }
 
-fn proves_dead_inner(header: &Json, tid: &str, proof: &Json, registry: &Registry, batch: bool) -> Option<bool> {
+fn proves_dead_inner(
+    header: &Json,
+    tid: &str,
+    proof: &Json,
+    registry: &Registry,
+    batch: bool,
+) -> Option<bool> {
     let target = proof.get("sigil")?.as_str()?;
     let gen = proof.get("gen")?.as_int()?;
     let wanted = Json::Arr(vec![Json::str(target), Json::Int(gen)]);
-    if !header.get("inputs")?.as_arr()?.iter().any(|x| *x == wanted) {
+    if !header.get("inputs")?.as_arr()?.contains(&wanted) {
         return Some(false);
     }
     let p = proof.get("parcel")?;
@@ -270,7 +327,11 @@ fn proves_dead_inner(header: &Json, tid: &str, proof: &Json, registry: &Registry
     }
     let home = home.as_str()?;
     let str_is = |v: &Json, k: &str, want: &str| v.get(k).and_then(Json::as_str) == Some(want);
-    let other_tid = |v: &Json| v.get("tid").and_then(Json::as_str).is_some_and(|t| t != tid);
+    let other_tid = |v: &Json| {
+        v.get("tid")
+            .and_then(Json::as_str)
+            .is_some_and(|t| t != tid)
+    };
     match proof.get("kind")?.as_str()? {
         "seal" => {
             let seal = proof.get("seal")?;
@@ -331,7 +392,11 @@ pub fn parse_settlement(cert: &Json) -> Option<(String, Vec<SettledInput>)> {
         }
         let home = home.as_str()?;
         let str_is = |k: &str, want: &str| seal.get(k).and_then(Json::as_str) == Some(want);
-        if !(str_is("sigil", s) && seal.get("gen")?.as_int()? == g && str_is("tid", &tid) && str_is("constellation", home)) {
+        if !(str_is("sigil", s)
+            && seal.get("gen")?.as_int()? == g
+            && str_is("tid", &tid)
+            && str_is("constellation", home))
+        {
             return None;
         }
         seen.insert(s);

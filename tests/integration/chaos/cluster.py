@@ -26,6 +26,8 @@ import threading
 import time
 import urllib.request
 
+from sigil.server import tls_client_context
+
 from .proxy import FaultProxy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -80,6 +82,11 @@ class ChaosCluster(Cluster):
         self.mounts: list[str] = []
         self.disk_full: dict[int, str] = {}  # i -> "tmpfs" | "fsize"
         self.kills = 0
+        self.rogue: set = set()            # TLS mode: processes holding a certificate of the rogue CA now
+        self.rogue_ever: set = set()       # ... and ever
+        self.tls = None                    # mode_tls.TlsPlan when the whole cluster speaks HTTPS
+        self.admin_proxies: dict[int, FaultProxy] = {}   # TLS mode: the operator listener of each process
+        self.admin_urls: dict[str, str] = {}             # TLS mode: public (proxy) URL -> admin (proxy) URL
         self.token_file = os.path.join(self.dir, "admin.token")
         with open(self.token_file, "w") as f:
             f.write(TOKEN + "\n")
@@ -88,17 +95,36 @@ class ChaosCluster(Cluster):
     # ------------------------------------------------------------ addressing
 
     def _taken(self) -> set:
-        return {w["port"] for w in self.witnesses} | {p.port for p in self.all_proxies()}
+        return ({w["port"] for w in self.witnesses} | {w["admin_port"] for w in self.witnesses if "admin_port" in w}
+                | {p.port for p in self.all_proxies()})
 
     def _fix_ports(self) -> None:
         """``free_port`` only says a port is free *now*: a later proxy, or a process that is down
         at the moment, may hold it. Give every process a port no other process or proxy uses."""
         with self.lock:
-            used = {p.port for p in self.all_proxies()}
+            used = {p.port for p in self.all_proxies()} | {w["admin_port"] for w in self.witnesses if "admin_port" in w}
             for w in self.witnesses:
                 while w["port"] in used:
                     w["port"] = free_port(self.host)
                 used.add(w["port"])
+            if self.tls is not None:   # the operator listener's port, never shared with anything else
+                admin = {w["admin_port"] for w in self.witnesses if "admin_port" in w}
+                for w in self.witnesses:
+                    if "admin_port" not in w:
+                        while True:
+                            port = free_port(self.host)
+                            if port not in used and port not in admin:
+                                break
+                        w["admin_port"] = port
+                        admin.add(port)
+                        used.add(port)
+
+    def _port(self) -> int:
+        """A port no witness, proxy or operator listener of this cluster has (see ``_fix_ports``)."""
+        while True:
+            p = super()._port()
+            if p not in {w["admin_port"] for w in self.witnesses if "admin_port" in w}:
+                return p
 
     def create(self, *a, **kw):
         cid = super().create(*a, **kw)
@@ -121,10 +147,15 @@ class ChaosCluster(Cluster):
             self._fix_ports()
             return out
 
-    def _new_proxy(self, name: str, i: int, seed: int) -> FaultProxy:
+    def _new_proxy(self, name: str, i: int, seed: int, admin: bool = False) -> FaultProxy:
+        w = self.witnesses[i]
+        tls = None
+        if self.tls is not None:
+            cert, key, label = self.tls.cert_of(w)
+            tls = {"cert": cert, "key": key, "label": label, "upstream_ca": self.tls.bundle}
+        port = w["admin_port"] if admin and not w["kind"].startswith(("byz:", "byzk:")) else w["port"]
         while True:
-            p = FaultProxy(name, (self.host, self.witnesses[i]["port"]), self.observer, seed,
-                           client_timeout=self.client_timeout)
+            p = FaultProxy(name, (self.host, port), self.observer, seed, client_timeout=self.client_timeout, tls=tls)
             if p.port not in self._taken():
                 return p
             p.stop()
@@ -135,8 +166,15 @@ class ChaosCluster(Cluster):
                 return
             w = self.witnesses[i]
             self.proxies[i] = self._new_proxy(w["name"], i, self.seed * 1009 + i)
-            if w.get("role") != "standby":
+            if w.get("role") not in ("standby", "desk", "auditor"):
                 self.probes[i] = self._new_proxy(w["name"] + "/probe", i, self.seed * 2003 + i)
+            if self.tls is not None and w.get("role") not in ("desk", "auditor"):
+                # The operator listener has its own proxy (so operator traffic is faulted and killed on like any
+                # other) sharing the public proxy's fault mix: a partition cuts both.
+                ap = self._new_proxy(w["name"] + "/admin", i, self.seed * 3001 + i, admin=True)
+                ap.faults = self.proxies[i].faults
+                self.admin_proxies[i] = ap
+                self.admin_urls[self.proxies[i].url] = ap.url
 
     def url(self, i: int) -> str:
         self._ensure_proxies(i)
@@ -146,43 +184,76 @@ class ChaosCluster(Cluster):
         self._ensure_proxies(i)
         return self.probes[i].url
 
+    def scheme(self) -> str:
+        return "https" if self.tls is not None else "http"
+
     def real_url(self, i: int) -> str:
-        return f"http://{self.host}:{self.witnesses[i]['port']}"
+        return f"{self.scheme()}://{self.host}:{self.witnesses[i]['port']}"
+
+    def real_admin_url(self, i: int) -> str:
+        """Where process ``i`` serves the operator calls (TLS mode: its own listener; else the public one)."""
+        w = self.witnesses[i]
+        if self.tls is None or w["kind"].startswith(("byz:", "byzk:")):
+            return self.real_url(i)
+        return f"https://{self.host}:{w['admin_port']}"
+
+    def admin_url_of(self, url: str) -> str | None:
+        """The operator-listener URL (a proxy) of the process whose public (proxy) URL is ``url``."""
+        return self.admin_urls.get(url.rstrip("/"))
+
+    def net_kwargs(self) -> dict:
+        """What every client of this cluster needs to reach it: the CA to trust and the operator listeners."""
+        if self.tls is None:
+            return {}
+        return {"cafile": self.tls.ca_file, "admin_urls": dict(self.admin_urls)}
 
     def all_proxies(self) -> list:
-        return list(self.proxies.values()) + list(self.probes.values())
+        return list(self.proxies.values()) + list(self.probes.values()) + list(self.admin_proxies.values())
 
     # ------------------------------------------------------------ processes
 
     def command(self, i: int) -> list:
         w = self.witnesses[i]
+        if w.get("cmd") is not None:   # a process of a mode (a stamp desk) that builds its own command line
+            return w["cmd"]()
         kind = w["kind"]
         common = ["standby" if w.get("role") == "standby" else "run", "--key", w["key"], "--registry", self.registry,
                   "--constellation", w["cid"], "--store", w["store"], "--host", self.host,
                   "--port", str(w["port"]), "--admin-token", self.token_file]
+        tls = []
+        if self.tls is not None:
+            cert, key, _label = self.tls.cert_of(w)
+            tls = ["--tls-cert", cert, "--tls-key", key]
+            if not kind.startswith(("byz:", "byzk:")):   # the test doubles serve everything on their one listener
+                if not w.get("no_admin_listener"):   # (a mutant: operator calls on the public listener)
+                    tls += ["--admin-port", str(w["admin_port"])]
+                if w.get("role") == "standby":
+                    tls += ["--ca-file", self.tls.ca_file]   # a standby member probes https:// members
         if kind == "rust":
-            return [RUST_BIN, *common, *w["args"]]
+            return [RUST_BIN, *common, *tls, *w["args"]]
         if kind.startswith("rustm:"):
-            return [RUST_MUTANT_BINS[kind.split(":", 1)[1]], *common, *w["args"]]
+            return [RUST_MUTANT_BINS[kind.split(":", 1)[1]], *common, *tls, *w["args"]]
         if kind == "python" and os.environ.get("SIGIL_CHAOS_TRACE") == "1":
-            return [sys.executable, "-m", "tests.integration.chaos.mutant", "trace", *common, *w["args"]]
+            return [sys.executable, "-m", "tests.integration.chaos.mutant", "trace", *common, *tls, *w["args"]]
         if kind == "python":
-            return [sys.executable, "-m", "sigil.witnessd", *common, *w["args"]]
+            return [sys.executable, "-m", "sigil.witnessd", *common, *tls, *w["args"]]
         if kind.startswith("mutant:"):
-            return [sys.executable, "-m", "tests.integration.chaos.mutant", kind.split(":", 1)[1], *common, *w["args"]]
+            return [sys.executable, "-m", "tests.integration.chaos.mutant", kind.split(":", 1)[1], *common, *tls,
+                    *w["args"]]
         if kind.startswith("byzk:"):   # a Byzantine standby member (byzantine_standby.py)
-            return [sys.executable, "-m", "tests.integration.chaos.byzantine_standby", *common[1:],
+            return [sys.executable, "-m", "tests.integration.chaos.byzantine_standby", *common[1:], *tls,
                     "--modes", kind.split(":", 1)[1], "--seed", str(self.seed * 31 + i)]
         if kind.startswith("byz:"):
-            return [sys.executable, "-m", "tests.integration.chaos.byzantine", *common[1:],
+            return [sys.executable, "-m", "tests.integration.chaos.byzantine", *common[1:], *tls,
                     "--modes", kind.split(":", 1)[1], "--seed", str(self.seed * 31 + i),
-                    "--oversize", str(8 << 20)]
+                    "--oversize", str(8 << 20), *w["args"]]
         raise ValueError(kind)
 
     def _skew_file(self, i: int) -> str:
         return os.path.join(self.dir, "skew", self.witnesses[i]["name"])
 
     def start(self, i: int) -> None:
+        self.ensure_store(i)
         self._ensure_proxies(i)
         env = dict(os.environ)
         env["PYTHONPATH"] = ROOT + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
@@ -194,6 +265,7 @@ class ChaosCluster(Cluster):
             env["LD_PRELOAD"] = self.skew_so
             env["SIGIL_SKEW_FILE"] = path
         w = self.witnesses[i]
+        env.update(w.get("env") or {})
         with open(w["log"], "a") as log:
             log.write(f"--- start {time.strftime('%H:%M:%S')}\n")
             log.flush()
@@ -209,7 +281,9 @@ class ChaosCluster(Cluster):
             if p is not None and p.poll() is not None:
                 raise RuntimeError(f"{self.witnesses[i]['name']} exited with {p.returncode}; see {self.witnesses[i]['log']}")
             try:
-                with urllib.request.urlopen(self.real_url(i) + "/v0/info", timeout=1) as r:
+                ctx = tls_client_context(self.tls.bundle) if self.tls is not None else None   # a rogue certificate is still "up"
+                with urllib.request.urlopen(self.real_url(i) + self.witnesses[i].get("ready_path", "/v0/info"),
+                                            timeout=1, context=ctx) as r:
                     r.read()
                     return
             except OSError:
@@ -231,6 +305,8 @@ class ChaosCluster(Cluster):
     def restart(self, i: int, wait: bool = True) -> bool:
         """Start ``i`` again on its store and port (after a crash); False if it would not come up."""
         with self.lock:
+            if i in self.retired:
+                return False    # checked under the lock: a retirement racing a restart always wins
             if self.alive(i):
                 return True
             self.procs.pop(i, None)

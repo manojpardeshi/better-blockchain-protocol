@@ -6,6 +6,9 @@ Commands (all print JSON on stdout):
 
     init --home CID [--name N] [--deep-threshold X]   create a wallet
     address [--home CID]                 a fresh receiving address (give it to a payer)
+    bond-address --witness PK --auditor PK ... -k K --unbond-days D
+                                         an address locked as a witness bond (pay it, then receive)
+    unbond --bond TID:I                  the operator takes its bond back (only after the unbond time)
     issue NAME SUPPLY [--home CID] [--mint-cap N]
                                          create an asset and optional predeclared mint right
     mint ASSET AMOUNT                    spend part of the issuer's mint right
@@ -19,6 +22,16 @@ Commands (all print JSON on stdout):
                                          holding a swap we authorised, completed by the
                                          other party, also completes it here)
     export-dossier                       the whole dossier
+    encrypt-keys                         encrypt a plaintext keys.json with a passphrase
+    change-passphrase                    re-encrypt keys.json under a new passphrase
+    backup --out FILE [--allow-plaintext-keys]
+                                         archive the wallet directory (keys as stored)
+    restore FILE                         unpack a backup into a NEW wallet directory (--wallet)
+
+Wallet keys are encrypted by ``init`` whenever a passphrase is available (--passphrase-file,
+$SIGIL_WALLET_PASSPHRASE, or a terminal prompt); --no-encrypt opts out. Read-only commands
+(balance, assets, pending, export-dossier) never need the passphrase. State-changing
+commands hold an exclusive flock on the wallet directory (--lock-timeout to wait).
 
 Payments are holder-to-holder file hand-offs: no server stores them. A
 payment file is ``{"dossier": <ancestry dossier>, "refs": [ref, ...]}``.
@@ -31,11 +44,19 @@ The wallet directory holds money (see sigil/wallet_store.py): back it up.
 """
 
 import argparse
+import getpass
+import hashlib
+import io
 import json
 import os
 import sys
+import shutil
+import tarfile
+import tempfile
+import time
 
 from . import locks, model, wallet_store
+from .durability import fsync_parent
 from .network import Network
 from .validate import Dossier, InvalidDossier
 from .wallet import SealFailed, Wallet
@@ -51,21 +72,65 @@ def _network(path: str | None):
     from .server import RemoteNetwork
     with open(path) as f:
         d = json.load(f)
-    if "constellations" in d:
-        # {"constellations": {cid: [url]}, "committees": {cid: [url]}} (docs/WIRE.md "Files")
-        return RemoteNetwork(d["constellations"], committees=d.get("committees"))
-    return RemoteNetwork(d)
+    # Both directory formats, plus the optional "ca" and "admin" entries (docs/WIRE.md "Files").
+    return RemoteNetwork.from_directory(d, base=os.path.dirname(os.path.abspath(path)))
 
 
-def _load(args, *, recovery_tid: str | None = None, local: bool = False) -> Wallet:
+def _read_secret_file(path: str) -> str:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read().removesuffix("\n").removesuffix("\r")
+    except UnicodeDecodeError:  # its message names the offending byte and where it is: part of the secret
+        raise CliError(f"{path} is not valid UTF-8") from None
+
+
+def _can_prompt() -> bool:
+    return sys.stdin is not None and sys.stdin.isatty() and not os.environ.get("SIGIL_WALLET_NO_PROMPT")
+
+
+def _passphrase(args, *, new: bool = False, confirm: bool = False) -> str | None:
+    """Passphrase from --passphrase-file, then $SIGIL_WALLET_PASSPHRASE, then a terminal prompt.
+
+    ``new=True`` reads the new passphrase of change-passphrase (--new-passphrase-file,
+    $SIGIL_WALLET_NEW_PASSPHRASE). Never taken from an argument value. None if no source."""
+    f = getattr(args, "new_passphrase_file" if new else "passphrase_file", None)
+    env = os.environ.get("SIGIL_WALLET_NEW_PASSPHRASE" if new else "SIGIL_WALLET_PASSPHRASE")
+    if f is not None:
+        pw = _read_secret_file(f)
+    elif env is not None:
+        pw = env
+    elif _can_prompt():
+        pw = getpass.getpass("New wallet passphrase: " if new else "Wallet passphrase: ")
+        if confirm and getpass.getpass("Repeat passphrase: ") != pw:
+            raise CliError("passphrases do not match")
+    else:
+        return None
+    if not pw:
+        raise CliError("the passphrase must not be empty")
+    return pw
+
+
+def _need_passphrase(args, **kw) -> str:
+    pw = _passphrase(args, **kw)
+    if pw is None:
+        raise wallet_store.PassphraseError("a passphrase is required "
+                                           "(--passphrase-file, SIGIL_WALLET_PASSPHRASE, or a terminal prompt)")
+    return pw
+
+
+def _load(args, *, recovery_tid: str | None = None, local: bool = False, keys: bool = True) -> Wallet:
+    """Load the wallet. ``keys=False`` (read-only commands) never asks for the passphrase."""
     if not wallet_store.exists(args.wallet):
         raise CliError(f"no wallet at {args.wallet} (run init)")
+    pw = _passphrase(args) if keys and wallet_store.keys_encrypted(args.wallet) else None
     if local:
-        return wallet_store.load(args.wallet, Network())
+        return wallet_store.load(args.wallet, Network(), pw, keys=keys)
     if recovery_tid is None:
-        w = wallet_store.load(args.wallet, _network(args.directory))
+        w = wallet_store.load(args.wallet, _network(args.directory), pw, keys=keys)
     else:
-        w = wallet_store.load_for_recovery(args.wallet, recovery_tid, lambda: _network(args.directory))
+        w = wallet_store.load_for_recovery(args.wallet, recovery_tid, lambda: _network(args.directory), pw)
+    if not keys:
+        return w
     # Every authorisation is saved before any witness sees it (also on retries).
     w.on_pledge = lambda w: wallet_store.save(w, args.wallet)
     return w
@@ -103,10 +168,23 @@ def cmd_init(args):
             if any(entry.name != ".init.lock" for entry in entries):
                 raise CliError(f"wallet directory is not empty: {args.wallet}")
         w = Wallet(args.name, net, args.home, deep_threshold=args.deep_threshold)
+        pw = None if args.no_encrypt else _passphrase(args, confirm=True)
+        out = {"wallet": args.wallet, "name": w.name, "home": w.home}
+        if pw is not None:
+            w._keystore = wallet_store.KeyStore.new(pw)
+            out["encrypted"] = True
+        else:
+            if not args.no_encrypt and os.environ.get("SIGIL_REQUIRE_ENCRYPTION"):
+                raise wallet_store.PassphraseError("SIGIL_REQUIRE_ENCRYPTION is set but no passphrase was given")
+            out["encrypted"] = False
+            if not args.no_encrypt:
+                out["warning"] = ("no passphrase available (no terminal, --passphrase-file or "
+                                  "SIGIL_WALLET_PASSPHRASE): the keys are stored UNENCRYPTED; "
+                                  "run encrypt-keys")
         wallet_store.save(w, args.wallet)
     finally:
         os.unlink(lock)
-    return {"wallet": args.wallet, "name": w.name, "home": w.home}
+    return out
 
 
 def cmd_address(args):
@@ -119,12 +197,85 @@ def cmd_address(args):
     return a
 
 
+def cmd_bond_address(args):
+    """An address whose lock is a witness bond (``locks.bond``): the operator's key may unbond after the
+    unbond time, ``k`` of the auditors plus an equivocation proof against the witness may claim it. Pay
+    the bond asset to it with ``pay`` and ``receive`` the payment file in this wallet (BONDS.md 4)."""
+    w = _load(args)
+    home = args.home or w.home
+    if not w.policy.trusts(home):
+        raise CliError("this wallet does not trust that constellation (see the trust command)")
+    if (args.unbond_time is None) == (args.unbond_days is None):
+        raise CliError("give exactly one of --unbond-time and --unbond-days")
+    t = args.unbond_time if args.unbond_time is not None else int(w.clock()) + int(args.unbond_days * 86400)
+    try:
+        lock = locks.bond(w.fresh_key().pk, t, args.witness, args.auditor, args.k)
+    except ValueError as e:
+        raise CliError(f"not a valid bond: {e}") from e
+    a = w.address(home, lock)
+    wallet_store.save(w, args.wallet)  # the operator key is stored before the address leaves
+    return {**a, "unbond_time": t}
+
+
+def cmd_unbond(args):
+    """The operator takes a bond back: spend the bond parcel this wallet holds into an address of its own.
+
+    The bond's home witnesses accept it only after the unbond time (``after(T)``) and while the bond is
+    unspent; before that they refuse and nothing is spent (BONDS.md 2)."""
+    from . import bonds
+    w = _load(args)
+    tx, _, i = args.bond.partition(":")
+    try:
+        ref = model.ref(tx, int(i))
+    except ValueError as e:
+        raise CliError("--bond must be TID:I") from e
+    h = w.holdings.get(model.parcel_id(ref))
+    if h is None:
+        raise CliError("this wallet does not hold that bond (post it with bond-address, pay and receive)")
+    parcel = h["parcel"]
+    info = bonds.parse_bond_lock(parcel["lock"])
+    if info is None:
+        raise CliError("that parcel is not a witness bond")
+    if info["operator"] not in w.keys:
+        raise CliError("this wallet does not hold the bond's operator key")
+    # A refused attempt leaves its pledge standing until it expires (the wallet never signs two spends of one
+    # sigil), so a retry repeats the very same transition instead of making a new one.
+    prior = w.pledged.get(h["sigil"])
+    again = w.pending.get(prior[1]) if prior else None
+    if again is not None and again["body"].get("inputs") == [ref] and again["body"].get("memo") == "unbond":
+        header, body, tid = again["header"], again["body"], prior[1]
+    else:
+        if args.payout:
+            with open(args.payout) as f:
+                addr = json.load(f)
+            if not isinstance(addr, dict) or not {"home", "lock", "salt"} <= set(addr):
+                raise CliError("payout file must hold {home, lock, salt}")
+        else:
+            addr = w.address(parcel["home"])
+        out = [model.parcel(addr["home"], parcel["asset"], parcel["amount"], addr["lock"], addr["salt"])]
+        header, body, tid = w.prepare([ref], out, memo="unbond")
+    wallet_store.save(w, args.wallet)  # the new address key is stored before anything is signed
+    unlocks = w.authorise(header, body)  # the pledge is saved before any witness sees it (on_pledge)
+    try:
+        w.seal(header, body, unlocks)
+    except SealFailed:
+        for s, _g in header["inputs"]:
+            w.unpledge_if_unbound(s)
+        wallet_store.save(w, args.wallet)
+        raise
+    w.finalise(header, body, unlocks)
+    wallet_store.save(w, args.wallet)
+    return {"tid": tid, "bond": ref, "asset": parcel["asset"], "amount": parcel["amount"],
+            "unbond_time": info["unbond_time"]}
+
+
 def cmd_issue(args):
     w = _load(args)
     if args.supply <= 0:
         raise CliError("supply must be positive")
     if args.mint_cap < 0:
         raise CliError("mint cap must be nonnegative")
+    _check_exposure_cap(w, args.home or w.home, None, args.supply + args.mint_cap)
     asset = w.issue(args.name, args.supply, args.home, mint_cap=args.mint_cap)
     wallet_store.save(w, args.wallet)
     return {"asset": asset, "name": args.name, "supply": args.supply, "mint_cap": args.mint_cap}
@@ -134,6 +285,7 @@ def cmd_mint(args):
     w = _load(args)
     if args.amount <= 0:
         raise CliError("amount must be positive")
+    _check_exposure_cap(w, w.home, args.asset, args.amount)
     try:
         tid = w.mint(args.asset, args.amount)
     finally:
@@ -145,7 +297,7 @@ def cmd_mint(args):
 
 
 def cmd_balance(args):
-    w = _load(args, local=True)
+    w = _load(args, local=True, keys=False)
     if args.asset:
         return {args.asset: w.balance(args.asset)}
     return _balances(w)
@@ -158,7 +310,7 @@ def cmd_pending(args):
 
 
 def cmd_assets(args):
-    w = _load(args, local=True)
+    w = _load(args, local=True, keys=False)
     return [{"asset": a, "name": _asset_name(w, a), "balance": b} for a, b in _balances(w).items()]
 
 
@@ -170,7 +322,12 @@ def _write_payment(path: str, payment: dict, *, replace: bool = True) -> None:
 def _hand_out_completed(w: Wallet, args) -> list:
     """Write a payment file for every transition a retry completed (Wallet.completed)."""
     done = []
+    # A payment to stamp desks stays in ``completed`` until every desk it pays has delivered
+    # (``sigil/stampdesk_client.py``): they are shown its history, so it is not handed out as a file.
+    desk_held = {o.get("payment_tid") for o in w.stamp_orders.values() if o.get("state") != "done" and "serials" in o}
     for tid in list(w.completed):
+        if tid in desk_held:
+            continue
         if tid in w.outgoing_payments:
             refs = [model.ref(tid, 0)]
         else:
@@ -194,13 +351,30 @@ def cmd_trust(args):
     return {"trusted": sorted(w.policy.trusted)}
 
 
+def cmd_evidence(args):
+    """Set which homes the wallet requires STATUS evidence of (SPEC §4 rule 3b, ``Wallet.evidence_required``)."""
+    w = _load(args, local=True)
+    for cid in args.require:
+        w.evidence_required.add(cid)
+    for cid in args.allow_missing:
+        w.evidence_required.discard(cid)
+    if args.require or args.allow_missing:
+        wallet_store.save(w, args.wallet)
+    return {"evidence_required": sorted(w.evidence_required)}
+
+
+# --- buy-stamps (stamp desks: docs/design/PAID_STAMPS.md) --------------------------------------
 def cmd_buy_stamps(args):
-    w = _load(args)
+    """Pay every stamp-selling witness's desk with one payment (``sigil/stampdesk_client.py`` has the logic)."""
+    from .stampdesk_client import buy_stamps
     if args.count <= 0:
         raise CliError("count must be positive")
-    w.buy_stamps(args.cid, args.count)
-    wallet_store.save(w, args.wallet)  # bought stamps are money: never lose them
-    return {"stamps": {pk: len(v) for pk, v in w.stamps.items() if v}}
+    w = _load(args)
+    save = lambda: wallet_store.save(w, args.wallet)  # noqa: E731
+    return buy_stamps(w, save, args.cid, args.count, max_price=args.max_price, starter=args.starter,
+                      exact=args.exact, change_home=args.change_home, resume_only=args.resume,
+                      top_up=args.top_up)
+# --- end buy-stamps -----------------------------------------------------------------------------
 
 
 def _deliver_payment(w: Wallet, args, tid: str, *, replace: bool) -> None:
@@ -290,13 +464,18 @@ def cmd_recover_payment(args):
 
 def cmd_receive(args):
     w = _load(args)
+    limits = w.policy.limits
     try:
+        # A payment file comes from a stranger: bound its size before reading or parsing it.
+        limits.check_size_of(os.path.getsize(args.payment))
         with open(args.payment) as f:
             obj = json.load(f)
-        dossier = Dossier.from_json(json.dumps(obj["dossier"]))
+        dossier = Dossier.from_json(json.dumps(obj["dossier"]), limits)
         refs = list(obj["refs"])
         ids = [model.parcel_id(r) for r in refs]
-    except (ValueError, KeyError, TypeError) as e:
+    except InvalidDossier:
+        raise
+    except (ValueError, KeyError, TypeError, RecursionError) as e:
         raise CliError(f"malformed payment file: {e}") from e
     # A multi-party transition (a swap) we authorised and the other party completed: record it
     # from their dossier (our wallet may lack an unlock it needs, e.g. after a crash).
@@ -327,18 +506,410 @@ def cmd_receive(args):
 
 
 def cmd_export_dossier(args):
-    return json.loads(_load(args).dossier.to_json())
+    return json.loads(_load(args, keys=False).dossier.to_json())
+
+
+def cmd_encrypt_keys(args):
+    if wallet_store.keys_encrypted(args.wallet):
+        raise CliError("keys are already encrypted (use change-passphrase)")
+    n = wallet_store.encrypt_keys(args.wallet, _need_passphrase(args, confirm=True))
+    return {"wallet": args.wallet, "encrypted": True, "keys": n}
+
+
+def cmd_change_passphrase(args):
+    old = _need_passphrase(args)
+    n = wallet_store.change_passphrase(args.wallet, old, _need_passphrase(args, new=True, confirm=True))
+    return {"wallet": args.wallet, "encrypted": True, "keys": n}
+
+
+MANIFEST = "manifest.json"
+RESTORE_WARNING = (
+    "A restored backup is a snapshot. Anything done with this wallet after the backup is unknown to it: "
+    "(1) pledges (authorisations to spend, saved in state.json before witnesses see them) made later are "
+    "forgotten, so the restored wallet may select the same parcels and sign a conflicting transition, "
+    "which witnesses that already bound the first spend refuse and which can leave a parcel stuck; "
+    "(2) parcels received after the backup are missing from the dossier and holdings; "
+    "(3) keys created after the backup (addresses already given out) are missing, so money sent to them "
+    "cannot be spent. Restore only to recover from loss, never run the old and new wallet together, "
+    "and do not treat the restored balance as final until payers confirm what they sent.")
+
+
+def _skip(name: str) -> bool:
+    return name in (wallet_store.LOCK, ".init.lock") or name.startswith(".tmp-")
+
+
+def cmd_backup(args):
+    d = os.path.abspath(args.wallet)
+    if os.path.commonpath([d, os.path.abspath(args.out)]) == d:
+        raise CliError("write the backup outside the wallet directory")
+    if not args.allow_plaintext_keys and not wallet_store.keys_encrypted(args.wallet):
+        raise CliError("the wallet keys are not encrypted; run encrypt-keys first, or pass "
+                       "--allow-plaintext-keys to write an archive that anyone can spend from")
+    files = {}
+    for name in sorted(os.listdir(d)):
+        if _skip(name):
+            continue
+        path = os.path.join(d, name)
+        if not os.path.isfile(path) or os.path.islink(path):
+            raise CliError(f"unexpected entry in the wallet directory: {name}")
+        with open(path, "rb") as f:
+            files[name] = f.read()
+    manifest = {"v": 1, "created": int(time.time()), "encrypted_keys": wallet_store.keys_encrypted(args.wallet),
+                "files": {n: {"sha256": hashlib.sha256(b).hexdigest(), "blake2b": hashlib.blake2b(b).hexdigest(),
+                              "size": len(b)} for n, b in files.items()}}
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for name, data in [(MANIFEST, json.dumps(manifest, sort_keys=True).encode()), *files.items()]:
+            ti = tarfile.TarInfo(name)
+            ti.size, ti.mode, ti.mtime = len(data), 0o600, 0
+            tar.addfile(ti, io.BytesIO(data))
+    wallet_store._atomic_write(args.out, buf.getvalue(), 0o600, replace=False)
+    out = {"out": args.out, "files": sorted(files), "encrypted_keys": manifest["encrypted_keys"]}
+    if not manifest["encrypted_keys"]:
+        out["warning"] = "this archive contains PLAINTEXT secret keys: protect it like cash"
+    return out
+
+
+MAX_ARCHIVE_BYTES = 1 << 30   # a restored wallet is read into memory: no member, nor all of them, may claim more
+
+
+def _read_archive(path: str) -> dict:
+    """Parse and verify a backup; returns {name: bytes}. Rejects anything unexpected."""
+    try:
+        with tarfile.open(path, mode="r:") as tar:
+            members = tar.getmembers()
+            data = {}
+            claimed = 0
+            for m in members:
+                name = m.name
+                if (not m.isfile() or name != os.path.basename(name) or name in ("", ".", "..")
+                        or "\\" in name or name in data or _skip(name)):
+                    raise CliError(f"unsafe or unexpected archive entry: {name!r}")
+                # A sparse member a few hundred bytes long expands to whatever its header says, and a
+                # header can claim any size: judge the claim before reading anything (WAL-1).
+                claimed += m.size
+                if m.issparse() or m.size > MAX_ARCHIVE_BYTES or claimed > MAX_ARCHIVE_BYTES:
+                    raise CliError(f"unsafe or unexpected archive entry: {name!r} (sparse or too large)")
+                data[name] = tar.extractfile(m).read()
+    except (tarfile.TarError, EOFError) as e:
+        raise CliError(f"not a valid backup archive: {e}") from e
+    try:
+        manifest = json.loads(data.pop(MANIFEST))
+        listed = manifest["files"]
+        if manifest["v"] != 1 or set(listed) != set(data):
+            raise CliError("archive contents do not match its manifest")
+        for name, b in data.items():
+            if (hashlib.sha256(b).hexdigest() != listed[name]["sha256"]
+                    or hashlib.blake2b(b).hexdigest() != listed[name]["blake2b"]):
+                raise CliError(f"digest mismatch for {name}: the archive is corrupted or tampered with")
+    except (KeyError, TypeError, ValueError) as e:
+        raise CliError(f"backup manifest is missing or malformed: {e}") from e
+    if not {wallet_store.KEYS, wallet_store.STATE, wallet_store.DOSSIER} <= set(data):
+        raise CliError("archive lacks keys.json, state.json or dossier.json")
+    return data
+
+
+def cmd_restore(args):
+    target = os.path.abspath(args.wallet)
+    if os.path.islink(args.wallet) or os.path.lexists(args.wallet) and (
+            not os.path.isdir(args.wallet) or os.listdir(args.wallet)):
+        raise CliError(f"refusing to restore over an existing wallet or non-empty path: {args.wallet}")
+    data = _read_archive(args.archive)
+    os.makedirs(os.path.dirname(target), exist_ok=True)
+    tmp = tempfile.mkdtemp(dir=os.path.dirname(target), prefix=".restore-")
+    try:
+        os.chmod(tmp, 0o700)
+        for name, b in data.items():
+            wallet_store._atomic_write(os.path.join(tmp, name), b, 0o600)
+        os.rename(tmp, target)  # fails if target became a non-empty directory meanwhile
+        fsync_parent(target)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return {"wallet": args.wallet, "files": sorted(data),
+            "encrypted_keys": wallet_store.keys_encrypted(args.wallet), "warning": RESTORE_WARNING}
+
+
+# ---------------------------------------------------------------------------------------------
+# Witness bonds (docs/design/BONDS.md): gossip, bonds, claim-bond.
+
+def _gossip(w: Wallet, scan: int = 0) -> dict:
+    """One gossip round for the wallet: its proofs go out, what peers hold comes in (BONDS.md 5.1)."""
+    from .gossip import GossipStore, gossip_round
+    before = set(w.proofs)
+    scanned = w.scan_votes(scan) if scan else 0
+    store = GossipStore(w.network.registry)
+    for p in w.proofs.values():
+        store.add_proof(p)
+    rounds = gossip_round(w.network, store)
+    store.apply(w.policy)
+    for p in store.proofs.values():
+        w.add_proof(p)
+    return {"learned": rounds["learned"], "pushed": rounds["pushed"], "peers": rounds["peers"],
+            "scanned": scanned, "new_proofs": sorted(set(w.proofs) - before), "accused": sorted(w.proofs)}
+
+
+def cmd_gossip(args):
+    w = _load(args)
+    out = _gossip(w, args.scan)
+    wallet_store.save(w, args.wallet)
+    if args.out:
+        _write_payment(args.out, {"proofs": list(w.proofs.values())})
+        out["out"] = args.out
+    return out
+
+
+def _clock(w: Wallet, args) -> int:
+    return int(args.now) if getattr(args, "now", None) is not None else int(w.clock())
+
+
+def cmd_bonds(args):
+    from . import bonds
+    w = _load(args)
+    shared = []
+    if args.shared_operators:
+        with open(args.shared_operators) as f:
+            shared = [tuple(p) for p in json.load(f)]
+    docs = {}
+    try:
+        rep = bonds.constellation_bonds(w, args.cid, now=_clock(w, args), min_unbond=args.min_unbond_days * 86400,
+                                        min_seq=w.bond_seqs, shared_operators=shared, deep=not args.no_deep,
+                                        docs=docs)
+    except bonds.BondError as e:
+        raise CliError(str(e)) from e
+    for pk, seq in rep.pop("seqs").items():
+        w.bond_seqs[pk] = max(seq, w.bond_seqs.get(pk, 0))
+    wallet_store.save(w, args.wallet)
+    if args.export_dir:
+        os.makedirs(args.export_dir, mode=0o700, exist_ok=True)
+        for item in rep["witnesses"]:
+            for i, b in enumerate(item["bonds"]):
+                if b["ok"]:
+                    d = bonds.manifest_dossier(docs[item["witness"]]).ancestry([b["ref"]["tx"]])
+                    _write_payment(os.path.join(args.export_dir, f"{item['witness'][:12]}-{i}.json"),
+                                   bonds.bond_entry_file(b["ref"], d))
+    return rep
+
+
+def _load_entry(path: str, limits=None) -> tuple[dict, Dossier]:
+    """A bond file: its dossier came from a witness's published document, so it is a stranger's (DOS-1)."""
+    try:
+        if limits is not None:
+            limits.check_size_of(os.path.getsize(path))
+        with open(path) as f:
+            obj = json.load(f)
+        ref = obj["ref"]
+        return ref, Dossier.from_json(json.dumps(obj["dossier"]), limits)
+    except (OSError, ValueError, KeyError, TypeError, InvalidDossier) as e:
+        raise CliError(f"malformed bond file: {e}") from e
+
+
+def cmd_claim_bond(args):
+    import secrets
+
+    from . import bonds
+    from .auditor import RemoteAuditor, payout
+    from .charter import faults, quorum
+    from .crypto import verify
+    from .proofs import verify_equivocation
+    from .witness import Rejected
+    w = _load(args)
+    ref, dossier = _load_entry(args.bond, w.policy.limits)
+    # 1. the bond is a bond, and a real one history-wise.
+    parcel = w.watch(dossier, ref)
+    info = bonds.parse_bond_lock(parcel["lock"])
+    if info is None:
+        raise CliError("that parcel is not a witness bond")
+    accused = info["witness"]
+    # 2. a proof against the bond's witness.
+    if args.proof:
+        try:
+            with open(args.proof) as f:
+                proof = json.load(f)
+        except (OSError, ValueError) as e:
+            raise CliError(f"malformed proof file: {e}") from e
+        if isinstance(proof, dict) and "proofs" in proof:  # a `gossip --out` file
+            found = [p for p in proof["proofs"] if isinstance(p, dict) and isinstance(p.get("a"), dict)
+                     and p["a"].get("witness") == accused]
+            proof = found[0] if found else None
+    else:
+        out = _gossip(w, args.scan) if args.gossip else None
+        if out is not None:
+            wallet_store.save(w, args.wallet)
+        proof = w.proofs.get(accused)
+    if proof is None:
+        raise CliError("no equivocation proof against the bond's witness (try --gossip)")
+    if not verify_equivocation(proof):
+        raise CliError("not a valid equivocation proof")
+    if proof["a"]["witness"] != accused:
+        raise CliError("the proof accuses a different witness than the bond's")
+    # 3. the bond must still be there.
+    answered, bound, keys = w.confirm_unspent(parcel)
+    if not keys:
+        raise CliError("the bond's home has no known charter")
+    if len(bound) > faults(len(keys)):
+        raise CliError("bond already spent")
+    if len(answered) < quorum(len(keys)):
+        raise CliError("too few of the bond home's witnesses answered to confirm it is unspent")
+    # 4. the auditors, and what they will let a claim pay.
+    auditors, infos = [], []
+    for url in args.auditor:
+        try:
+            a = RemoteAuditor(url, cafile=getattr(w.network, "cafile", None))  # an https auditor is verified with the directory's CA
+        except Rejected:
+            continue
+        if a.pk in info["auditors"] and all(a.pk != b.pk for b in auditors):
+            auditors.append(a)
+    if not auditors:
+        raise CliError("no reachable auditor of this bond")
+    infos = {(json.dumps(a.beneficiary, sort_keys=True), a.claimer_bps) for a in auditors}
+    if len(infos) != 1:
+        raise CliError("the auditors disagree on the payout")
+    ben, bps = auditors[0].beneficiary, auditors[0].claimer_bps
+    claimer_amt, rest = payout(parcel["amount"], bps)
+    outputs = []
+    if claimer_amt:
+        if args.payout:
+            with open(args.payout) as f:
+                addr = json.load(f)
+            if not isinstance(addr, dict) or not {"home", "lock", "salt"} <= set(addr):
+                raise CliError("payout file must hold {home, lock, salt}")
+        else:
+            addr = w.address(w.home or parcel["home"])
+        outputs.append(model.parcel(addr["home"], parcel["asset"], claimer_amt, addr["lock"], addr["salt"]))
+    outputs.append(model.parcel(ben["home"], parcel["asset"], rest, ben["lock"], secrets.token_hex(16)))
+    header, body, tid = w.prepare([ref], outputs, memo="bond claim")
+    sigil = model.sigil_of(parcel)
+    expires = int(w.clock()) + w.pledge_ttl  # the auditors' signatures bind this exact value
+    wallet_store.save(w, args.wallet)  # the claimer address key is stored before anything is signed
+    # 5. k auditor signatures over this exact transition.
+    req = {"bond": {"ref": ref, "dossier": json.loads(w.dossier.ancestry([ref["tx"]]).to_json())},
+           "proof": proof, "header": header, "body": body, "expires": expires}
+    sigs, refusals = {}, {}
+    for a in auditors:
+        if len(sigs) >= info["k"]:
+            break
+        try:
+            sig = a.sign(req)
+        except Rejected as e:
+            refusals[a.pk] = str(e)
+            continue
+        if verify(a.pk, "unlock", model.unlock_message(sigil, tid, expires), sig):
+            sigs[a.pk] = sig
+        else:
+            refusals[a.pk] = "invalid signature"
+    if len(sigs) < info["k"]:
+        raise CliError(f"only {len(sigs)} of the {info['k']} auditor signatures needed; nothing was spent "
+                       f"({json.dumps(refusals, sort_keys=True)})")
+    # 6. spend the bond. The pledge is saved before any witness sees it (on_pledge).
+    claim = {"equivocations": [proof], "expires": expires, "sigs": sigs}
+    w.outgoing_payments.add(tid)
+    unlocks = w.authorise(header, body, {sigil: claim}, expires=expires)
+    try:
+        w.seal(header, body, unlocks)
+    except SealFailed:
+        for s, _g in header["inputs"]:
+            w.unpledge_if_unbound(s)
+        wallet_store.save(w, args.wallet)
+        raise
+    w.finalise(header, body, unlocks)
+    w.outgoing_payments.discard(tid)
+    wallet_store.save(w, args.wallet)
+    # 7. the receipt, and a payment file for the beneficiary's output (the CLI cannot deliver it).
+    bi = len(outputs) - 1
+    bfile = f"{args.out}.beneficiary.json"
+    _write_payment(bfile, {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": [model.ref(tid, bi)]})
+    receipt = {"tid": tid, "bond": ref, "accused": accused, "auditors": sorted(sigs),
+               "claimer": {"ref": model.ref(tid, 0), "amount": claimer_amt} if claimer_amt else None,
+               "beneficiary": {"ref": model.ref(tid, bi), "amount": rest, "payment": bfile}}
+    _write_payment(args.out, receipt)
+    return receipt
+
+
+def _check_exposure_cap(w: Wallet, home: str, asset: str | None, amount: int) -> None:
+    """Issuer side of the exposure cap (BONDS.md 6): refuse to put more supply at a home than the
+    wallet's cap allows (``asset`` None: a new asset, only a ``*`` cap applies)."""
+    from .exposure import cap_for, held_at
+    cap = cap_for(w, home, asset or "*")
+    if cap is not None and (held_at(w, home, asset) if asset else 0) + amount > cap:
+        raise CliError(f"would exceed the exposure cap at {home[:12]}")
+
+
+def cmd_exposure(args):
+    from . import bonds, exposure
+    w = _load(args)
+    for spec in args.wallet_cap:
+        try:
+            home, asset, n = exposure.parse_cap(spec)
+        except ValueError as e:
+            raise CliError(str(e)) from e
+        w.max_exposure.setdefault(home, {})[asset] = n
+    for home in args.clear_cap:
+        w.max_exposure.pop(home, None)
+    values = None
+    if args.values:
+        with open(args.values) as f:
+            values = json.load(f)
+        if not isinstance(values, dict):
+            raise CliError("values file must map asset ids to prices")
+    caps = {}
+    for spec in args.max_home_exposure:
+        home, _, amount = spec.partition("=")
+        try:
+            caps[home] = int(amount)
+        except ValueError as e:
+            raise CliError(f"--max-home-exposure must be CID=AMOUNT, not {spec!r}") from e
+    homes = sorted(set(exposure.held_by_home(w)) | set(caps) | set(args.cid))
+    reports = {}
+    for home in homes:
+        try:
+            reports[home] = bonds.constellation_bonds(w, home, now=_clock(w, args), min_unbond=args.min_unbond_days * 86400,
+                                                      min_seq=w.bond_seqs, deep=not args.no_deep)
+        except bonds.BondError:
+            continue  # no known charter: the home stays unbacked
+        for pk, seq in reports[home]["seqs"].items():
+            w.bond_seqs[pk] = max(seq, w.bond_seqs.get(pk, 0))
+    wallet_store.save(w, args.wallet)
+    out = {"homes": exposure.exposure_report(w, reports, values, caps), "wallet_caps": w.max_exposure}
+    if args.emit_scenario:
+        if len(reports) != 1:
+            raise CliError("--emit-scenario needs exactly one home (give --cid)")
+        scenario = exposure.economics_scenario(next(iter(reports.values())), values,
+                                               max_concurrent_loss=args.max_concurrent_loss)
+        _write_payment(args.emit_scenario, scenario)
+        out["scenario"] = args.emit_scenario
+    return out
+
+
+STATE_CHANGING = {"address", "bond-address", "unbond", "issue", "mint", "pay", "recover-payment", "receive", "trust", "buy-stamps",
+                  "encrypt-keys", "change-passphrase", "backup", "gossip", "bonds", "claim-bond", "exposure", "evidence"}
 
 
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="sigil", description="Sigil command-line wallet")
     p.add_argument("--wallet", required=True, help="wallet directory (BACK IT UP)")
     p.add_argument("--directory", help="network directory JSON (optional for balance, assets, pending, and completed payment handoffs)")
+    p.add_argument("--passphrase-file", help="file holding the wallet passphrase (else $SIGIL_WALLET_PASSPHRASE, "
+                   "else a terminal prompt); there is deliberately no way to pass it as an argument")
+    p.add_argument("--lock-timeout", type=float, default=0.0,
+                   help="seconds to wait for another state-changing command on this wallet (default: fail at once)")
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("init"); s.set_defaults(fn=cmd_init)
+    s.add_argument("--no-encrypt", action="store_true", help="store keys.json in plaintext (tests, automation)")
     s.add_argument("--home", required=True); s.add_argument("--name", default="wallet")
     s.add_argument("--deep-threshold", type=int, default=None)
     s = sub.add_parser("address"); s.set_defaults(fn=cmd_address); s.add_argument("--home")
+    s = sub.add_parser("bond-address", help="an address locked as a bond on a witness key (pay it, then receive)")
+    s.set_defaults(fn=cmd_bond_address)
+    s.add_argument("--witness", required=True, metavar="PK", help="the witness key the bond backs")
+    s.add_argument("--auditor", action="append", required=True, metavar="PK", help="an auditor key (repeat; at least 3)")
+    s.add_argument("-k", type=int, required=True, help="auditor signatures needed to claim (at least 2)")
+    s.add_argument("--home", help="the bond home (default: the wallet's home)")
+    s.add_argument("--unbond-days", type=float, metavar="D", help="the operator may unbond D days from now")
+    s.add_argument("--unbond-time", type=int, metavar="T", help="the operator may unbond at this unix time")
+    s = sub.add_parser("unbond", help="the operator takes a bond back (accepted only after its unbond time)")
+    s.set_defaults(fn=cmd_unbond)
+    s.add_argument("--bond", required=True, metavar="TID:I"); s.add_argument("--payout", metavar="ADDRESS_FILE")
     s = sub.add_parser("issue"); s.set_defaults(fn=cmd_issue)
     s.add_argument("name"); s.add_argument("supply", type=int); s.add_argument("--home")
     s.add_argument("--mint-cap", type=int, default=0, help="predeclare additional supply the issuer can mint later")
@@ -359,8 +930,65 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("payment"); s.add_argument("--deep", action="store_true")
     s = sub.add_parser("export-dossier"); s.set_defaults(fn=cmd_export_dossier)
     s = sub.add_parser("trust"); s.set_defaults(fn=cmd_trust); s.add_argument("cid")
+    s = sub.add_parser("evidence", help="require STATUS evidence of a constellation (SPEC 4 rule 3b): only once every one of its "
+                       "members runs a build that returns it; with no option, print the constellations required")
+    s.set_defaults(fn=cmd_evidence)
+    s.add_argument("--require", action="append", default=[], metavar="CID",
+                   help="set aside a report of a binding that carries no evidence, under rule 3a's count")
+    s.add_argument("--allow-missing", action="append", default=[], metavar="CID",
+                   help="stop requiring evidence of this constellation (an evidence-less report blocks again)")
     s = sub.add_parser("buy-stamps"); s.set_defaults(fn=cmd_buy_stamps)
     s.add_argument("cid"); s.add_argument("count", type=int)
+    s.add_argument("--max-price", type=int, help="most to pay each desk in total (default: advertised price x count)")
+    s.add_argument("--starter", action="store_true", help="take only the free starter allowance")
+    s.add_argument("--exact", action="store_true", help="pay with a coin of exactly the price")
+    s.add_argument("--change-home", help="constellation for the change output of the payment")
+    s.add_argument("--resume", action="store_true", help="finish unfinished orders only; buy nothing new")
+    s.add_argument("--top-up", action="store_true",
+                   help="COUNT is the number of stamps to hold per witness: buy only what is missing (e.g. after a desk was down)")
+    s = sub.add_parser("encrypt-keys", help="encrypt a plaintext keys.json"); s.set_defaults(fn=cmd_encrypt_keys)
+    s = sub.add_parser("change-passphrase", help="re-encrypt keys.json under a new passphrase")
+    s.set_defaults(fn=cmd_change_passphrase)
+    s.add_argument("--new-passphrase-file", help="file with the new passphrase (else $SIGIL_WALLET_NEW_PASSPHRASE or prompt)")
+    s = sub.add_parser("backup", help="archive the wallet directory"); s.set_defaults(fn=cmd_backup)
+    s.add_argument("--out", required=True); s.add_argument("--allow-plaintext-keys", action="store_true")
+    s = sub.add_parser("restore", help="unpack a backup into a new wallet directory (--wallet)")
+    s.set_defaults(fn=cmd_restore); s.add_argument("archive")
+    # Witness bonds (docs/design/BONDS.md).
+    s = sub.add_parser("gossip", help="exchange charters and equivocation proofs with the witnesses")
+    s.set_defaults(fn=cmd_gossip)
+    s.add_argument("--scan", type=int, default=0, metavar="N",
+                   help="first ask the witnesses about the sigils of the last N transitions we hold, for conflicting votes")
+    s.add_argument("--out", help="write the proofs we hold to this file")
+    s = sub.add_parser("bonds", help="verify the bonds a constellation's witnesses publish; print its bond cover")
+    s.set_defaults(fn=cmd_bonds); s.add_argument("cid")
+    s.add_argument("--min-unbond-days", type=int, default=90)
+    s.add_argument("--shared-operators", metavar="FILE", help="JSON list of [cid, cid] pairs known to share operators")
+    s.add_argument("--export-dir", metavar="DIR", help="write each verified bond as a file claim-bond reads")
+    s.add_argument("--no-deep", action="store_true", help="skip deep confirmation of the bonds' history")
+    s.add_argument("--now", type=int, help=argparse.SUPPRESS)
+    s = sub.add_parser("claim-bond", help="spend a witness's bond with an equivocation proof and the auditors' signatures")
+    s.set_defaults(fn=cmd_claim_bond)
+    s.add_argument("--bond", required=True, metavar="FILE"); s.add_argument("--out", required=True, metavar="RECEIPT")
+    g = s.add_mutually_exclusive_group(required=True)
+    g.add_argument("--proof", metavar="FILE"); g.add_argument("--gossip", action="store_true")
+    s.add_argument("--scan", type=int, default=0, metavar="N", help="with --gossip: ask about the last N transitions first")
+    s.add_argument("--auditor", action="append", required=True, metavar="URL")
+    s.add_argument("--payout", metavar="ADDRESS_FILE", help="where the claimer's share goes (default: a fresh address)")
+    s = sub.add_parser("exposure", help="estimate exposure to each home against its verified bond cover (an estimate, not enforcement)")
+    s.set_defaults(fn=cmd_exposure)
+    s.add_argument("--cid", action="append", default=[], help="also report this constellation (repeatable)")
+    s.add_argument("--values", metavar="FILE", help="JSON {asset: price} in one unit (default: every asset is worth 1)")
+    s.add_argument("--max-home-exposure", action="append", default=[], metavar="CID=AMOUNT",
+                   help="an explicit cap in the values' unit for this report (default: half the verified bond cover)")
+    s.add_argument("--wallet-cap", action="append", default=[], metavar="CID:ASSET=AMOUNT",
+                   help="set the wallet's own cap: `receive` and `issue` refuse beyond it (ASSET may be *)")
+    s.add_argument("--clear-cap", action="append", default=[], metavar="CID", help="remove the wallet's caps at this home")
+    s.add_argument("--emit-scenario", metavar="FILE", help="write a research/economics.py scenario with the verified bonds")
+    s.add_argument("--max-concurrent-loss", type=int, default=0, help="with --emit-scenario: the operator's assumption")
+    s.add_argument("--min-unbond-days", type=int, default=90)
+    s.add_argument("--no-deep", action="store_true")
+    s.add_argument("--now", type=int, help=argparse.SUPPRESS)
     return p
 
 
@@ -369,11 +997,17 @@ def main(argv=None, out=None) -> int:
     out = out or sys.stdout
     p = parser()
     args = p.parse_args(argv)
-    if args.directory is None and args.cmd not in ("balance", "assets", "pending", "recover-payment"):
+    if args.directory is None and args.cmd not in ("balance", "assets", "pending", "recover-payment",
+                                                   "encrypt-keys", "change-passphrase", "backup", "restore"):
         p.error("--directory is required for this command")
     try:
-        result = args.fn(args)
-    except (CliError, InvalidDossier, SealFailed, ValueError, OSError) as e:
+        if args.cmd in STATE_CHANGING and wallet_store.exists(args.wallet):
+            # Held for the whole command, released by the kernel if we die.
+            with wallet_store.wallet_lock(args.wallet, args.lock_timeout):
+                result = args.fn(args)
+        else:
+            result = args.fn(args)
+    except (CliError, InvalidDossier, SealFailed, ValueError, OSError, wallet_store.WalletBusy) as e:
         print(json.dumps({"error": type(e).__name__, "message": str(e)}), file=sys.stderr)
         return 1
     print(json.dumps(result, sort_keys=True, indent=2), file=out)

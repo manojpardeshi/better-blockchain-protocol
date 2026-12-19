@@ -55,6 +55,8 @@ MAX_SETTLE_BYTES = 512 << 10  # enc(settlement) of a SETTLE (SPEC §5.7)
 UNSETTLED, SETTLED, CHECKPOINTED = 0, 1, 2
 MAX_UNVERIFIED_RELEASES = 4  # per tid, releases a standby member keeps that it cannot verify (§5.5)
 MAX_GEN_VALUE = 1 << 62      # no authorisation names a generation at or above this (SPEC §5.1 step 3)
+MAX_STATUS_AUTHS = 4         # authorisations one STATUS reply carries as evidence (SPEC §5.3)
+MAX_STATUS_SCAN = 64         # bind entries of a record's log one STATUS reads to find them
 
 
 def _encoding(x):
@@ -120,6 +122,54 @@ def authorises(sigil: str, auth: dict) -> tuple[int, str] | None:
         return gen, tid
     except (KeyError, TypeError, ValueError, AttributeError):  # e.g. a non-object unlock
         return None
+
+
+def _bind_key(sigil: str, entry) -> tuple | None:
+    """The ``(gen, tid)`` a ``bind`` log entry binds, read from its own authorisation (never from
+    the entry's ``gen`` key, which ADOPT keeps as it received it), or None. Entries in a log were
+    verified when they were kept, so this only derives, it does not check signatures."""
+    try:
+        if entry.get("kind") != "bind":
+            return None
+        h = entry["auth"]["header"]
+        gens = [g for s, g in h["inputs"] if s == sigil]
+        return (gens[0], transition_id(h)) if len(gens) == 1 else None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None
+
+
+def status_auths(sigil: str, rec: "Record", gen: int) -> list:
+    """The evidence a STATUS for generation ``gen`` returns (SPEC §5.3): for the transitions the
+    record reports at ``gen`` (its binding if it is at ``gen``, every candidate if it is contested,
+    and every vote it cast at ``gen``, in that order, each tid once), the entry
+    ``{gen, tid, auth}`` with the owner authorisation from its own log. At most MAX_STATUS_AUTHS
+    entries, found among the first MAX_STATUS_SCAN ``bind`` entries of the log; a transition whose
+    authorisation is not there (a checkpointed record, §5.7) simply has no entry: "unavailable"."""
+    wanted: list = []
+
+    def want(g, tid):
+        if (g, tid) not in wanted:
+            wanted.append((g, tid))
+    if rec.tid == CONTESTED:
+        for c in rec.candidates:
+            want(c[0], c[1])
+    elif rec.tid is not None and rec.gen == gen:
+        want(gen, rec.tid)
+    for v in rec.votes:
+        if v.get("gen") == gen:
+            want(gen, v.get("tid"))
+    found: dict = {}
+    scanned = 0
+    for e in rec.log:
+        if scanned >= MAX_STATUS_SCAN or len(found) >= len(wanted):
+            break
+        if not isinstance(e, dict) or e.get("kind") != "bind":
+            continue
+        scanned += 1
+        k = _bind_key(sigil, e)
+        if k in wanted and k not in found:
+            found[k] = e["auth"]
+    return [{"gen": g, "tid": t, "auth": found[(g, t)]} for g, t in wanted if (g, t) in found][:MAX_STATUS_AUTHS]
 
 
 class Evidence:
@@ -313,10 +363,43 @@ class Witness:
             raise Rejected("witness not active")
         if not isinstance(req, dict):
             raise Rejected("malformed request")
+        # A stamp is redeemed (in memory, once) before anything else is checked, so a refused request
+        # still burns it. The burn becomes durable together with the vote it paid for when there is
+        # one (a crash leaves both or neither: a stamp is never burned without its vote), and alone
+        # otherwise; either way before this call returns or raises.
+        burn: list = []
         if self.stamps is not None:
             if not self.stamps.redeem(req.get("stamp")):
                 raise Rejected("missing or spent stamp")
-            self._persist(("stamp", req["stamp"]["serial"], True))
+            burn.append(("stamp", req["stamp"]["serial"], True))
+        try:
+            out = self._spend(req, burn)
+        except Rejected:
+            self._burn(burn)  # a refused request still pays for the attention it took
+            raise
+        except BaseException:
+            self._unredeem(burn)  # a failure (a full disk, ...): nothing was answered, so the stamp is as it was
+            raise
+        self._burn(burn)  # no new vote was written with it (the sigil already held one)
+        return out
+
+    def _burn(self, burn: list) -> None:
+        """Make the burn of a stamp durable on its own (it was not written with a vote)."""
+        if burn:
+            try:
+                self._persist(*burn)
+            except BaseException:
+                self._unredeem(burn)
+                raise
+            burn.clear()
+
+    def _unredeem(self, burn: list) -> None:
+        """Forget the in-memory redemption of a stamp whose burn did not become durable."""
+        for _kind, serial, _ in burn:
+            self.stamps.unredeem(serial)
+        burn.clear()
+
+    def _spend(self, req: dict, burn: list) -> dict:
         sigil = req.get("sigil")
         if req.get("home") != self.cid:
             raise Rejected("sigil does not live here")
@@ -381,7 +464,8 @@ class Witness:
             rec.vote = self._vote(sigil, gen, tid)
             rec.votes.append(rec.vote)
         if rec != old:
-            self._persist(self._rec(sigil, rec))  # durable before the vote leaves
+            self._persist(self._rec(sigil, rec), *burn)  # durable before the vote leaves
+            burn.clear()
             self.records[sigil] = rec
         return rec.vote
 
@@ -440,6 +524,14 @@ class Witness:
             rec.log.append({"kind": "seal", "gen": g, "tid": t, "seal": proof["seal"]})
             rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
             rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
+        elif (lone := self._lone_survivor(sigil, rec)) is not None:
+            # The proofs left one live binding, the top of the evidence: exactly what ADOPT
+            # would have made of the same evidence together with these releases (SPEC §5.4),
+            # so bind to it. Otherwise a record contested by a release that was never
+            # mirrored could never be voted on again, though nothing is left to contest.
+            g, t, h = lone
+            rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
+            rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
         elif not rec.candidates:
             rec.tid = None
             if rec.votes:  # a re-used key skips every generation it voted at (abstention)
@@ -447,6 +539,26 @@ class Witness:
         self._persist(self._rec(sigil, rec))
         self.records[sigil] = rec
         return rec.gen
+
+    def _lone_survivor(self, sigil: str, rec: Record):
+        """The one live binding of a contested record, if ADOPT would have inherited it.
+
+        As ADOPT's ``lone`` rule (SPEC §5.4) on the record's own evidence: exactly one binding
+        is alive, every other one (dead or alive) is at a lower generation (at most as high if
+        a verified seal settles its generation), and our own votes are not above it.
+        """
+        if len(rec.candidates) != 1:
+            return None
+        ev = classify_evidence(sigil, rec.log, self.cid, self.registry)
+        alive = {(g, t): h for (g, t), h in ev.binds.items() if t not in ev.dead}
+        if list(alive) != [(rec.candidates[0][0], rec.candidates[0][1])]:
+            return None
+        (g, t), h = next(iter(alive.items()))
+        others = [g2 for (g2, t2) in ev.binds if (g2, t2) != (g, t)]
+        top = all(g2 <= g for g2 in others) if (g, t) in ev.sealed else all(g2 < g for g2 in others)
+        if not top or any(v["gen"] > g for v in rec.votes):
+            return None
+        return g, t, h
 
     def _sealed_candidate(self, sigil: str, rec: Record, proof: dict, killed: list):
         """The candidate ``proof`` shows sealed, if it would be the only one left.
@@ -548,15 +660,26 @@ class Witness:
 
     # ----------------------------------------------------------------- query
 
-    def status(self, sigil: str) -> dict:
+    def status(self, sigil: str, gen: int | None = None) -> dict:
+        """``{gen, tid, votes}`` (SPEC §5.3); with ``gen``, also ``auths``: the owner authorisations
+        behind what is reported at that generation (``status_auths``)."""
         rec = self.records.get(sigil)  # an unhashable sigil is a bad request, first
+        if gen is not None and not (_is_int(gen) and 0 <= gen < MAX_GEN_VALUE):
+            raise TypeError("gen must be an integer below 2**62")
         # A witness that has not joined (awaiting ADOPT) knows nothing yet: "unbound" from it
         # would read as an answer from a current member (SPEC §4 rule 3), so it answers nothing.
         if self.cid is None:
             raise Rejected("witness not active")
-        if rec is None:
-            return {"gen": 0, "tid": None, "votes": []}
-        return {"gen": rec.gen, "tid": rec.tid, "votes": list(rec.votes)}
+        out = ({"gen": 0, "tid": None, "votes": []} if rec is None
+               else {"gen": rec.gen, "tid": rec.tid, "votes": list(rec.votes)})
+        if gen is not None:
+            out["auths"] = [] if rec is None else status_auths(sigil, rec, gen)
+        return out
+
+    def retired(self) -> bool:
+        """Has this witness frozen for a successor? A frozen witness never votes again, and its
+        version is being replaced: a holder that is about to free a pledge asks (SPEC §4 rule 3)."""
+        return self.frozen
 
     def sell_stamp(self, blinded: int) -> int:
         if self.stamps is None:

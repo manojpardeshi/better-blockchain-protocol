@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from sigil import locks, model  # noqa: E402
+from sigil import locks  # noqa: E402
 from sigil.locks import keys_in  # noqa: E402
 
 RUST_BIN = os.environ.get("SIGIL_WITNESS_BIN", os.path.join(ROOT, "rust", "target", "release", "sigil-witness"))
@@ -203,11 +203,37 @@ class Cluster:
         common = ["standby" if w.get("role") == "standby" else "run", "--key", w["key"], "--registry", self.registry,
                   "--constellation", w["cid"], "--store", w["store"], "--host", w.get("listen", self.host),
                   "--port", str(w["port"])]
+        if w.get("listen", self.host) not in ("127.0.0.1", "::1", "localhost"):
+            common.append("--insecure-http")  # a non-loopback test bind: plain HTTP must be asked for
         if w["kind"] == "rust":
             return [*self.wrap, RUST_BIN, *common, *w["args"]]
         return [*self.wrap, sys.executable, "-m", "sigil.witnessd", *common, *w["args"]]
 
+    def init_command(self, i: int) -> list:
+        """``init-store`` for process ``i`` (the one-time first-start step); ``--adopt`` / ``--wait`` /
+        ``--stamps`` among its args choose how the store is made, ``run`` ignores them."""
+        w = self.witnesses[i]
+        cmd = ["init-store", "--key", w["key"], "--registry", self.registry, "--constellation", w["cid"],
+               "--store", w["store"]]
+        if w.get("role") == "standby":
+            cmd += ["--standby"] + (["--wait"] if "--wait" in w["args"] else [])
+        else:
+            cmd += (["--adopt"] if "--adopt" in w["args"] else []) + (
+                ["--stamps"] if "--stamps" in w["args"] and "--init-stamps" not in w["args"] else [])
+        if w["kind"].startswith("rust"):   # "rust", and the mutated binaries "rustm:<name>"
+            return [RUST_BIN, *cmd]
+        return [sys.executable, "-m", "sigil.witnessd", *cmd]
+
+    def ensure_store(self, i: int) -> None:
+        """Create process ``i``'s store if it has never been started and has none. A restart never
+        creates one (a lost store is refused, docs/OPERATOR_TESTNET.md "Lost store")."""
+        w = self.witnesses[i]
+        if not w.get("initialised") and not os.path.lexists(w["store"]):
+            subprocess.run(self.init_command(i), env=_env(), cwd=ROOT, check=True, capture_output=True, text=True)
+        w["initialised"] = True
+
     def start(self, i: int) -> None:
+        self.ensure_store(i)
         with open(self.witnesses[i]["log"], "a") as log:
             self.procs[i] = subprocess.Popen(self.command(i), env=_env(), cwd=ROOT, stdout=log,
                                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)

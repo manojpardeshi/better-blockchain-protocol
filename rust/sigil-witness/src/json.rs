@@ -33,7 +33,6 @@ pub enum Json {
     Obj(Map),
 }
 
-
 /// A JSON object: its members sorted by key (code point order), keys unique.
 ///
 /// A sorted vector instead of a `BTreeMap`: every vote, lock and header a witness keeps is a
@@ -88,7 +87,9 @@ impl Map {
         self.0.is_empty()
     }
 
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&String, &Json)> + ExactSizeIterator + Clone {
+    pub fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (&String, &Json)> + ExactSizeIterator + Clone {
         self.0.iter().map(|(k, v)| (k, v))
     }
 
@@ -127,12 +128,17 @@ impl std::ops::Index<&str> for Map {
 
 impl<'a> IntoIterator for &'a Map {
     type Item = (&'a String, &'a Json);
-    type IntoIter = std::iter::Map<std::slice::Iter<'a, (String, Json)>, fn(&'a (String, Json)) -> (&'a String, &'a Json)>;
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (String, Json)>,
+        fn(&'a (String, Json)) -> (&'a String, &'a Json),
+    >;
     fn into_iter(self) -> Self::IntoIter {
         fn pair(e: &(String, Json)) -> (&String, &Json) {
             (&e.0, &e.1)
         }
-        self.0.iter().map(pair as fn(&'a (String, Json)) -> (&'a String, &'a Json))
+        self.0
+            .iter()
+            .map(pair as fn(&'a (String, Json)) -> (&'a String, &'a Json))
     }
 }
 
@@ -297,7 +303,11 @@ pub fn write_str(s: &str, out: &mut String) {
 pub fn py_float_repr(x: f64) -> String {
     debug_assert!(x.is_finite());
     if x == 0.0 {
-        return if x.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+        return if x.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
     }
     // Rust's `{:e}` gives the shortest digits that round-trip, e.g. "1.2345e-7".
     let s = format!("{:e}", x);
@@ -349,8 +359,12 @@ pub fn py_float_repr(x: f64) -> String {
 fn round_half_even(x: f64, digits: String, exp: i32) -> (String, i32) {
     // A double's exact decimal expansion has at most 767 significant digits.
     let exact = format!("{:.767e}", x.abs());
-    let Some((mant, e)) = exact.split_once('e') else { return (digits, exp) };
-    let Ok(e) = e.parse::<i32>() else { return (digits, exp) };
+    let Some((mant, e)) = exact.split_once('e') else {
+        return (digits, exp);
+    };
+    let Ok(e) = e.parse::<i32>() else {
+        return (digits, exp);
+    };
     let full: String = mant.chars().filter(|c| *c != '.').collect();
     let full = full.trim_end_matches('0');
     let k = digits.len();
@@ -358,7 +372,7 @@ fn round_half_even(x: f64, digits: String, exp: i32) -> (String, i32) {
         return (digits, exp);
     }
     let low = &full[..k];
-    if low.as_bytes()[k - 1] % 2 == 0 {
+    if low.as_bytes()[k - 1].is_multiple_of(2) {
         return checked(x, low.trim_end_matches('0'), exp).unwrap_or((digits, exp));
     }
     // low + 1 in the last place, carrying; a carry out of the top digit raises the exponent.
@@ -377,7 +391,11 @@ fn round_half_even(x: f64, digits: String, exp: i32) -> (String, i32) {
             break;
         }
     }
-    let (up_exp, up) = if up.len() > k { (exp + 1, &up[..k]) } else { (exp, &up[..]) };
+    let (up_exp, up) = if up.len() > k {
+        (exp + 1, &up[..k])
+    } else {
+        (exp, &up[..])
+    };
     let up = String::from_utf8(up.to_vec()).expect("ASCII digits");
     let up = up.trim_end_matches('0');
     checked(x, up, up_exp).unwrap_or((digits, exp))
@@ -388,7 +406,13 @@ fn checked(x: f64, digits: &str, exp: i32) -> Option<(String, i32)> {
     if digits.is_empty() {
         return None;
     }
-    let text = format!("{}{}.{}0e{}", if x < 0.0 { "-" } else { "" }, &digits[..1], &digits[1..], exp);
+    let text = format!(
+        "{}{}.{}0e{}",
+        if x < 0.0 { "-" } else { "" },
+        &digits[..1],
+        &digits[1..],
+        exp
+    );
     (text.parse::<f64>().ok()? == x).then(|| (digits.to_string(), exp))
 }
 
@@ -413,7 +437,12 @@ pub fn parse(input: &[u8]) -> Result<Json, ParseError> {
 /// a request carried a few levels deeper, and must always load again after a restart.
 pub fn parse_with_depth(input: &[u8], max_depth: usize) -> Result<Json, ParseError> {
     let text = std::str::from_utf8(input).map_err(|_| ParseError("not UTF-8".into()))?;
-    let mut p = Parser { s: text.as_bytes(), src: text, i: 0, max_depth };
+    let mut p = Parser {
+        s: text.as_bytes(),
+        src: text,
+        i: 0,
+        max_depth,
+    };
     p.ws();
     let v = p.value(0)?;
     p.ws();
@@ -579,7 +608,9 @@ impl<'a> Parser<'a> {
             }
             Ok(Json::Float(f))
         } else {
-            text.parse::<i128>().map(Json::Int).map_err(|_| self.err("integer out of range"))
+            text.parse::<i128>()
+                .map(Json::Int)
+                .map_err(|_| self.err("integer out of range"))
         }
     }
 
@@ -604,7 +635,11 @@ impl<'a> Parser<'a> {
         let mut out = String::new();
         loop {
             let start = self.i;
-            while self.i < self.s.len() && self.s[self.i] != b'"' && self.s[self.i] != b'\\' && self.s[self.i] >= 0x20 {
+            while self.i < self.s.len()
+                && self.s[self.i] != b'"'
+                && self.s[self.i] != b'\\'
+                && self.s[self.i] >= 0x20
+            {
                 self.i += 1;
             }
             out.push_str(&self.src[start..self.i]);
@@ -646,7 +681,9 @@ impl<'a> Parser<'a> {
                             } else {
                                 u
                             };
-                            out.push(char::from_u32(cp).ok_or_else(|| self.err("invalid code point"))?);
+                            out.push(
+                                char::from_u32(cp).ok_or_else(|| self.err("invalid code point"))?,
+                            );
                         }
                         _ => return Err(self.err("invalid escape")),
                     }
@@ -667,8 +704,14 @@ mod tests {
 
     #[test]
     fn basics() {
-        assert_eq!(canon(r#"{"b": [1, 2.5, null, true], "a": "x"}"#), r#"{"a":"x","b":[1,2.5,null,true]}"#);
-        assert_eq!(canon(r#""é😀\u0001\u007f/""#), r#""\u00e9\ud83d\ude00\u0001\u007f/""#);
+        assert_eq!(
+            canon(r#"{"b": [1, 2.5, null, true], "a": "x"}"#),
+            r#"{"a":"x","b":[1,2.5,null,true]}"#
+        );
+        assert_eq!(
+            canon(r#""é😀\u0001\u007f/""#),
+            r#""\u00e9\ud83d\ude00\u0001\u007f/""#
+        );
         assert_eq!(canon("-0"), "0");
         assert_eq!(canon("1E5"), "100000.0");
         assert_eq!(canon("1e16"), "1e+16");
@@ -679,7 +722,16 @@ mod tests {
 
     #[test]
     fn rejects() {
-        for bad in ["NaN", "1e400", "\"\\ud800\"", "01", "1.", "[1,]", "{\"a\" 1}", "\"\u{1}\""] {
+        for bad in [
+            "NaN",
+            "1e400",
+            "\"\\ud800\"",
+            "01",
+            "1.",
+            "[1,]",
+            "{\"a\" 1}",
+            "\"\u{1}\"",
+        ] {
             assert!(parse_str(bad).is_err(), "{bad}");
         }
     }

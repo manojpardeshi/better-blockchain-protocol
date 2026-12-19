@@ -28,6 +28,11 @@
 (*   ResolveOK <- ResolveAny   W9 seal settlement minus the own-vote        *)
 (*                             condition                                    *)
 (*   ResolveTop <- ResolveTopAny  W9 seal settlement minus `top <= g + 1`   *)
+(*   LoneLocal <- LoneLocalNoTop / LoneLocalNoOwn / LoneLocalSameGen        *)
+(*                             the lone survivor of a contested record     *)
+(*                             (SPEC 5.2 step 2) minus its top-of-evidence  *)
+(*                             condition / its own-vote condition / its     *)
+(*                             seal condition for a sibling at its generation *)
 EXTENDS SigilRotProofs, TLC
 
 CONSTANTS MaxGen, M0, M1     \* header generations 0..MaxGen; members of v0, v1
@@ -69,6 +74,21 @@ LoneNoOwn(EB, ES, O, b) ==
 ResolveAny(w, s, b) == TRUE
 \* W9 seal settlement without "top <= g + 1" (a later generation passed over).
 ResolveTopAny(w, s, b) == TRUE
+
+\* The lone survivor of a contested record (SPEC 5.2 step 2) without its "top of the
+\* evidence" condition: it binds to the one live candidate whatever else the log holds.
+LoneLocalNoTop(w, s, b) ==
+    /\ Alive(lg[w][s], ld[w][s]) = {b}
+    /\ \A o \in Own(w, s) : o[1] <= b[1]
+\* ... and without "the key's own votes are at most at b's generation".
+LoneLocalNoOwn(w, s, b) ==
+    /\ Alive(lg[w][s], ld[w][s]) = {b}
+    /\ \A b2 \in lg[w][s] : b2 # b => (b2[1] < b[1] \/ (Sealed(s, b[1], b[2]) /\ b2[1] = b[1]))
+\* ... and treating every dead sibling at b's generation as harmless, sealed or not.
+LoneLocalSameGen(w, s, b) ==
+    /\ Alive(lg[w][s], ld[w][s]) = {b}
+    /\ \A b2 \in lg[w][s] : b2 # b => b2[1] <= b[1]
+    /\ \A o \in Own(w, s) : o[1] <= b[1]
 
 \* ---- Byzantine evidence a freezing quorum's Byzantine member may add ----
 NoForgeB == { [s \in Sigils |-> {}] }

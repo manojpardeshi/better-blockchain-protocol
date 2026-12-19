@@ -167,16 +167,13 @@ class GossipStore:
     def add_proof(self, proof: dict) -> bool:
         """Keep a verified proof against a witness of a charter we know (one per witness)."""
         try:
-            if not verify_equivocation(proof):
-                return False
             a, b = proof["a"], proof["b"]
             pk = a["witness"]
             if pk in self.proofs:
                 return False
             # Only members of a known charter: proofs against throwaway keys
             # convict nobody and would let anyone grow our store for free.
-            charter = self.registry.charter(a["constellation"], a["version"])
-            if charter is None or pk not in charter["witnesses"]:
+            if not verify_equivocation(proof, self.registry):
                 return False
             self.proofs[pk] = {"a": _vote_copy(a), "b": _vote_copy(b)}
             return True

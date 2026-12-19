@@ -23,7 +23,7 @@ from sigil import locks, model
 from sigil.charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, checkpoint_hash, constellation_id, sign_charter,
                            successor_clause)
 from sigil.gossip import GossipStore
-from sigil.crypto import KeyPair, verify
+from sigil.crypto import KeyPair
 from sigil.encoding import canonical, digest
 from sigil.locks import evaluate, well_formed
 from sigil.proofs import proves_dead, verify_equivocation, verify_seal
@@ -79,6 +79,162 @@ def key_cases() -> list:
         obj = {"i": i, "msg": "vote me", "u": "é\U0001f600"}
         out.append({"py_seed": f"sigil-vector-{i}".encode().hex(), "pk": k.pk,
                     "obj": obj, "sig": k.sign("vote", obj), "unlock_sig": locks.sign_unlock(k, "s" * 64, "t" * 64, 1700000000 + i)})
+    return out
+
+
+# ------------------------------------------------- Ed25519 edge-case verification
+
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, -1, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _add(a, b):
+    (x1, y1), (x2, y2) = a, b
+    t = _D * x1 * x2 * y1 * y2 % _P
+    return ((x1 * y2 + x2 * y1) * pow(1 + t, -1, _P) % _P, (y1 * y2 + x1 * x2) * pow(1 - t, -1, _P) % _P)
+
+
+def _mul(k, a):
+    r = (0, 1)
+    while k:
+        if k & 1:
+            r = _add(r, a)
+        a = _add(a, a)
+        k >>= 1
+    return r
+
+
+def _xrecover(y, sign):
+    """The point with this y (possibly >= p) and x parity ``sign``, or None."""
+    y %= _P
+    x2 = (y * y - 1) * pow(_D * y * y + 1, -1, _P) % _P
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * _I % _P
+    if (x * x - x2) % _P:
+        return None
+    if x == 0 and sign:
+        return None
+    return (x, y) if x & 1 == sign else (_P - x, y)
+
+
+def _enc(pt):
+    x, y = pt
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+_B = _xrecover(4 * pow(5, -1, _P) % _P, 0)
+
+
+def _torsion():
+    """The eight torsion points as multiples of one point of order 8 (index 0 is the identity)."""
+    for y in range(2, 5000):
+        pt = _xrecover(y, 0)
+        if pt is None:
+            continue
+        q = _mul(_L, pt)               # lands in the torsion subgroup
+        if _mul(4, q) != (0, 1):       # of order 8
+            return [_mul(k, q) for k in range(8)]
+    raise AssertionError("no point of order 8")
+
+
+def ed25519_edge_cases() -> list:
+    """Raw Ed25519 verdicts of the reference (OpenSSL) on edge-case inputs: non-canonical S,
+    small-order and mixed-order points, non-canonical encodings and wrong lengths."""
+    import hashlib
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+
+    def H(*a):
+        return int.from_bytes(hashlib.sha512(b"".join(a)).digest(), "little")
+
+    def py(pk, msg, sig):
+        try:
+            Ed25519PublicKey.from_public_bytes(pk).verify(sig, msg)
+            return True
+        except (InvalidSignature, ValueError):
+            return False
+
+    out = []
+
+    def add(name, pk, msg, sig):
+        out.append({"name": name, "pk": pk.hex(), "msg": msg.hex(), "sig": sig.hex(), "python": py(pk, msg, sig)})
+
+    seed = hashlib.sha512(b"sigil-edge-seed").digest()
+    a = int.from_bytes(seed[:32], "little") & ((1 << 254) - 8) | (1 << 254)
+    prefix = seed[32:]
+    A = _mul(a, _B)
+    pkb = _enc(A)
+
+    def sig_for(msg, key_bytes, a_scalar, noise=b"", torsion=None):
+        r = H(prefix, msg, noise) % _L
+        R = _mul(r, _B)
+        if torsion is not None:
+            R = _add(R, torsion)
+        Rb = _enc(R)
+        k = H(Rb, key_bytes, msg)
+        return Rb + ((r + (k % _L) * a_scalar) % _L).to_bytes(32, "little"), Rb, r, k
+
+    msg = b"edge vector message"
+    good, Rb, r, k = sig_for(msg, pkb, a)
+    S = (r + (k % _L) * a) % _L
+    add("valid", pkb, msg, good)
+    add("wrong message", pkb, b"another message", good)
+    add("empty message", pkb, b"", sig_for(b"", pkb, a)[0])
+    # Non-canonical S.
+    add("S + L (non-canonical s)", pkb, msg, Rb + (S + _L).to_bytes(32, "little"))
+    add("S = L", pkb, msg, Rb + _L.to_bytes(32, "little"))
+    add("S = 2^256 - 1", pkb, msg, Rb + b"\xff" * 32)
+    add("S with bit 253 set", pkb, msg, Rb + (S | (1 << 253)).to_bytes(32, "little"))
+    add("S = 0", pkb, msg, Rb + bytes(32))
+    # Wrong lengths (the hex carries other sizes): rejected before any curve arithmetic.
+    add("signature 63 bytes", pkb, msg, good[:-1])
+    add("signature 65 bytes", pkb, msg, good + b"\x00")
+    add("empty signature", pkb, msg, b"")
+    add("public key 31 bytes", pkb[:-1], msg, good)
+    add("public key 33 bytes", pkb + b"\x00", msg, good)
+    add("empty public key", b"", msg, good)
+    # Points that do not decode.
+    bad_pt = next(y for y in range(2, 100) if _xrecover(y, 0) is None).to_bytes(32, "little")
+    add("public key not on the curve", bad_pt, msg, good)
+    add("R not on the curve", pkb, msg, bad_pt + S.to_bytes(32, "little"))
+    add("public key y = p (non-canonical identity)", _P.to_bytes(32, "little"), msg, good)
+    add("public key all ones", b"\xff" * 32, msg, good)
+
+    tors = _torsion()
+    assert len(tors) == 8, tors
+    # Small-order public keys (canonical encodings, and y + p for the ones with y < 19).
+    keys = []
+    for i, (x, y) in enumerate(tors):
+        keys.append((f"torsion #{i}", _enc((x, y))))
+        if y < 19:
+            keys.append((f"torsion #{i} non-canonical y+p", (y + _P | ((x & 1) << 255)).to_bytes(32, "little")))
+    for label, e in keys:
+        add(f"small-order key ({label}), R=identity S=0", e, msg, _enc((0, 1)) + bytes(32))
+        add(f"small-order key ({label}), R=B S=1", e, msg, _enc(_B) + (1).to_bytes(32, "little"))
+        add(f"small-order key ({label}), R=key S=0", e, msg, e + bytes(32))
+    # Small-order R with a real key: S = k*a makes the cofactored equation hold up to R.
+    for i, t in enumerate(tors):
+        Rt = _enc(t)
+        kk = H(Rt, pkb, msg) % _L
+        add(f"small-order R (torsion #{i}), S = k*a", pkb, msg, Rt + (kk * a % _L).to_bytes(32, "little"))
+    # Mixed-order public key A + T: the cofactorless equation holds only when k = 0 mod 8.
+    for ti in (1, 4, 7):
+        Amb = _enc(_add(A, tors[ti]))
+        for want in (True, False):
+            for n in range(1, 400):
+                m = b"mixed-key-%d" % n
+                s_, Rb_, r_, k_ = sig_for(m, Amb, a)
+                if (k_ % _L % 8 == 0) == want:
+                    break
+            add(f"mixed-order key (A + torsion #{ti}), k {'=' if want else '!='} 0 mod 8", Amb, m, s_)
+    # Mixed-order R + T: [S]B = R + [k]A fails by T (cofactored checks accept it).
+    for ti in (1, 2, 4):
+        add(f"mixed-order R (R + torsion #{ti})", pkb, msg, sig_for(msg, pkb, a, b"mixedR", tors[ti])[0])
+    add("torsion key and torsion R, S=0", _enc(tors[4]), msg, _enc(tors[5]) + bytes(32))
+    add("non-canonical R (identity as y = p + 1), S=0", pkb, msg, (_P + 1).to_bytes(32, "little") + bytes(32))
     return out
 
 
@@ -278,7 +434,7 @@ def witness_script():
             out = {"error": "conflict", "vote": e.vote}
         except Rejected as e:
             out = {"error": "rejected", "message": str(e)}
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
+        except (ValueError, KeyError, TypeError, AttributeError):
             out = {"error": "bad_request"}
         steps.append({"op": op, "now": now, "args": list(args), "expect": out})
         return out
@@ -304,6 +460,8 @@ def witness_script():
     run("spend", 1700000005, r1)                       # same vote again (time unchanged)
     run("spend", 1700000006, r1b)                      # conflict, carries the first vote
     run("status", 1700000007, s1)
+    run("status", 1700000007, s1, 0)                   # SPEC 5.3: with evidence, the stored authorisation of r1
+    run("status", 1700000007, s1, 1)                   # nothing reported at gen 1
     # A two-input transition whose other input (in Y) is sealed elsewhere: dead, so releasable.
     p2 = {"home": X, "lock": locks.sig(owner.pk), "salt": "02" * 16}
     s2 = model.sigil_of(p2)
@@ -323,6 +481,8 @@ def witness_script():
     r4, _, _ = spend_req(p2, [[s2, 1]], [owner], memo="gen1")
     run("spend", 1700000015, r4)                       # vote at gen 1
     run("status", 1700000016, s2)
+    run("status", 1700000016, s2, 0)                   # the released binding's vote keeps its evidence
+    run("status", 1700000016, s2, 1)                   # the current binding at gen 1
     # gen skipping, expiry, time locks, hash locks, multisig, equivocation locks
     p5 = {"home": X, "lock": locks.sig(owner.pk), "salt": "05" * 16}
     s5 = model.sigil_of(p5)
@@ -369,6 +529,11 @@ def witness_script():
     run("spend", 1700000043, spend_req(pc, [[sc, 0]], [owner], hx={"x": [1.5, 1e16, -0.0, 5e-324, "\u00e9\U0001f600", {"b": 1, "a": None}]})[0])
     run("spend", 1700000041, good)
     run("status", 1700000042, "unknown")
+    run("status", 1700000042, "unknown", 0)
+    for bad_gen in (-1, 1 << 62, "0", True, 1.5, [0], {"g": 0}, None):   # null counts as no gen; the rest are bad requests
+        run("status", 1700000042, s1, bad_gen)
+    run("status", 1700000042, [s1], 0)                 # unhashable sigil
+    run("status", 1700000042, p7["salt"], 0)           # a sigil with no record
     return {"registry": {X: chainX, Y: chainY}, "cid": X, "key_py_seed": "sigil-vector-400".encode().hex(), "steps": steps}
 
 
@@ -547,6 +712,22 @@ def rotation_script():
     seal_aH = model.seal_from_votes([spend(i, TaH, sH, pH) for i in range(3)])  # Ta sealed by a quorum
     spend(3, TbH, sH, pH)                                                       # Tb bound by one
     release(3, sH, {"kind": "seal", "sigil": xH, "gen": 0, "parcel": tgt(pxH), "seal": seal_yH})
+    # L: a release that never reached the evidence. The handover shows the owner's authorisation
+    # of TL0 at gen 0 and of TL1 at gen 1 but not the release between them (as a successor reading
+    # a standby committee's log that never saw it), so the adopter finds both alive: contested.
+    pL, sL = mk("ll")
+    pxL, xL = mk("lx")
+    TL0, TyL, TL1 = hdr([(sL, 0), (xL, 0)], "l1"), hdr([(xL, 0)], "l2"), hdr([(sL, 1)], "l3")
+    seal_yL = model.seal_from_votes([spend(i, TyL, xL, pxL) for i in range(4)])   # x is consumed by Ty: TL0 is dead
+    dpL = {"kind": "seal", "sigil": xL, "gen": 0, "parcel": tgt(pxL), "seal": seal_yL}
+    # M: the same, but both authorisations are at ONE generation. When TM0 is proven dead, TM1 is the
+    # only live binding, yet its sibling was bound at its generation and nothing shows TM1 sealed:
+    # a quorum may have sealed the dead sibling's part of it, so the record stays contested.
+    pM, sM = mk("mm")
+    pxM, xM = mk("mx")
+    TM0, TyM, TM1 = hdr([(sM, 0), (xM, 0)], "m1"), hdr([(xM, 0)], "m2"), hdr([(sM, 0)], "m3")
+    seal_yM = model.seal_from_votes([spend(i, TyM, xM, pxM) for i in range(4)])
+    dpM = {"kind": "seal", "sigil": xM, "gen": 0, "parcel": tgt(pxM), "seal": seal_yM}
     spend(0, TF, sF, pF)                                       # F: gen skipping (bound at gen 2)
     spend(3, TG, sG, pG)                                       # G: bound by o3 alone
 
@@ -572,19 +753,29 @@ def rotation_script():
     # n1: a new key adopting every snapshot, plus junk a lying predecessor could send.
     authA = {"home": X, "lock": pA["lock"], "salt": pA["salt"], "header": TA, "unlock": 5}
     stranger = vote(kp(813), X, sA, 0, "7" * 64)
-    junk = [5, "x", {"zz": "notalist", sA: [7, "e", {"kind": "bind", "auth": authA},
+    unmirrored = {sL: [{"kind": "bind", "gen": 0, "auth": dict(
+                           {k: req(TL0, sL, pL)[k] for k in ("home", "lock", "salt", "unlock")}, header=TL0)},
+                       {"kind": "bind", "gen": 1, "auth": dict(
+                           {k: req(TL1, sL, pL)[k] for k in ("home", "lock", "salt", "unlock")}, header=TL1)}],
+                  sM: [{"kind": "bind", "gen": 0, "auth": dict(
+                           {k: req(TM0, sM, pM)[k] for k in ("home", "lock", "salt", "unlock")}, header=TM0)},
+                       {"kind": "bind", "gen": 0, "auth": dict(
+                           {k: req(TM1, sM, pM)[k] for k in ("home", "lock", "salt", "unlock")}, header=TM1)}]}
+    junk = [5, "x", unmirrored, {"zz": "notalist", sA: [7, "e", {"kind": "bind", "auth": authA},
                                             {"kind": "bind", "auth": None},
                                             {"kind": "release", "tid": model.transition_id(TA), "header": TA, "proof": {}},
                                             {"kind": "vote", "vote": stranger},
                                             {"kind": "vote", "vote": vote(new[0], "other", sA, 0, "7" * 64)},
                                             {"kind": "vote"}, {"kind": "mystery"}]}]
-    n1 = sc.add("n1", Witness(new[0], reg1, lambda: clock[0]), 810, "v1", adopt=True)
+    sc.add("n1", Witness(new[0], reg1, lambda: clock[0]), 810, "v1", adopt=True)
     sc.run("n1", "spend", 1700000300, req(TA, sA, pA))          # not adopted yet: inactive
     sc.run("n1", "adopt", 1700000301, X, 0, snaps)              # not a member of version 0
     sc.run("n1", "adopt", 1700000302, X, 1, snaps + junk)
     for s in (sA, sB, sC, xC, sD, xD, sF, sG, "unknown"):
         sc.run("n1", "record", 1700000303, s)
     sc.run("n1", "spend", 1700000310, req(TA, sA, pA))          # inherited binding: votes under v1
+    sc.run("n1", "status", 1700000310, sA, 0)                   # the evidence travelled with the binding (ADOPT)
+    sc.run("n1", "status", 1700000310, sC, 0)
     sc.run("n1", "spend", 1700000311, req(TB1, sB, pB))         # contested: conflict
     sc.run("n1", "spend", 1700000312, req(hdr([(sB, 1)], "b3"), sB, pB))  # contested: release first
     sc.run("n1", "spend", 1700000313, req(Ta, sD, pD))          # regression 1: Ta is never sealed at (sD,0)
@@ -604,6 +795,24 @@ def rotation_script():
     sc.run("n1", "release", 1700000326, sH, {"kind": "seal", "sigil": sH, "gen": 0, "parcel": tgt(pH), "seal": seal_aH})
     sc.run("n1", "spend", 1700000327, req(TgH, sH, pH))
     sc.run("n1", "spend", 1700000328, req(TaH, sH, pH))
+    sc.run("n1", "record", 1700000329, sL)                     # L: contested, TL0 and TL1 the candidates
+    sc.run("n1", "status", 1700000329, sL, 0)                  # evidence per candidate, whatever its generation
+    sc.run("n1", "status", 1700000329, sL, 1)
+    sc.run("n1", "status", 1700000329, sL)                     # no gen: the plain reply, no evidence
+    sc.run("n1", "spend", 1700000330, req(TL1, sL, pL))         # contested: no vote
+    sc.run("n1", "release", 1700000331, sL, {"kind": "votes", "sigil": xL, "gen": 0, "parcel": tgt(pxL),
+                                              "votes": seal_yL["votes"][:1]})   # below quorum: refused
+    sc.run("n1", "release", 1700000332, sL, dpL)                # TL0 dead: the lone live binding is TL1, the top
+    sc.run("n1", "record", 1700000333, sL)                     # bound to TL1 at gen 1, as ADOPT would have it
+    sc.run("n1", "spend", 1700000334, req(TL0, sL, pL))         # never TL0
+    sc.run("n1", "spend", 1700000335, req(TL1, sL, pL))         # votes TL1
+    sc.run("n1", "release", 1700000336, sL, dpL)                # nothing left to release
+    sc.run("n1", "record", 1700000337, sM)                     # M: contested, TM0 and TM1 the candidates
+    sc.run("n1", "status", 1700000337, sM, 0)                  # two candidates at one generation
+    sc.run("n1", "release", 1700000338, sM, dpM)                # TM0 dead; TM1 alone, but not the top of the evidence
+    sc.run("n1", "record", 1700000339, sM)                     # still contested, TM1 the candidate
+    sc.run("n1", "spend", 1700000340, req(TM1, sM, pM))         # no vote
+    sc.run("n1", "spend", 1700000341, req(TM0, sM, pM))         # no vote
 
     # r3: o3's key re-used in v1. It adopts o0..o2's snapshots and brings its own votes
     # (Network.rotate's re-used-key path), so it abstains where o3 already voted.
@@ -1304,6 +1513,8 @@ def compaction_script():
         call(i, "settle", cert(TY, [(pY, seal_Y)]))            # x0 settles a binding it never saw
     sc.run("x0", "record", t[0], sA)
     sc.run("x0", "record", t[0], sY)
+    sc.run("x0", "status", t[0], sA, 0)                        # a settled record keeps its log: evidence
+    sc.run("x0", "status", t[0], sY, 0)                        # settled without ever binding: evidence unavailable
     sc.run("x0", "spend", t[0] + 1, req(TA, sA, pA))           # the vote it holds
     sc.run("x0", "spend", t[0] + 2, req(hdr([(sA, 0)], "a2"), sA, pA))   # conflict
     sc.run("x0", "spend", t[0] + 3, req(hdr([(sA, 1)], "a3"), sA, pA))   # conflict (another tid)
@@ -1348,6 +1559,8 @@ def compaction_script():
     sc.run("a0", "settle", t[0] + 7, cert(TL, [(pL, seal_L)]))   # a v0 seal: not X's current version
     sc.run("a0", "settle", t[0] + 7, cert(hdr([(sA, 0)], "a2"), [(pA, seal_A)]))  # never rebinds (a checkpointed sigil)
     sc.run("a0", "status", t[0] + 8, sA)
+    sc.run("a0", "status", t[0] + 8, sA, 0)                    # checkpointed: no log, evidence unavailable
+    sc.run("a0", "status", t[0] + 8, sL, 0)                    # the binding it inherited, with its evidence
     sc.run("a0", "settled_records", t[0] + 9)
     # The extension rule at the next FREEZE.
     nxt2 = charter_body("cmp", 2, [kp(1420).pk], charter_hash(nxt))
@@ -1430,6 +1643,7 @@ def main():
     vectors["ratelimit"] = ratelimit_cases()
     vectors["succession"] = succession_script()
     vectors["compaction"] = compaction_script()
+    vectors["ed25519_edge"] = ed25519_edge_cases()
     json.dump(vectors, sys.stdout, sort_keys=True, indent=None, separators=(",", ":"))
     sys.stdout.write("\n")
 

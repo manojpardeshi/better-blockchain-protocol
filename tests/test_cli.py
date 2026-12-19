@@ -81,6 +81,15 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_cli("linked", "init", "--home", self.X, ok=False)["error"], "CliError")
         self.assertEqual(os.listdir(target), [])
 
+    def test_evidence_policy_is_kept_per_constellation(self):
+        self.run_cli("eve", "init", "--home", self.X)
+        self.assertEqual(self.run_cli("eve", "evidence")["evidence_required"], [])
+        self.assertEqual(self.run_cli("eve", "evidence", "--require", self.X)["evidence_required"], [self.X])
+        self.assertEqual(self.run_cli("eve", "evidence")["evidence_required"], [self.X])   # saved
+        w = wallet_store.load(self.path("eve"), Network())
+        self.assertEqual(w.evidence_required, {self.X})
+        self.assertEqual(self.run_cli("eve", "evidence", "--allow-missing", self.X)["evidence_required"], [])
+
     def test_balances_and_asset_names_read_saved_wallet_offline(self):
         self.run_cli("alice", "init", "--home", self.X)
         asset = self.run_cli("alice", "issue", "Pilot", "9")["asset"]

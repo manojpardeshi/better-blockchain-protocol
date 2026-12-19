@@ -19,7 +19,7 @@ not part of the honest fuzz run.
 import random
 
 from sigil import Network, Wallet, locks, model
-from sigil.swap import atomic_swap
+from tests.swapwarn import atomic_swap_quiet as atomic_swap
 from sigil.wallet import SealFailed
 
 

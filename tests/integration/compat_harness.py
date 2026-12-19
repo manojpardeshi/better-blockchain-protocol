@@ -182,6 +182,7 @@ class Daemon:
         self.args = list(args or [])
         self.port = port or free_port(host)
         self.proc: subprocess.Popen | None = None
+        self.initialised = False
 
     @property
     def url(self) -> str:
@@ -195,7 +196,29 @@ class Daemon:
             return [RUST_BIN, *common_args]
         return [sys.executable, "-m", "sigil.witnessd", *common_args]
 
+    def init_command(self) -> list:
+        """``init-store`` for this daemon's key and store; ``--adopt`` / ``--wait`` / ``--stamps`` in
+        ``args`` choose how it joins (they are only accepted by ``init-store`` and ignored by ``run``)."""
+        cmd = ["init-store", "--key", self.key, "--registry", self.registry, "--constellation", self.cid,
+               "--store", self.store]
+        if self.role == "standby":
+            cmd += ["--standby"] + (["--wait"] if "--wait" in self.args else [])
+        else:
+            cmd += (["--adopt"] if "--adopt" in self.args else []) + (["--stamps"] if "--stamps" in self.args and "--init-stamps" not in self.args else [])
+        return [RUST_BIN, *cmd] if self.kind == "rust" else [sys.executable, "-m", "sigil.witnessd", *cmd]
+
+    def init(self) -> "Daemon":
+        """The one-time first-start step (a store is only ever created here)."""
+        subprocess.run(self.init_command(), env=env(), cwd=ROOT, check=True, capture_output=True, text=True)
+        self.initialised = True
+        return self
+
     def start(self, wait: bool = True) -> "Daemon":
+        # A daemon object whose store does not exist yet is on its first start. One that was initialised
+        # (or started) and then lost its store is NOT re-initialised: it must be refused.
+        if not self.initialised and not os.path.lexists(self.store):
+            self.init()
+        self.initialised = True
         with open(self.log, "a") as log:
             self.proc = subprocess.Popen(self.command(), env=env(), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
                                          stdin=subprocess.DEVNULL)

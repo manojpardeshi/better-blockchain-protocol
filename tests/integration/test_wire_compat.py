@@ -188,7 +188,9 @@ class WireCompatTests(unittest.TestCase):
         shutil.copy(os.path.join(d, "stamped-python.db.stamps.json"), os.path.join(d, "stamped-rust.redb.stamps.json"))
         cls.mint_pub = mint.public
         cls.plain = twin("plain", c["keys"][0])
-        cls.stamped = twin("stamped", c["keys"][1], ["--stamps"])
+        # The scoped stamp token (the desk's) authorises sell_stamp and nothing else.
+        cls.stamp_token, stamp_token_file = write_token(os.path.join(d, "keys"))
+        cls.stamped = twin("stamped", c["keys"][1], ["--stamps", "--stamp-token", stamp_token_file])
         cls.limited = twin("limited", c["keys"][2], ["--rate-limit", "1", "--rate-burst", "3"])
         # A constellation with a successor committee, for the standby calls (no probing).
         s = cls.s = new_constellation(d, "heir", 4, committee=4, dead_man=1)
@@ -249,7 +251,7 @@ class WireCompatTests(unittest.TestCase):
         tok = {"Authorization": f"Bearer {self.token}"}
         # --- GET endpoints and unknown paths
         for t, role in ((P, W), (ST, W), (SB, S)):
-            for path in ("/v0/info", "/v0/charters", "/v0/proofs", f"/v0/charters/{cid}",
+            for path in ("/v0/info", "/v0/charters", "/v0/proofs", "/v0/bonds", f"/v0/charters/{cid}",
                          f"/v0/charters/{'ab' * 32}", "/v0/charters/not-a-cid", "/v0/charters/",
                          "/v0/charters/a/b", f"/v0/charters/{cid}/", f"/v0/charters/{cid}?x=1"):
                 r.send(f"{role} GET {path}", t, role, path)
@@ -260,14 +262,16 @@ class WireCompatTests(unittest.TestCase):
             r.send(f"{role} GET a POST path", t, role, "/v0/status", method="GET")
         # --- generic cases of every POST endpoint
         for path, fields in (("/v0/spend", ["request"]), ("/v0/release", ["sigil", "proof"]),
-                             ("/v0/status", ["sigil"]), ("/v0/sell_stamp", ["blinded"]),
+                             ("/v0/status", ["sigil"]),
                              ("/v0/heartbeat", ["challenge"]), ("/v0/gossip", ["charters", "proofs", "forks"]),
                              ("/v0/settle", ["settlement"])):
             r.generic(P, W, path, fields)
-        r.generic(ST, W, "/v0/sell_stamp", ["blinded"])
         for path, fields in (("/v0/freeze", ["charter"]), ("/v0/adopt", ["constellation", "version", "snapshots"]),
                              ("/v0/settled", [])):
             r.generic(P, W, path, fields, self.token, admin=True)
+        # sell_stamp is an operator call: the generic cases, on a witness with stamps and without.
+        r.generic(P, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
+        r.generic(ST, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
         for path, fields in (("/v0/mirror", ["request"]), ("/v0/note_release", ["sigil", "entry"]),
                              ("/v0/status", ["sigil"]), ("/v0/gossip", ["charters", "proofs", "forks"])):
             r.generic(SB, S, path, fields)
@@ -310,6 +314,14 @@ class WireCompatTests(unittest.TestCase):
         r.send("status unknown", P, W, "/v0/status", {"sigil": "00" * 32}, expect=200)
         r.send("status non-hex", P, W, "/v0/status", {"sigil": "x"})
         r.send("status extra fields", P, W, "/v0/status", {"sigil": s0, "more": [1, 2]})
+        # STATUS with evidence (SPEC 5.3): the stored authorisation, none at another generation, bad gens.
+        r.send("status with gen, bound", P, W, "/v0/status", {"sigil": s0, "gen": 0}, expect=200)
+        r.send("status with gen, other generation", P, W, "/v0/status", {"sigil": s0, "gen": 1}, expect=200)
+        r.send("status with gen, unknown", P, W, "/v0/status", {"sigil": "00" * 32, "gen": 0}, expect=200)
+        r.send("status with null gen", P, W, "/v0/status", {"sigil": s0, "gen": None}, expect=200)
+        for bad in (-1, 1 << 62, "0", True, 1.5, [0], {"g": 0}, 2 ** 70):
+            r.send(f"status with gen {bad!r:.12}", P, W, "/v0/status", {"sigil": s0, "gen": bad}, expect=400)
+        r.send("status with gen, non-hex sigil", P, W, "/v0/status", {"sigil": "x", "gen": 0})
         # --- RELEASE: a swap whose other input was sealed elsewhere (a valid death proof).
         pa, sa = self.parcel("01" * 16)
         px, sx = self.parcel("02" * 16)
@@ -329,6 +341,9 @@ class WireCompatTests(unittest.TestCase):
         r.send("release valid", P, W, "/v0/release", {"sigil": sa, "proof": dp}, expect=200)
         r.send("release again", P, W, "/v0/release", {"sigil": sa, "proof": dp})
         r.send("status after release", P, W, "/v0/status", {"sigil": sa}, expect=200)
+        r.send("status with gen after release (the released vote keeps its evidence)", P, W, "/v0/status",
+               {"sigil": sa, "gen": 0}, expect=200)
+        r.send("status with gen after release, current binding", P, W, "/v0/status", {"sigil": sa, "gen": 1}, expect=200)
         r.send("spend at gen 1 after release", P, W, "/v0/spend",
                {"request": self.req(self.hdr([(sa, 1)], "5"), sa, pa)}, expect=200)
         # --- SETTLE (SPEC 5.7): a binding sealed by three members, then settled.
@@ -355,6 +370,7 @@ class WireCompatTests(unittest.TestCase):
                expect=409)
         r.send("release settled", P, W, "/v0/release", {"sigil": sz, "proof": dp}, expect=403)
         r.send("status settled", P, W, "/v0/status", {"sigil": sz}, expect=200)
+        r.send("status settled with gen", P, W, "/v0/status", {"sigil": sz, "gen": 0}, expect=200)
         r.send("settled list", P, W, "/v0/settled", {}, headers=tok, expect=200)
         r.send("standby settled list", SB, S, "/v0/settled", {}, headers=tok, expect=200)
         # --- HEARTBEAT
@@ -362,18 +378,29 @@ class WireCompatTests(unittest.TestCase):
                          ("é", "non-ascii")):
             r.send(f"heartbeat {name}", P, W, "/v0/heartbeat", {"challenge": ch})
         # --- STAMPS
-        r.send("sell_stamp unstamped", P, W, "/v0/sell_stamp", {"blinded": "abcd"})
+        r.send("sell_stamp unstamped", P, W, "/v0/sell_stamp", {"blinded": "abcd"}, headers=tok)
+        # No token, a wrong one and the scoped one: 403 before the body is read, except the scoped token
+        # which signs; and the scoped token opens no other operator call.
+        stok = {"Authorization": f"Bearer {self.stamp_token}"}
+        r.send("sell_stamp no token", ST, W, "/v0/sell_stamp", {"blinded": "abcd"}, expect=403)
+        r.send("sell_stamp wrong token", ST, W, "/v0/sell_stamp", {"blinded": "abcd"},
+               headers={"Authorization": "Bearer nope"}, expect=403)
+        r.send("sell_stamp stamp token", ST, W, "/v0/sell_stamp", {"blinded": "abcd"}, headers=stok, expect=200)
+        r.send("sell_stamp huge body", ST, W, "/v0/sell_stamp", raw=b'{"pad": "' + b"x" * (2 * MIB) + b'"}',
+               headers=tok, expect=400)
+        for path in ("/v0/freeze", "/v0/adopt", "/v0/settled"):
+            r.send(f"stamp token on {path}", ST, W, path, {}, headers=stok, expect=403)
         for b, name in (("abcd", "valid"), ("0", "zero"), (format(self.mint_pub["n"] + 1, "x"), "over n"),
                         ("zz", "not hex"), ("-1", "negative"), ("0x10", "0x prefix"),
                         ("+10", "plus sign"), (" 10", "whitespace"), ("1_0", "underscore")):
-            r.send(f"sell_stamp {name}", ST, W, "/v0/sell_stamp", {"blinded": b})
+            r.send(f"sell_stamp {name}", ST, W, "/v0/sell_stamp", {"blinded": b}, headers=tok)
         p1, s1 = self.parcel("03" * 16)
         r.send("stamped spend without stamp", ST, W, "/v0/spend", {"request": self.req(self.hdr([(s1, 0)], "6"), s1, p1)})
         r.send("stamped spend junk stamp", ST, W, "/v0/spend",
                {"request": dict(self.req(self.hdr([(s1, 0)], "6"), s1, p1), stamp={"serial": "00", "sig": "01"})})
         from sigil.stamps import buy_stamp
         st = buy_stamp(self.mint_pub, lambda blinded: int(http(ST[1].url, "/v0/sell_stamp",
-                                                               {"blinded": format(blinded, "x")})[1]["ok"], 16))
+                                                               {"blinded": format(blinded, "x")}, headers=tok)[1]["ok"], 16))
         stamped_req = dict(self.req(self.hdr([(s1, 0)], "6"), s1, p1), stamp=st)
         r.send("stamped spend valid", ST, W, "/v0/spend", {"request": stamped_req}, expect=200)
         r.send("stamped spend stamp reused", ST, W, "/v0/spend", {"request": stamped_req}, expect=403)
@@ -442,6 +469,7 @@ class WireCompatTests(unittest.TestCase):
         r.send("adopt retried", AD, W, "/v0/adopt", {"constellation": cid, "version": 1, "snapshots": []}, headers=tok, expect=200)
         r.send("adopt other version", AD, W, "/v0/adopt", {"constellation": cid, "version": 2, "snapshots": []}, headers=tok)
         r.send("adopt inherited status", AD, W, "/v0/status", {"sigil": s0})
+        r.send("adopt inherited status with gen (the evidence travelled)", AD, W, "/v0/status", {"sigil": s0, "gen": 0})
         r.send("adopt conflicting spend", AD, W, "/v0/spend", {"request": self.req(T2, s0, p0)}, expect=409)
         # --- STANDBY calls
         hc = self.s["cid"]

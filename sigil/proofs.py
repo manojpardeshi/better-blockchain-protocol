@@ -49,12 +49,29 @@ def verify_seal(seal: dict, registry: Registry, convicted=frozenset()) -> bool:
     return charter is not None and len(counted) >= quorum(len(charter["witnesses"]))
 
 
-def verify_equivocation(proof: dict) -> bool:
-    """Two valid votes by one witness, same sigil and generation, different transitions."""
+def verify_equivocation(proof: dict, registry: Registry | None = None) -> bool:
+    """Two valid votes by one witness, same sigil and generation, different transitions.
+
+    Without ``registry`` only the signatures and the conflict are checked: that is all a lock
+    can check (docs/WIRE.md), and a key holder can sign two votes for an invented
+    constellation. With ``registry`` the proof must also be about a real constellation: each
+    vote's ``(constellation, version)`` names a charter the registry knows that lists the
+    accused witness. Whoever acts on a proof (convicts, pays, signs a claim) passes one.
+    """
     try:
         a, b = proof["a"], proof["b"]
         same = all(a[k] == b[k] for k in ("witness", "constellation", "sigil", "gen"))
-        return same and a["tid"] != b["tid"] and verify_vote(a) and verify_vote(b)
+        if not (same and a["tid"] != b["tid"] and verify_vote(a) and verify_vote(b)):
+            return False
+        if registry is None:
+            return True
+        for v in (a, b):
+            if not isinstance(v["version"], int) or isinstance(v["version"], bool):
+                return False
+            charter = registry.charter(v["constellation"], v["version"])
+            if charter is None or v["witness"] not in charter["witnesses"]:
+                return False
+        return True
     except (KeyError, TypeError, RecursionError):
         return False
 

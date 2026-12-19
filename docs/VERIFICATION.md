@@ -81,8 +81,9 @@ module is non-vacuous and that its invariant holds on reachable states.
 
 `SigilRotProofs.tla` proves the same safety theorems **under charter rotation**,
 for any number of charter versions (keys may be re-used across versions),
-witnesses per version, sigils, transitions and generations: **3,467 proof
-obligations, all checked by tlapm 1.6.0-pre with `--strict`**, none omitted.
+witnesses per version, sigils, transitions and generations: **3,771 proof
+obligations, checked by tlapm 1.6.0-pre with `--strict`** (see the tlapm build
+note below), none omitted.
 Run it with `SIGIL_ROT_PROOF=1 formal/check.sh`, which also runs its TLC
 instances (CI job `rotation-proof`); it takes tens of minutes, so the default
 run skips both.
@@ -99,8 +100,13 @@ moves forward; it may stay unfrozen in an old version (an ex-member that keeps
 voting), FREEZE there, and ADOPT any later version it is a member of. Per sigil
 it keeps the record of `sigil/witness.py` (gen, tid or NoTid or Contested,
 candidates, abstain, the log of bind/release/seal entries) and performs SPEND,
-RELEASE, the contested RELEASE, the seal-settled contested RELEASE (W9), FREEZE
-and ADOPT with own-vote abstention. ADOPT reads the union of the snapshots of
+RELEASE, the contested RELEASE, the seal-settled contested RELEASE (W9), the
+lone-survivor binding (`LoneSurvivor`: a contested record whose releases left one
+candidate binds to it when the record's own log, read as ADOPT reads it, has it
+as the one live binding at the top, SPEC §5.2 step 2), FREEZE and ADOPT with
+own-vote abstention. `LoneInv` proves the step preserves the invariant (all
+obligations of the lemma proved); it uses the same local test `LoneLocal` as
+the ADOPT rule and adds nothing to the evidence. ADOPT reads the union of the snapshots of
 the honest members of a freezing quorum of the previous version, plus what its
 Byzantine members may add (bind entries for any transition, release entries
 only with a valid death proof, seal entries only with a valid seal). Quorum
@@ -129,7 +135,27 @@ the Bugs 3/4 instance, is opt-in via `SIGIL_TLC_EXTRA` as it takes over 20 minut
 (recovery after rotation, abstention, contested release, lone inheritance and
 seal settlement are all reachable) and that each condition of the rule is
 needed: removing the own-vote condition, the seal-settlement condition or the
-`top <= g + 1` guard, or using the first sibling rule, is caught.
+`top <= g + 1` guard, or using the first sibling rule, is caught. The lone-survivor
+step has its own probe (`MC_rotp_witness_lonesurv`: reached, 66,601 states) and three
+mutants, each caught: without the top-of-evidence condition
+(`MC_rotp_lone_notop_mutant`, `OneSealAcrossVersions` violated, 39,382 states), binding
+next to a dead sibling of its own generation with no seal
+(`MC_rotp_lone_samegen_mutant`, `OneSealAcrossVersions`, 38,705 states) and without the
+own-vote condition (`MC_rotp_lone_noown_mutant`, `HonestNoEquiv`, 153,908 states). The
+proved spec with the new step holds on `MC_rotp.cfg` (192,080 distinct states, depth 21).
+
+**tlapm build.** The `tlapm-1.6.0-pre` tarball is a rolling release and upstream rebuilt it
+after the pin in `formal/check.sh` was taken (its SHA-256 is now `a4805d30cfee…`, the pin is
+`99db29f119cb…`). With the rebuilt tarball, run locally, `SigilRotProofs.tla` checks
+except for **three type-preservation steps** (`TypeOK'` conjuncts of `<1>T`, in the proofs of
+the `Resolve`/`Release`-style lemmas, lines 1284, 1577 and 1724) that time out in Zenon,
+Isabelle and Z3 with the default 5 s limit, and **the same steps fail on the commit before
+the lone-survivor change** (5 timeouts there, 6 with it at the default limit, 3 with `--stretch
+5`): this is the prover build, not the rule. None of the lemma `LoneInv`'s obligations fails.
+The pinned build is no longer downloadable, so these proofs were **not re-checked with it**;
+CI works from its cache of the pinned build. A cold cache fails the hash check by design.
+Before the pin or the cache keys are changed, the three steps need a build-independent proof
+(VERIFICATION §6, `formal/check.sh` header).
 
 ### 1c. Safety under constellation succession, unbounded (`formal/SigilSuccProofs.tla`)
 
@@ -137,9 +163,12 @@ needed: removing the own-vote condition, the seal-settlement condition or the
 constellation succession** (dead-man takeover, [SPEC §5.5](SPEC.md)), for any
 number of charter versions, witnesses per version, successor-committee members,
 sigils, transitions and generations, with keys re-used across versions and
-committees: **4,208 proof obligations, all checked by tlapm 1.6.0-pre with
-`--strict`**, none omitted, in about 16 minutes (970–994 s) from an empty
-fingerprint cache on 4 cores; the whole `SIGIL_SUCC_PROOF=1 formal/check.sh`
+committees: **4,525 proof obligations (4,208 before the lone-survivor step), checked by
+tlapm 1.6.0-pre with `--strict`**, none omitted. The 970–994 s timing (about 16 minutes, from
+an empty fingerprint cache on 4 cores) is for the pinned build and the 4,208-obligation proof;
+with the rebuilt tarball the same proof takes about 7 minutes and **8 type-preservation
+obligations time out, exactly the same 8 on the commit before the lone-survivor step** (§1b,
+"tlapm build"), none in `LoneInv`; the whole `SIGIL_SUCC_PROOF=1 formal/check.sh`
 run, with the base proof and the TLC instances, takes about 19 minutes.
 Run it with `SIGIL_SUCC_PROOF=1 formal/check.sh` (CI job `succession-proof`),
 which also runs its TLC instances.
@@ -269,7 +298,8 @@ succession).
 
 Each model is checked on a small instance; `*mutant*` / `*witness*` configs
 **must** report a violation (so we know the checks have teeth). State counts are
-from TLC 1.8.0 on 4 cores. All of these run from `formal/check.sh`.
+from TLC 1.8.0 on 4 cores; `formal/check.sh` and CI now pin TLC 1.7.4 (§6), so a re-run may differ in time
+but checks the same configs. All of these run from `formal/check.sh`.
 
 | Config(s) | Module | What it checks | Bound / instance | Result | Distinct states |
 |---|---|---|---|---|---|
@@ -309,6 +339,17 @@ from TLC 1.8.0 on 4 cores. All of these run from `formal/check.sh`.
 | `MC_wallet_crash_mutant` | `SigilWallet.tla` | library `Wallet.pay` (no save between authorise and the first request): bug W7 | as `MC_wallet` | **violated (expected)** | — |
 | `MC_wallet_expiry_mutant`, `…_status_mutant`, `…_noproof_mutant` | `SigilWallet.tla` | unpledge without expiry / trusting one member's STATUS / abort without a death proof | as `MC_wallet` | **violated (expected)** | — |
 | `MC_wallet_witness`, `…_witness2` | `SigilWallet.tla` | non-vacuity: a payment completes after an abort / after an expired pledge is dropped | as `MC_wallet` | **violated (expected)** | — |
+| `MC_wallet_guard` | `SigilWallet.tla` | **rule 3a** (`Wallet._bound_elsewhere` with the release record), library saves (a crash loses the pledge), no swaps: `GuardSound` (no signing after an answering honest member showed a transition that holds a seal), `GuardNoLive` (nor one the wallet has not released), `OneComplete`; the adversary picks up to *f* silent members and which Byzantine members answer | n=4 q=3 (1 Byz), 3 tids, gens 0..1, TTL 2, time 0..5 + FOREVER | hold | 113,482 |
+| `MC_wallet_guard_cli` | `SigilWallet.tla` | as above with the CLI's save points, plus `NoSelfEquiv`, `UnpledgeSound`, `AbortSound` | as `MC_wallet_guard` | hold | 1,141 |
+| `MC_wallet_guard_swap` | `SigilWallet.tla` | as `MC_wallet_guard` with a swap (a counter-party can send a released header again, leaving a stale record after a crash): `GuardSound` and `OneComplete` | 3 tids (1 swap) | hold | 700,071 |
+| `MC_wallet_guard_margin_mutant`, `…_norecord_mutant`, `…_nocheck_mutant` | `SigilWallet.tla` | set aside up to *f*+1 reports (`GuardSound`); set aside any transition without a release record (`GuardNoLive`); no check at all, library saves (`GuardSound`) | as `MC_wallet_guard(_swap)` | **violated (expected)** | — |
+| `MC_wallet_guard_stale_witness`, `…_pass_witness` | `SigilWallet.tla` | the residual (a stale record after a re-signed swap header: `GuardNoLive` fails, `GuardSound` holds); non-vacuity: the exception is used | as above | **violated (expected)** | — |
+| `MC_wallet_evid` | `SigilWallet.tla` | **rule 3b** (STATUS evidence, home evidence-required): the adversary also picks the evidence a Byzantine member attaches (valid only for a transition the wallet really signed, invalid, or none) and honest members that hold a sealed transition as a checkpointed record have none (`CkptOn`): `FabNeverBlocks` (reports of invented transitions alone never stop a signature, every member answering), `GuardSound`, `GuardNoLive`, `OneComplete` | as `MC_wallet_guard` | hold | 113,482 |
+| `MC_wallet_evid_transition` | `SigilWallet.tla` | the default posture (evidence read, not required: an evidence-less report blocks): `GuardSound`, `GuardNoLive`, `OneComplete` | as `MC_wallet_guard` | hold | 113,482 |
+| `MC_wallet_evid_residual_witness` | `SigilWallet.tla` | **the residual**: without `evidence_required` a Byzantine member claiming "unavailable" for an invented tid blocks the wallet (`FabNeverBlocks` fails) | as `MC_wallet_guard` | **violated (expected)** | — |
+| `MC_wallet_evid_noverify_mutant` | `SigilWallet.tla` | the guard ignores evidence validity: an invented tid blocks (`FabNeverBlocks`) | as `MC_wallet_guard` | **violated (expected)** | — |
+| `MC_wallet_evid_legacy_mutant`, `…_nocount_mutant` | `SigilWallet.tla` | `evidence_required` while an honest member holds a binding without evidence (a home not yet migrated): a live honest binding is set aside (`GuardNoLive`); evidence-less reports set aside without counting toward the margin, with the sealed transition checkpointed everywhere (`GuardSound`) | as `MC_wallet_guard` | **violated (expected)** | — |
+| `MC_wallet_evid_pass_witness` | `SigilWallet.tla` | non-vacuity: with evidence required a report is set aside and the wallet signs | 2 tids | **violated (expected)** | — |
 
 What the rotation model covers (SPEC §5.4): FREEZE then ADOPT over two charter
 versions with evidence logs (bind/release entries), the **contested** state,
@@ -701,7 +742,278 @@ wallets over HTTP. They are not part of the default `unittest discover`; CI's
   persisting before answering, not checking expiry) and Byzantine faults
   beyond *f* are caught, which shows the invariants are not vacuous.
 
-They found nineteen bugs (and a second round eight more, below), none of them a safety violation of the witness
+**Final-head verification (commit 473b4ed, one 4-core machine, one run at a time, `SIGIL_CHAOS_KEEP_FAILED=1`).**
+
+| Group | Runs | Violations | Anomalies | Liveness entries | Other |
+|---|---|---|---|---|---|
+| plain, seed 3 repeated | 70 | 0 | 0 | `known:swap-unfinishable` 73 entries in 16 runs; `status-sweep-failed` 5 entries in 2 runs | `S6-vote-order-uncertain` 5 entries in 1 run |
+| plain, seeds 1 to 50 once | 50 | 0 | 0 | `known:swap-unfinishable` 57 entries in 11 runs | none |
+| `--tls`, seeds 1 to 5 | 5 | 0 | 0 | `known:swap-unfinishable` 4 (1 run); `pledge-unsettled` 3 (1 run, seed 4) | none |
+| `--stamps`, seeds 1 to 5 | 5 | 0 | 0 | `known:swap-unfinishable` 8 (1 run) | none |
+| `--bonds`, seeds 1 to 5 | 5 | 0 | 0 | none | none |
+| `--tls --stamps --bonds`, seeds 1 to 10 | 10 | 0 | 0 | `known:swap-unfinishable` 4 (1 run); `bond-unclaimed` 1 (seed 9) | none |
+| controls: seed 4 plain; seed 4 `--tls`; seed 9 all modes | 3 | 0 | 0 | seed 9: `bond-unclaimed` again | none |
+| seed 9 all modes with the harness fix | 1 | 0 | 0 | none | none |
+
+Plain total: 120 runs, 3,298 SIGKILLs, 5,856 operations, no `S`-class violation. The S6 invariant
+(`S6-release-despite-prior-vote`) showed about one hit per 130 plain runs before the fail-closed fix; with none in 120
+the chance of that under an unchanged 1-in-130 rate is about 40%, so this **supports but does not establish** that the
+rate fell (about 400 clean runs would be needed for 95% confidence). `STAMPS-paid-order-lost` and the 19
+`payment-undelivered` of `--bonds` seed 1 did not recur (so no control run of the latter was made). A vote-order
+`uncertain` entry (not a violation) appeared once; the evidence in the entry (no vote at any member at the wallet's
+sweep, vote first seen after the renewal, one-second clock) is consistent with a legitimate later vote but does not
+prove it. Findings: (1) `bond-unclaimed` for seed 9 of the combined mode, 2 of 2 runs, was a **harness gap**: that seed
+draws no clock faults, so no shim was loaded and the mode could not warp the auditors' and claimers' clocks past three
+claims each signed by one auditor (BOND-4); the shim is now built whenever bonds is on, pinned by
+`BondsMode.test_bonds_without_clock_faults_can_still_warp_past_a_blocking_claim`. The fixed rerun passed without needing
+a warp. (2) `pledge-unsettled` at `--tls` seed 4 (one of two runs): three pledges of one wallet got no vote from a 5-witness home for over 100 recovery passes after a failed succession and a recovery rotation under rogue certificates; no safety violation. **Root cause: a harness bug** (verified from the code path and the run's own counters: `failed-succession-fenced` 1, `kill-after-succeed` 2, no recovery): two standby members had signed the successor and fenced, fewer than the quorum of three, so the successor never existed and the old home could not collect its acknowledgement quorum; the recovery rotation failed (rogue certificates on the new standby members) and the harness then killed and retired the successor's members, abandoning a successor that SPEC §5.5 says must be completed. The wallet's fail-closed release (a fenced standby member keeps the pledge) was correct. Not a product deadlock: the successor could still be completed. The harness now defers a succession whose standby members signed or cannot be asked, keeps its members, and completes it by cooperative rotation once the faults heal, reporting `succession-unfinished` (a liveness entry) if it cannot; it abandons only when every standby member answered and none is fenced. Reproduced deterministically by `test_chaos.FailedSuccession` (two members really fenced via the daemons; the home cannot seal; after the heal the successor is completed and a payment seals; a mutation test keeps `succession-unfinished` firing). The repeat runs did not reach this state again (the original run's per-process fenced flags were not re-read: its stores are redb files). Product change, text only: `RemoteNetwork.succeed` now says when members signed and fenced and that the same successor must be completed (SPEC §5.5). (3) `status-sweep-failed` (2 of 70 plain seed-3 runs): **harness bug**, two causes. The run that logged "succession gave up: unknown constellation" built its operator client without the verified local chain (`op_rotate` already did), so a partition hiding every home member at the first charter fetch raised `ValueError` (not retried) and left the never-activated successor members running and unretired; reproduced deterministically, it fails on the previous harness. The run with 15 failed attempts retired its successors, but a restart already past its `retired` check (a disk-full episode's `free`) waited for the cluster lock while the operator killed the member and was then granted it: the member was started after its kill and before its retirement (a log shows exactly one extra start of that member, after the others' last; the interleaving is **inferred** from it, and reproduced by `test_retirement_beats_a_racing_restart`, which fails without the fix). Retirement now precedes the kill and `ChaosCluster.restart` refuses a retired process under the lock; the TLS mode's heal no longer restarts retired processes (it could revive them); the final sweep skips retired processes. A member of the published directory that is not active is still reported. Confirmation after the fixes: `--tls` seeds 3 and 4, three runs each, and plain seed 3, 20 runs: 0 violations, 0 anomalies, no `pledge-unsettled`, `status-sweep-failed` or `payment-undelivered`; the only liveness entries are the documented `known:swap-unfinishable` (11 of 26 runs). One run of each of plain seed 3 and `--tls` seed 3 ended its succession without any member signing (abandoned cleanly, nothing swept); no run reached the deferred path, which is covered by the deterministic tests only. Suites: `unittest discover` 917 OK; `discover -s tests/integration -t .` 200
+OK, 3 skipped; `tests.integration.chaos.test_chaos` 50 OK, 1 skipped. Everything here is one machine and statistical.
+
+**S6 closed by construction where it can be, and by soak where it cannot (head after bc3c622).**
+
+*Every path that drops, forgets or loses a pledge* (`Wallet.pledged` is only ever shrunk in four places), and what
+a witness may already hold then. Deterministic tests in `tests/test_pledge_drop_paths.py` and
+`tests/test_pledge_release_currency.py`:
+
+| Path | A witness may already hold a vote? | Verdict |
+|---|---|---|
+| `unpledge_if_unbound` (called by `release_expired_pledges`, `authorise` for a different tid, `transact`/`refresh`/`unbond`/`pay`/`claim-bond` after a failed seal) | yes, possibly at a version the wallet has not seen | fail-closed: expiry plus skew, the newest charter learned, every current member and standby answered clean, none contested, none retired, registry unchanged; the stale-view, refresh-failure, rotation, succession, contested and liar cases are pinned. **Hole found by reading and fixed:** the pledge was deleted without checking it was still the one judged, so a renewal of the same transition during the sweep (a second thread, a re-entrant call) was deleted with it. `test_a_pledge_renewed_while_the_sweep_runs_is_not_dropped` fails before and passes after |
+| `abort` (death proof) | yes, for the dead tid, by design | needs a verified proof (Lemma 2) and a quorum of members free at g + 1; with a proof but a quorum still bound to the rival the pledge stays; with no proof, or a sealed transition, it stays. The same compare-before-delete guard was added |
+| `finalise` (the input is spent) | irrelevant: the sigil can never be signed again | pops only the consumed inputs; another coin's pledge is untouched (tested) |
+| `wallet_store.load` (older file, legacy two-item pledge, restore) | yes | a restored pledge keeps gating the release, a legacy one (expiry 0) included; only `spent` sigils are dropped. A **stale backup that lacks the pledge** (`cmd_restore`, RESTORE_WARNING) cannot be gated by what it does not know: `authorise` asks the members and refuses once any reachable one shows a binding or vote for another tid (tested), but a vote held only at an unreachable member is invisible, so the wallet can sign a second transition for that coin. Witnesses vote once per generation, so this cannot seal two (S1/S2 hold); it can leave the coin unfinishable. Inherent to restoring an old snapshot, not an S6 release |
+| a crash between steps | n/a | after an in-memory release the file still lists the pledge (the safe direction, tested); a failed pledge save raises before any unlock is returned (tested, no vote at any member); `finalise`/`abort` change memory first and are saved by the caller |
+| `represent_releases` / `_represent_release` | n/a | they send stored death proofs to witnesses and never write `pledged` (tested); the CLI paths call `unpledge_if_unbound` and nothing else |
+
+*Harness.* The old S6 check used the signed one-second clock with the skew margin and could not order events inside
+it, hence `S6-vote-order-uncertain`. Now the fault proxies stamp request arrival and reply end in the same sequence
+as the wallets' sweep start, release and renewal (`Observer.mark`, with the monotonic ns kept for logs), and log every
+authorisation (`unlock.expires`) and every STATUS answer per witness. A vote first seen after the sweep began is
+attributed: the last STATUS read of that witness that did not hold it bounds its creation from below; it is a pass
+only if a renewed authorisation (expiry beyond the released one, request arrived after the renewal) reached that
+witness in the window, and the vote's signed time is not before the renewal minus the skew; it is a violation if
+only the released authorisation could have made it. Where nothing can be attributed (the witness process died
+mid-request, no STATUS read after the sweep began) the entry stays `uncertain` and the run directory is kept; it is never a
+pass. Mutation tests (`tests/integration/chaos/test_s6_ordering.py`): a vote after release with no renewal, a vote
+before the sweep, a renewal that never reached the witness, a vote signed before the renewal existed, a wallet
+whose STATUS sweep is blinded on a real cluster, each caught; controls: a legitimate later vote under a renewed
+authorisation (also inside one clock second, also first shown by a later STATUS) is neither violation nor
+uncertain. Evidence: any `violations` or `uncertain` entry keeps the full run directory regardless of flags,
+writes `evidence/ledger.json` (every vote with its sequence numbers, STATUS answers, authorisations, release events)
+and the wallets' files, names the directory in the result (`kept_dir`) and on stderr (`SAFETY EVIDENCE KEPT`); tested.
+
+*Soak on this head* (wallet.py changed, so the earlier 120 runs do **not** count): **400 plain runs, 200 of seed 3 and
+the rest spread over 121 distinct seeds (seeds 1 to 121), 10,592 SIGKILLs, 20,125 operations, 800 pledge releases, each
+ordered by the sharpened check: 0 violations, 0 `uncertain`, no `S`-class entry.** By code version: runs 1 to 103 on
+bc3c622; runs 104 to 400 on d332b2a, whose `sigil/` differs from bc3c622 only in two error messages (`network.py`,
+`server.py`) and `desk.py` (stamps, not exercised by plain runs); none on efd976a, which later added the payer
+seal top-up to `wallet.py` (the soak does not cover it). The harness changed twice during the soak (an earlier payer's
+wallet re-presents death proofs on a refused delivery; the seal diagnostic reads each STATUS once), both only in liveness
+reporting. Liveness entries: `known:swap-unfinishable` 394; `payment-undelivered` 4 in two runs (below); one harness
+anomaly (run 170, below). Arithmetic: at the old rate of 1 in 130 the chance of 0 hits in 400 runs is
+(1 - 1/130)^400 = 0.046, so the old rate is rejected at about 95%; a rate of 1 in 400 would still give 0 hits
+about 37% of the time (e^-1), so this bounds the rate (upper 95% bound about 1 in 133), it does not prove it is zero.
+Combined with the path enumeration (one hole found and closed, the original hit's path not proven) this is
+reasoned-plus-statistical evidence, not a proof. Suites: `tests.integration.chaos.test_chaos` +
+`test_s6_ordering` on efd976a, run alone: 73 tests OK, 1 skipped.
+
+*Run 43 (seed 3, `payment-undelivered` x2, `InvalidDossier: deep confirmation failed`).* From the kept stores
+(not the wallets, which the harness does not keep): the home had taken over to v1 by a dead-man succession; a
+swap (fee546, four inputs) died and was aborted, and the release reached only some members. After the takeover three
+of four v1 members hold two coins of the payment's ancestry (gen 1) as contested with the dead swap as a gen-0 candidate;
+one member holds them bound to the payment's seal. The refusal is correct (SPEC §5.4: a contested record is refused
+until someone shows the death proof) and heals only when the wallet that aborted the swap shows its proof. The
+harness asked only the current payer; `test_an_intermediate_payer_cannot_help_but_the_original_aborter_can` pins the
+mechanism (the payer who merely received the coin returns 0, the aborter's `represent_releases(tid, dossier)` heals it) and
+the harness now also asks every other wallet that holds proofs. **Cause: inferred, not proven**: the wallets were gone, so
+I could not show which wallet held the proofs or that the aborter's re-presentation would have healed this very run; a
+harness limitation plus a documented design property (only the aborter holds the proof), not a safety defect. Seed 86
+(run 170): `payment-undelivered` x2, `seal lacks a quorum of valid votes`, with a convicted Byzantine member in the
+seal (`convicted_among` 1 of 4): the payee's policy correctly refuses a seal that is short of a quorum without the
+convicted member's vote; not diagnosed further. Its harness anomaly (`Unreachable ... malformed STATUS reply` from the
+diagnostic itself, a Byzantine member answering differently on a second read) is fixed (one read per member).
+
+**Opt-in chaos modes** (`chaos/mode_tls.py`, `mode_stamps.py`, `mode_bonds.py`; `--tls`, `--stamps`, `--bonds`,
+combinable, default off so every seed of a plain run keeps its meaning; none is drawn by `Config.random`, and each mode
+has its own seeded RNG so enabling one does not reshuffle the faults of the others). They add what the plain runs left
+out: HTTPS between every process, paid stamps and witness bonds. Every fault and invariant above applies unchanged.
+
+| Mode | Injected | Checked (violation kinds) |
+|---|---|---|
+| `--tls` | the whole cluster (both daemon kinds, standbys, desks and auditors, wallets and harness clients) on HTTPS under a throwaway CA, with a separate operator listener per process (its own fault proxy); a witness, desk or auditor restarted with a certificate from a second, untrusted CA for a few seconds, then with the good one | `TLS-untrusted-certificate-accepted` (a proxy served a request over the rogue certificate, or a verifying client completed one: the rogue process must look down, payments complete with the rest, and it rejoins: liveness `tls-rogue-did-not-rejoin`); `TLS-operator-call-served-publicly` (an operator call with a valid token on a public listener is never accepted) |
+| `--stamps` | the last constellation requires stamps; each of its Rust and Python members has a real `python -m sigil.deskd` process; wallets (in process) and two CLI buyers (`sigil.cli buy-stamps`, SIGKILLed at a random time or when their wallet file shows the order as quoted or paid) buy starter and paid stamps while desks are SIGKILLed at random and on proxy hooks before/during/after `quote`, `purchase`, `starter` (after the quote, after the payment arrived, after the blind signatures were issued but before they were received), desks restarted with `SIGIL_DESK_CRASH_AT` at each of their crash points, stamped witnesses killed on `sell_stamp`, drops, lost replies, delays, duplicates and partitions of the desk proxies | `STAMPS-buyer-charged-wrongly`, `STAMPS-desk-income-mismatch`, `STAMPS-unknown-purchase` (a buyer is charged once per order; desk income equals the buyer's recorded paid orders); `STAMPS-paid-order-lost` (every paid order completes: liveness after the faults stop, all orders are resumed), `STAMPS-desk-lost-payment`; `STAMPS-desk-over-issued` (blind signatures a witness made never exceed paid stamps plus starter allowance granted); `STAMPS-starter-exceeded` (per desk, across restarts); `STAMPS-stamp-redeemed-twice`, `STAMPS-duplicate-stamp-in-wallet` |
+| `--bonds` | constellation 0 gets one Byzantine witness (`equivocate,always`) and every member publishes a bond (k = 2 of three real `sigil.auditor` processes with the secure defaults, 100 days) homed at an extra constellation; an adversary double-spends at the bonded constellation, victims (CLI) receive, scan and gossip, third-party claimers (CLI `claim-bond --gossip`) are SIGKILLed at a random time or the moment an auditor answered `audit/sign` and then resumed (`recover-payment`, else a new claim), auditors SIGKILLed at random and on `audit/sign` hooks, delayed, dropped and partitioned; a claim blocked by an unfinished one (BOND-4) is released by moving only the auditors' and claimers' clocks past its expiry plus 120 s (at most three times); forged proofs against honest witnesses, wrong payouts and the operator's early `unbond` are attempted all the time | `BOND-honest-witness-convicted` (no auditor signs a claim, and no wallet keeps a proof, against an honest witness); `BOND-wrong-payout` (every signed claim and receipt pays the policy's split to the policy's beneficiary); `BOND-auditor-second-claim` (by the auditor's own clock, restarts included); `BOND-paid-twice`; `BOND-early-unbond`; `BOND-honest-bond-spent`; `BOND-claim-not-visible` (after a claim every holder sees the bond spent and zero cover for that witness); liveness `bond-unclaimed` (an equivocation an honest wallet observed is claimed once the faults stop) |
+
+Include a mode in a seed sweep by passing its flag (`--tls --stamps --bonds --seeds 1-10`; the nightly's
+`--minutes` form takes them too), or `--set tls=true` etc. A mode never ends a run on its own: after the faults
+stop it resumes every unfinished purchase and claim (up to a few minutes) and then checks.
+
+Each new invariant has a mutation test in `chaos/test_chaos.py` (classes `TlsMode`, `StampsMode`, `BondsMode`; a
+deliberately broken component the invariant must catch, and a control where the real component is not reported):
+
+| Invariant | Mutant (what is broken) | Test |
+|---|---|---|
+| `TLS-untrusted-certificate-accepted` | a client that skips certificate verification (`tls_client_context` unverified) | `test_mutant_client_that_skips_certificate_verification_is_caught` |
+| `TLS-operator-call-served-publicly` | a witness without its operator listener | `test_mutant_operator_calls_on_the_public_listener_are_caught` |
+| `STAMPS-starter-exceeded` | desk that never uses up the starter allowance (`desk_mutant.py nostarterquota`) | `test_mutant_desk_without_starter_quota_is_caught` |
+| `STAMPS-desk-over-issued` | desk that has the witness sign one more value than paid (`freesign`) | `test_mutant_desk_that_signs_more_than_was_paid_for_is_caught` |
+| `STAMPS-paid-order-lost` | desk that forgets a paid order after a crash (`forgetpaid`) | `test_mutant_desk_that_forgets_a_paid_order_is_caught` |
+| `STAMPS-desk-lost-payment` | desk that marks paid before keeping the payment (`nowalletsave`) | `test_mutant_desk_that_marks_paid_before_keeping_the_payment_is_caught` |
+| `STAMPS-buyer-charged-wrongly` | client that decides its payment died and pays again | `test_mutant_client_that_decides_its_payment_died_pays_twice_and_is_caught` |
+| `STAMPS-duplicate-stamp-in-wallet` | client that keeps delivered stamps twice | `test_mutant_client_that_keeps_stamps_twice_is_caught` |
+| `STAMPS-stamp-redeemed-twice` | witness that forgets a redeemed stamp (`mutant.py nostampmemory`) | `test_mutant_witness_that_forgets_redeemed_stamps_is_caught` |
+| `BOND-auditor-second-claim` | auditor that signs a second claim (`auditor_mutant.py secondclaim`); auditor whose signed table is lost on restart (`forget`) | `test_mutant_auditor_that_signs_a_second_claim_is_caught`, `test_mutant_auditor_that_loses_its_state_on_restart_is_caught` |
+| `BOND-honest-witness-convicted` | auditor that accepts any proof (`anyproof`); wallet that does not verify a proof | `test_mutant_auditor_that_accepts_any_proof_is_caught`, `test_mutant_wallet_that_accepts_a_forged_proof_is_caught` |
+| `BOND-wrong-payout` | auditor that ignores the payout policy (`nopolicy`) | `test_mutant_auditor_that_ignores_the_payout_policy_is_caught` |
+| `BOND-early-unbond` | bond-home witnesses that ignore the unbond time (`mutant.py noafter`) | `test_mutant_bond_home_that_ignores_the_unbond_time_is_caught` |
+| `BOND-paid-twice` | two completed claims injected into the ledger (the Y witnesses' own double vote is S1) | `test_two_completed_claims_are_reported_as_paid_twice` |
+
+Each mode also has a deterministic smoke test (`test_smoke_*`, under a minute of fault-free driving plus the
+crash points or kills the test names).
+
+Finding of the new modes (fixed, regression test `tests/test_bonds_cli.py::BondCliTlsAuditorTests`): with HTTPS
+auditors under a private CA, `claim-bond` built its auditor clients without the directory's CA and reported "no
+reachable auditor of this bond", so no bond could be claimed over TLS; it now passes the wallet network's CA. No
+other product defect was found by the modes.
+
+**`STAMPS-paid-order-lost`, one hit, root cause not found (open).** One `--tls --stamps --bonds` run (seed 1, code
+before the final head) ended with a CLI buyer's paid order unfinished after the faults stopped and every order was
+resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about it, and what is and is not known:
+
+* The buyer's and the desk's durable state at every step of quote, payment, purchase and delivery is written down
+  with a verdict per crash point in `docs/design/PAID_STAMPS.md` section 9.1. Reading found no window in which a paid
+  order is unrecoverable and no way to be charged twice.
+* `tests/test_stamp_crash_sweep.py` makes that a test (`tests/stamp_sweep.py` injects the faults): the real `sigil.cli
+  buy-stamps` against real desk servers; the buyer is killed at **every** event of a whole run (each atomic wallet
+  write, including between `dossier.json` and `state.json`; each desk request before it leaves and after the desk
+  answered it; each witness seal request before and after; 40 events for two desks, 27 for one, 53 for three), with
+  plain and encrypted wallets, with the clock then moved past the quote and the pledge; each desk is killed at each
+  of its crash points (a new one, `after_sign`: signed, not yet recorded) and before **each** of its wallet-file and
+  database writes; every desk and seal request is lost once; a payment is bound at only some witnesses and finished
+  after the pledge expired; three orders at one desk are paid by one transition; and 300 random fault sequences from a
+  seed (25 in the default run). After each fault the killed side is rebuilt from its files alone and `--resume` runs.
+  Required each time: no paid order unfinished, the buyer charged exactly the price of the stamps it holds, each
+  desk's income equal to what it signed for this buyer, every stamp valid. **Result: no failure**, so the sweep found
+  no defect and does not explain the hit. Two mutants show it can fail (a buyer that treats its recorded payment as
+  dead and pays again; the desk mutant `forgetpaid`), next to the chaos mutants above.
+* The ledger was audited. An order whose payment never sealed cannot be reported as paid-and-lost on its own: the
+  coin is still held, so `STAMPS-buyer-charged-wrongly` fires with it (so, if the original run reported only
+  `STAMPS-paid-order-lost`, which is inferred and not kept, the payment was final and the desk had its row, else
+  `STAMPS-desk-income-mismatch` would have fired too). A buyer killed in the final resume is run again: the loop
+  attempts a resume every few seconds, at least five times, and ends 60 s after the pledge-settle bound of 150 s,
+  about 200 s; a clean settle took about 3 s in 12 of 12 combined runs. An order that legitimately expired unpaid is
+  dropped by the client and carries no payment. Gaps closed: a CLI buyer's driver thread could start one more run just
+  after healing began (a window of microseconds; now refused under a lock, with a test); a CLI buyer's delivered
+  stamps are now checked against its finished orders (`STAMPS-delivered-stamps-mismatch`, with a mutation test); the
+  violation now carries the buyer's record of the order and its payment (pending, completed, in the dossier, pledges),
+  each desk's row for the purchase, and 12 kB of the client's log, so a recurrence shows where the order stopped. The
+  paid-order check itself is unchanged and still caught by the `forgetpaid` mutant (the test also reads the new detail).
+* Chaos on this head: `--tls --stamps --bonds` seed 1 twelve times, `--stamps` seeds 1 to 10, and `--tls --stamps
+  --bonds` seeds 2 to 7 at twice the fault rate (`--set chaos_rate=2`): **0 violations and 0 anomalies of any kind in
+  28 runs** (CLI buyer runs 984, 384 and 612, of which 585, 213 and 375 were SIGKILLed, 763 at the moment an order was
+  `paid` and 269 when one was `quoted`; 672 desk SIGKILLs and 110 desk crash points in the first 22 runs; every settle
+  ended with 0 orders left, in about 3 s). Liveness entries: `known:swap-unfinishable` only, plus 28
+  `payment-undelivered` in one combined run (workload wallets at the bonded constellation, `seal lacks a quorum of
+  valid votes`; not a stamps payment: diagnosed below). With one hit in the 19 earlier runs, 28 clean runs would
+  be expected about 20% of the time even if the cause were still there.
+* **`payment-undelivered` with `seal lacks a quorum of valid votes` on the bonded constellation (`--bonds` seed 1 and
+  the combined mode): diagnosed, mitigated, residual stays.** The kept run directory shows it. The bonded home has
+  four members, one of them the Byzantine `equivocate,always` double: quorum 3. One transition (three inputs) was sealed
+  at 20:30:05 by the Byzantine member and two honest ones while the third honest member, a Rust witness, was being
+  restarted by the harness (its log restarts at 20:30:05; its store holds no binding of any of the three sigils, the
+  other three members' do). The pledge life in the harness is 4 s, so that member could never bind them afterwards (SPEC
+  §5.1). When the payee learnt of the equivocation (the bond claim's proof), the seal held two counted votes of three, and
+  every later payment of that coin's descendants (28 payments, one ancestor) was refused: the documented residual
+  (OPERATOR_TESTNET, "A payment the payee keeps refusing"), which the remedy there, a rotation, cannot clear because the
+  harness never rotates the bonded constellation (a bond names its members). Product or harness: product, a known limit
+  of the strict rule, not a different-validity-rule bug (payer and payee apply the same `verify_seal` with their own
+  convicted sets) and not a stale dossier. A relaxed payee rule (accept `q - c` votes for `c` convicted members, sound if at
+  most `f` members are faulty in all) was rejected: it would accept a seal without a quorum of members not convicted
+  (SPEC §3.6, defence in depth when the bound is broken) and would flip what `tests/test_seal_reinforcement.py` pins.
+  Mitigation (`Wallet.top_up_seals`, `tests/test_seal_topup.py`): a payer keeps a seal that lacks a member's vote and asks
+  the missing members again while the authorisation is live (at its next payment and in `release_expired_pledges`), so a
+  member that was only restarting adds its vote and the seal then survives a conviction. A member away for longer than the
+  authorisation lives still leaves the residual. Chaos on this head: `--bonds` seed 1:
+  `final-payment-failed` (a wallet refused its last payment: `refusing to equivocate: sigil is already bound to another
+  transition`, no pledge held). Attributed, not to the top-up: in the two kept runs with the harness diagnostic the only
+  trace on the coin is a single vote of the Byzantine member for an abandoned transition (no honest member holds a
+  binding), every such run had a `delayed_expiry:ValueError`, and the scenario reproduces deterministically without any
+  top-up (`tests/test_byzantine_late_vote.py`): the held requests are delivered after the pledge was released, the
+  `equivocate` member votes whatever the expiry, and `Wallet._bound_elsewhere` refuses the coin on that one report. A
+  lone vote can never form a seal, so this was safe but one faulty member could freeze a coin. **Partly resolved by SPEC §4
+  rule 3a** (see "Wallet rule 3a" below): a report of a transition the wallet itself released is set aside, under the same
+  charter, when the members that reported plus those that did not answer are at most `f`; every other report still blocks. The top-up is also limited to the
+  authorisation's life with no skew margin and to a held pledge or a completed transition (tests in
+  `tests/test_seal_topup.py`, `Interleavings`). Counts: the final rule 20 `--bonds` seed 1 runs (two in parallel): 0 `payment-undelivered`, 0 violations, 0 S6 entries, 2
+  `final-payment-failed` and one `bond-unclaimed` (not examined); earlier forms of the change 34 runs: 2
+  `final-payment-failed`; 10 control runs on the previous code: none. That is not enough to tell the rates apart; the combined mode seed 1 ten times: 0
+  `payment-undelivered`, 0 violations, 0 anomalies (`known:swap-unfinishable` in four). A control on the previous code
+  (`--bonds` seed 1 ten times) also had none, so **these counts do not show the mitigation changed the chaos rate**: the
+  event was 1 run in 12 before. The unit test shows the mechanism only.
+  **Wallet rule 3a (SPEC §4), the change that answers the late vote.** `Wallet._bound_elsewhere` sets a report aside only for a
+  transition the wallet itself released (`unpledge_if_unbound`: every member answered "not bound", and the authorisation had
+  expired with margin), under the charter that was current at the release, when the members that reported anything plus those
+  that did not answer are at most `f`; any other report, a contested record, a charter change since, or more than `f`
+  reports/silences blocks as before. Evidence: `tests/test_byzantine_late_vote.py` (the late vote no longer freezes the coin,
+  and a payment then completes; a save and load keep the record, a malformed record is forgotten; each case that must still
+  block: a live pledge, a transition with no record, a backup older than the authorisation, more than `f` reports, `f`
+  reports and one silent member, a second unrecorded transition, a release made under an earlier charter, a contested
+  record; a wrong record cannot hide a sealed transition; real witness objects with `f` Byzantine members at n = 4, 7 and 10
+  and late delivery never give two seals), and the wallet model (`MC_wallet_guard`, `_cli`, `_swap` hold; the three mutants and
+  the residual are caught). Chaos on this head: `--bonds` seed 1 twenty times, plain seed 3 twenty times and plain seeds 1 to
+  20 once: 0 violations, 0 uncertain (S6) entries, 0 `final-payment-failed`, 0 occurrences of "already bound to another
+  transition", and no `delayed_expiry:ValueError` in the twenty `--bonds` runs (the signature of the late vote before); the
+  only liveness entries were the known `swap-unfinishable` (8, 5 and 17 runs of the three groups). That is a negative result
+  from 60 runs against a rate of about 1 in 12 before: it is evidence, not proof, and the unit test is the mechanism. **Not
+  fixed by 3a:** a faulty member that answers STATUS with a binding or vote for a transition the wallet *never signed* still
+  blocked the coin, because a lone report of an unknown transition may come from an honest member bound by an authorisation the
+  wallet lost (SPEC §4 rule 3a, step 5). A report of a released transition after a rotation or succession also blocks, as does
+  `f` reports with one silent member.
+  **Wallet rule 3b (SPEC §4, §5.3), STATUS evidence.** A witness now returns, with a STATUS for a generation (`{sigil, gen}`),
+  the owner authorisation that bound each transition it shows there: the `bind` entry its record log has always held
+  (so no store schema or migration; a checkpointed record has no log and reports none, never an invented one). The wallet
+  verifies it as a witness would at binding. A report with valid evidence blocks as before; one whose evidence does not
+  verify is dropped and kept in `Wallet.false_reports` (proof of a faulty member); one with no evidence blocks by default and,
+  for a home the owner declares evidence-required (`cli evidence --require`, `Wallet.evidence_required`), is set aside under
+  rule 3a's count. The argument, with its assumptions, is in SPEC §4 rule 3b. Evidence: `tests/test_status_evidence.py`
+  (fabricated binding and vote, with none, bad-signature, wrong-tid, wrong-generation and another coin's evidence, no longer
+  freeze a coin and a payment completes; a genuine lost pledge still blocks in every posture, also with one honest member
+  bound among f fabricators for n = 4 and 7; invalid evidence is never counted; evidence-less blocks until required; replay
+  of a returned authorisation before and after a release; wire cases, an older-format reply, a Python store restarted and a
+  legacy record without a log), `tests/integration/chaos/test_chaos.py::StatusEvidence` (real Rust and Python daemons, a
+  Byzantine double that fabricates STATUS, a genuinely lost pledge on real daemons), Rust `tests/status_evidence.rs` (the
+  stored authorisation, restart, legacy record, bad `gen`, cap and scan bound), golden vectors regenerated with STATUS cases
+  (a binding, a released vote, contested candidates, an ADOPTed record, a checkpointed record, bad `gen`) and 17 wire cases
+  twin-compared, the differential fuzzer and the `witness_ops` fuzz checker (every returned authorisation is valid for what it
+  names), and the wallet model (`MC_wallet_evid*`, table above). **Residual, stated plainly:** at the default posture a faulty
+  member that claims "unavailable" still freezes the coin (an honest older witness has no evidence either), so closing the
+  freeze needs the owner to require evidence of a home once all of its members run the new build; an evidence-required home with
+  an honest member that has not been upgraded can have a live binding set aside (the wallet may then sign a second transition
+  while the first may still seal: no second seal, Lemma 1, but possibly neither completes until a death proof). The standby
+  members' STATUS (`bindings`, rule 3's check before releasing a pledge) carries no evidence and is unchanged.
+  Chaos on this head (real Rust and Python daemons, the Byzantine double now also `fabricate` / `fabricate_bad` in the default
+  modes, wallets with every home evidence-required): `--bonds` seed 1 twenty times, plain seed 3 twenty times and plain seeds 1
+  to 20 once: **0 violations, 0 uncertain (S6), 0 anomalies** in all 60 runs, no `final-payment-failed` and no "already bound
+  to another transition"; the only liveness entries were the known `swap-unfinishable` (36 entries in the seed 3 runs, 13
+  in seeds 1 to 20) and, in one `--bonds` run, `payment-undelivered` (`InvalidDossier: seal lacks a quorum of valid votes`, the
+  documented residual above). The seed 3 and seeds 1 to 20 logs hold 96 lines of a wallet dropping a report whose evidence did
+  not verify, so the fabricating member was really answering. Not a proof: a negative result from 60 runs.
+
+The honest reading: the hit is **not explained**. The windows that can lose a paid order in the product are covered and
+none loses one; the remaining candidates are outside what a one-machine unit sweep reaches (the concurrency of real
+desk and witness processes under network faults, TLS, Rust witnesses) or a one-off of the harness that the added detail
+will show if it returns.
+
+Observations of the modes that are not defects of the code under test (kept so they are not rediscovered):
+a wallet in a stamped constellation spends a stamp on every request to a witness, re-seals of a pending payment
+(the wallet's recovery) included, so a wallet whose pool ran dry cannot settle its pledges until it buys more
+(`pledge-unsettled` and `final-payment-failed` in stamps runs with an empty pool; the mode now tops the workload
+wallets up when the faults stop, as a user would, and reports the lowest pool as `pool-min-at-heal`); the
+client's `buy_stamps` prunes the wallet's history of spent payments, so a library user that still owes a payee a
+payment (the CLI writes the payment file first) must keep the dossier (`ChaosRun.kept`); a claimer killed after
+the auditors signed leaves an unfinished claim that blocks every different claim for 12 minutes (BOND-4), which is
+by design and which the mode shortens by moving the auditors' and claimers' clocks.
+
+They found twenty-three bugs (and a second round eight more, below), none of them a safety violation of the witness
 protocol; each was pinned as an expected failure, shown to fail on the old
 code, and now runs as a regression test.
 
@@ -725,6 +1037,12 @@ code, and now runs as a regression test.
 | chaos | a pledge released under §4 rule 3 came back after a succession (the committee had mirrored it) | rule 3 also asks every standby member (new `POST /v0/status` on standby members); the pledge stays and the wallet completes the transition |
 | chaos | a swap interrupted after its kill switches were released never settled | each party keeps the others' unlocks (`Wallet.cosign`); a kill switch already pledged to the same tid is re-signed; a settling transition is retried with the unlocks held |
 | chaos | a failed succession attempt fenced a minority and halted a live home | two-phase succession: `dead` in standby info is read first, SUCCEED sent only once a quorum agrees |
+| chaos | seed 1 often ended with `final-payment-failed`: a Python witness stopped voting for good once its write-ahead log had filled its small store volume (SQLite's 1000-page checkpoint threshold is 4 MiB; a checkpoint must grow the database file, so no space was left to ever shrink the log); a failed COMMIT could also leave the connection inside a transaction | the store checkpoints every 128 pages and rolls back whatever fails (`tests/test_store_full.py`: a full disk injected at every write point of SPEND, RELEASE, FREEZE, SETTLE and ADOPT; a 1 MiB tmpfs; `tests/integration/test_disk_full.py`: both daemons on a real tmpfs). The harness's store volumes are 8 MiB and a store that outgrew its volume is reported (`store-volume-exhausted`) |
+| chaos | seed 3 ended in about one run in seven with `payment-undelivered`, `final-payment-failed` or `pledge-unsettled`: a quorum seal that included a later-convicted member's vote lost its quorum and the payee refused it for good | `receive` asks the current members to vote the held binding again (`Wallet.reinforce_seals`; `tests/test_seal_reinforcement.py`) |
+| chaos | after a dead-man succession whose release was never mirrored, the record stayed CONTESTED and deep confirmation failed for good; the payer had dropped the death proof when it spent | the payer keeps the proof, bounded, and shows it again before paying (`Wallet.represent_releases`; `tests/test_represent_releases.py`) |
+| chaos | a contested record whose old candidate the proof had killed, with one unsealed candidate left, rejected every spend, so that payment never sealed (`pledge-unsettled`) | a witness binds to the lone survivor under the ADOPT rule (Python and Rust; SPEC §5.2; golden vectors) |
+| chaos | `S6-release-despite-prior-vote` (once in about 130 runs): a wallet freed a pledge although an honest witness had voted for the transition at a later charter version than the one the wallet used. **Pre-existing** (the deterministic stale-view test fails on be10176) and **the first fix was incomplete**: the charter refresh closed only the plain stale-registry case. Open until now: a refresh that fails, raises or is a no-op (it was swallowed); a rotation completing between the refresh and the sweep; a succession (the members are not frozen and the committee is fenced, so nothing showed the version was over); a record held CONTESTED (STATUS shows the candidate as `tid = contested` and no vote, so the pledge was freed under a candidate that could later be bound and voted). The original run's evidence was lost, so which path it took is **not proven**; the stale-charter and the contested path both fit | `unpledge_if_unbound` fails closed: the refresh must succeed or it errors out; every member and standby is asked `/v0/info` (`frozen`, `fenced`, already on the wire) and any that is retired, or that cannot say, keeps the pledge; a contested STATUS keeps it (`tests/test_pledge_release_currency.py`, 14 tests, 9 fail on be10176). A forged or older charter never changes the registry, and a lying member can only keep a pledge |
+| red team | a payee accepted a never-sealed transition: `Verifier._check_spend` did not require `seal.tid = tid` and `seal.sigil = s`, so a valid seal of T2 filed under the key `(s, T')` made `T'` acceptable (`tests/test_seal_redteam.py`; SPEC §6 rule 4). A payer double-spend against payees that do not deep-confirm (the default) | the validator refuses a seal for another sigil or transition. Python only: the Rust code has no holder verifier |
 
 Compaction (SPEC §5.7, §6.1) added `tests/test_compaction.py` (settlement, forged and
 partial certificates, the signer rules, forged checkpoint sets at ADOPT, a lying predecessor
@@ -766,6 +1084,97 @@ The last two chaos fixes make the code stricter than the models (rule 3 asks
 more members before releasing; succession asks before signing), so the
 verified properties still cover it.
 
+## 4d. Durability and validator-limit evidence (tests, not proofs)
+
+**Crash consistency of the Python store** (`tests/test_crash_sweep.py`, `tests/crash_sweep.py`,
+`tests/test_durability_platform.py`). For SPEND, RELEASE, FREEZE, SETTLE, ADOPT and stamp redemption a
+child process runs the operations against a SQLite connection that counts write statements (BEGIN, DELETE,
+INSERT, COMMIT) and calls `os._exit` just before or just after the K-th one, for every K and both phases
+(96 crash points: 12, 8, 4, 4, 4 statements for the first five scenarios and 16 for the stamp scenario,
+times two). The store is reopened and must be exactly the state before the interrupted operation (crash
+before COMMIT) or exactly the state after it (crash after COMMIT), compared with a deterministic baseline
+run; every answered vote must still be in STATUS and re-askable, a conflicting request must raise
+`Conflict` carrying that vote, and no `(sigil, gen)` may end with two tids. The stamp scenario pays with a
+valid stamp, replays it, pays with it for a conflicting request, pays with a forged stamp and then with a
+second valid one; after every crash the burn and the vote must be both present or both absent, a stamp
+never redeems twice, and a retry with the same stamp is served when the crash came first. A torn-WAL test
+truncates the write-ahead log at about 100 offsets around every commit frame and checks each prefix opens
+to the state after the last commit wholly inside it. The SPEND, SETTLE and stamp sweeps are also run on a
+store in the `journal_mode=DELETE`, `synchronous=EXTRA` fallback (`SIGIL_CRASH_JOURNAL=delete`). Nine
+in-memory mutants (`MUTANTS` in `crash_sweep.py`: records never persisted, answer before commit, a skipped
+release, freeze or settle write, ADOPT writing membership before records, a non-atomic batch, a stamp burned
+before the vote, a stamp burn never written) are each caught.
+
+**Crash consistency of the Rust store** (`rust/sigil-witness/tests/crash_sweep.rs`, `crash_sweep_init.rs`,
+`src/failpoint.rs`). Named failpoints, compiled in only with the non-default `failpoints` Cargo feature (a
+self dev-dependency, so `cargo test` and `clippy --all-targets` have them and `cargo build` does not),
+sit at every store write and commit: before and after a batch is queued, at the start of a commit, after
+each batch is inserted, immediately before and after `txn.commit()`, after the writer publishes
+durability, after the handler's wait, when a stamp is redeemed in memory, and at each step of `init-store`,
+`keygen` and the stamp-key sidecar. The sweep re-executes the test binary as a child that runs one golden
+script from `tests/vectors.json` (rotation, compaction, succession, gossip, limits and stamps: 16
+witnesses under test, covering SPEND, RELEASE, FREEZE, SETTLE, ADOPT, rotation and succession steps,
+standby operations and stamp redemption) through the real routers and aborts the process at the N-th hit
+of a failpoint, for every point. Three crash models: **kill** (process abort; the OS keeps what was
+written), **lose** (a `StorageBackend` wrapper holds redb's writes until `sync_data`, and at the crash drops
+everything not synced: a power cut) and **random** (as lose, but a seeded, partly torn, 512-byte-granular
+subset of the unsynced writes survives; two seeds). redb 2.6 here commits in one phase: the new commit slot
+is chosen by checksum, so a crash inside the commit leaves the previous slot valid, and an `fdatasync` per
+commit (macOS: `F_FULLFSYNC` through `File::sync_data`) makes it durable; lose and random mimic exactly that
+contract, with failpoints also inside the backend (`backend:write`, `before_sync`, `after_sync`). After
+each crash the store is reopened and must (1) equal the fold of the first K whole submitted batches (no
+partial multi-row update, nothing out of order), (2) have K at least the sequence number of the last reply
+the client received (no answered vote lost, so no reply before durability), (3) accept the rest of the
+script with the reference's answers, and (4) end equal to an uninterrupted run. Result: kill 1,078 crash
+points over the 16 witnesses, lose 1,027 over 6 (one per script), random 2,054 (two seeds), all legal
+(about 300 s on one core for the three sweeps; `SIGIL_CRASH_FULL=1` runs lose and random over every
+witness). `init-store` (witness, stamps, adopt, standby, standby with wait) and `keygen` are crashed at
+103 points plus the keygen points through the real binary: the store is built in a temporary path and renamed,
+the directory is flushed, and every outcome is either no store (refused, rerun) or a complete one. Eight
+mutants are each caught: `reply_before_commit` (the handler skips the wait), `nopersist_records`,
+`none_durability` (`Durability::None`), `skip_fsync` (sync is a no-op, lose model: redb reports a corrupt file),
+`two_txns` (a batch split in two transactions), `skip_freeze_write`, `stamp_split` (burn in its own batch
+before the vote) and `stamp_not_persisted`; the init sweep catches `init_in_place` and `key_not_atomic`
+(key written in place). `release_build_has_no_failpoints` builds the daemon without the feature and
+fails if any failpoint name or `SIGIL_FP_` is in the binary. Audit result: no handler answers before the
+commit is durable (every wire handler waits for the last queued sequence); only `GET /v0/info`, `/v0/charters`
+and `/v0/proofs` read memory without waiting, and they carry no votes. The sweep found, and both
+implementations now fix, a stamp burned in a separate commit from the vote it paid for (a crash between
+them burned the stamp without serving the request), and key and sidecar files with no directory flush or
+a half-written window.
+
+**The stamp promise.** At most once: a stamp is burned in the same transaction as the vote it pays for (or
+alone when the request is refused: a refused request still pays, docs/WIRE.md), so it can never be redeemed
+twice across a crash and a crash before the commit leaves it unspent for a retry with the same stamp. It is
+not exactly once: a stamp whose reply is lost, or whose request was refused, is gone (the wallet spends
+stamps before sending).
+
+**SIGKILL bursts against the real binaries** (`tests/integration/test_crash_burst.py`). The Rust
+`sigil-witness` and the Python `witnessd` are each SIGKILLed at a random moment during eight
+concurrent threads sending two conflicting SPENDs per sigil, restarted on the same store, for several
+seeds and kill cycles (`SIGIL_CRASH_SEEDS`, `SIGIL_CRASH_CYCLES`). Every vote a client received must
+still be in STATUS byte for byte, and asking again yields exactly one vote per sigil. This sharpens
+the chaos harness's S5 (which kills on a schedule under a wallet workload). The Python `nopersist`
+mutant is caught by default; the Rust `nopersist` and `noawait` (reply before commit) mutants with
+`SIGIL_CHAOS_RUST_MUTANTS=1`.
+
+**What this does not establish.** Kill sweeps leave the operating system's page cache intact; the
+lose and random models are an emulation of the storage contract, not a drive: they show that redb and
+SQLite are used correctly given honest `fsync` semantics, not that a filesystem or drive honours them.
+The Python torn-WAL test emulates losing an unsynced tail. SQLite is not run on a lossy file layer;
+its durability rests on `journal_mode=WAL` with `synchronous=FULL` (or the DELETE and EXTRA fallback),
+which `sigil/durability.py` now reads back at open and refuses to start without. macOS: the code issues
+`F_FULLFSYNC` (Python `fcntl`, redb through std) and sets `PRAGMA fullfsync`, but this was tested only
+with mocked `sys.platform` and `fcntl`, never on a Mac; production witnesses are Linux only
+(docs/OPERATOR_TESTNET.md). Multi-witness behaviour is not swept.
+
+**Validator limits** (`tests/test_validator_limits.py`, `tests/test_fuzz_validate.py`): each limit in
+docs/V1_SCOPE.md 5.1 is checked on real dossiers (and that it fires before signature work), and
+adversarial shapes run on synthetic dossiers with real ids: a 960-node wide diamond (32**30 paths) is
+verified once per node, a chain past Python's recursion limit is walked iteratively, duplicated
+references and a 100,000-deep nested body give `InvalidDossier`. The fuzzer now also inflates
+dossiers (many inputs, outputs, votes, junk transitions, charter chains) under tight limits.
+
 ## 5. What is **not** verified (the honest gaps)
 
 The results above concern the **witness protocol and its abstract model** under
@@ -784,7 +1193,7 @@ The results above concern the **witness protocol and its abstract model** under
   found by a targeted test, not by a model). `select`/change computation,
   `issue`/`mint`, stamps, the HTTP `RemoteNetwork` and multi-parcel
   bookkeeping are only covered by the existing unit tests.
-* **Swaps between two processes.** `swap.atomic_swap` runs both parties in one
+* **Swaps between two processes** (experimental, excluded from v1; `atomic_swap` warns). `swap.atomic_swap` runs both parties in one
   process. A real exchange also needs: checking exactly which of our inputs a
   proposed body consumes and that our change comes back (`_pays` checks only
   that we are paid); getting the counter-party's unlocks *before* releasing
@@ -798,8 +1207,9 @@ The results above concern the **witness protocol and its abstract model** under
   proof replaces them with opaque identifiers. (`mypy` on the core modules
   surfaces only `Optional`-narrowing noise, no new finding.)
 * **Persistence / durability** (`sigil/store.py`): the SPEC §5 "durable before
-  you answer" requirement is inspected by hand, not model-checked; crash/restart
-  interleavings and SQLite semantics are not verified.
+  you answer" requirement is inspected by hand and tested (§4d: crash injection at
+  every write point, SIGKILL bursts), not model-checked; SQLite and redb semantics
+  and the disk's honouring of fsync are assumed, not verified.
 * **Networking, the server, concurrency** (`sigil/server.py`, `sigil/gossip.py`,
   `witnessd.py`, the testnet): out of scope. The models deliver messages
   atomically as honest-witness actions.
@@ -820,8 +1230,8 @@ properties hold on small instances (machine-checked, with mutation tests); the
 real witness code refines the proved model on non-rotation schedules (tested);
 two concrete safety-relevant bugs in the reference witness were found,
 reproduced and fixed, with the fixed ADOPT model-checked; and the wallet's
-pledge discipline is model-checked and conformance-tested, with ten open
-wallet bugs reproduced (§4b).
+pledge discipline is model-checked and conformance-tested, with ten wallet
+bugs reproduced and fixed (§4b).
 
 ---
 
@@ -851,6 +1261,8 @@ SIGIL_CONFORMANCE_SEEDS=120 SIGIL_CONFORMANCE_STEPS=150 \
 # the wallet: conformance of the real Wallet, and the open bugs (expected failures)
 python -m unittest tests.test_wallet_conformance tests.test_wallet_findings
 SIGIL_WALLET_SEEDS=80 SIGIL_WALLET_STEPS=80 python -m unittest tests.test_wallet_conformance
+
+python3 -m unittest tests.test_crash_sweep tests.test_validator_limits
 
 # integration suites on real processes (needs the Rust binary; ~20 min with the 180 s soak):
 cargo build --release --locked --manifest-path rust/Cargo.toml
