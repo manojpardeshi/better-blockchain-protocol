@@ -79,7 +79,7 @@ class Config:
     sizes: list = field(default_factory=lambda: [4, 4])   # witnesses per constellation
     kinds: str = "mixed"            # mixed | rust | python
     byz: int = 0                    # Byzantine witnesses in constellation 0
-    byz_modes: str = "equivocate,lie,withhold,garbage"
+    byz_modes: str = "equivocate,lie,withhold,garbage,fabricate,fabricate_bad"
     byz_other: int = 0              # Byzantine witnesses in each other constellation (<= f)
     byz_standby: int = 0            # Byzantine standby members in constellation 0's committee
     byz_standby_modes: str = "ackonly,lie,signany,junksnap,norelease"
@@ -124,7 +124,7 @@ class Config:
         cfg = cls(seed=seed, sizes=sizes, kinds=r.choice(["mixed", "mixed", "mixed", "rust", "python"]),
                   # Every Byzantine witness may also answer garbage (still drawn, so the other
                   # choices of a seed stay what they were when garbage was a third of the runs).
-                  byz_modes=r.choice(["equivocate,lie,withhold,garbage"] * 3),
+                  byz_modes=r.choice(["equivocate,lie,withhold,garbage,fabricate,fabricate_bad"] * 3),
                   committee=r.random() < 0.7, rotation=r.random() < 0.6, succession=r.random() < 0.5,
                   skew=r.choice(["none", "within", "within", "beyond_f"]),
                   byz=r.choice([0, 0, 1]), byz_other=r.choice([0, 0, 1]),
