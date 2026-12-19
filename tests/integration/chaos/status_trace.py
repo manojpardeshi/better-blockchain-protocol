@@ -39,10 +39,10 @@ class ReleaseTraceNetwork(RemoteNetwork):
     def _trace(self, client, role):
         status = client.status
 
-        def traced(sigil):
+        def traced(sigil, *at):   # ``at``: the optional generation of a STATUS with evidence
             active = getattr(self._capture, "active", None)
-            if active is None or sigil != active[0] or active[1] is None:
-                return status(sigil)
+            if at or active is None or sigil != active[0] or active[1] is None:
+                return status(sigil, *at)
             _, (gen, tid, _expires), summary = active
             # A charter supports up to 128 members and 128 standby members.
             # The directory may also list retired or duplicate addresses.

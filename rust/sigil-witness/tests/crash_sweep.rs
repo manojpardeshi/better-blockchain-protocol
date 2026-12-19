@@ -297,7 +297,7 @@ impl Who {
             Member::W(w) => match op {
                 "spend" => w.spend(&a[0]),
                 "release" => w.release(&a[0], &a[1]),
-                "status" => w.status(&a[0]),
+                "status" => w.status_at(&a[0], a.get(1)),
                 "heartbeat" => w.heartbeat(&a[0]),
                 "freeze" => w.freeze_with(&a[0], a.get(1)),
                 "adopt" => w.adopt_with(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3)),
@@ -352,7 +352,13 @@ impl Who {
                 "release",
                 o(vec![("sigil", a[0].clone()), ("proof", a[1].clone())]),
             ),
-            (Member::W(_), "status") => ("status", o(vec![("sigil", a[0].clone())])),
+            (Member::W(_), "status") => {
+                let mut body = vec![("sigil", a[0].clone())];
+                if let Some(g) = a.get(1) {
+                    body.push(("gen", g.clone()));
+                }
+                ("status", o(body))
+            }
             (Member::W(_), "heartbeat") => ("heartbeat", o(vec![("challenge", a[0].clone())])),
             (Member::W(_), "freeze") => (
                 "freeze",

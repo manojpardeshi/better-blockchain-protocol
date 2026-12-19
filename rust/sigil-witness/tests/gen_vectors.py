@@ -460,6 +460,8 @@ def witness_script():
     run("spend", 1700000005, r1)                       # same vote again (time unchanged)
     run("spend", 1700000006, r1b)                      # conflict, carries the first vote
     run("status", 1700000007, s1)
+    run("status", 1700000007, s1, 0)                   # SPEC 5.3: with evidence, the stored authorisation of r1
+    run("status", 1700000007, s1, 1)                   # nothing reported at gen 1
     # A two-input transition whose other input (in Y) is sealed elsewhere: dead, so releasable.
     p2 = {"home": X, "lock": locks.sig(owner.pk), "salt": "02" * 16}
     s2 = model.sigil_of(p2)
@@ -479,6 +481,8 @@ def witness_script():
     r4, _, _ = spend_req(p2, [[s2, 1]], [owner], memo="gen1")
     run("spend", 1700000015, r4)                       # vote at gen 1
     run("status", 1700000016, s2)
+    run("status", 1700000016, s2, 0)                   # the released binding's vote keeps its evidence
+    run("status", 1700000016, s2, 1)                   # the current binding at gen 1
     # gen skipping, expiry, time locks, hash locks, multisig, equivocation locks
     p5 = {"home": X, "lock": locks.sig(owner.pk), "salt": "05" * 16}
     s5 = model.sigil_of(p5)
@@ -525,6 +529,11 @@ def witness_script():
     run("spend", 1700000043, spend_req(pc, [[sc, 0]], [owner], hx={"x": [1.5, 1e16, -0.0, 5e-324, "\u00e9\U0001f600", {"b": 1, "a": None}]})[0])
     run("spend", 1700000041, good)
     run("status", 1700000042, "unknown")
+    run("status", 1700000042, "unknown", 0)
+    for bad_gen in (-1, 1 << 62, "0", True, 1.5, [0], {"g": 0}, None):   # null counts as no gen; the rest are bad requests
+        run("status", 1700000042, s1, bad_gen)
+    run("status", 1700000042, [s1], 0)                 # unhashable sigil
+    run("status", 1700000042, p7["salt"], 0)           # a sigil with no record
     return {"registry": {X: chainX, Y: chainY}, "cid": X, "key_py_seed": "sigil-vector-400".encode().hex(), "steps": steps}
 
 
@@ -765,6 +774,8 @@ def rotation_script():
     for s in (sA, sB, sC, xC, sD, xD, sF, sG, "unknown"):
         sc.run("n1", "record", 1700000303, s)
     sc.run("n1", "spend", 1700000310, req(TA, sA, pA))          # inherited binding: votes under v1
+    sc.run("n1", "status", 1700000310, sA, 0)                   # the evidence travelled with the binding (ADOPT)
+    sc.run("n1", "status", 1700000310, sC, 0)
     sc.run("n1", "spend", 1700000311, req(TB1, sB, pB))         # contested: conflict
     sc.run("n1", "spend", 1700000312, req(hdr([(sB, 1)], "b3"), sB, pB))  # contested: release first
     sc.run("n1", "spend", 1700000313, req(Ta, sD, pD))          # regression 1: Ta is never sealed at (sD,0)
@@ -785,6 +796,9 @@ def rotation_script():
     sc.run("n1", "spend", 1700000327, req(TgH, sH, pH))
     sc.run("n1", "spend", 1700000328, req(TaH, sH, pH))
     sc.run("n1", "record", 1700000329, sL)                     # L: contested, TL0 and TL1 the candidates
+    sc.run("n1", "status", 1700000329, sL, 0)                  # evidence per candidate, whatever its generation
+    sc.run("n1", "status", 1700000329, sL, 1)
+    sc.run("n1", "status", 1700000329, sL)                     # no gen: the plain reply, no evidence
     sc.run("n1", "spend", 1700000330, req(TL1, sL, pL))         # contested: no vote
     sc.run("n1", "release", 1700000331, sL, {"kind": "votes", "sigil": xL, "gen": 0, "parcel": tgt(pxL),
                                               "votes": seal_yL["votes"][:1]})   # below quorum: refused
@@ -794,6 +808,7 @@ def rotation_script():
     sc.run("n1", "spend", 1700000335, req(TL1, sL, pL))         # votes TL1
     sc.run("n1", "release", 1700000336, sL, dpL)                # nothing left to release
     sc.run("n1", "record", 1700000337, sM)                     # M: contested, TM0 and TM1 the candidates
+    sc.run("n1", "status", 1700000337, sM, 0)                  # two candidates at one generation
     sc.run("n1", "release", 1700000338, sM, dpM)                # TM0 dead; TM1 alone, but not the top of the evidence
     sc.run("n1", "record", 1700000339, sM)                     # still contested, TM1 the candidate
     sc.run("n1", "spend", 1700000340, req(TM1, sM, pM))         # no vote
@@ -1498,6 +1513,8 @@ def compaction_script():
         call(i, "settle", cert(TY, [(pY, seal_Y)]))            # x0 settles a binding it never saw
     sc.run("x0", "record", t[0], sA)
     sc.run("x0", "record", t[0], sY)
+    sc.run("x0", "status", t[0], sA, 0)                        # a settled record keeps its log: evidence
+    sc.run("x0", "status", t[0], sY, 0)                        # settled without ever binding: evidence unavailable
     sc.run("x0", "spend", t[0] + 1, req(TA, sA, pA))           # the vote it holds
     sc.run("x0", "spend", t[0] + 2, req(hdr([(sA, 0)], "a2"), sA, pA))   # conflict
     sc.run("x0", "spend", t[0] + 3, req(hdr([(sA, 1)], "a3"), sA, pA))   # conflict (another tid)
@@ -1542,6 +1559,8 @@ def compaction_script():
     sc.run("a0", "settle", t[0] + 7, cert(TL, [(pL, seal_L)]))   # a v0 seal: not X's current version
     sc.run("a0", "settle", t[0] + 7, cert(hdr([(sA, 0)], "a2"), [(pA, seal_A)]))  # never rebinds (a checkpointed sigil)
     sc.run("a0", "status", t[0] + 8, sA)
+    sc.run("a0", "status", t[0] + 8, sA, 0)                    # checkpointed: no log, evidence unavailable
+    sc.run("a0", "status", t[0] + 8, sL, 0)                    # the binding it inherited, with its evidence
     sc.run("a0", "settled_records", t[0] + 9)
     # The extension rule at the next FREEZE.
     nxt2 = charter_body("cmp", 2, [kp(1420).pk], charter_hash(nxt))

@@ -351,6 +351,18 @@ def cmd_trust(args):
     return {"trusted": sorted(w.policy.trusted)}
 
 
+def cmd_evidence(args):
+    """Set which homes the wallet requires STATUS evidence of (SPEC §4 rule 3b, ``Wallet.evidence_required``)."""
+    w = _load(args, local=True)
+    for cid in args.require:
+        w.evidence_required.add(cid)
+    for cid in args.allow_missing:
+        w.evidence_required.discard(cid)
+    if args.require or args.allow_missing:
+        wallet_store.save(w, args.wallet)
+    return {"evidence_required": sorted(w.evidence_required)}
+
+
 # --- buy-stamps (stamp desks: docs/design/PAID_STAMPS.md) --------------------------------------
 def cmd_buy_stamps(args):
     """Pay every stamp-selling witness's desk with one payment (``sigil/stampdesk_client.py`` has the logic)."""
@@ -870,7 +882,7 @@ def cmd_exposure(args):
 
 
 STATE_CHANGING = {"address", "bond-address", "unbond", "issue", "mint", "pay", "recover-payment", "receive", "trust", "buy-stamps",
-                  "encrypt-keys", "change-passphrase", "backup", "gossip", "bonds", "claim-bond", "exposure"}
+                  "encrypt-keys", "change-passphrase", "backup", "gossip", "bonds", "claim-bond", "exposure", "evidence"}
 
 
 def parser() -> argparse.ArgumentParser:
@@ -918,6 +930,13 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("payment"); s.add_argument("--deep", action="store_true")
     s = sub.add_parser("export-dossier"); s.set_defaults(fn=cmd_export_dossier)
     s = sub.add_parser("trust"); s.set_defaults(fn=cmd_trust); s.add_argument("cid")
+    s = sub.add_parser("evidence", help="require STATUS evidence of a constellation (SPEC 4 rule 3b): only once every one of its "
+                       "members runs a build that returns it; with no option, print the constellations required")
+    s.set_defaults(fn=cmd_evidence)
+    s.add_argument("--require", action="append", default=[], metavar="CID",
+                   help="set aside a report of a binding that carries no evidence, under rule 3a's count")
+    s.add_argument("--allow-missing", action="append", default=[], metavar="CID",
+                   help="stop requiring evidence of this constellation (an evidence-less report blocks again)")
     s = sub.add_parser("buy-stamps"); s.set_defaults(fn=cmd_buy_stamps)
     s.add_argument("cid"); s.add_argument("count", type=int)
     s.add_argument("--max-price", type=int, help="most to pay each desk in total (default: advertised price x count)")

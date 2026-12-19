@@ -5,6 +5,7 @@ here: building transitions, gathering seals, validating what you receive,
 and recovering parcels from failed multi-party transitions.
 """
 
+import logging
 import secrets
 import time
 from collections import OrderedDict, defaultdict
@@ -18,7 +19,9 @@ from .network import Network
 from .proofs import proves_dead, verify_ack, verify_equivocation, verify_seal, verify_vote
 from .stamps import buy_stamp
 from .validate import Dossier, InvalidDossier, TrustPolicy, Verifier, check_transfer_values
-from .witness import CONTESTED, MAX_GEN, Conflict, Rejected
+from .witness import CONTESTED, MAX_GEN, Conflict, Rejected, authorises
+
+log = logging.getLogger(__name__)
 
 
 class SealFailed(Exception):
@@ -123,12 +126,35 @@ def find_death_proof(network: Network, header: dict, tid: str, parcels: dict) ->
     return None
 
 
-def _status(w, sigil: str) -> dict | None:
-    """A witness's STATUS for ``sigil``, or None if it could not be asked."""
+def _status(w, sigil: str, gen: int | None = None) -> dict | None:
+    """A witness's STATUS for ``sigil``, or None if it could not be asked. With ``gen`` it asks for
+    the evidence at that generation too (SPEC §5.3); a witness object that takes no ``gen`` (an
+    older implementation, a test stub) is asked the plain question and returns no ``auths``."""
     try:
-        return w.status(sigil)
+        if gen is None:
+            return w.status(sigil)
+        try:
+            return w.status(sigil, gen)
+        except TypeError:
+            return w.status(sigil)
     except Rejected:
         return None
+
+
+def verify_status_auth(sigil: str, gen: int, tid: str, entry) -> bool:
+    """Is ``entry`` (one ``auths`` item of a STATUS reply) a valid owner authorisation of
+    ``(sigil, gen, tid)``? It must be the authorisation a witness would have bound on (SPEC §5.1
+    step 3, checked as a holder re-check, ``now`` null): ``sigil({home, lock, salt}) = sigil``,
+    ``sigil`` occurs once in the header at ``gen``, ``tid`` is the header's, and the unlock satisfies the
+    lock with signatures over ``{sigil, tid, expires}``. No size limit: ADOPT keeps a verified entry of
+    any size (SPEC §5), so an honest member's evidence may exceed what SPEND accepts, and rejecting
+    it would treat an honest report as a forged one; the reply cap bounds what we read."""
+    try:
+        if entry.get("gen") != gen or entry.get("tid") != tid:
+            return False
+        return authorises(sigil, entry["auth"]) == (gen, tid)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 class Wallet:
@@ -199,6 +225,12 @@ class Wallet:
         # released (SPEC §4 rule 3), with the home's charter at that moment. Only these may be
         # outvoted by a short report in ``_bound_elsewhere``; forgetting one is the safe direction.
         self.released: OrderedDict[str, dict] = OrderedDict()
+        # Homes whose members are all known to serve STATUS evidence (SPEC §4 rule 3b): a report of a
+        # binding or vote that carries none is then set aside under the same count as rule 3a. Off by
+        # default: until every member of a home is upgraded, an honest member may have none.
+        self.evidence_required: set[str] = set()
+        # Reports a member made that its own evidence disproves (bounded, newest last, memory only).
+        self.false_reports: list[dict] = []
         # Called after every authorisation, before any witness sees it: save the
         # wallet here so a crash can never forget a pledge (wallet_store.save).
         self.on_pledge = on_pledge
@@ -391,9 +423,10 @@ class Wallet:
         except (Rejected, OSError):
             return None
 
-    def _status(self, w, sigil: str) -> dict | None:
-        """STATUS of ``sigil`` from ``w`` (None if it could not be asked); its votes are noted."""
-        st = _status(w, sigil)
+    def _status(self, w, sigil: str, gen: int | None = None) -> dict | None:
+        """STATUS of ``sigil`` from ``w`` (None if it could not be asked); its votes are noted.
+        With ``gen`` the reply also carries the evidence at that generation (SPEC §5.3)."""
+        st = _status(w, sigil, gen)
         if st is not None:
             self.note_votes(st.get("votes"), sigil=sigil)  # a witness shows votes for what was asked, nothing else
         return st
@@ -926,49 +959,79 @@ class Wallet:
             if not rec:
                 del self.released[sigil]
 
+    FALSE_REPORTS_KEPT = 64
+
+    def _note_false_report(self, w, sigil: str, gen: int, tid: str, why: str) -> None:
+        """Keep (and log) a member's report that its own evidence disproves: a proof it is faulty."""
+        rec = {"witness": w.pk, "sigil": sigil, "gen": gen, "tid": tid, "why": why}
+        if rec not in self.false_reports:
+            self.false_reports.append(rec)
+            del self.false_reports[:-self.FALSE_REPORTS_KEPT]
+            log.warning("witness %s reported %s at gen %d for %s with %s", w.pk[:12], sigil[:12], gen, tid[:12], why)
+
     def _bound_elsewhere(self, h: dict, tid: str) -> bool:
         """Is our coin bound, at our generation, to a transition other than ``tid``? (SPEC §4 rule 3)
 
-        Asked when we hold no pledge for it (a pledge lost in a crash, a backup, a release). Any
-        report of a binding or vote for another transition blocks, with one exception. A report of
-        a transition we released ourselves (``unpledge_if_unbound``: its authorisation had expired
-        with margin and every member answered "not bound") is set aside when all of these hold:
-        the home's charter is the one the release was made under (a rotation or succession can hand
-        the binding to new members); every reported transition is such a released one; and the
-        members that reported anything, plus the members that did not answer, number at most f.
-        No honest member can newly bind a released transition, so the reports are then from faulty
-        members, at most f of them, and they cannot make a seal alone (SPEC §4 rule 3). A report of
-        a transition we have no record of, a contested record, or more than f reports/silences
-        blocks as before: the binding may be honest and the transition may still seal.
+        Asked when we hold no pledge for it (a pledge lost in a crash, a backup, a release). Every
+        report of a binding or vote for another transition is classified by the evidence the member
+        returns with it (SPEC §4 rule 3b): *valid* (an owner authorisation of exactly that
+        ``(sigil, gen, tid)``: a real authorisation exists, the member may be honest), *invalid* (it
+        names evidence that does not verify: proof the member is faulty, so the report counts for
+        nothing and is kept in ``false_reports``), or *none*. A valid report blocks, and so does one
+        with none unless the home is in ``evidence_required``. Two kinds of report are set aside
+        (rule 3a): one of a transition we released ourselves (``unpledge_if_unbound``: its
+        authorisation had expired with margin and every member answered "not bound") when the home's
+        charter is the one the release was made under, and, for a required home, one with no
+        evidence. Set-aside reports are honoured only when every report is of one of these kinds
+        and the members that made them, plus the members that did not answer, number at most f: no
+        honest member holds a released transition, a sealed one has more than f honest voters that
+        all show it, and an honest member holding any other binding returns its evidence (a valid
+        report, which blocks). A contested record blocks unless it is disproved or, for a required
+        home, has no evidence at all.
         """
         s, g = h["sigil"], h["gen"]
         home = h["parcel"]["home"]
-        reporters: set = set()
-        others: set = set()
+        required = home in self.evidence_required
+        charter = self.network.registry.latest(home)
+        here = charter_hash(charter) if charter is not None else None
+        released = self.released.get(s, {}).get(g, {})
         answered: set = set()
+        set_aside: set = set()
         for w in self.network.all_witnesses(home):
-            st = None if w.pk in self.network.down else self._status(w, s)
+            st = None if w.pk in self.network.down else self._status(w, s, g)
             if st is None:
                 continue
             answered.add(w.pk)
-            seen = set()
+            claims = [a for a in (st.get("auths") or []) if isinstance(a, dict)]
+            seen = []
             if st["gen"] == g and st["tid"] not in (None, tid):
-                seen.add(st["tid"])
-            seen |= {v["tid"] for v in st["votes"] if v["gen"] == g and v["tid"] != tid}
-            if seen:
-                reporters.add(w.pk)
-                others |= seen
-        if not reporters:
+                seen.append(st["tid"])
+            seen += [v["tid"] for v in st["votes"] if v["gen"] == g and v["tid"] != tid and v["tid"] not in seen]
+            for x in seen:
+                if x == CONTESTED:   # candidates, of any generation, each with its own evidence
+                    mine = [a for a in claims if a.get("tid") != CONTESTED]
+                    ok = any(verify_status_auth(s, a.get("gen"), a.get("tid"), a) for a in mine)
+                    if mine and not ok:
+                        self._note_false_report(w, s, g, x, "no valid authorisation for any candidate")
+                        continue
+                else:
+                    mine = [a for a in claims if a.get("tid") == x and a.get("gen") == g]
+                    ok = any(verify_status_auth(s, g, x, a) for a in mine)
+                    if mine and not ok:
+                        self._note_false_report(w, s, g, x, "an authorisation that does not verify")
+                        continue
+                if charter is None:
+                    return True
+                if x != CONTESTED and released.get(x) == here:
+                    set_aside.add(w.pk)           # rule 3a: a released transition
+                elif ok or not required:
+                    return True                   # a real authorisation, or no evidence where it is not required
+                else:
+                    set_aside.add(w.pk)           # rule 3b: no evidence where it is required
+        if not set_aside:
             return False
-        charter = self.network.registry.latest(home)
-        if charter is None or CONTESTED in others:
-            return True
-        here = charter_hash(charter)
-        released = self.released.get(s, {}).get(g, {})
-        if any(released.get(t) != here for t in others):
-            return True
         silent = set(charter["witnesses"]) - answered
-        return len(reporters) + len(silent) > faults(len(charter["witnesses"]))
+        return len(set_aside) + len(silent) > faults(len(charter["witnesses"]))
 
     def seal(self, header: dict, body: dict, unlocks: dict, only=None) -> list:
         """Seal the inputs of a transition (all of them, or the sigils in ``only``)."""

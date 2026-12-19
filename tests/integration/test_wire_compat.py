@@ -314,6 +314,14 @@ class WireCompatTests(unittest.TestCase):
         r.send("status unknown", P, W, "/v0/status", {"sigil": "00" * 32}, expect=200)
         r.send("status non-hex", P, W, "/v0/status", {"sigil": "x"})
         r.send("status extra fields", P, W, "/v0/status", {"sigil": s0, "more": [1, 2]})
+        # STATUS with evidence (SPEC 5.3): the stored authorisation, none at another generation, bad gens.
+        r.send("status with gen, bound", P, W, "/v0/status", {"sigil": s0, "gen": 0}, expect=200)
+        r.send("status with gen, other generation", P, W, "/v0/status", {"sigil": s0, "gen": 1}, expect=200)
+        r.send("status with gen, unknown", P, W, "/v0/status", {"sigil": "00" * 32, "gen": 0}, expect=200)
+        r.send("status with null gen", P, W, "/v0/status", {"sigil": s0, "gen": None}, expect=200)
+        for bad in (-1, 1 << 62, "0", True, 1.5, [0], {"g": 0}, 2 ** 70):
+            r.send(f"status with gen {bad!r:.12}", P, W, "/v0/status", {"sigil": s0, "gen": bad}, expect=400)
+        r.send("status with gen, non-hex sigil", P, W, "/v0/status", {"sigil": "x", "gen": 0})
         # --- RELEASE: a swap whose other input was sealed elsewhere (a valid death proof).
         pa, sa = self.parcel("01" * 16)
         px, sx = self.parcel("02" * 16)
@@ -333,6 +341,9 @@ class WireCompatTests(unittest.TestCase):
         r.send("release valid", P, W, "/v0/release", {"sigil": sa, "proof": dp}, expect=200)
         r.send("release again", P, W, "/v0/release", {"sigil": sa, "proof": dp})
         r.send("status after release", P, W, "/v0/status", {"sigil": sa}, expect=200)
+        r.send("status with gen after release (the released vote keeps its evidence)", P, W, "/v0/status",
+               {"sigil": sa, "gen": 0}, expect=200)
+        r.send("status with gen after release, current binding", P, W, "/v0/status", {"sigil": sa, "gen": 1}, expect=200)
         r.send("spend at gen 1 after release", P, W, "/v0/spend",
                {"request": self.req(self.hdr([(sa, 1)], "5"), sa, pa)}, expect=200)
         # --- SETTLE (SPEC 5.7): a binding sealed by three members, then settled.
@@ -359,6 +370,7 @@ class WireCompatTests(unittest.TestCase):
                expect=409)
         r.send("release settled", P, W, "/v0/release", {"sigil": sz, "proof": dp}, expect=403)
         r.send("status settled", P, W, "/v0/status", {"sigil": sz}, expect=200)
+        r.send("status settled with gen", P, W, "/v0/status", {"sigil": sz, "gen": 0}, expect=200)
         r.send("settled list", P, W, "/v0/settled", {}, headers=tok, expect=200)
         r.send("standby settled list", SB, S, "/v0/settled", {}, headers=tok, expect=200)
         # --- HEARTBEAT
@@ -457,6 +469,7 @@ class WireCompatTests(unittest.TestCase):
         r.send("adopt retried", AD, W, "/v0/adopt", {"constellation": cid, "version": 1, "snapshots": []}, headers=tok, expect=200)
         r.send("adopt other version", AD, W, "/v0/adopt", {"constellation": cid, "version": 2, "snapshots": []}, headers=tok)
         r.send("adopt inherited status", AD, W, "/v0/status", {"sigil": s0})
+        r.send("adopt inherited status with gen (the evidence travelled)", AD, W, "/v0/status", {"sigil": s0, "gen": 0})
         r.send("adopt conflicting spend", AD, W, "/v0/spend", {"request": self.req(T2, s0, p0)}, expect=409)
         # --- STANDBY calls
         hc = self.s["cid"]

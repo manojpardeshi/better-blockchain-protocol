@@ -357,7 +357,7 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
         let got = match s(step, "op") {
             "spend" => w.spend(&a[0]).0,
             "release" => w.release(&a[0], &a[1]).0,
-            "status" => w.status(&a[0]).0,
+            "status" => w.status_at(&a[0], a.get(1)).0,
             "heartbeat" => w.heartbeat(&a[0]).0,
             "freeze" => w.freeze_with(&a[0], a.get(1)).0,
             "adopt" => {
@@ -471,7 +471,7 @@ fn witness_script_matches_reference() {
         let (got, _) = match s(step, "op") {
             "spend" => w.spend(&args[0]),
             "release" => w.release(&args[0], &args[1]),
-            "status" => w.status(&args[0]),
+            "status" => w.status_at(&args[0], args.get(1)),
             op => panic!("unknown op {op}"),
         };
         let want = step.get("expect").unwrap();

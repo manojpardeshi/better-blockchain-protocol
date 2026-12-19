@@ -53,6 +53,25 @@
 (*                     answers claims every other tid).  RecordCheck FALSE   *)
 (*                     and GuardMargin > f are mutations.  Probe = track the *)
 (*                     ghost flags GuardSound / GuardNoLive below.           *)
+(*   EvidenceCheck     TRUE = the STATUS evidence of SPEC 5.3 and rule 3b: every*)
+(*                     report of a tid carries the owner authorisation behind it *)
+(*                     or none.  A report whose evidence does not verify (an    *)
+(*                     invented tid cannot have valid evidence: only a signed   *)
+(*                     authorisation, exp[<<g,u>>] # -1, can) is dropped: it    *)
+(*                     proves the member faulty.  A report with valid evidence  *)
+(*                     blocks unless it is of a released tid (rule 3a).  One    *)
+(*                     with none ("unavailable") blocks, unless EvidenceRequired*)
+(*                     (the home is in Wallet.evidence_required): then it is set *)
+(*                     aside under the same count as rule 3a.  FALSE = no evidence*)
+(*                     is read (the code before this change; also the mutant     *)
+(*                     "ignores evidence validity").  Honest members always have *)
+(*                     the evidence of a binding or vote, except (CkptOn) those   *)
+(*                     that hold a SEALED tid as a checkpointed record (SPEC 5.7: *)
+(*                     no log, so all honest members of the version lack it) and  *)
+(*                     (LegacyHonest, a MUTATION) any honest member.  UnsafeU TRUE*)
+(*                     (MUTATION) does not count evidence-less reports in the     *)
+(*                     margin.  FabNeverBlocks: reports of invented tids alone    *)
+(*                     never stop a signature (a reachability-style invariant).   *)
 (* Pure mutations (each must be caught): IgnoreExpiry (unpledge without the  *)
 (* expiry condition), StatusAnswers < |Honest| (unpledge trusting only some *)
 (* members' STATUS), AbortNoProof (abort without a death proof).            *)
@@ -68,7 +87,8 @@ CONSTANTS
     MAXT,               \* bound on time, for TLC (then FOREVER, below)
     GenCheck, RetainPending, AbortNeedsQuorum, SaveOnAuthorise, CrashOn,
     IgnoreExpiry, StatusAnswers, AbortNoProof,
-    BoundCheck, GuardMargin, RecordCheck, MaxSilent, Probe
+    BoundCheck, GuardMargin, RecordCheck, MaxSilent, Probe,
+    EvidenceCheck, EvidenceRequired, CkptOn, LegacyHonest, UnsafeU
 
 ASSUME Honest \cap Byz = {}
 ASSUME Q \in Nat /\ Cardinality(Byz) < Q /\ Q <= Cardinality(Honest \cup Byz)
@@ -206,29 +226,67 @@ CpKill(t) == t \in Swaps /\ cp[t] = "none" /\ cp' = [cp EXCEPT ![t] = "dead"]
 \* What STATUS of an honest member w shows at generation g for tid u: a binding or a vote.
 Shows(w, g, u) == (gen[w] = g /\ bound[w] = u) \/ <<w, g, u>> \in votes
 
-\* Wallet._bound_elsewhere (SPEC 4 rule 3a) for authorising t at g with no pledge.  The adversary
+\* Wallet._bound_elsewhere (SPEC 4 rules 3a, 3b) for authorising t at g with no pledge.  The adversary
 \* chooses up to MaxSilent silent members (unreachable: they show nothing, and with no report at
 \* all the check passes, as before rule 3a) and which Byzantine members answer; an answering
 \* Byzantine member claims every other tid.  The check blocks on any report, except (BoundCheck)
 \* when every tid reported is one the wallet released itself (RecordCheck) and the members that
-\* reported plus the silent ones are at most GuardMargin.  ``mode`` picks what is asked of a
-\* passing choice: 0 nothing; 1 a report was set aside (the exception was used); 2 and 3 as 1 for
-\* the ghosts: an answering HONEST member reported a tid that holds a seal (2), or that the wallet
-\* has not released (3), and the wallet signs anyway -- what the relaxation must never add.
+\* reported plus the silent ones are at most GuardMargin; with evidence (EvidenceCheck) an invalid
+\* report is dropped and an evidence-less one is set aside under the same count when
+\* EvidenceRequired.
+\* Kind of the evidence an answering Byzantine member attaches to its report of u: "V" (valid: only
+\* possible for a tid whose authorisation the wallet really signed), "I" (invalid), "U" (none).
+\* An honest member's report is "V", except "U" for a sealed tid under CkptOn, or always under
+\* LegacyHonest (a mutation).
+Kinds(g, ShowB, t) == [ShowB \X (Tids \ {t}) -> {"V", "I", "U"}]
+KindOK(g, K) == \A p \in DOMAIN K : K[p] = "V" => exp[<<g, p[2]>>] # -1
+HonestKind(g, u) == IF LegacyHonest \/ (CkptOn /\ Sealed(g, u)) THEN "U" ELSE "V"
+
+\* The guard of Wallet._bound_elsewhere (rules 3a and 3b) for authorising t at g with no pledge, for
+\* a given choice of the adversary: the members that did not answer (Silent), those Byzantine members
+\* that answer (ShowB, each claiming every other tid with the evidence kind K).  Returns whether the
+\* wallet signs.  The evidence-less ("U") and valid ("V") reports that are set aside count toward
+\* the margin; dropped ("I") ones do not.
+Passes(t, g, Silent, ShowB, K) ==
+    LET HP   == { <<w, u>> \in (Honest \ Silent) \X (Tids \ {t}) : Shows(w, g, u) }
+        BP   == ShowB \X (Tids \ {t})
+        kind(p) == IF p \in BP THEN K[p] ELSE HonestKind(g, p[2])
+        eff(p)  == IF EvidenceCheck THEN kind(p) ELSE "V"
+        live == { p \in HP \cup BP : eff(p) # "I" }
+        \* blocked: a valid report of a tid not released, or an evidence-less one where it is not required
+        blk(p)  == (eff(p) = "V" /\ (RecordCheck /\ <<g, p[2]>> \notin rrec))
+                   \/ (eff(p) = "U" /\ ~EvidenceRequired)
+        counted == { p[1] : p \in { q \in live : ~(UnsafeU /\ eff(q) = "U") } }
+    IN \/ ~BoundCheck \/ live = {}
+       \/ /\ \A p \in live : ~blk(p)
+          /\ Cardinality(counted) + Cardinality(Silent) <= GuardMargin
+
+\* The adversary's choice that makes the wallet sign, ``mode`` picking what is asked of it: 0 nothing; 1
+\* a report was set aside (the exception was used); 2 and 3 as 1 for the ghosts: an answering HONEST
+\* member reported a tid that holds a seal (2), or that the wallet has not released (3), and the wallet
+\* signs anyway -- what the relaxation must never add.
 GuardPass(t, g, mode) ==
     \E Silent \in SUBSET Witnesses : Cardinality(Silent) <= MaxSilent /\ \E ShowB \in SUBSET (Byz \ Silent) :
-        LET HRep == { w \in Honest \ Silent : \E u \in Tids \ {t} : Shows(w, g, u) }
-            Rep  == HRep \cup ShowB
-            Oth  == { u \in Tids \ {t} : (\E w \in Honest \ Silent : Shows(w, g, u)) \/ ShowB # {} }
-            ok   == \/ ~BoundCheck \/ Rep = {}
-                   \/ /\ (RecordCheck => \A u \in Oth : <<g, u>> \in rrec)
-                      /\ Cardinality(Rep) + Cardinality(Silent) <= GuardMargin
-            bad  == \E w \in HRep, u \in Tids \ {t} :
-                        Shows(w, g, u) /\ (mode = 2 => Sealed(g, u)) /\ (mode = 3 => <<g, u>> \notin (relU \cup relA))
-        IN /\ ok
-           /\ \/ mode = 0
-              \/ mode = 1 /\ Rep # {}
+      \E K \in Kinds(g, ShowB, t) :
+        /\ KindOK(g, K)
+        /\ Passes(t, g, Silent, ShowB, K)
+        /\ LET HP  == { <<w, u>> \in (Honest \ Silent) \X (Tids \ {t}) : Shows(w, g, u) }
+               live == { p \in HP \cup (ShowB \X (Tids \ {t})) :
+                          (IF EvidenceCheck THEN (IF p \in HP THEN HonestKind(g, p[2]) ELSE K[p]) ELSE "V") # "I" }
+               bad  == \E p \in HP : (mode = 2 => Sealed(g, p[2])) /\ (mode = 3 => <<g, p[2]>> \notin (relU \cup relA))
+           IN \/ mode = 0
+              \/ mode = 1 /\ live # {}
               \/ mode >= 2 /\ bad
+
+\* Reports of invented tids alone never block (liveness of the wallet against fabrication): if no
+\* honest member shows anything and no other tid was ever signed at g, whatever the (at most f)
+\* Byzantine members claim, with whatever evidence, and every member answers, the wallet signs.
+GuardAll(t, g) ==
+    \A ShowB \in SUBSET Byz : \A K \in Kinds(g, ShowB, t) :
+        KindOK(g, K) => Passes(t, g, {}, ShowB, K)
+FabNeverBlocks ==
+    \A t \in Tids, g \in Gens :
+        (pledge = NoP /\ \A u \in Tids \ {t} : exp[<<g, u>>] = -1) => GuardAll(t, g)
 
 \* ------------------------------------------------------------------- wallet
 \* Wallet.authorise of t, whose header names generation g for s.  The wallet

@@ -6,6 +6,25 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Changed
+- **WIRE CHANGE (additive): STATUS returns the authorisation behind a binding or vote (SPEC §4 rule 3b, §5.3, WIRE.md).**
+  `POST /v0/status` takes an optional `gen` and then also returns `auths: [{gen, tid, auth}]` (at most 4, `auth` = the stored
+  `{home, lock, salt, unlock, header}` of the `bind` log entry, byte for byte); without `gen` the reply is unchanged, and a
+  witness that predates this ignores `gen`, so old wallets and old witnesses keep working (their reports read as having no
+  evidence). Python and Rust answer identically (golden vectors regenerated, 24 STATUS steps in the golden scripts and 17 twin-compared HTTP cases added). **No store
+  migration**: the evidence is the `bind` entry every record has always logged; a checkpointed record (§5.7) has no log and
+  reports none, and a witness never invents one. The wallet (`Wallet._bound_elsewhere`) verifies the evidence, so a faulty
+  member that *invents* a binding or vote for a transition nobody signed (with evidence that does not verify) no longer
+  freezes a coin; it is dropped and kept in `Wallet.false_reports`. A genuine report (valid evidence) still blocks. A report
+  with **no** evidence still blocks by default, because an honest member of an older build has none, so a faulty member
+  claiming "unavailable" can still freeze a coin until the owner declares the constellation evidence-required once every
+  member is upgraded (`cli evidence --require CID`, `Wallet.evidence_required`, kept in `state.json`); the report is then set
+  aside under rule 3a's count (at most f members that reported or are silent). Operators: upgrade every witness (Python and
+  Rust) of a constellation before anyone requires evidence of it; nothing else to do (no store step). The wallet model gained
+  the rule (`MC_wallet_evid*`: reports of invented tids never block, safety invariants hold; mutants and the residual are
+  caught); the chaos Byzantine double gained `fabricate` and `fabricate_bad` STATUS behaviours (in the default modes; chaos
+  wallets require evidence of every home). The safety argument is in SPEC §4 rule 3b; nothing changes how a seal is formed.
+  Chaos on it: `--bonds` seed 1 20 runs, plain seed 3 20 runs, plain seeds 1-20 once: 0 violations, 0 uncertain, 0 anomalies,
+  no `final-payment-failed`.
 - **SPEC §4 rule 3a: a lone late report of a transition the wallet released no longer freezes the coin.** Before authorising a
   spend with no pledge, the wallet asks the home's members for a binding or vote at its generation for another transition
   (`Wallet._bound_elsewhere`) and refused on any report, so one faulty member that voted a released transition late (it

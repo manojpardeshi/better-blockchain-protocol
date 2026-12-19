@@ -79,11 +79,13 @@ class Config:
     sizes: list = field(default_factory=lambda: [4, 4])   # witnesses per constellation
     kinds: str = "mixed"            # mixed | rust | python
     byz: int = 0                    # Byzantine witnesses in constellation 0
-    byz_modes: str = "equivocate,lie,withhold,garbage"
+    byz_modes: str = "equivocate,lie,withhold,garbage,fabricate,fabricate_bad"
     byz_other: int = 0              # Byzantine witnesses in each other constellation (<= f)
     byz_standby: int = 0            # Byzantine standby members in constellation 0's committee
     byz_standby_modes: str = "ackonly,lie,signany,junksnap,norelease"
     committee: bool = True          # constellation 0 has a successor committee
+    evidence_required: bool = True  # wallets list every constellation in Wallet.evidence_required (SPEC §4 rule 3b):
+                                    # the cluster is all current software, and a Byzantine ``fabricate`` member needs it
     dead_man: int = 4
     probe_every: float = 0.5
     rotation: bool = True
@@ -122,7 +124,7 @@ class Config:
         cfg = cls(seed=seed, sizes=sizes, kinds=r.choice(["mixed", "mixed", "mixed", "rust", "python"]),
                   # Every Byzantine witness may also answer garbage (still drawn, so the other
                   # choices of a seed stay what they were when garbage was a third of the runs).
-                  byz_modes=r.choice(["equivocate,lie,withhold,garbage"] * 3),
+                  byz_modes=r.choice(["equivocate,lie,withhold,garbage,fabricate,fabricate_bad"] * 3),
                   committee=r.random() < 0.7, rotation=r.random() < 0.6, succession=r.random() < 0.5,
                   skew=r.choice(["none", "within", "within", "beyond_f"]),
                   byz=r.choice([0, 0, 1]), byz_other=r.choice([0, 0, 1]),
@@ -328,6 +330,8 @@ class ChaosRun:
         w = Wallet(name, net, home, pledge_ttl=self.cfg.pledge_ttl, max_skew=self.cfg.max_skew,
                    deep_threshold=self.cfg.deep_threshold if honest else None)
         self.wallet_locks[name] = threading.Lock()
+        if getattr(self.cfg, "evidence_required", False):
+            w.evidence_required |= set(self.directory)
         if honest:
             def pledged(_wallet):
                 for sigil, (gen, tid, _expires) in _wallet.pledged.items():

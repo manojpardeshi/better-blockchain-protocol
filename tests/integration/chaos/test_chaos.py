@@ -608,6 +608,61 @@ class Scenarios(ChaosCase):
         self.assertEqual(self.check(run), [])
 
 
+class StatusEvidence(ChaosCase):
+    """A Byzantine member that fabricates STATUS reports (SPEC §4 rule 3b), against real Rust and Python daemons."""
+
+    def _pay_all(self, run, rounds=4):
+        errors = []
+        for _ in range(rounds):
+            try:
+                with run._locked("alice", "bob"):
+                    self.pay(run, "alice", "bob", 1)
+            except Exception as e:  # noqa: BLE001
+                errors.append(repr(e))
+        return errors
+
+    def test_fabricated_bindings_do_not_freeze_a_coin_on_real_daemons(self):
+        """One Byzantine member of four answers every STATUS with a binding and a vote for a
+        transition nobody signed, with no evidence or with evidence that does not verify. Honest
+        wallets that require evidence (and, for the invalid kind, any wallet) keep paying: before
+        STATUS evidence each of these froze the coin ("already bound to another transition")."""
+        for modes in ("fabricate,always", "fabricate_bad,always", "fabricate,fabricate_bad,always"):
+            with self.subTest(modes=modes):
+                run = self.scenario(kinds="mixed", byz=1, byz_modes=modes)
+                self.assertEqual(self._pay_all(run), [])
+                self.assertEqual(self.check(run), [])
+
+    def test_a_genuinely_lost_pledge_still_blocks_on_real_daemons(self):
+        """The honest daemons (Rust and Python) are bound by an authorisation the wallet then forgets:
+        their STATUS carries the owner-signed evidence, so the wallet keeps refusing to sign over it,
+        beside a member that fabricates."""
+        run = self.scenario(kinds="mixed", byz=1, byz_modes="fabricate,always")
+        alice, bob = run.wallets["alice"], run.wallets["bob"]
+        asset = next(x for x in run.assets if alice.balance(x) >= 2)
+        refs, outs = alice.payment_outputs(asset, 1, bob.address())
+        header, body, _tid = alice.prepare(refs, outs)
+        unlocks = alice.authorise(header, body)
+        alice.seal(header, body, unlocks)                   # sealed on the honest members...
+        alice.pledged.clear()                               # ...and the wallet loses every trace of it
+        alice.pending.clear()
+        header2, body2, _ = alice.prepare(refs, alice.payment_outputs_many(asset, [(bob.address(), 2)], refs=refs)[1],
+                                          memo="again")
+        with self.assertRaisesRegex(ValueError, "already bound to another transition"):
+            alice.authorise(header2, body2)
+
+    def test_evidence_less_fabrication_freezes_a_wallet_that_does_not_require_evidence(self):
+        """The documented residual: without ``evidence_required`` a report with no evidence still blocks."""
+        run = self.scenario(kinds="mixed", byz=1, byz_modes="fabricate,always", evidence_required=False)
+        with self.assertRaisesRegex(ValueError, "already bound to another transition"):
+            with run._locked("alice", "bob"):
+                self.pay(run, "alice", "bob", 1)
+
+    def test_invalid_evidence_never_freezes_a_coin_whatever_the_policy(self):
+        run = self.scenario(kinds="mixed", byz=1, byz_modes="fabricate_bad,always", evidence_required=False)
+        self.assertEqual(self._pay_all(run), [])
+        self.assertEqual(self.check(run), [])
+
+
 class NonVacuity(ChaosCase):
     """Broken witnesses and broken assumptions must be reported: the checks have teeth."""
 

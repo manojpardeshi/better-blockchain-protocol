@@ -598,6 +598,43 @@ impl<'w> Checker<'w> {
                 }
             }
         }
+        // With a generation (SPEC §5.3) the reply is the plain one plus `auths`, and every entry
+        // is the valid owner authorisation of exactly the `(sigil, gen, tid)` it names.
+        if let (Ok(plain), Some(s)) = (&r, sigil.as_str()) {
+            let mut gens = vec![0i128, 1, 15];
+            if let Some(g) = plain.get("gen").and_then(Json::as_int) {
+                gens.push(g);
+            }
+            for g in gens {
+                let (e, _) = self.w.status_at(sigil, Some(&Json::Int(g)));
+                let e = e.expect("STATUS with a generation answers like STATUS");
+                for k in ["gen", "tid", "votes"] {
+                    assert_eq!(
+                        e.get(k),
+                        plain.get(k),
+                        "REFINEMENT: STATUS at a generation changed {k}"
+                    );
+                }
+                let auths = e.get("auths").and_then(Json::as_arr).expect("auths");
+                assert!(auths.len() <= sigil_witness::witness::MAX_STATUS_AUTHS);
+                for a in auths {
+                    let (ag, at) = (
+                        a.get("gen").and_then(Json::as_int),
+                        a.get("tid").and_then(Json::as_str),
+                    );
+                    let bound = sigil_witness::witness::authorises(
+                        &Json::str(s),
+                        a.get("auth").expect("auth"),
+                        None,
+                        false,
+                    );
+                    assert!(
+                        matches!((&bound, ag, at), (Ok(Some((bg, bt))), Some(ag), Some(at)) if *bg == ag && bt == at),
+                        "REFINEMENT: STATUS evidence is not a valid authorisation of what it names"
+                    );
+                }
+            }
+        }
         let after = self.all_obs();
         assert_eq!(before, after, "REFINEMENT: STATUS changed state");
     }

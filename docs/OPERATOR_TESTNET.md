@@ -304,6 +304,22 @@ A witness never answers a vote it has not stored, so a full disk costs availabil
   members of a constellation that remain answer meanwhile: with `n` witnesses a payment needs a
   quorum, so a full disk on one member is invisible to wallets and several full disks are an outage.
 
+## A coin the wallet refuses to spend: "already bound to another transition"
+
+The wallet asks the home's witnesses before it signs (SPEC §4 rule 6) and refuses when a member reports a binding or vote for a
+transition it holds no pledge for. One faulty member can *invent* such a report. Since the STATUS evidence change (SPEC §4
+rule 3b, WIRE.md "STATUS evidence") a witness returns the owner-signed authorisation behind what it reports, and the wallet
+drops a report whose evidence does not verify (it is listed in `Wallet.false_reports` and logged as a warning:
+`witness … reported … with an authorisation that does not verify`; that member is faulty, treat it as a fault). A report with
+**no** evidence still blocks by default, because a witness from before the change has none. **Operator step, once, per
+constellation:** upgrade *every* witness (Python and Rust) to a build that returns evidence, check with a plain `STATUS` that
+carries `gen` (the reply has an `auths` key), then on each wallet run
+`sigil --wallet DIR evidence --require CID`. A wallet in that state sets an evidence-less report aside when at most f members
+reported or are silent. Do **not** do this while any member of the constellation is still on an older build: that member's
+live binding has no evidence and could be set aside, so the wallet might sign a second transition over a first that can still
+seal (no second seal forms, but neither may finish until a death proof). `evidence --allow-missing CID` undoes it. There is no
+store migration: older stores keep serving, and records that carry no stored authorisation report none.
+
 ## A payment the payee keeps refusing
 
 Two refusals used to be permanent; the reference wallet now clears both by itself, and this is

@@ -297,6 +297,7 @@ def save(wallet: Wallet, wallet_dir: str) -> None:
         "spent": sorted(wallet.spent),
         "aborted": wallet.aborted,
         "released": wallet.released,
+        "evidence_required": sorted(wallet.evidence_required),
         "stamps": {pk: list(v) for pk, v in wallet.stamps.items() if v},
         "stamp_orders": wallet.stamp_orders,
         # What keys.json must hold (public keys only), and whether it was encrypted: a keys.json that
@@ -430,6 +431,8 @@ def _restore(wallet_dir: str, network, state: dict, passphrase: str | None = Non
     w.kill_switches = set(state.get("kill_switches", []))
     w.aborted = state.get("aborted", {})
     w.released = _restore_released(state.get("released", {}))
+    er = state.get("evidence_required", [])   # a wallet saved before STATUS evidence has none
+    w.evidence_required = {c for c in er if isinstance(c, str)} if isinstance(er, list) else set()
     w.stamps = defaultdict(list, {pk: list(v) for pk, v in state["stamps"].items()})
     orders = state.get("stamp_orders", {})   # wallets saved before the stamp desk have none
     if not isinstance(orders, dict):
