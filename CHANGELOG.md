@@ -10,7 +10,7 @@ All notable changes to this project are documented in this file. The format is b
   `POST /v0/status` takes an optional `gen` and then also returns `auths: [{gen, tid, auth}]` (at most 4, `auth` = the stored
   `{home, lock, salt, unlock, header}` of the `bind` log entry, byte for byte); without `gen` the reply is unchanged, and a
   witness that predates this ignores `gen`, so old wallets and old witnesses keep working (their reports read as having no
-  evidence). Python and Rust answer identically (golden vectors regenerated, 24 twin-compared wire cases added). **No store
+  evidence). Python and Rust answer identically (golden vectors regenerated, 24 STATUS steps in the golden scripts and 17 twin-compared HTTP cases added). **No store
   migration**: the evidence is the `bind` entry every record has always logged; a checkpointed record (§5.7) has no log and
   reports none, and a witness never invents one. The wallet (`Wallet._bound_elsewhere`) verifies the evidence, so a faulty
   member that *invents* a binding or vote for a transition nobody signed (with evidence that does not verify) no longer

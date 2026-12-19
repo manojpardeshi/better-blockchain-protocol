@@ -982,7 +982,7 @@ resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about
   legacy record without a log), `tests/integration/chaos/test_chaos.py::StatusEvidence` (real Rust and Python daemons, a
   Byzantine double that fabricates STATUS, a genuinely lost pledge on real daemons), Rust `tests/status_evidence.rs` (the
   stored authorisation, restart, legacy record, bad `gen`, cap and scan bound), golden vectors regenerated with STATUS cases
-  (a binding, a released vote, contested candidates, an ADOPTed record, a checkpointed record, bad `gen`) and 24 wire cases
+  (a binding, a released vote, contested candidates, an ADOPTed record, a checkpointed record, bad `gen`) and 17 wire cases
   twin-compared, the differential fuzzer and the `witness_ops` fuzz checker (every returned authorisation is valid for what it
   names), and the wallet model (`MC_wallet_evid*`, table above). **Residual, stated plainly:** at the default posture a faulty
   member that claims "unavailable" still freezes the coin (an honest older witness has no evidence either), so closing the
