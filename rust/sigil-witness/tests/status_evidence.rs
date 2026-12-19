@@ -1,0 +1,179 @@
+//! STATUS evidence (SPEC §5.3, §4 rule 3b): a STATUS for a generation returns the owner
+//! authorisation behind each binding or vote, from the stored `bind` entry; one without a
+//! generation is the plain reply; a record with no stored authorisation reports none.
+
+use sigil_witness::charter::Registry;
+use sigil_witness::crypto::KeyPair;
+use sigil_witness::json::{obj, Json};
+use sigil_witness::store::Store;
+use sigil_witness::testkit::{genesis, spend_request};
+use sigil_witness::witness::{system_clock, Error, Witness, MAX_STATUS_AUTHS};
+
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!(
+            "sigil-status-{tag}-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn open(path: &std::path::Path, reg: &Registry, cid: &str) -> Witness {
+    let (store, loaded) = Store::open(path).unwrap();
+    Witness::open(
+        KeyPair::from_py_seed(b"w0"),
+        reg.clone(),
+        cid,
+        store,
+        loaded,
+        system_clock(),
+    )
+    .unwrap()
+}
+
+fn setup() -> (TempDir, Registry, String) {
+    let dir = TempDir::new("ev");
+    let keys: Vec<KeyPair> = (0..4)
+        .map(|i| KeyPair::from_py_seed(format!("w{i}").as_bytes()))
+        .collect();
+    let (cid, regj) = genesis("orion", &keys.iter().collect::<Vec<_>>());
+    (dir, Registry::from_json(&regj).unwrap(), cid)
+}
+
+fn auth_of(req: &Json) -> Json {
+    let mut m = req.as_obj().unwrap().clone();
+    m.remove("sigil");
+    Json::Obj(m)
+}
+
+#[test]
+fn a_status_for_a_generation_carries_the_stored_authorisation() {
+    let (dir, reg, cid) = setup();
+    let owner = KeyPair::from_py_seed(b"owner");
+    let (r1, sigil, tid) = spend_request(&owner, &cid, "aa", 0, 1i128 << 40, "one");
+    let path = dir.0.join("w0.redb");
+    let w = open(&path, &reg, &cid);
+    let (v, seq) = w.spend(&r1);
+    w.store.wait(seq);
+    v.unwrap();
+    let s = Json::str(&sigil);
+
+    let plain = w.status(&s).0.unwrap();
+    assert!(plain.get("auths").is_none(), "no gen: the plain reply");
+    assert_eq!(
+        w.status_at(&s, Some(&Json::Null)).0.unwrap(),
+        plain,
+        "a null gen counts as none"
+    );
+
+    let st = w.status_at(&s, Some(&Json::Int(0))).0.unwrap();
+    let auths = st.get("auths").and_then(Json::as_arr).unwrap();
+    assert_eq!(auths.len(), 1);
+    assert_eq!(auths[0].get("gen"), Some(&Json::Int(0)));
+    assert_eq!(auths[0].get("tid"), Some(&Json::str(&tid)));
+    assert_eq!(auths[0].get("auth"), Some(&auth_of(&r1)));
+    for k in ["gen", "tid", "votes"] {
+        assert_eq!(st.get(k), plain.get(k), "{k}");
+    }
+    let other = w.status_at(&s, Some(&Json::Int(1))).0.unwrap();
+    assert_eq!(other.get("auths"), Some(&Json::Arr(vec![])), "nothing at gen 1");
+    let unknown = w
+        .status_at(&Json::str("nope"), Some(&Json::Int(0)))
+        .0
+        .unwrap();
+    assert_eq!(unknown.get("auths"), Some(&Json::Arr(vec![])));
+    assert!(MAX_STATUS_AUTHS >= 1);
+
+    // The evidence is the log, so it survives a restart.
+    w.store.close();
+    drop(w);
+    let w = open(&path, &reg, &cid);
+    assert_eq!(w.status_at(&s, Some(&Json::Int(0))).0.unwrap(), st);
+    w.store.close();
+}
+
+#[test]
+fn a_bad_gen_is_a_bad_request() {
+    let (dir, reg, cid) = setup();
+    let w = open(&dir.0.join("w0.redb"), &reg, &cid);
+    let s = Json::str("x");
+    for bad in [
+        Json::Int(-1),
+        Json::Int(1i128 << 62),
+        Json::str("0"),
+        Json::Bool(true),
+        Json::Arr(vec![]),
+        obj([]),
+    ] {
+        assert!(
+            matches!(w.status_at(&s, Some(&bad)).0, Err(Error::BadRequest(_))),
+            "{bad:?}"
+        );
+    }
+    w.store.close();
+}
+
+#[test]
+fn a_record_without_a_stored_authorisation_reports_none() {
+    // A record as a store from before bind entries were logged would hold it: bound, voted, no log.
+    let (dir, reg, cid) = setup();
+    let owner = KeyPair::from_py_seed(b"owner");
+    let (r1, sigil, tid) = spend_request(&owner, &cid, "bb", 0, 1i128 << 40, "legacy");
+    let fresh = dir.0.join("fresh.redb");
+    let w = open(&fresh, &reg, &cid);
+    let (v, seq) = w.spend(&r1);
+    w.store.wait(seq);
+    let vote = v.unwrap();
+    w.store.close();
+    drop(w);
+    let (_s, loaded) = Store::open(&fresh).unwrap();
+    let mut rec = loaded.records.get(&sigil).unwrap().clone();
+    drop(_s);
+    let Json::Obj(m) = &mut rec else { panic!() };
+    m.insert("log".into(), Json::Arr(vec![]));
+    let legacy = dir.0.join("legacy.redb");
+    // Write the entries as the store lays them out (see legacy_store.rs).
+    {
+        use redb::{Database, TableDefinition};
+        const STATE: TableDefinition<&str, &[u8]> = TableDefinition::new("state");
+        let db = Database::create(&legacy).unwrap();
+        let txn = db.begin_write().unwrap();
+        {
+            let mut t = txn.open_table(STATE).unwrap();
+            let pk = KeyPair::from_py_seed(b"w0").pk;
+            let member = Json::Arr(vec![Json::str(&cid), Json::Int(0)]);
+            for (k, v) in [
+                ("pk\0".to_string(), Json::str(&pk).canonical()),
+                ("member\0".to_string(), member.canonical()),
+                (format!("record\0{sigil}"), rec.canonical()),
+            ] {
+                t.insert(k.as_str(), v.as_slice()).unwrap();
+            }
+        }
+        txn.commit().unwrap();
+    }
+    let w = open(&legacy, &reg, &cid);
+    let st = w
+        .status_at(&Json::str(&sigil), Some(&Json::Int(0)))
+        .0
+        .unwrap();
+    assert_eq!(st.get("tid"), Some(&Json::str(&tid)), "still reports the binding");
+    assert_eq!(st.get("votes"), Some(&Json::Arr(vec![vote])));
+    assert_eq!(
+        st.get("auths"),
+        Some(&Json::Arr(vec![])),
+        "evidence unavailable, never invented"
+    );
+    w.store.close();
+}

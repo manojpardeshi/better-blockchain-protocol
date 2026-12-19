@@ -14,7 +14,7 @@ import unittest
 
 from sigil import Network, Wallet
 from sigil.charter import faults, quorum
-from sigil.witness import CONTESTED, status_auths
+from sigil.witness import CONTESTED, Witness, status_auths
 from tests.adversary import fabricator
 
 
@@ -240,6 +240,218 @@ class EvidenceOnTheWire(unittest.TestCase):
         self.assertEqual([a["tid"] for a in st["auths"]][:1], [tid])
         with self.assertRaisesRegex(ValueError, BLOCKED):
             sc.alice.authorise(*sc.next_payment())
+
+
+class RedTeam(unittest.TestCase):
+    """f faulty members, delay and replay of authorisations returned by STATUS: never two seals, and
+    never a signature over a transition that may still seal."""
+
+    @staticmethod
+    def seals(sc, tids):
+        q = quorum(len(sc.members))
+        return [t for t in tids
+                if sum(any(v["tid"] == t for v in m.status(sc.sigil)["votes"]) for m in sc.members) >= q]
+
+    @staticmethod
+    def replay(sc, source, targets):
+        """What any third party can do: read the evidence from ``source`` and send it to ``targets``."""
+        (a,) = source.status(sc.sigil, 0)["auths"]
+        for m in targets:
+            try:
+                m.spend({"sigil": sc.sigil, **a["auth"]})
+            except Exception:  # noqa: BLE001
+                pass
+        return a["tid"]
+
+    def test_a_live_authorisation_read_from_status_binds_others_only_to_the_owners_transition(self):
+        sc = Scene(4, {0: fabricator("none")}, required=True)
+        tid, deliver, _ = sc.authorise()
+        deliver(sc.members[1:2])                       # one honest member binds it
+        self.assertEqual(self.replay(sc, sc.members[1], sc.members[2:]), tid)
+        with self.assertRaisesRegex(ValueError, "already pledged"):
+            sc.alice.authorise(*sc.next_payment())     # the live pledge still holds
+        self.assertEqual(self.seals(sc, [tid]), [tid])
+        sc.net.clock.advance(10_000)                   # expired: the binding exists, so it is not released
+        self.assertFalse(sc.alice.unpledge_if_unbound(sc.sigil))
+
+    def test_an_authorisation_replayed_after_the_release_binds_nobody(self):
+        sc = Scene(4, required=True)
+        tid, _deliver, req = sc.authorise()           # never delivered: nobody holds it
+        sc.net.clock.advance(10_000)
+        self.assertTrue(sc.alice.unpledge_if_unbound(sc.sigil))   # expired with margin, every member answered
+        evidence = {k: req[k] for k in ("home", "lock", "salt", "unlock", "header")}
+        for m in sc.members:                           # anyone holding the authorisation replays it
+            with self.assertRaises(Exception):
+                m.spend({"sigil": sc.sigil, **evidence})
+        sc.alice.authorise(*sc.next_payment())
+        self.assertEqual(self.seals(sc, [tid]), [])
+
+    def test_f_faulty_members_delay_and_replay_never_make_two_seals(self):
+        for n in (4, 7, 10):
+            f = faults(n)
+            with self.subTest(n=n):
+                sc = Scene(n, {i: fabricator("none") for i in range(f)}, required=True)
+                t1, deliver1, _ = sc.authorise()
+                sc.net.clock.advance(10_000)
+                self.assertTrue(sc.alice.unpledge_if_unbound(sc.sigil))
+                deliver1(sc.members)                   # delayed: honest members refuse, expired
+                refs, outs = sc.alice.payment_outputs(sc.usd, 5, sc.bob.address())
+                header, body, t2 = sc.alice.prepare(refs, outs)
+                unlocks = sc.alice.authorise(header, body)      # fabricated reports do not freeze the coin
+                sc.alice.seal(header, body, unlocks)
+                deliver1(sc.members)
+                self.assertEqual(self.seals(sc, [t1, t2]), [t2])
+
+    def test_a_wallet_never_signs_over_an_authorisation_an_honest_member_holds(self):
+        # Any non-empty set of honest members bound by a lost authorisation, beside f fabricators: refuse.
+        import itertools
+        for n in (4, 7):
+            f = faults(n)
+            honest = list(range(f, n))
+            for k in range(1, len(honest) + 1):
+                for subset in itertools.islice(itertools.combinations(honest, k), 6):
+                    sc = Scene(n, {i: fabricator("none") for i in range(f)}, required=True)
+                    _t, deliver, _ = sc.authorise()
+                    deliver([sc.members[i] for i in subset])
+                    sc.lose_pledge()
+                    with self.assertRaisesRegex(ValueError, BLOCKED, msg=f"n={n} bound={subset}"):
+                        sc.alice.authorise(*sc.next_payment())
+
+
+class StoreMigration(unittest.TestCase):
+    """No schema change: the evidence is the ``bind`` entry every record log has always held."""
+
+    def test_evidence_survives_a_restart_and_a_legacy_record_reports_none(self):
+        import json
+        import os
+        import tempfile
+        from sigil.store import WitnessStore
+        with tempfile.TemporaryDirectory() as d:
+            net = Network()
+            X = net.create_constellation("x", 4)
+            kp = net.members[X][0].kp
+            path = os.path.join(d, "w.db")
+            w = Witness(kp, net.registry, net.clock, store=WitnessStore(path))
+            w.join(X, 0)
+            net.members[X][0] = w
+            alice = Wallet("alice", net, X)
+            usd = alice.issue("USD", 10)
+            sigil = next(h["sigil"] for h in alice.holdings.values())
+            refs = [h["ref"] for h in alice.holdings.values()]
+            hd, bd, tid = alice.prepare(*alice.payment_outputs(usd, 3, Wallet("bob", net, X).address()))
+            u = alice.authorise(hd, bd)
+            alice.seal(hd, bd, u)
+            self.assertIn(sigil, w.records)
+            before = w.status(sigil, 0)
+            self.assertEqual([a["tid"] for a in before["auths"]], [tid])
+            w.store.close()
+            w2 = Witness(kp, net.registry, net.clock, store=WitnessStore(path))     # restarted
+            self.assertEqual(w2.status(sigil, 0), before)
+            w2.store.close()
+            # A store as an older version wrote it: the same record without its log.
+            db = WitnessStore(path)
+            row = db.db.execute("SELECT seq, value FROM log WHERE kind = 'record' AND key = ? ORDER BY seq DESC",
+                                (sigil,)).fetchone()
+            rec = json.loads(row[1])
+            del rec["log"]
+            db.db.execute("UPDATE log SET value = ? WHERE seq = ?", (json.dumps(rec), row[0]))
+            db.db.commit()
+            db.close()
+            w3 = Witness(kp, net.registry, net.clock, store=WitnessStore(path))
+            st = w3.status(sigil, 0)
+            self.assertEqual(st["tid"], before["tid"])
+            self.assertEqual(st["votes"], before["votes"])
+            self.assertEqual(st["auths"], [])           # unavailable: never invented
+            w3.store.close()
+            del refs
+
+
+class Wire(unittest.TestCase):
+    """STATUS over HTTP: ``{sigil}`` is the old call and gets the old reply; ``{sigil, gen}`` adds ``auths``."""
+
+    def setUp(self):
+        from sigil.server import RemoteNetwork, WitnessServer
+        self.sim = Network()
+        self.X = self.sim.create_constellation("orion")
+        self.servers = [WitnessServer(w).start() for w in self.sim.all_witnesses(self.X)]
+        self.addCleanup(lambda: [s.stop() for s in self.servers])
+        self.net = RemoteNetwork({self.X: [s.url for s in self.servers]})
+
+    def _post(self, url, body):
+        import json
+        import urllib.error
+        import urllib.request
+        req = urllib.request.Request(url + "/v0/status", json.dumps(body).encode(), {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, e.read()
+
+    def test_the_old_call_gets_the_old_reply_and_the_new_call_the_evidence(self):
+        import json
+        alice = Wallet("alice", self.net, self.X)
+        usd = alice.issue("USD", 10)
+        sigil = next(h["sigil"] for h in alice.holdings.values())
+        alice.pay(Wallet("bob", self.net, self.X), usd, 3)
+        url = self.servers[0].url
+        code, raw = self._post(url, {"sigil": sigil})
+        self.assertEqual(code, 200)
+        self.assertEqual(sorted(json.loads(raw)["ok"]), ["gen", "tid", "votes"])
+        code, raw = self._post(url, {"sigil": sigil, "gen": 0})
+        self.assertEqual(sorted(json.loads(raw)["ok"]), ["auths", "gen", "tid", "votes"])
+        self.assertEqual(len(json.loads(raw)["ok"]["auths"]), 1)
+        for bad in (-1, "0", True, 1.5, 1 << 62):
+            self.assertEqual(self._post(url, {"sigil": sigil, "gen": bad})[0], 400, bad)
+        self.assertEqual(self._post(url, {"sigil": sigil, "gen": None})[0], 200)   # null counts as absent
+        rw = self.net.witnesses(self.X)[0]
+        self.assertNotIn("auths", rw.status(sigil))
+        self.assertEqual(len(rw.status(sigil, 0)["auths"]), 1)
+
+    def test_a_reply_without_or_with_junk_evidence_is_read_as_none(self):
+        import json
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from threading import Thread
+        from sigil.server import RemoteWitness
+        from sigil.witness import MAX_STATUS_AUTHS
+        replies = []
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.reply({"pk": "p" * 64, "constellation": None, "version": None, "frozen": False})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.reply(replies[0])
+
+            def reply(self, ok):
+                data = json.dumps({"ok": ok}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        srv = HTTPServer(("127.0.0.1", 0), H)
+        Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        rw = RemoteWitness(f"http://127.0.0.1:{srv.server_address[1]}")
+        base = {"gen": 0, "tid": None, "votes": []}
+        good = {"gen": 0, "tid": "a" * 64, "auth": {}}
+        for name, extra, want in (
+                ("an older witness: no auths", {}, None),
+                ("auths that is not a list", {"auths": "x"}, None),
+                ("junk entries are dropped", {"auths": [1, "x", good, {"gen": 0, "tid": 5, "auth": {}}, {"gen": "0"}]}, [good]),
+                ("at most the cap", {"auths": [good] * 50}, [good] * MAX_STATUS_AUTHS)):
+            with self.subTest(name):
+                replies[:] = [dict(base, **extra)]
+                st = rw.status("s" * 64, 0)
+                self.assertEqual(st.get("auths"), want)
+        replies[:] = [dict(base, auths=[good])]
+        self.assertNotIn("auths", rw.status("s" * 64))     # asked without a gen: never any
 
 
 class Compat(unittest.TestCase):
