@@ -84,6 +84,8 @@ class Config:
     byz_standby: int = 0            # Byzantine standby members in constellation 0's committee
     byz_standby_modes: str = "ackonly,lie,signany,junksnap,norelease"
     committee: bool = True          # constellation 0 has a successor committee
+    evidence_required: bool = True  # wallets list every constellation in Wallet.evidence_required (SPEC §4 rule 3b):
+                                    # the cluster is all current software, and a Byzantine ``fabricate`` member needs it
     dead_man: int = 4
     probe_every: float = 0.5
     rotation: bool = True
@@ -328,6 +330,8 @@ class ChaosRun:
         w = Wallet(name, net, home, pledge_ttl=self.cfg.pledge_ttl, max_skew=self.cfg.max_skew,
                    deep_threshold=self.cfg.deep_threshold if honest else None)
         self.wallet_locks[name] = threading.Lock()
+        if self.cfg.evidence_required:
+            w.evidence_required |= set(self.directory)
         if honest:
             def pledged(_wallet):
                 for sigil, (gen, tid, _expires) in _wallet.pledged.items():

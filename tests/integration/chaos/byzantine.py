@@ -14,6 +14,14 @@ misbehaves per request, choosing among the enabled ``--modes`` with a seeded RNG
   status is expected, a vote with a bad signature or for another tid, a reply of
   ``--oversize`` bytes, a stalled reply.
 * ``silent``: accepts the connection and never answers.
+* ``fabricate``: answers STATUS with a binding and a vote (really signed) for a transition nobody
+  authorised, at the generation asked, and no evidence for it (SPEC §4 rule 3b: "unavailable"). A
+  wallet that does not require evidence of its home (``Wallet.evidence_required``) is frozen by this
+  for as long as it lasts: the documented residual, so a chaos run that uses it keeps every wallet's
+  homes in ``evidence_required`` (``Config.evidence_required``).
+* ``fabricate_bad``: the same, with an authorisation as evidence that does not verify (signed by a
+  key that does not own the coin): proof of a faulty member, which no wallet counts, whatever its
+  policy.
 * ``badstatus``: every STATUS reply is ``{"gen": 0, "tid": null, "votes": [0]}`` (deterministic).
 * ``always``: never fall back to honest behaviour (by default a quarter of the requests are
   answered honestly, so a Byzantine member mostly looks alive).
@@ -32,6 +40,9 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from sigil import model
+from sigil.crypto import KeyPair
+from sigil.locks import empty_unlock, sign_unlock
 from sigil.witness import Conflict, Rejected, Witness, authorises
 from sigil.witnessd import load_key, load_registry
 
@@ -106,18 +117,41 @@ class Byzantine:
             self.votes[(req["sigil"], v["gen"], v["tid"])] = v
             return "json", (200, {"ok": v})
 
-    def status(self, sigil: str):
+    def fabricated(self, sigil: str, gen: int | None, bad: bool) -> dict:
+        """A STATUS that shows a binding and a vote for a never-signed transition at ``gen``."""
+        g = gen if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 0 else 0
+        body = {"inputs": [], "outputs": [], "genesis": None, "memo": "fabricated"}
+        header = model.header([[sigil, g]], body)
+        tid = model.transition_id(header)
+        with self.lock:
+            vote = self.votes.get((sigil, g, tid)) or self.w._vote(sigil, g, tid)
+            self.votes[(sigil, g, tid)] = vote
+        out = {"gen": g, "tid": tid, "votes": [vote]}
+        if gen is not None:
+            out["auths"] = []
+            if bad:   # an unlock signed by a stranger: the lock is not satisfied
+                stranger = KeyPair.generate()
+                unlock = empty_unlock(1 << 40)
+                unlock["sigs"][stranger.pk] = sign_unlock(stranger, sigil, tid, unlock["expires"])
+                auth = {"home": self.w.cid, "lock": {"op": "sig", "pk": stranger.pk}, "salt": "00" * 16,
+                        "unlock": unlock, "header": header}
+                out["auths"] = [{"gen": g, "tid": tid, "auth": auth}]
+        return out
+
+    def status(self, sigil: str, gen=None):
         if "badstatus" in self.modes:  # deterministic: a vote list holding a non-object
             return "json", (200, {"ok": {"gen": 0, "tid": None, "votes": [0]}})
-        mode = self.pick("lie", "garbage", "silent")
+        mode = self.pick("lie", "garbage", "silent", "fabricate", "fabricate_bad")
         if mode == "silent":
             return "silent", None
         if mode == "garbage":
             return "raw", self.garbage("status")
         if mode == "lie":
             return "json", (200, {"ok": {"gen": 0, "tid": None, "votes": []}})
+        if mode in ("fabricate", "fabricate_bad"):
+            return "json", (200, {"ok": self.fabricated(sigil, gen, mode == "fabricate_bad")})
         with self.lock:
-            st = self.w.status(sigil)
+            st = self.w.status(sigil, gen)
             st["votes"] = [v for (s, _g, _t), v in self.votes.items() if s == sigil]
         return "json", (200, {"ok": st})
 
@@ -193,7 +227,7 @@ def serve(b: Byzantine, host: str, port: int, bonds_file: str | None = None, tls
                 if path == "spend":
                     return self._out(b.spend(body["request"]))
                 if path == "status":
-                    return self._out(b.status(body["sigil"]))
+                    return self._out(b.status(body["sigil"], body.get("gen")))
                 if path == "heartbeat":
                     if b.pick("silent", "garbage"):
                         return self._out(("raw", (500, b"no")))
