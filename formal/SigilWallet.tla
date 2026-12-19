@@ -255,7 +255,7 @@ Passes(t, g, Silent, ShowB, K) ==
         eff(p)  == IF EvidenceCheck THEN kind(p) ELSE "V"
         live == { p \in HP \cup BP : eff(p) # "I" }
         \* blocked: a valid report of a tid not released, or an evidence-less one where it is not required
-        blk(p)  == (eff(p) = "V" /\ (~RecordCheck \/ <<g, p[2]>> \notin rrec))
+        blk(p)  == (eff(p) = "V" /\ (RecordCheck /\ <<g, p[2]>> \notin rrec))
                    \/ (eff(p) = "U" /\ ~EvidenceRequired)
         counted == { p[1] : p \in { q \in live : ~(UnsafeU /\ eff(q) = "U") } }
     IN \/ ~BoundCheck \/ live = {}

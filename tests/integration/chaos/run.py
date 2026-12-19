@@ -330,7 +330,7 @@ class ChaosRun:
         w = Wallet(name, net, home, pledge_ttl=self.cfg.pledge_ttl, max_skew=self.cfg.max_skew,
                    deep_threshold=self.cfg.deep_threshold if honest else None)
         self.wallet_locks[name] = threading.Lock()
-        if self.cfg.evidence_required:
+        if getattr(self.cfg, "evidence_required", False):
             w.evidence_required |= set(self.directory)
         if honest:
             def pledged(_wallet):

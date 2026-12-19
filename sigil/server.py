@@ -421,7 +421,10 @@ class WitnessServer:
             if method == "release":
                 return w.release(body["sigil"], body["proof"])
             if method == "status":
-                return w.status(body["sigil"], body.get("gen"))
+                # Without ``gen`` exactly the call of before (a witness object that takes none still serves).
+                if body.get("gen") is None:
+                    return w.status(body["sigil"])
+                return w.status(body["sigil"], body["gen"])
             if method == "settle":
                 return w.settle(body["settlement"])
             if method == "heartbeat":
