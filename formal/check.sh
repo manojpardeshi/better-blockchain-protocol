@@ -184,6 +184,9 @@ else
              MC_wallet_guard.cfg MC_wallet_guard_cli.cfg MC_wallet_guard_swap.cfg
              MC_wallet_guard_margin_mutant.cfg MC_wallet_guard_norecord_mutant.cfg MC_wallet_guard_nocheck_mutant.cfg
              MC_wallet_guard_stale_witness.cfg MC_wallet_guard_pass_witness.cfg
+             MC_wallet_evid.cfg MC_wallet_evid_transition.cfg MC_wallet_evid_residual_witness.cfg
+             MC_wallet_evid_noverify_mutant.cfg MC_wallet_evid_legacy_mutant.cfg MC_wallet_evid_nocount_mutant.cfg
+             MC_wallet_evid_pass_witness.cfg
              ${SIGIL_TLC_EXTRA:-})
 fi
 
