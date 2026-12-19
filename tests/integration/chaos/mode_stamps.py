@@ -584,6 +584,11 @@ class StampsMode(Mode):
             except sqlite3.Error as e:
                 rows.append({"desk": d["name"], "error": repr(e)[:100]})
         detail["desk_rows"] = rows
+        # Whether the harness gave up early or the order is stuck: how long and how often it tried, and how busy
+        # the machine was (a load-induced timeout is not a finding; re-run it alone).
+        detail["settle"] = {k: self.stats.get(k) for k in ("settle-seconds", "settle-rounds", "settle-left",
+                                                           "settle-cli-failed-runs")}
+        detail["loadavg"] = [round(x, 1) for x in os.getloadavg()]
         tail = ""
         try:
             with open(os.path.join(self.dir, f"{name}.log"), "rb") as f:   # the CLI buyers' own log

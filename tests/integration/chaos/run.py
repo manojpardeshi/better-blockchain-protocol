@@ -1656,32 +1656,54 @@ class ChaosRun:
         for m in self.modes:
             self.violations += m.check()
 
-    def _check_wallets(self, registry) -> None:
-        # S3: supply conserved per honest asset; nothing credited twice.
-        totals = Counter()
-        seen: dict = {}
-        for name, w in self.wallets.items():
-            for pid, h in w.holdings.items():
+    @staticmethod
+    def supply_view(wallets: dict, assets, consumed: dict, done: set):
+        """``(held, stale, unheld)`` per honest asset, for S3.
+
+        ``held``: the honest assets in the wallets' holdings, except ``stale`` ones: a holding the witnesses have
+        consumed (a transition that every input of which was sealed) and that its wallet still keeps pledged to a
+        transition of its own in ``pending``: a swap complete at the witnesses that this wallet never finalised
+        (the ``known:swap-unfinishable`` finding, ``Findings.test_swap_interrupted_after_kill_switches_never_settles``).
+        Counting it while a counterparty that did finalise holds and spends the swap's outputs counts the
+        exchanged value twice (chaos ``--tls`` seed 2: 957 stale beside 17 gained, 1017 against a supply of 1000).
+        ``unheld``: the honest-owned outputs of such completed pending transitions that no wallet holds and no
+        sealed transition has consumed: value in transit, owed to a wallet that never finalised. An asset's
+        ``held + unheld`` is then what the witnesses' own ledger says exists. Any holding that is not consumed,
+        any holding of an unpledged wallet and any output that no pending transition accounts for still counts
+        as before, so a wallet that credits a coin twice or out of nothing is still caught.
+        """
+        held, stale, unheld = Counter(), Counter(), Counter()
+        mine = set()
+        refs_held = set()
+        for w in wallets.values():
+            mine |= set(w.keys)
+            for h in w.holdings.values():
+                refs_held.add((h["ref"]["tx"], h["ref"]["i"]))
+        for w in wallets.values():
+            for h in w.holdings.values():
                 p = h["parcel"]
-                if p["asset"] in self.assets and locks.keys_in(p["lock"]) & set(w.keys):
-                    totals[p["asset"]] += p["amount"]
-                if h["sigil"] in seen and seen[h["sigil"]] != name:
-                    self.violations.append({"kind": "S3-parcel-held-twice", "sigil": h["sigil"],
-                                            "wallets": [seen[h["sigil"]], name]})
-                seen[h["sigil"]] = name
-        in_transit = Counter()
-        for payer, payee, tid, refs in self.undelivered:
-            for r in refs:
-                p = (self.kept.get(tid) or self.wallets[payer].dossier).output(r)
-                in_transit[p["asset"]] += p["amount"]
-        for asset, supply in self.assets.items():
-            got = totals[asset] + in_transit[asset]
-            if got > supply:
-                self.violations.append({"kind": "S3-inflation", "asset": asset, "supply": supply, "held": got})
-            elif got < supply:
-                self.liveness.append({"kind": "S3-value-not-accounted", "asset": asset, "supply": supply,
-                                      "held": totals[asset], "in_transit": in_transit[asset]})
-        # S4: every honest holding verifies with a fresh verifier, and is not consumed.
+                if p["asset"] in assets and locks.keys_in(p["lock"]) & set(w.keys):
+                    if h["sigil"] in consumed and h["sigil"] in w.pledged and w.pledged[h["sigil"]][1] in w.pending \
+                            and w.pledged[h["sigil"]][1] in done:
+                        stale[p["asset"]] += p["amount"]
+                    else:
+                        held[p["asset"]] += p["amount"]
+        counted = set()
+        for w in wallets.values():
+            for tid, pend in w.pending.items():
+                if tid not in done:
+                    continue
+                for i, o in enumerate(pend["body"]["outputs"]):
+                    ref = (tid, i)
+                    if (ref in refs_held or ref in counted or o["asset"] not in assets
+                            or not locks.keys_in(o["lock"]) & mine or model.sigil_of(o) in consumed):
+                        continue
+                    counted.add(ref)
+                    unheld[o["asset"]] += o["amount"]
+        return held, stale, unheld
+
+    def _check_wallets(self, registry) -> None:
+        # What the witnesses completed: the transitions every input of which was sealed (also used by S4).
         sealed = self.obs.seals(registry, [s for w in self.wallets.values() for s in w.dossier.seals.values()])
         consumed = {}
         headers = dict(self.obs.headers)
@@ -1689,10 +1711,37 @@ class ChaosRun:
             for tid, tx in w.dossier.transitions.items():
                 headers[tid] = tx["header"]
         sealed_set = {(s, g, t) for (s, g), ts in sealed.items() for t in ts}
+        done = set()
         for t, h in headers.items():
             if h.get("inputs") and all((s, g, t) in sealed_set for s, g in h["inputs"]):
+                done.add(t)
                 for s, _g in h["inputs"]:
                     consumed[s] = t
+        # S3: supply conserved per honest asset; nothing credited twice.
+        seen: dict = {}
+        for name, w in self.wallets.items():
+            for pid, h in w.holdings.items():
+                if h["sigil"] in seen and seen[h["sigil"]] != name:
+                    self.violations.append({"kind": "S3-parcel-held-twice", "sigil": h["sigil"],
+                                            "wallets": [seen[h["sigil"]], name]})
+                seen[h["sigil"]] = name
+        totals, stale, unheld = self.supply_view(self.wallets, self.assets, consumed, done)
+        in_transit = Counter()
+        for payer, payee, tid, refs in self.undelivered:
+            for r in refs:
+                p = (self.kept.get(tid) or self.wallets[payer].dossier).output(r)
+                in_transit[p["asset"]] += p["amount"]
+        for asset, supply in self.assets.items():
+            got = totals[asset] + in_transit[asset] + unheld[asset]
+            if got > supply:
+                self.violations.append({"kind": "S3-inflation", "asset": asset, "supply": supply, "held": got})
+            elif got < supply:
+                self.liveness.append({"kind": "S3-value-not-accounted", "asset": asset, "supply": supply,
+                                      "held": totals[asset], "in_transit": in_transit[asset],
+                                      "unfinalised_swap_outputs": unheld[asset]})
+            if stale[asset]:
+                self.ops["s3-stale-pending-input-value"] += stale[asset]
+        # S4: every honest holding verifies with a fresh verifier, and is not consumed.
         policy = TrustPolicy(registry, set(registry.ids()))
         for name, w in self.wallets.items():
             fresh = Verifier(policy)
