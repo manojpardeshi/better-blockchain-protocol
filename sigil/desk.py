@@ -60,6 +60,7 @@ PAY_GRACE = 12 * 3600                # a payment for an expired quote is still h
 RETENTION = 30 * 24 * 3600           # a delivered purchase is kept this long, for late retries
 PRUNE_EVERY = 60                     # seconds between prunes
 PURCHASE_ID = re.compile(r"[0-9a-f]{64}")
+ORDERS_MEMO = "desk-orders:"         # memo prefix of a payment that commits to the blinded values of its orders
 REFUND_RECORD = "refund:"            # key prefix of a refund's record in ``wallet.stamp_orders`` (saved with its pledge)
 
 # Points where SIGIL_DESK_CRASH_AT makes the desk kill itself (tests/integration/test_desk_crash.py).
@@ -563,7 +564,7 @@ class Desk:
                     pass   # the payer's repeated request (or the next start) finishes it
         return len(rows)
 
-    def purchase(self, purchase_id, payment, blinded) -> dict:
+    def purchase(self, purchase_id, payment, blinded, commitments=None) -> dict:
         if not (isinstance(purchase_id, str) and PURCHASE_ID.fullmatch(purchase_id)):
             raise BadRequest("purchase_id must be 64 lowercase hex characters")
         vals = self._blinded(blinded)
@@ -586,7 +587,7 @@ class Desk:
             if row["state"] == "paid" and row["blinded_hash"] != bound:
                 raise Conflicted("purchase_id bound to a different request")
             if row["state"] == "quoted":
-                row = self._take_payment(row, dossier, refs, blinded_hex, bound, now)
+                row = self._take_payment(row, dossier, refs, blinded_hex, bound, now, commitments=commitments)
             sigs = self._signatures(json.loads(row["blinded"]))
             _crash("after_sign", self)   # signed, not yet recorded: a retry signs the same values again
             self.store.transition(purchase_id, "delivered", now=int(self.clock()), frm=("paid",),
@@ -595,7 +596,7 @@ class Desk:
             return {"purchase_id": purchase_id, "signatures": sigs}
 
     def _take_payment(self, row: dict, dossier: Dossier, refs: list, blinded_hex: list, bound: str, now: int,
-                      *, late_ok: bool = False) -> dict:
+                      *, late_ok: bool = False, commitments=None) -> dict:
         """Steps 3-7 of PAID_STAMPS 4.3 for a ``quoted`` purchase: verify the payment, take custody, mark paid."""
         pid = row["purchase_id"]
         # A quote is a price offer, and the buyer's payment may be sealed before it expires and shown only
@@ -619,6 +620,7 @@ class Desk:
         if len(mine) != 1:
             raise Refused("payment not addressed to this quote")
         ref = mine[0]
+        self._check_commitment(dossier, ref, bound, commitments)
         if not self._within_limits(dossier):
             raise Refused("payment too large")
         # DESK-3: a charter chain is learned by the desk's registry for good, so take only the chains of
@@ -659,6 +661,25 @@ class Desk:
             _crash("after_paid", self)
         return self.store.get(pid)
 
+    @staticmethod
+    def _check_commitment(dossier: Dossier, ref: dict, bound: str, commitments) -> None:
+        """A payment whose memo is ``desk-orders:<digest>`` commits to the blinded values of every order it pays,
+        so nobody who saw the purchase on the wire can sell the payment again with blinded values of their own
+        (PAID_STAMPS 15.5). ``commitments`` are the orders' digests of ``blinded`` in output order; the memo is
+        their digest and this order's own is at the index of its output. A payment with no such memo (a buyer
+        from before this) is accepted as it always was."""
+        try:
+            memo = dossier.transitions[ref["tx"]]["body"].get("memo", "")
+        except (KeyError, TypeError, AttributeError):
+            raise Refused("invalid payment: malformed dossier") from None
+        if not (isinstance(memo, str) and memo.startswith(ORDERS_MEMO)):
+            return
+        if not (isinstance(commitments, list) and 1 <= len(commitments) <= MAX_REFS
+                and all(isinstance(c, str) and PURCHASE_ID.fullmatch(c) for c in commitments)
+                and memo == ORDERS_MEMO + digest("desk-orders", commitments)
+                and ref["i"] < len(commitments) and commitments[ref["i"]] == bound):
+            raise Refused("the payment commits to other blinded values than the purchase's")
+
     def _unbind(self, pid: str) -> None:
         self.store.transition(pid, "quoted", now=int(self.clock()), frm=("paying",), blinded=None, blinded_hash=None)
 
@@ -676,7 +697,7 @@ class Desk:
             raise BadRequest("the refund address is at a constellation this desk does not trust")
         return address
 
-    def refund(self, purchase_id, blinded, address, payment=None) -> dict:
+    def refund(self, purchase_id, blinded, address, payment=None, commitments=None) -> dict:
         """Give a payer's payment back instead of stamps (PAID_STAMPS section 15).
 
         ``blinded`` must be the list the purchase was bound to (it shows the requester is the buyer), ``address``
@@ -711,7 +732,8 @@ class Desk:
             if row["state"] == "quoted":
                 if shown is None:
                     raise Refused("nothing was paid for this quote: show the payment to have it refunded")
-                row = self._take_payment(row, shown[0], shown[1], blinded_hex, bound, now, late_ok=True)
+                row = self._take_payment(row, shown[0], shown[1], blinded_hex, bound, now, late_ok=True,
+                                         commitments=commitments)
             elif row["blinded_hash"] != bound:
                 raise Conflicted("purchase_id bound to a different request")
             self.store.bind_refund(purchase_id, addr_json, int(self.clock()))   # paid -> refunding: no signing from here on
@@ -929,10 +951,11 @@ class DeskServer:
                     if method == "quote":
                         result = d.quote(body.get("purchase_id"), body.get("count"), self._client())
                     elif method == "purchase":
-                        result = d.purchase(body.get("purchase_id"), body.get("payment"), body.get("blinded"))
+                        result = d.purchase(body.get("purchase_id"), body.get("payment"), body.get("blinded"),
+                                            body.get("commitments"))
                     elif method == "refund":
                         result = d.refund(body.get("purchase_id"), body.get("blinded"), body.get("address"),
-                                          body.get("payment"))
+                                          body.get("payment"), body.get("commitments"))
                     else:
                         result = d.starter(body.get("blinded"), self._client())
                     self._reply(200, {"ok": result})

@@ -16,7 +16,8 @@ import json
 import secrets
 
 from . import model
-from .desk import verify_quote
+from .desk import ORDERS_MEMO, verify_quote
+from .encoding import digest
 from .server import _MALFORMED_JSON, MAX_RESPONSE, REPLY_DEADLINE, RemoteWitness, Unreachable, _parse
 from .stamps import blind, unblind, verify_stamp
 from .validate import Dossier, InvalidDossier
@@ -343,15 +344,18 @@ class Buyer:
             items = [x for x in items if x not in refused]  # pay the desks that accept this history
         else:
             return
-        header, body, tid = w.prepare(refs, outputs)
+        # The payment commits to every order's blinded values (memo), so a purchase seen on the wire cannot be
+        # sold again with someone else's values (PAID_STAMPS 15.5).
+        commitments = [digest("desk-blinded", o["blinded"]) for _t, o in items]
+        header, body, tid = w.prepare(refs, outputs, ORDERS_MEMO + digest("desk-orders", commitments))
         for i, (_t, o) in enumerate(items):
-            o["payment_tid"], o["ref"] = tid, model.ref(tid, i)
+            o["payment_tid"], o["ref"], o["commitments"] = tid, model.ref(tid, i), commitments
         w.outgoing_payments.add(tid)
         try:
             unlocks = w.authorise(header, body)
         except ValueError as e:
             for t, o in items:
-                o["payment_tid"] = o["ref"] = None
+                o["payment_tid"] = o["ref"] = o["commitments"] = None
                 self._error(t.witness, f"payment not authorised: {e}", purchase_id=o["purchase_id"], paid=False)
             w.outgoing_payments.discard(tid)
             return
@@ -397,7 +401,7 @@ class Buyer:
                     self._error(t.witness, "payment is still being settled; run again later", purchase_id=o["purchase_id"], paid=True)
             elif status == "dead":
                 for _t, o in group:
-                    o["payment_tid"] = o["ref"] = o["refs"] = None
+                    o["payment_tid"] = o["ref"] = o["refs"] = o["commitments"] = None
                     o["state"] = "quoted"
                 self.save()
             else:
@@ -409,7 +413,8 @@ class Buyer:
     def _deliver(self, t: Target, order, payment_json: dict) -> int:
         reply = t.client.call("purchase", {"purchase_id": order["purchase_id"],
                                            "payment": {"dossier": payment_json, "refs": [order["ref"]]},
-                                           "blinded": order["blinded"]})
+                                           "blinded": order["blinded"],
+                                           **({"commitments": order["commitments"]} if order.get("commitments") else {})})
         if not isinstance(reply, dict):
             raise ValueError("malformed purchase reply")
         return self._finish(t.witness, order, reply.get("signatures"))
@@ -459,7 +464,8 @@ class Buyer:
                 tid = order["payment_tid"]
                 payment = {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": [order["ref"]]}
                 reply = t.client.call("refund", {"purchase_id": order["purchase_id"], "blinded": order["blinded"],
-                                                 "address": order["refund_address"], "payment": payment})
+                                                 "address": order["refund_address"], "payment": payment,
+                                                 **({"commitments": order["commitments"]} if order.get("commitments") else {})})
                 self._take_refund(t, order, reply)
                 result["refunded"] = True
             except DeskRefusal as e:

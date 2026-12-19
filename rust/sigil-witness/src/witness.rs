@@ -1641,7 +1641,7 @@ impl Witness {
                 obj([
                     ("issued", Json::Int(issued as i128)),
                     ("expires", Json::Int(expires as i128)),
-                    ("sig", Json::str(&self.kp.sign(DESK_ADVERT_TAG, &payload))),
+                    ("sig", Json::str(self.kp.sign(DESK_ADVERT_TAG, &payload))),
                 ])
             }
             None => Json::Null,

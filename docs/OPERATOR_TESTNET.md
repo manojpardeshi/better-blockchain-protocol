@@ -652,4 +652,4 @@ the payment to Bob spends one stamp at each witness of `$S`; and that after the 
 stamps (one payment, three deliveries, an unfinished order that names its desk and says `paid: true`), then `[4, 4, 4, 4]` after
 `--resume` with the desks' balances at exactly `4 x price` each (no second charge). A payment shown to a desk after its quote
 expired is still honoured for `pay_grace` (default 12 hours, `/v0/desk/info`); after that the desk refuses with `quote expired`,
-the buyer keeps the order flagged `stuck` and the operator returns the coin by hand (there is no protocol refund).
+the buyer keeps the order flagged `stuck`, and `sigil.cli refund-stamps CID` has the desk take that late payment and give it back while it still holds the quote (24 hours); a paid order a desk cannot deliver (its witness is gone) is refunded the same way. A desk that is gone for good, or dishonest, keeps the money (PAID_STAMPS 15.4). Witnesses now sign their desk advertisement (`desk_auth`, WIRE.md): upgrade the witnesses before the buyers, or buyers on plain http from a non-loopback address refuse the unsigned one (`buy-stamps --allow-unsigned-desk` overrides).

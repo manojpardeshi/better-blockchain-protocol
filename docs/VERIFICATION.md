@@ -1164,8 +1164,12 @@ SQLite are used correctly given honest `fsync` semantics, not that a filesystem 
 The Python torn-WAL test emulates losing an unsynced tail. SQLite is not run on a lossy file layer;
 its durability rests on `journal_mode=WAL` with `synchronous=FULL` (or the DELETE and EXTRA fallback),
 which `sigil/durability.py` now reads back at open and refuses to start without. macOS: the code issues
-`F_FULLFSYNC` (Python `fcntl`, redb through std) and sets `PRAGMA fullfsync`, but this was tested only
-with mocked `sys.platform` and `fcntl`, never on a Mac; production witnesses are Linux only
+`F_FULLFSYNC` (Python `fcntl`, redb through std) and sets `PRAGMA fullfsync`. The Python branches are pinned with mocked `sys.platform`
+and `fcntl` (`tests/test_durability_platform.py`) and the unmocked primitives are tested by `tests/test_durability_darwin.py` and
+`rust/sigil-witness/tests/file_flush.rs`, which run in the `macos` job of `.github/workflows/test.yml` (store, durability and TLS-name
+tests of both languages on `macos-latest`). That job could not be run where this was written (Linux only), so **no result exists yet**; what
+was checked by reading: std's `File::sync_all` and `sync_data` are `fcntl(F_FULLFSYNC)` on Apple targets and redb 2.6.4 calls `File::sync_data`
+for `Durability::Immediate` (it uses `F_BARRIERFSYNC` only for `Eventual`, which the store never uses). Production witnesses are Linux only
 (docs/OPERATOR_TESTNET.md). Multi-witness behaviour is not swept.
 
 **Validator limits** (`tests/test_validator_limits.py`, `tests/test_fuzz_validate.py`): each limit in

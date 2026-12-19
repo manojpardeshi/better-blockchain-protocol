@@ -258,6 +258,29 @@ class BuyerRefunds(unittest.TestCase):
         self.assertEqual(calls[0], calls[1])
         self.assertEqual(self.bob.balance(self.w.asset), 1000 - 5)   # one desk was served by the first run
 
+    def test_a_payment_the_desk_never_saw_in_time_is_taken_late_and_refunded(self):
+        """The buyer paid, then every desk was unreachable until the grace period ended."""
+        from sigil.server import Unreachable
+        from sigil.stampdesk_client import DeskClient
+        real = DeskClient.call
+
+        def down(client, method, body):
+            if method == "purchase":
+                raise Unreachable("desk down")
+            return real(client, method, body)
+        with mock.patch.object(DeskClient, "call", down):
+            out = buy_stamps(self.bob, self.save, self.w.S, 1)
+        self.assertEqual(len(out["errors"]), 2)
+        self.assertEqual(self.bob.balance(self.w.asset), 1000 - 10)
+        self.w.clock.advance(self.w.desks[0].quote_ttl + PAY_GRACE + 10)
+        late = buy_stamps(self.bob, self.save, self.w.S, 1, resume_only=True)
+        self.assertTrue(all(e.get("stuck") for e in late["errors"]), late["errors"])
+        r = refund_stamps(self.bob, self.save, self.w.S)
+        self.assertEqual(r["errors"], [])
+        self.assertEqual([x["refunded"] for x in r["refunds"]], [True, True])
+        self.assertEqual(self.bob.balance(self.w.asset), 1000)
+        self.assertEqual((self.w.desk_balance(0), self.w.desk_balance(1)), (0, 0))
+
     def test_a_delivered_order_is_not_refunded_by_the_buyer(self):
         buy_stamps(self.bob, self.save, self.w.S, 1)
         self.assertEqual(refund_stamps(self.bob, self.save, self.w.S)["refunds"], [])
