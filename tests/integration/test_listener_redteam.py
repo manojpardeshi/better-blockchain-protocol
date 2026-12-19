@@ -75,6 +75,7 @@ class ListenerRedTeam:
                          args=["--stamps", "--init-stamps", "--admin-token", cls.admin_file, "--stamp-token",
                                cls.stamp_file, "--admin-port", str(cls.admin_port)])
         cls.dmn.start()
+        cls.admin_port = cls.dmn.admin_port   # the daemon moves both ports if one was taken since it was picked
         cls.addClassCleanup(cls.dmn.stop)
 
     def frozen(self) -> bool:
