@@ -984,9 +984,10 @@ class Wallet:
         charter is the one the release was made under, and, for a required home, one with no
         evidence. Set-aside reports are honoured only when every report is of one of these kinds
         and the members that made them, plus the members that did not answer, number at most f: no
-        honest member holds a released transition, and an honest member holding another one has the
-        evidence, unless the record is checkpointed, which every honest member holds and so more than
-        f members show. A contested record blocks unless it is disproved or set aside the same way.
+        honest member holds a released transition, a sealed one has more than f honest voters that
+        all show it, and an honest member holding any other binding returns its evidence (a valid
+        report, which blocks). A contested record blocks unless it is disproved or, for a required
+        home, has no evidence at all.
         """
         s, g = h["sigil"], h["gen"]
         home = h["parcel"]["home"]

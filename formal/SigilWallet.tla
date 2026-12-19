@@ -226,15 +226,14 @@ CpKill(t) == t \in Swaps /\ cp[t] = "none" /\ cp' = [cp EXCEPT ![t] = "dead"]
 \* What STATUS of an honest member w shows at generation g for tid u: a binding or a vote.
 Shows(w, g, u) == (gen[w] = g /\ bound[w] = u) \/ <<w, g, u>> \in votes
 
-\* Wallet._bound_elsewhere (SPEC 4 rule 3a) for authorising t at g with no pledge.  The adversary
+\* Wallet._bound_elsewhere (SPEC 4 rules 3a, 3b) for authorising t at g with no pledge.  The adversary
 \* chooses up to MaxSilent silent members (unreachable: they show nothing, and with no report at
 \* all the check passes, as before rule 3a) and which Byzantine members answer; an answering
 \* Byzantine member claims every other tid.  The check blocks on any report, except (BoundCheck)
 \* when every tid reported is one the wallet released itself (RecordCheck) and the members that
-\* reported plus the silent ones are at most GuardMargin.  ``mode`` picks what is asked of a
-\* passing choice: 0 nothing; 1 a report was set aside (the exception was used); 2 and 3 as 1 for
-\* the ghosts: an answering HONEST member reported a tid that holds a seal (2), or that the wallet
-\* has not released (3), and the wallet signs anyway -- what the relaxation must never add.
+\* reported plus the silent ones are at most GuardMargin; with evidence (EvidenceCheck) an invalid
+\* report is dropped and an evidence-less one is set aside under the same count when
+\* EvidenceRequired.
 \* Kind of the evidence an answering Byzantine member attaches to its report of u: "V" (valid: only
 \* possible for a tid whose authorisation the wallet really signed), "I" (invalid), "U" (none).
 \* An honest member's report is "V", except "U" for a sealed tid under CkptOn, or always under
