@@ -19,7 +19,7 @@ from .network import Network
 from .proofs import proves_dead, verify_ack, verify_equivocation, verify_seal, verify_vote
 from .stamps import buy_stamp
 from .validate import Dossier, InvalidDossier, TrustPolicy, Verifier, check_transfer_values
-from .witness import CONTESTED, MAX_AUTH_BYTES, MAX_GEN, Conflict, Rejected, _too_big, authorises
+from .witness import CONTESTED, MAX_GEN, Conflict, Rejected, authorises
 
 log = logging.getLogger(__name__)
 
@@ -146,14 +146,13 @@ def verify_status_auth(sigil: str, gen: int, tid: str, entry) -> bool:
     ``(sigil, gen, tid)``? It must be the authorisation a witness would have bound on (SPEC §5.1
     step 3, checked as a holder re-check, ``now`` null): ``sigil({home, lock, salt}) = sigil``,
     ``sigil`` occurs once in the header at ``gen``, ``tid`` is the header's, and the unlock satisfies the
-    lock with signatures over ``{sigil, tid, expires}``; and small enough to have been stored."""
+    lock with signatures over ``{sigil, tid, expires}``. No size limit: ADOPT keeps a verified entry of
+    any size (SPEC §5), so an honest member's evidence may exceed what SPEND accepts, and rejecting
+    it would treat an honest report as a forged one; the reply cap bounds what we read."""
     try:
         if entry.get("gen") != gen or entry.get("tid") != tid:
             return False
-        auth = entry["auth"]
-        if _too_big(auth, MAX_AUTH_BYTES) is not False:
-            return False
-        return authorises(sigil, auth) == (gen, tid)
+        return authorises(sigil, entry["auth"]) == (gen, tid)
     except (KeyError, TypeError, ValueError, AttributeError):
         return False
 
