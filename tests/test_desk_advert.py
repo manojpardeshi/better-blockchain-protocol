@@ -1,0 +1,263 @@
+"""The stamp desk's advertisement is signed by its witness (sigil/advert.py, docs/WIRE.md "Stamp desk").
+
+Red team: a path attacker between the buyer and a witness rewrites ``GET /v0/info`` (a man in the middle
+proxy here) to point the buyer at a desk of its own, strips or replays the signature, or moves one
+witness's advertisement to another witness. The buyer must refuse every one and send nothing, and above
+all no payment, to the attacker's desk.
+"""
+
+import json
+import threading
+import unittest
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest import mock
+
+from sigil import advert
+from sigil.crypto import KeyPair
+from sigil.server import RemoteWitness
+from sigil.stampdesk_client import Buyer, DeskClient, buy_stamps
+from tests.desk_support import MultiDeskWorld
+
+
+class Mitm:
+    """Forwards ``GET /v0/info`` of ``upstream`` to the client, after ``edit(info)`` (may return ``None``
+    to answer with the previous reply: a replay)."""
+
+    def __init__(self, upstream: str, edit):
+        self.upstream, self.edit, self.last = upstream, edit, None
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                with urllib.request.urlopen(outer.upstream + self.path, timeout=5) as r:
+                    reply = json.loads(r.read())
+                info = reply["ok"]
+                edited = outer.edit(info)
+                if edited is None:
+                    edited = outer.last if outer.last is not None else info
+                else:
+                    outer.last = edited
+                body = json.dumps({"ok": edited}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class _Net:
+    """The world's network, except that the stamped constellation's members are the given clients."""
+
+    def __init__(self, world, clients):
+        self._w, self._c = world, clients
+
+    def __getattr__(self, name):
+        return getattr(self._w.sim, name)
+
+    def all_witnesses(self, cid):
+        return list(self._c) if cid == self._w.S else self._w.sim.all_witnesses(cid)
+
+
+class AdvertCase(unittest.TestCase):
+    N = 2
+
+    def setUp(self):
+        self.w = MultiDeskWorld(self, self.N)
+        self.bob = self.w.buyer()
+        self.calls = []
+        real = DeskClient.call
+
+        def call(client, method, body):
+            self.calls.append((client.url, method))
+            return real(client, method, body)
+        p = mock.patch.object(DeskClient, "call", call)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def mitm(self, i, edit):
+        m = Mitm(self.w.wsrv[i].url, edit)
+        self.addCleanup(m.stop)
+        return m
+
+    def buy(self, clients, count=2, **kw):
+        bob = self.bob
+        bob.network = _Net(self.w, clients)
+        return buy_stamps(bob, lambda: None, self.w.S, count, **kw)
+
+    def attacker_desk(self):
+        return {"url": "http://127.0.0.1:9", "pk": KeyPair.generate().pk, "asset": self.w.asset, "amount": 1,
+                "max_batch": 64}
+
+    def assert_untouched(self, out, i):
+        """Witness ``i`` was refused for its advertisement; nothing went to any desk about it."""
+        witness = self.w.witnesses[i].pk
+        errs = [e for e in out["errors"] if e["witness"] == witness]
+        self.assertEqual(len(errs), 1, out["errors"])
+        self.assertFalse(errs[0]["paid"])
+        self.assertFalse(any(u.startswith("http://127.0.0.1:9") for u, _m in self.calls))
+        return errs[0]["error"]
+
+
+class Honest(AdvertCase):
+    def test_a_signed_advert_is_accepted_and_the_stamps_are_bought(self):
+        out = self.buy(self.w.remote_witnesses())
+        self.assertEqual(out["errors"], [])
+        self.assertEqual([len(self.bob.stamps[x.pk]) for x in self.w.witnesses], [2, 2])
+
+    def test_info_carries_the_signature_and_it_binds_witness_stamp_key_and_desk(self):
+        info = RemoteWitness(self.w.wsrv[0].url)._get("info")
+        auth = info["desk_auth"]
+        self.assertEqual(set(auth), {"issued", "expires", "sig"})
+        self.assertIsNone(advert.check_advert(info["pk"], info["constellation"], info["version"], info["stamps"],
+                                              info["desk"], auth, int(self.w.clock())))
+        # ... and nothing else verifies: another witness, another desk, another stamp key, another version
+        for bad in ({"pk": self.w.witnesses[1].pk}, {"desk": dict(info["desk"], amount=1)},
+                    {"stamps": dict(info["stamps"], e="3")}, {"version": 99}, {"constellation": "x"}):
+            args = {**{k: info[k] for k in ("pk", "constellation", "version", "stamps", "desk")}, **bad}
+            self.assertIsNotNone(advert.check_advert(args["pk"], args["constellation"], args["version"],
+                                                     args["stamps"], args["desk"], auth, int(self.w.clock())), bad)
+
+    def test_no_desk_means_no_signature(self):
+        self.w.wsrv[0].desk = None
+        self.assertIsNone(RemoteWitness(self.w.wsrv[0].url)._get("info")["desk_auth"])
+
+
+class Forged(AdvertCase):
+    def test_a_swapped_desk_under_the_genuine_signature_is_refused(self):
+        m = self.mitm(0, lambda info: dict(info, desk=self.attacker_desk()))
+        out = self.buy([RemoteWitness(m.url)] + self.w.remote_witnesses()[1:])
+        self.assertIn("signature", self.assert_untouched(out, 0))
+        # the honest witness is bought from as usual
+        self.assertEqual(len(self.bob.stamps[self.w.witnesses[1].pk]), 2)
+        self.assertNotIn(self.w.witnesses[0].pk, self.bob.stamps)
+
+    def test_a_swapped_stamp_key_is_refused(self):
+        def edit(info):
+            return dict(info, stamps=dict(info["stamps"], e="3"))
+        m = self.mitm(0, edit)
+        out = self.buy([RemoteWitness(m.url)] + self.w.remote_witnesses()[1:])
+        self.assertIn("signature", self.assert_untouched(out, 0))
+
+    def test_a_lengthened_validity_is_refused(self):
+        def edit(info):
+            a = dict(info["desk_auth"], expires=info["desk_auth"]["expires"] + 10_000)
+            return dict(info, desk_auth=a)
+        m = self.mitm(0, edit)
+        out = self.buy([RemoteWitness(m.url)] + self.w.remote_witnesses()[1:])
+        self.assertIn("signature", self.assert_untouched(out, 0))
+
+    def test_an_advert_signed_by_another_key_is_refused(self):
+        evil = KeyPair.generate()
+
+        def edit(info):
+            desk = self.attacker_desk()
+            now = int(self.w.clock())
+            return dict(info, desk=desk, desk_auth=advert.sign_advert(evil, info["constellation"], info["version"],
+                                                                      info["stamps"], desk, now))
+        m = self.mitm(0, edit)
+        out = self.buy([RemoteWitness(m.url)] + self.w.remote_witnesses()[1:])
+        self.assertIn("signature", self.assert_untouched(out, 0))
+
+    def test_one_witness_s_advert_shown_as_another_s_is_refused(self):
+        other = RemoteWitness(self.w.wsrv[1].url)._get("info")
+        m = self.mitm(0, lambda info: dict(info, desk=other["desk"], desk_auth=other["desk_auth"]))
+        out = self.buy([RemoteWitness(m.url)] + self.w.remote_witnesses()[1:])
+        self.assertIn("signature", self.assert_untouched(out, 0))
+
+    def test_a_malformed_signature_is_refused(self):
+        for bad in ({"issued": 1}, "x", {"issued": "1", "expires": 2, "sig": "00"}, []):
+            with self.subTest(bad=bad):
+                m = self.mitm(0, lambda info, bad=bad: dict(info, desk_auth=bad))
+                c = RemoteWitness(m.url)
+                b = Buyer(self.bob, lambda: None)
+                self.assertIsNotNone(b.advert_problem(c))
+
+    def test_a_witness_that_is_not_in_the_charter_is_not_believed(self):
+        # an attacker's own witness signs its own advertisement perfectly; the charter does not name it
+        real = self.bob.network.registry.latest
+
+        def latest(cid):
+            ch = real(cid)
+            return None if ch is None else dict(ch, witnesses=[])
+        with mock.patch.object(type(self.bob.network.registry), "latest", lambda s, cid: latest(cid)):
+            b = Buyer(self.bob, lambda: None)
+            self.assertIn("not a member", b.advert_problem(self.w.remote_witnesses()[0]))
+
+
+class Replay(AdvertCase):
+    def test_a_captured_advert_is_refused_once_it_has_expired(self):
+        m = self.mitm(0, lambda info: None if m_state["replay"] else info)
+        m_state = {"replay": False}
+        c = RemoteWitness(m.url)           # captured now
+        m_state["replay"] = True
+        b = Buyer(self.bob, lambda: None)
+        self.assertIsNone(b.advert_problem(c))                      # fresh: fine
+        self.w.clock.advance(advert.ADVERT_TTL + 1)
+        c.refresh_desk()                    # the attacker replays the capture
+        self.assertIn("expired", b.advert_problem(c))
+        out = self.buy([c] + self.w.remote_witnesses()[1:])
+        self.assertIn("expired", self.assert_untouched(out, 0))
+
+    def test_an_advert_dated_in_the_future_is_refused(self):
+        info = RemoteWitness(self.w.wsrv[0].url)._get("info")
+        now = int(self.w.clock())
+        self.assertIn("future", advert.check_advert(info["pk"], info["constellation"], info["version"], info["stamps"],
+                                                    info["desk"], info["desk_auth"], now - advert.SKEW - 10))
+
+    def test_an_unbounded_validity_is_refused_even_if_signed(self):
+        k = self.w.witnesses[0].kp
+        info = RemoteWitness(self.w.wsrv[0].url)._get("info")
+        now = int(self.w.clock())
+        auth = advert.sign_advert(k, info["constellation"], info["version"], info["stamps"], info["desk"], now,
+                                  ttl=advert.MAX_TTL + 1)
+        self.assertIn("bounds", advert.check_advert(info["pk"], info["constellation"], info["version"],
+                                                    info["stamps"], info["desk"], auth, now))
+
+
+class Downgrade(AdvertCase):
+    def strip(self, info):
+        return dict(info, desk_auth=None)
+
+    def test_a_stripped_signature_is_refused_off_loopback_and_over_plain_http(self):
+        m = self.mitm(0, self.strip)
+        c = RemoteWitness(m.url)
+        with mock.patch.object(RemoteWitness, "unsigned_ok", new_callable=mock.PropertyMock, return_value=False):
+            out = self.buy([c] + self.w.remote_witnesses()[1:])
+        self.assertIn("unsigned", self.assert_untouched(out, 0))
+
+    def test_an_old_witness_without_signatures_is_bought_from_over_loopback_https_or_by_choice(self):
+        c = RemoteWitness(self.mitm(0, self.strip).url)
+        b = Buyer(self.bob, lambda: None)
+        self.assertIsNone(b.advert_problem(c))                        # loopback: nobody is on the path
+        with mock.patch.object(RemoteWitness, "unsigned_ok", new_callable=mock.PropertyMock, return_value=False):
+            self.assertIsNotNone(b.advert_problem(c))
+            self.assertIsNone(Buyer(self.bob, lambda: None, allow_unsigned_desk=True).advert_problem(c))
+
+    def test_unsigned_is_as_authentic_as_the_connection(self):
+        for url, ok in (("https://good.example:1", True), ("http://127.0.0.1:1", True), ("http://localhost:1", True),
+                        ("http://[::1]:1", True), ("http://good.example:1", False), ("http://10.0.0.5:1", False)):
+            with self.subTest(url=url):
+                w = RemoteWitness.__new__(RemoteWitness)
+                w.url = url
+                self.assertEqual(w.unsigned_ok, ok)
+
+    def test_a_bad_signature_is_not_excused_by_loopback_or_the_flag(self):
+        m = self.mitm(0, lambda info: dict(info, desk=self.attacker_desk()))
+        c = RemoteWitness(m.url)
+        self.assertIsNotNone(Buyer(self.bob, lambda: None, allow_unsigned_desk=True).advert_problem(c))
+
+
+if __name__ == "__main__":
+    unittest.main()

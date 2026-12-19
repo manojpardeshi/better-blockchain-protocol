@@ -33,6 +33,7 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .advert import ADVERT_TTL, check_advert, sign_advert
 from .charter import Registry, charter_body, charter_hash, checkpoint_hash, quorum, successor_clause
 from .crypto import verify
 from .encoding import ADMIN_DEPTH, MAX_DEPTH, portable
@@ -405,9 +406,14 @@ class WitnessServer:
 
     def info(self) -> dict:
         w = self.witness
+        stamps = _pub_out(w.stamps.public) if w.stamps is not None else None
+        # The advertisement is signed afresh on every call (docs/WIRE.md "Stamp desk", sigil/advert.py).
+        # (the normalised form a client reads: ``_desk_advert``).
+        desk = _desk_advert(self.desk)
+        auth = (sign_advert(w.kp, w.cid, w.version, stamps, desk, int(w.clock()), ADVERT_TTL)
+                if desk is not None else None)
         return {"pk": w.pk, "constellation": w.cid, "version": w.version, "frozen": w.frozen,
-                "stamps": _pub_out(w.stamps.public) if w.stamps is not None else None, "features": FEATURES,
-                "desk": self.desk}
+                "stamps": stamps, "features": FEATURES, "desk": self.desk, "desk_auth": auth}
 
     def bonds_reply(self) -> bytes:
         """The body of ``GET /v0/bonds``: ``{"ok": <the bonds file>}``, byte for byte as the file
@@ -812,8 +818,48 @@ class RemoteWitness:
             if key is None:
                 raise self._malformed("info")
             self.stamps = _RemoteStamps(key)
-        self.desk = _desk_advert(info.get("desk"))  # the stamp desk it advertises (None: none)
+        self._read_desk(info)
         self.features = info.get("features") if isinstance(info.get("features"), list) else []
+
+    def _read_desk(self, info: dict) -> None:
+        self.desk = _desk_advert(info.get("desk"))  # the stamp desk it advertises (None: none)
+        auth = info.get("desk_auth")
+        # Anything but null is "signed" and must verify: a malformed value is never read as "unsigned".
+        self.desk_auth = auth if self.desk is not None and auth is not None else None
+        self.info_cid, self.info_version = info.get("constellation"), info.get("version")
+
+    def refresh_desk(self) -> None:
+        """Ask ``/v0/info`` afresh for the desk advertisement and its signature (a client kept for a
+        long time would otherwise show a signature past its expiry). The witness key must not change."""
+        info = self._info()
+        if info.get("pk") != self.pk:
+            raise Unreachable(f"{self.url}: the witness key changed")
+        stamps = info.get("stamps")
+        if stamps is not None:
+            key = _stamp_key(stamps)
+            if key is None:
+                raise self._malformed("info")
+            self.stamps = _RemoteStamps(key)
+        self._read_desk(info)
+
+    def desk_problem(self, now: int) -> str | None:
+        """Why the advertisement this client holds cannot be trusted, or ``None``. See
+        ``sigil.advert``: a signature must verify under the witness key (a bad one is never excused),
+        and an unsigned advertisement is taken only over https or on loopback, or if the operator says so
+        through ``allow_unsigned_desk`` of the buyer (checked by the caller via ``unsigned_ok``)."""
+        if self.desk is None:
+            return None
+        if self.desk_auth is None:
+            return "unsigned"
+        stamps = _pub_out(self.stamps.public) if self.stamps is not None else None
+        return check_advert(self.pk, self.info_cid, self.info_version, stamps, self.desk, self.desk_auth, now)
+
+    @property
+    def unsigned_ok(self) -> bool:
+        """Is an unsigned advertisement as authentic as the connection that carried it (https with a
+        verified certificate, or a loopback address no network attacker is on the path of)?"""
+        u = split_member_url(self.url)
+        return u.scheme == "https" or is_loopback(u.hostname)
 
     def __repr__(self):
         return f"RemoteWitness({self.url}, {self.pk[:8]})"

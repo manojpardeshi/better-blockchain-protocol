@@ -19,6 +19,7 @@ from . import model
 from .desk import verify_quote
 from .server import _MALFORMED_JSON, MAX_RESPONSE, REPLY_DEADLINE, RemoteWitness, Unreachable, _parse
 from .stamps import blind, unblind, verify_stamp
+from .validate import Dossier, InvalidDossier
 from .wallet import SealFailed
 
 _ORDER_KEYS = ("desk", "witness", "count", "starter", "purchase_id", "serials", "rs", "blinded", "quote",
@@ -96,8 +97,9 @@ class Buyer:
     """
 
     def __init__(self, wallet, save, *, max_price: int | None = None, change_home: str | None = None,
-                 exact: bool = False, timeout: float = 10.0):
+                 exact: bool = False, timeout: float = 10.0, allow_unsigned_desk: bool = False):
         self.w, self.save = wallet, save
+        self.allow_unsigned_desk = allow_unsigned_desk
         self.max_price, self.change_home, self.exact, self.timeout = max_price, change_home, exact, timeout
         self.trusted: dict[str, set] = {}   # witness pk -> constellations its desk trusts
         self.spent: dict[str, int] = {}
@@ -112,6 +114,30 @@ class Buyer:
 
     def _error(self, witness, message: str, **extra) -> None:
         self.errors.append({"witness": witness.pk, "error": message, **extra})
+
+    def advert_problem(self, witness) -> str | None:
+        """Why this witness's desk advertisement may not be believed, or ``None`` (``sigil.advert``).
+
+        A signature, if there is one, must verify under the witness key and the key must be a member of the
+        constellation's current charter: a bad signature is never excused by the transport, so a forged or
+        replayed advertisement cannot be downgraded to "unsigned". An advertisement without a signature (a
+        witness from before ``desk_auth``) is taken only over https, on loopback, or with
+        ``allow_unsigned_desk``: elsewhere a path attacker could simply strip the signature."""
+        problem = getattr(witness, "desk_problem", None)
+        if problem is None:
+            return None   # an in-process witness object: no network between us
+        why = problem(int(self.w.clock()))
+        if why is None:
+            charter = self.w.network.registry.latest(witness.info_cid) if witness.info_cid is not None else None
+            if charter is None or witness.pk not in charter.get("witnesses", ()):
+                return "the witness is not a member of its constellation's charter; its desk advertisement is not vouched for"
+            return None
+        if why == "unsigned":
+            if self.allow_unsigned_desk or witness.unsigned_ok:
+                return None
+            return ("the desk advertisement is unsigned and arrived over plain http from a non-loopback address, "
+                    "where anyone on the path could have written it; use https or --allow-unsigned-desk")
+        return why
 
     def _check_desk(self, witness, client: DeskClient) -> dict:
         """The desk's own description, cross-checked against what the witness advertises."""
@@ -406,6 +432,70 @@ class Buyer:
             except (Unreachable, ValueError) as e:
                 self._error(t.witness, str(e), purchase_id=order["purchase_id"], paid=True, retryable=True)
 
+    # ------------------------------------------------------------------ refunds
+
+    def refund(self, purchase_id: str | None = None) -> list:
+        """Ask the desk to give back the payment of each paid, undelivered order (PAID_STAMPS section 15).
+
+        The order records the refund address before the request leaves (``refund_address``), so a lost reply
+        is repeated with the same address and the desk answers with the same payment. The payment received
+        is deep-confirmed like any other. An order the desk already delivered is not refunded: run
+        ``buy-stamps --resume`` to receive its stamps. Returns one dict per order tried."""
+        w, out = self.w, []
+        live = [(self.targets[o["witness"]], o) for o in list(w.stamp_orders.values())
+                if o.get("witness") in self.targets and o.get("state") != "done" and "serials" in o
+                and not o["starter"] and o.get("payment_tid") is not None
+                and (purchase_id is None or o["purchase_id"] == purchase_id)]
+        self._settle(live)
+        for t, order in live:
+            if order["state"] != "paid":
+                continue
+            result = {"purchase_id": order["purchase_id"], "witness": t.pk, "refunded": False}
+            out.append(result)
+            try:
+                if order.get("refund_address") is None:
+                    order["refund_address"] = w.address(self.change_home)
+                    self.save()   # the key and the address are durable before the address leaves
+                tid = order["payment_tid"]
+                payment = {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": [order["ref"]]}
+                reply = t.client.call("refund", {"purchase_id": order["purchase_id"], "blinded": order["blinded"],
+                                                 "address": order["refund_address"], "payment": payment})
+                self._take_refund(t, order, reply)
+                result["refunded"] = True
+            except DeskRefusal as e:
+                self._error(t.witness, str(e), status=e.status, retryable=e.retryable, retry_after=e.retry_after,
+                            purchase_id=order["purchase_id"], paid=True)
+            except (Unreachable, ValueError, InvalidDossier) as e:
+                self._error(t.witness, str(e), purchase_id=order["purchase_id"], paid=True, retryable=True)
+        return out
+
+    def _take_refund(self, t: Target, order: dict, reply) -> None:
+        w = self.w
+        pay = reply.get("refund") if isinstance(reply, dict) else None
+        if not (isinstance(pay, dict) and isinstance(pay.get("refs"), list) and len(pay["refs"]) == 1
+                and isinstance(pay.get("dossier"), dict)):
+            raise ValueError("malformed refund reply")
+        ref = pay["refs"][0]
+        dossier = Dossier.from_json(json.dumps(pay["dossier"]), w.policy.limits)
+        parcel = dossier.output(ref)
+        quote = order["quote"] or {}
+        if not (model.sigil_of(parcel) == model.sigil_of(order["refund_address"]) and parcel["amount"] == quote.get("amount")
+                and parcel["asset"] == quote.get("asset")):
+            raise ValueError("the refund does not match the payment it returns")
+        w.receive(dossier, [ref], deep=True)
+        tid = order["payment_tid"]
+        summary = {"desk": order["desk"], "witness": order["witness"], "count": order["count"], "state": "done",
+                   "refunded": True, "starter": False, "payment_tid": tid, "purchase_id": order["purchase_id"]}
+        w.stamp_orders[order["purchase_id"]] = summary
+        if tid is not None and not self._unfinished(tid):
+            if tid in w.completed:
+                w.completed.remove(tid)
+            w.outgoing_payments.discard(tid)
+        self.save()   # the money is back: durable before anything else
+        w.prune()
+        self.save()
+        self.orders.append({**summary, "spent": 0, "refunded_amount": parcel["amount"]})
+
     # ------------------------------------------------------------------ a whole run
 
     def starter(self, count: int) -> dict:
@@ -496,26 +586,53 @@ class Buyer:
         return served
 
 
-def buy_stamps(wallet, save, cid: str, count: int, *, max_price: int | None = None, starter: bool = False,
-               exact: bool = False, change_home: str | None = None, resume_only: bool = False,
-               timeout: float = 10.0, top_up: bool = False) -> dict:
-    """Buy ``count`` stamps from each stamp-selling witness of ``cid`` through its desk.
-
-    All desks are paid with ONE payment transition per asset (one output per desk and batch); ``top_up``
-    makes ``count`` the number to hold per witness rather than the number to buy.
-    """
-    b = Buyer(wallet, save, max_price=max_price, change_home=change_home, exact=exact, timeout=timeout)
+def _open_desks(b: "Buyer", wallet, cid: str, timeout: float) -> None:
+    """Fill ``b.targets`` with every stamp-selling witness of ``cid`` whose desk advertisement is believed and
+    whose desk describes itself consistently; the others go to ``b.errors`` / ``b.skipped``."""
     for witness in wallet.network.all_witnesses(cid):
+        refresh = getattr(witness, "refresh_desk", None)
+        if refresh is not None:
+            try:
+                refresh()   # the signature on an advertisement is short-lived: read it afresh
+            except Unreachable as e:
+                b._error(witness, str(e), paid=False)
+                continue
         if witness.stamps is None:
             continue
         if witness.desk is None:
             b.skipped.append({"witness": witness.pk, "reason": "no stamp desk advertised"})
+            continue
+        problem = b.advert_problem(witness)
+        if problem is not None:
+            b._error(witness, problem, paid=False)
             continue
         client = DeskClient(witness.desk["url"], timeout, cafile=getattr(witness, "cafile", None))
         try:
             b._check_desk(witness, client)
         except (Unreachable, DeskRefusal, ValueError) as e:
             b._error(witness, str(e), paid=False)
+
+
+def refund_stamps(wallet, save, cid: str, *, purchase_id: str | None = None, timeout: float = 10.0,
+                  allow_unsigned_desk: bool = False) -> dict:
+    """Ask the desks of ``cid`` to refund every paid order that was not delivered (or just ``purchase_id``)."""
+    b = Buyer(wallet, save, timeout=timeout, allow_unsigned_desk=allow_unsigned_desk)
+    _open_desks(b, wallet, cid, timeout)
+    refunds = b.refund(purchase_id)
+    return {"refunds": refunds, "orders": b.orders, "errors": b.errors, "skipped": b.skipped}
+
+
+def buy_stamps(wallet, save, cid: str, count: int, *, max_price: int | None = None, starter: bool = False,
+               exact: bool = False, change_home: str | None = None, resume_only: bool = False,
+               timeout: float = 10.0, top_up: bool = False, allow_unsigned_desk: bool = False) -> dict:
+    """Buy ``count`` stamps from each stamp-selling witness of ``cid`` through its desk.
+
+    All desks are paid with ONE payment transition per asset (one output per desk and batch); ``top_up``
+    makes ``count`` the number to hold per witness rather than the number to buy.
+    """
+    b = Buyer(wallet, save, max_price=max_price, change_home=change_home, exact=exact, timeout=timeout,
+              allow_unsigned_desk=allow_unsigned_desk)
+    _open_desks(b, wallet, cid, timeout)
     got = b.starter(count) if starter else b.run(count, resume_only=resume_only, top_up=top_up)
     return {"stamps": {pk: len(v) for pk, v in wallet.stamps.items() if v}, "bought": got, "spent": b.spent,
             "payments": b.payments, "orders": b.orders, "errors": b.errors, "skipped": b.skipped}

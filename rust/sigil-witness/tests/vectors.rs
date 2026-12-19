@@ -73,6 +73,33 @@ fn keys_and_signatures() {
     }
 }
 
+/// The signed stamp-desk advertisement: the witness's bytes and signature equal the reference's, and
+/// `desk_advert_payload` builds the same object.
+#[test]
+fn desk_advert_signatures_match_reference() {
+    let v = vectors();
+    for c in arr(&v, "desk_advert") {
+        let kp = KeyPair::from_py_seed(&hex::decode(s(c, "py_seed")).unwrap());
+        assert_eq!(kp.pk, s(c, "pk"));
+        let p = c.get("payload").unwrap();
+        assert_eq!(s(c, "tag"), sigil_witness::witness::DESK_ADVERT_TAG);
+        let get = |k: &str| p.get(k).unwrap();
+        let int = |k: &str| get(k).as_int().unwrap() as i64;
+        let built = sigil_witness::witness::desk_advert_payload(
+            s(p, "witness"),
+            get("constellation"),
+            get("version"),
+            get("stamps"),
+            get("desk"),
+            int("issued"),
+            int("expires"),
+        );
+        assert_eq!(built.canonical(), p.canonical());
+        assert_eq!(kp.sign(s(c, "tag"), &built), s(c, "sig"));
+        assert!(verify(&kp.pk, s(c, "tag"), p, s(c, "sig")));
+    }
+}
+
 /// Raw Ed25519 edge cases (non-canonical S, small-order and mixed-order points, bad lengths):
 /// the Rust verdict must equal the reference's (OpenSSL), for single verification and for the
 /// batch path with other valid signatures alongside. SIGIL_EDGE_REPORT=1 prints every verdict.

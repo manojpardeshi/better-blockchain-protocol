@@ -1632,6 +1632,21 @@ def ratelimit_cases():
     return out
 
 
+def desk_advert_cases() -> list:
+    """The signed desk advertisement (``sigil.advert``): the Rust witness signs the same bytes."""
+    from sigil.advert import ADVERT_TAG, advert_payload
+    out = []
+    for i in range(3):
+        k = kp(100 + i)
+        desk = {"url": f"http://127.0.0.1:{9000 + i}", "pk": kp(200 + i).pk, "asset": "DESKCOIN",
+                "amount": 1 + i, "max_batch": 8 * (i + 1)}
+        stamps = {"n": format(0xabcdef + i, "x"), "e": "10001"} if i != 1 else None
+        payload = advert_payload(k.pk, "c" * 64, i, stamps, desk, 1700000000 + i, 1700000300 + i)
+        out.append({"py_seed": f"sigil-vector-{100 + i}".encode().hex(), "pk": k.pk, "tag": ADVERT_TAG,
+                    "payload": payload, "sig": k.sign(ADVERT_TAG, payload)})
+    return out
+
+
 def main():
     vectors = {
         "canonical": canonical_cases(), "keys": key_cases(), "model": model_cases(), "locks": lock_cases(),
@@ -1644,6 +1659,7 @@ def main():
     vectors["succession"] = succession_script()
     vectors["compaction"] = compaction_script()
     vectors["ed25519_edge"] = ed25519_edge_cases()
+    vectors["desk_advert"] = desk_advert_cases()
     json.dump(vectors, sys.stdout, sort_keys=True, indent=None, separators=(",", ":"))
     sys.stdout.write("\n")
 

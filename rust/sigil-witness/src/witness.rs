@@ -293,6 +293,33 @@ pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
         .collect()
 }
 
+/// Domain of the witness's signature on its stamp-desk advertisement (`sigil/advert.py`).
+pub const DESK_ADVERT_TAG: &str = "desk-advert";
+/// Seconds a signature on the advertisement is good for.
+pub const DESK_ADVERT_TTL: i64 = 300;
+
+/// What the witness signs for its advertisement: `{witness, constellation, version, stamps, desk,
+/// issued, expires}` (the twin of `sigil.advert.advert_payload`).
+pub fn desk_advert_payload(
+    witness: &str,
+    constellation: &Json,
+    version: &Json,
+    stamps: &Json,
+    desk: &Json,
+    issued: i64,
+    expires: i64,
+) -> Json {
+    obj([
+        ("witness", Json::str(witness)),
+        ("constellation", constellation.clone()),
+        ("version", version.clone()),
+        ("stamps", stamps.clone()),
+        ("desk", desk.clone()),
+        ("issued", Json::Int(issued as i128)),
+        ("expires", Json::Int(expires as i128)),
+    ])
+}
+
 pub type Clock = Box<dyn Fn() -> i128 + Send + Sync>;
 
 pub fn system_clock() -> Clock {
@@ -1598,20 +1625,36 @@ impl Witness {
             Some((c, v)) => (Json::str(c), Json::Int(*v)),
             None => (Json::Null, Json::Null),
         };
+        let stamps = self
+            .stamps
+            .as_ref()
+            .map(StampKey::public_json)
+            .unwrap_or(Json::Null);
+        // The advertisement is signed afresh on every call (docs/WIRE.md "Stamp desk"; the Python
+        // `sigil/advert.py` signs the same bytes, pinned by `tests/vectors.json`).
+        let desk_auth = match &self.desk {
+            Some(desk) => {
+                let issued = self.now() as i64;
+                let expires = issued + DESK_ADVERT_TTL;
+                let payload =
+                    desk_advert_payload(&self.pk, &cid, &version, &stamps, desk, issued, expires);
+                obj([
+                    ("issued", Json::Int(issued as i128)),
+                    ("expires", Json::Int(expires as i128)),
+                    ("sig", Json::str(&self.kp.sign(DESK_ADVERT_TAG, &payload))),
+                ])
+            }
+            None => Json::Null,
+        };
         obj([
             ("pk", Json::str(&self.pk)),
             ("constellation", cid),
             ("version", version),
             ("frozen", Json::Bool(st.frozen)),
-            (
-                "stamps",
-                self.stamps
-                    .as_ref()
-                    .map(StampKey::public_json)
-                    .unwrap_or(Json::Null),
-            ),
+            ("stamps", stamps),
             ("features", Json::Arr(vec![Json::str("checkpoint")])),
             ("desk", self.desk.clone().unwrap_or(Json::Null)),
+            ("desk_auth", desk_auth),
         ])
     }
 

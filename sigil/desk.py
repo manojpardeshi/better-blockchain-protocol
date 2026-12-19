@@ -16,6 +16,13 @@ committed before the next side effect, and the desk wallet is saved before a pur
 paid. A purchase is idempotent on the client's ``purchase_id``: replaying it returns the same
 signatures and never charges twice. The environment variable ``SIGIL_DESK_CRASH_AT`` names a
 point at which the desk SIGKILLs itself (``CRASH_POINTS``), for the crash tests.
+
+Refunds (PAID_STAMPS section 15): a purchase the desk holds the payment of (``paid``), or a payment shown
+for a quote it can no longer sell against, can be **refunded** to a fresh address of the payer's instead of
+delivered. ``paid`` becomes ``refunding`` (the refund address bound, durably) and then ``refunded``; a row in
+either state never signs, and a ``delivered`` row never refunds, so one payment buys stamps or its money back,
+never both. The refund is an ordinary Sigil payment from the desk wallet, written ahead (pledge saved before
+any witness sees it) and finished by ``recover()`` after a crash.
 """
 
 import json
@@ -36,9 +43,10 @@ from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CO
 from .server import _HTTPServer, tls_server_context
 from .stamps import parse_hex
 from .validate import Dossier, InvalidDossier
+from .wallet import SealFailed
 from .witness import Rejected
 
-SCHEMA = 1
+SCHEMA = 2                           # 2: refunds (a ``refunds`` table; states ``refunding`` and ``refunded``)
 QUOTE_TAG = "desk-quote"             # domain of the desk's signature on a quote
 MAX_PURCHASE_BODY = 16 << 20         # a payment file: V1_SCOPE 5.1's dossier size cap
 MAX_BODY = 64 << 10                  # every other request
@@ -52,10 +60,15 @@ PAY_GRACE = 12 * 3600                # a payment for an expired quote is still h
 RETENTION = 30 * 24 * 3600           # a delivered purchase is kept this long, for late retries
 PRUNE_EVERY = 60                     # seconds between prunes
 PURCHASE_ID = re.compile(r"[0-9a-f]{64}")
+REFUND_RECORD = "refund:"            # key prefix of a refund's record in ``wallet.stamp_orders`` (saved with its pledge)
 
 # Points where SIGIL_DESK_CRASH_AT makes the desk kill itself (tests/integration/test_desk_crash.py).
 CRASH_POINTS = ("after_quote_address", "after_quote_insert", "after_bind", "after_receive_save",
                 "after_paid", "after_sign", "after_deliver_commit", "starter_after_commit")
+
+# The refund path's crash points (tests/test_desk_refund.py sweeps every one).
+REFUND_CRASH_POINTS = ("refund_after_bind", "refund_after_pledge", "refund_after_seal", "refund_after_finalise")
+
 
 def _crash(point: str, desk=None) -> None:
     """Die here if ``SIGIL_DESK_CRASH_AT`` names ``point``; tests set ``desk.crash_hook(point)`` instead (it may raise)."""
@@ -130,8 +143,11 @@ class DeskStore:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS starter (client TEXT PRIMARY KEY, window_start INTEGER NOT NULL, "
             "used INTEGER NOT NULL)")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS refunds (purchase_id TEXT PRIMARY KEY, address TEXT NOT NULL, "
+            "created INTEGER NOT NULL, tid TEXT, ref TEXT)")
         schema = self.meta("schema")
-        if schema is None:
+        if schema is None or schema == "1":   # 1 -> 2 adds only the refunds table (created above) and two states
             self.set_meta("schema", str(SCHEMA))
         elif schema != str(SCHEMA):
             raise DeskConfigError(f"{path}: desk database schema {schema} is not understood (this is {SCHEMA})")
@@ -187,6 +203,46 @@ class DeskStore:
             if cur.rowcount != 1:
                 raise RuntimeError(f"purchase {purchase_id[:12]} is not in state {frm}")
 
+    def get_refund(self, purchase_id: str) -> dict | None:
+        rows = self._rows("SELECT * FROM refunds WHERE purchase_id = ?", (purchase_id,))
+        return rows[0] if rows else None
+
+    def bind_refund(self, purchase_id: str, address: str, now: int) -> None:
+        """``paid`` -> ``refunding`` with the refund address, in one transaction (the address is bound for good)."""
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute("INSERT INTO refunds (purchase_id, address, created) VALUES (?, ?, ?)",
+                                (purchase_id, address, now))
+                cur = self.db.execute("UPDATE purchases SET state = 'refunding', updated = ? "
+                                      "WHERE purchase_id = ? AND state = 'paid'", (now, purchase_id))
+                if cur.rowcount != 1:
+                    raise RuntimeError(f"purchase {purchase_id[:12]} is not paid")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            self.db.execute("COMMIT")
+
+    def finish_refund(self, purchase_id: str, tid: str, ref: dict, now: int) -> None:
+        """``refunding`` -> ``refunded`` with the refund payment's transaction and output, in one transaction."""
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            try:
+                self.db.execute("UPDATE refunds SET tid = ?, ref = ? WHERE purchase_id = ?",
+                                (tid, json.dumps(ref, sort_keys=True), purchase_id))
+                cur = self.db.execute("UPDATE purchases SET state = 'refunded', updated = ? "
+                                      "WHERE purchase_id = ? AND state = 'refunding'", (now, purchase_id))
+                if cur.rowcount != 1:
+                    raise RuntimeError(f"purchase {purchase_id[:12]} is not being refunded")
+            except BaseException:
+                self.db.execute("ROLLBACK")
+                raise
+            self.db.execute("COMMIT")
+
+    def old_refunded(self, now: int, retention: int) -> list[dict]:
+        return self._rows("SELECT r.* FROM refunds r JOIN purchases p ON p.purchase_id = r.purchase_id "
+                          "WHERE p.state = 'refunded' AND p.updated < ?", (now - retention,))
+
     def stale_unpaid(self, now: int) -> list[dict]:
         """Quoted rows that expired more than ``UNPAID_RETENTION`` ago: nothing can be bought with them."""
         return self._rows("SELECT * FROM purchases WHERE state = 'quoted' AND expires < ?", (now - UNPAID_RETENTION,))
@@ -197,6 +253,11 @@ class DeskStore:
                                 (now - UNPAID_RETENTION,)).rowcount
             b = self.db.execute("DELETE FROM purchases WHERE state = 'delivered' AND updated < ?",
                                 (now - retention,)).rowcount
+            self.db.execute("DELETE FROM refunds WHERE purchase_id IN "
+                            "(SELECT purchase_id FROM purchases WHERE state = 'refunded' AND updated < ?)",
+                            (now - retention,))
+            b += self.db.execute("DELETE FROM purchases WHERE state = 'refunded' AND updated < ?",
+                                 (now - retention,)).rowcount
             self.db.execute("DELETE FROM starter WHERE window_start < ?", (now - 2 * starter_window,))
         return a + b
 
@@ -333,6 +394,7 @@ class Desk:
         if time.monotonic() - self._pruned >= PRUNE_EVERY:
             self._pruned = time.monotonic()
             self._forget_stale_quotes(now)
+            self._forget_old_refunds(now)
             self.store.prune(now, self.retention, self.starter_window)
 
     def _forget_stale_quotes(self, now: int) -> None:
@@ -358,6 +420,21 @@ class Desk:
                     continue
                 self.wallet.keys.pop(pk, None)
                 self.wallet.seeds.pop(pk, None)
+            self._save()
+
+    def _forget_old_refunds(self, now: int) -> None:
+        """Release the history a refund payment was kept for (``completed``) once its row is old enough to go."""
+        old = self.store.old_refunded(now, self.retention)
+        if not old:
+            return
+        with self._wallet_lock:
+            for r in old:
+                rec = self.wallet.stamp_orders.pop(REFUND_RECORD + r["purchase_id"], None)
+                tid = (rec or {}).get("tid") or r.get("tid")
+                if tid in self.wallet.completed:
+                    self.wallet.completed.remove(tid)
+                self.wallet.outgoing_payments.discard(tid)
+            self.wallet.prune()
             self._save()
 
     # ------------------------------------------------------------- quote
@@ -478,6 +555,12 @@ class Desk:
         now = int(self.clock())
         for row in rows:
             self._recover(row, now)
+        for row in self.store.by_state("refunding"):   # a refund bound before a crash is finished without the payer
+            with self._plock(row["purchase_id"]):
+                try:
+                    self._complete_refund(self.store.get(row["purchase_id"]))
+                except DeskError:
+                    pass   # the payer's repeated request (or the next start) finishes it
         return len(rows)
 
     def purchase(self, purchase_id, payment, blinded) -> dict:
@@ -494,6 +577,8 @@ class Desk:
             now = int(self.clock())
             if row["state"] == "paying":
                 row = self._recover(row, now)
+            if row["state"] in ("refunding", "refunded"):
+                raise Refused("this purchase was refunded: its payment went back to the payer, so it signs nothing")
             if row["state"] == "delivered":
                 if row["blinded_hash"] != bound:
                     raise Conflicted("purchase_id bound to a different request")
@@ -509,13 +594,14 @@ class Desk:
             _crash("after_deliver_commit", self)
             return {"purchase_id": purchase_id, "signatures": sigs}
 
-    def _take_payment(self, row: dict, dossier: Dossier, refs: list, blinded_hex: list, bound: str, now: int) -> dict:
+    def _take_payment(self, row: dict, dossier: Dossier, refs: list, blinded_hex: list, bound: str, now: int,
+                      *, late_ok: bool = False) -> dict:
         """Steps 3-7 of PAID_STAMPS 4.3 for a ``quoted`` purchase: verify the payment, take custody, mark paid."""
         pid = row["purchase_id"]
         # A quote is a price offer, and the buyer's payment may be sealed before it expires and shown only
         # later (one payment pays many desks, and any of them can be down): the desk honours the quoted
         # price for ``pay_grace`` after ``expires``, as long as it still holds the address key (PAID_STAMPS 5).
-        if now > row["expires"] + self.pay_grace:
+        if now > row["expires"] + self.pay_grace and not late_ok:   # ``late_ok``: taken to be refunded, not sold against
             raise Refused("quote expired")
         if len(blinded_hex) != row["count"]:
             raise BadRequest(f"blinded must hold exactly {row['count']} values (the quote's count)")
@@ -575,6 +661,129 @@ class Desk:
 
     def _unbind(self, pid: str) -> None:
         self.store.transition(pid, "quoted", now=int(self.clock()), frm=("paying",), blinded=None, blinded_hash=None)
+
+    # ------------------------------------------------------------ refund
+
+    def _address(self, address) -> dict:
+        """A payer's refund address: ``{home, lock: {op: sig, pk}, salt}`` at a constellation this desk trusts."""
+        if not (isinstance(address, dict) and set(address) == {"home", "lock", "salt"} and isinstance(address["home"], str)
+                and isinstance(address["salt"], str) and 0 < len(address["salt"]) <= 64
+                and isinstance(address["lock"], dict) and set(address["lock"]) == {"op", "pk"}
+                and address["lock"]["op"] == "sig" and isinstance(address["lock"]["pk"], str)
+                and re.fullmatch(r"[0-9a-f]{64}", address["lock"]["pk"])):
+            raise BadRequest("address must be {home, lock: {op: sig, pk}, salt}")
+        if not self.wallet.policy.trusts(address["home"]):
+            raise BadRequest("the refund address is at a constellation this desk does not trust")
+        return address
+
+    def refund(self, purchase_id, blinded, address, payment=None) -> dict:
+        """Give a payer's payment back instead of stamps (PAID_STAMPS section 15).
+
+        ``blinded`` must be the list the purchase was bound to (it shows the requester is the buyer), ``address``
+        a fresh address of the payer's; the first address bound is the only one the refund ever goes to. A
+        ``paid`` purchase is refunded; so is an unpaid quote whose ``payment`` the payer shows (after the
+        grace period, say). A ``delivered`` purchase is not: its signatures are re-sent by repeating the purchase.
+        The answer is the payment, ``{purchase_id, refund: {dossier, refs}}``; repeating the request returns it again.
+        """
+        if not (isinstance(purchase_id, str) and PURCHASE_ID.fullmatch(purchase_id)):
+            raise BadRequest("purchase_id must be 64 lowercase hex characters")
+        vals = self._blinded(blinded)
+        blinded_hex = [_hex(v) for v in vals]
+        bound = digest("desk-blinded", blinded_hex)
+        address = self._address(address)
+        shown = self._refs(payment) if payment is not None else None
+        addr_json = json.dumps(address, sort_keys=True)
+        with self._plock(purchase_id):
+            row = self.store.get(purchase_id)
+            if row is None:
+                raise Refused("unknown purchase")
+            now = int(self.clock())
+            if row["state"] == "paying":
+                row = self._recover(row, now)
+            if row["state"] == "delivered":
+                raise Refused("this purchase was delivered: repeat the purchase to receive its signatures again")
+            if row["state"] in ("refunding", "refunded"):
+                if row["blinded_hash"] is not None and row["blinded_hash"] != bound:
+                    raise Conflicted("purchase_id bound to a different request")
+                if self.store.get_refund(purchase_id)["address"] != addr_json:
+                    raise Conflicted("this purchase is being refunded to another address")
+                return self._complete_refund(row)
+            if row["state"] == "quoted":
+                if shown is None:
+                    raise Refused("nothing was paid for this quote: show the payment to have it refunded")
+                row = self._take_payment(row, shown[0], shown[1], blinded_hex, bound, now, late_ok=True)
+            elif row["blinded_hash"] != bound:
+                raise Conflicted("purchase_id bound to a different request")
+            self.store.bind_refund(purchase_id, addr_json, int(self.clock()))   # paid -> refunding: no signing from here on
+            _crash("refund_after_bind", self)
+            return self._complete_refund(self.store.get(purchase_id))
+
+    def _refund_status(self, tid: str) -> str:
+        """``paid``, ``pending`` or ``dead`` for a refund payment this wallet recorded (as the buyer's ``_payment_status``)."""
+        w = self.wallet
+        if tid in w.pending:
+            w._reseal(tid)
+            if tid in w.pending:
+                w.release_expired_pledges()
+            self._save()
+        if tid in w.completed or (tid in w.dossier.transitions and tid not in w.pending):
+            return "paid"
+        return "pending" if tid in w.pending else "dead"
+
+    def _complete_refund(self, row: dict) -> dict:
+        """Pay a ``refunding`` row's money to its bound address, once; return the payment. Caller holds the row's lock."""
+        pid, key = row["purchase_id"], REFUND_RECORD + row["purchase_id"]
+        address = json.loads(self.store.get_refund(pid)["address"])
+        with self._wallet_lock:
+            rec = self.wallet.stamp_orders.get(key)
+            if rec is not None:
+                status = self._refund_status(rec["tid"])
+                if status == "pending":
+                    raise Unavailable("the refund is still being settled: retry")
+                if status == "dead":
+                    self.wallet.outgoing_payments.discard(rec["tid"])
+                    del self.wallet.stamp_orders[key]
+                    self._save()
+                    rec = None
+            if rec is None:
+                held = [h for h in self.wallet.holdings.values() if h["sigil"] == row["sigil"]]
+                if len(held) != 1:
+                    raise Unavailable("the desk does not hold the payment to refund (not settled yet): retry")
+                try:
+                    refs, outputs = self.wallet.payment_outputs_many(row["asset"], [(address, row["amount"])],
+                                                                     refs=[held[0]["ref"]])
+                    header, body, tid = self.wallet.prepare(refs, outputs)
+                    self.wallet.outgoing_payments.add(tid)
+                    unlocks = self.wallet.authorise(header, body)
+                except ValueError as e:
+                    raise Unavailable(f"the refund cannot be made now: {e}") from None
+                rec = {"purchase_id": pid, "tid": tid, "ref": model.ref(tid, 0), "state": "pledged"}
+                self.wallet.stamp_orders[key] = rec
+                self._save()   # the record and the pledge are durable before any witness sees the transition
+                _crash("refund_after_pledge", self)
+                try:
+                    self.wallet.seal(header, body, unlocks)
+                except SealFailed as e:
+                    for sg, _g in header["inputs"]:
+                        self.wallet.unpledge_if_unbound(sg)
+                    self._save()
+                    raise Unavailable(f"the refund payment did not complete: {e}") from None
+                _crash("refund_after_seal", self)
+                self.wallet.finalise(header, body, unlocks)
+                self.wallet.completed.append(tid)
+                rec["state"] = "done"
+                self._save()
+                _crash("refund_after_finalise", self)
+            elif rec.get("state") != "done":
+                rec["state"] = "done"   # sealed and finalised before the crash (the status said so)
+                if rec["tid"] not in self.wallet.completed:
+                    self.wallet.completed.append(rec["tid"])
+                self._save()
+            tid, ref = rec["tid"], rec["ref"]
+            if self.store.get(pid)["state"] == "refunding":   # (a replay of a finished refund only returns it)
+                self.store.finish_refund(pid, tid, ref, int(self.clock()))
+            dossier = json.loads(self.wallet.dossier.ancestry([tid]).to_json())
+        return {"purchase_id": pid, "refund": {"dossier": dossier, "refs": [ref]}}
 
     # ----------------------------------------------------------- starter
 
@@ -695,15 +904,15 @@ class DeskServer:
                 held = 0
                 try:
                     method = self.path.removeprefix("/v0/desk/")
-                    if not self.path.startswith("/v0/desk/") or method not in ("quote", "purchase", "starter"):
+                    if not self.path.startswith("/v0/desk/") or method not in ("quote", "purchase", "starter", "refund"):
                         return self._reply(404, {"error": "bad_request", "message": "unknown path", "vote": None})
                     try:
                         n = int(self.headers.get("Content-Length", "0"))
                     except ValueError:
                         n = -1
-                    if not 0 <= n <= (MAX_PURCHASE_BODY if method == "purchase" else MAX_BODY):
+                    if not 0 <= n <= (MAX_PURCHASE_BODY if method in ("purchase", "refund") else MAX_BODY):
                         raise BadRequest("body too large")
-                    if method == "purchase":  # held until the request is answered: the parsed dossier is bigger than its bytes
+                    if method in ("purchase", "refund"):  # held until the request is answered: the parsed dossier is bigger than its bytes
                         if not server.budget.take(n):
                             self.close_connection = True
                             raise Unavailable("the desk is busy reading other payments: retry", retry_after=1)
@@ -721,6 +930,9 @@ class DeskServer:
                         result = d.quote(body.get("purchase_id"), body.get("count"), self._client())
                     elif method == "purchase":
                         result = d.purchase(body.get("purchase_id"), body.get("payment"), body.get("blinded"))
+                    elif method == "refund":
+                        result = d.refund(body.get("purchase_id"), body.get("blinded"), body.get("address"),
+                                          body.get("payment"))
                     else:
                         result = d.starter(body.get("blinded"), self._client())
                     self._reply(200, {"ok": result})
