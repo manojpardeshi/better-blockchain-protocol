@@ -71,6 +71,47 @@ def rust_available() -> bool:
     return os.path.exists(RUST_BIN) and os.access(RUST_BIN, os.X_OK)
 
 
+SEAL_NEEDS_CONVICTED = "known:seal-short-by-conviction"
+
+
+def classify_undelivered(last_error: str | None, seals: list) -> str:
+    """``SEAL_NEEDS_CONVICTED`` for the documented residual, else ``payment-undelivered``.
+
+    The residual (VERIFICATION §4c, SPEC §3.6 and §4.2): a seal reached its quorum with the vote of a
+    member the payee has since convicted, and cannot be replaced, because too few of the home's
+    non-convicted members can still vote for the binding (an honest member never bound it, and its
+    authorisation is past expiry; a bonded home cannot be rotated away). Every part must hold, from
+    ``_seal_view`` rows, else the entry stays a plain, failing ``payment-undelivered``:
+
+    * the payee's refusal is exactly ``seal lacks a quorum of valid votes``;
+    * there is at least one seal short for the payee, and each short seal had a raw quorum
+      (``valid_members >= quorum``) that the conviction alone removed (``convicted_among >= 1``,
+      ``valid_members - convicted_among < quorum``), so a seal short for any other reason (too few
+      votes, an unknown charter, a forged vote) is never absorbed;
+    * no row of another kind (a deep-confirmation row, an error string) is present;
+    * for each short seal fewer non-convicted members than the quorum are bound to the transition now
+      (``reinforce_seals`` would otherwise have been able to get a fresh seal).
+    """
+    if not last_error or "seal lacks a quorum of valid votes" not in last_error:
+        return "payment-undelivered"
+    short = 0
+    for row in seals:
+        if not isinstance(row, dict) or "deep" in row:
+            return "payment-undelivered"
+        sh = row.get("short")
+        if sh is None:
+            continue
+        q = sh["quorum"]
+        if not (row["valid_members"] >= q and row["convicted_among"] >= 1
+                and row["valid_members"] - row["convicted_among"] < q):
+            return "payment-undelivered"
+        bound = sum(1 for m in sh["now"] if m[2] == sh["tid"] and m[0] not in sh["convicted"])
+        if bound >= q:
+            return "payment-undelivered"
+        short += 1
+    return SEAL_NEEDS_CONVICTED if short else "payment-undelivered"
+
+
 @dataclass
 class Config:
     seed: int
@@ -1341,10 +1382,7 @@ class ChaosRun:
                 self.liveness.append({"kind": kind, "wallet": name, "sigil": s, "gen": g, "tid": tid,
                                       **self._diagnose(w, s, g, tid)})
         for payer, payee, tid, refs in self.undelivered:
-            self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid,
-                                  "last_error": self.why_undelivered.get(tid),
-                                  "registry": self._registry_view(payer, payee),
-                                  "seals": self._seal_view(payer, payee, tid)})
+            self.liveness.append(self._undelivered_entry(payer, payee, tid))
         return deadline
 
     def _check_final_payments(self, deadline: float) -> None:
@@ -1385,10 +1423,14 @@ class ChaosRun:
         todo, self.undelivered = self.undelivered, []
         for payer, payee, tid, refs in todo:
             if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
-                self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid,
-                                      "last_error": self.why_undelivered.get(tid),
-                                      "registry": self._registry_view(payer, payee),
-                                      "seals": self._seal_view(payer, payee, tid)})
+                self.liveness.append(self._undelivered_entry(payer, payee, tid))
+
+    def _undelivered_entry(self, payer: str, payee: str, tid: str) -> dict:
+        """The liveness entry of a payment that could not be delivered: the documented residual of a seal
+        whose quorum counted a since-convicted member has its own class (``classify_undelivered``)."""
+        last_error, seals = self.why_undelivered.get(tid), self._seal_view(payer, payee, tid)
+        return {"kind": classify_undelivered(last_error, seals), "payer": payer, "payee": payee, "tid": tid,
+                "last_error": last_error, "registry": self._registry_view(payer, payee), "seals": seals}
 
     def _registry_view(self, *names: str) -> dict:
         """Charter-chain lengths per wallet against the operator's registry file (diagnosis)."""
@@ -1476,7 +1518,8 @@ class ChaosRun:
                     except Exception:  # noqa: BLE001 - diagnosis only
                         continue
                 row["short"] = {"sigil": seal["sigil"][:8], "gen": seal["gen"], "tid": seal["tid"][:8],
-                                "now": nows}
+                                "now": nows, "quorum": quorum(len(members)),
+                                "convicted": sorted(pk[:6] for pk in good & set(conv))}
             out.append(row)
         return out
 
