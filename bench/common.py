@@ -88,7 +88,7 @@ class Cluster:
         self.registry = os.path.join(self.dir, "registry.json")
 
     def create(self, name: str, kinds: list, extra_args: dict | None = None, committee: list | None = None,
-               dead_man: int | None = None, standby_args: dict | None = None) -> str:
+               dead_man: int | None = None, standby_args: dict | None = None, evidence: bool = False) -> str:
         """Version 0 of a constellation; ``committee`` (kinds) and ``dead_man`` give it a
         successor committee, whose standby members get ``standby_args[kind]``."""
         keys = [os.path.join(self.dir, "keys", f"{name}-{i}.json") for i in range(len(kinds))]
@@ -99,7 +99,8 @@ class Cluster:
             witnessd("keygen", "--out", k)
         succ = ["--committee", *(os.path.splitext(k)[0] + ".pub" for k in ckeys), "--dead-man", str(dead_man)] if ckeys else []
         cid = witnessd("genesis", "--name", name, "--out", self.registry,
-                       "--keys", *(os.path.splitext(k)[0] + ".pub" for k in keys), *succ)
+                       "--keys", *(os.path.splitext(k)[0] + ".pub" for k in keys), *succ,
+                       *(["--evidence"] if evidence else []))
         for i, (k, kind) in enumerate(zip(ckeys, committee or [])):
             self.witnesses.append(self._standby(f"{name}-k{i}", cid, k, kind, (standby_args or {}).get(kind, [])))
         for i, (k, kind) in enumerate(zip(keys, kinds)):

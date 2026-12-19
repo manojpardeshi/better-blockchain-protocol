@@ -172,13 +172,14 @@ class Constellations(Cluster):
         return [self.url(i) for i in idx]
 
     def constellation(self, name: str, kinds: list, *, extra: dict | None = None, committee: list | None = None,
-                      dead_man: int | None = None, start: bool = True) -> tuple[str, list]:
+                      dead_man: int | None = None, start: bool = True,
+                      evidence: bool = False) -> tuple[str, list]:
         """Create (and start) a constellation whose witnesses accept the admin token."""
         args = self.admin()
         for k, v in (extra or {}).items():
             args[k] = args.get(k, []) + list(v)
         cid = self.create(name, kinds, args, committee=committee, dead_man=dead_man,
-                          standby_args=self.admin() if committee else None)
+                          standby_args=self.admin() if committee else None, evidence=evidence)
         idx = self.indices(cid)
         if start:
             self.start_all(idx)

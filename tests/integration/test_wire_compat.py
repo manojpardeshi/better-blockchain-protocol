@@ -507,6 +507,13 @@ class WireCompatTests(unittest.TestCase):
         # status: the bindings of a sigil in the mirror log (several transitions at gen 0), none, junk.
         r.send("standby status mirrored", SB, S, "/v0/status", {"sigil": sh}, expect=200)
         r.send("standby status unknown", SB, S, "/v0/status", {"sigil": "00" * 32}, expect=200)
+        # SPEC §5.3: with gen the member also returns the authorisation behind each binding at that generation.
+        r.send("standby status with gen, mirrored", SB, S, "/v0/status", {"sigil": sh, "gen": 0}, expect=200)
+        r.send("standby status with gen, other generation", SB, S, "/v0/status", {"sigil": sh, "gen": 1}, expect=200)
+        r.send("standby status with gen, unknown", SB, S, "/v0/status", {"sigil": "00" * 32, "gen": 0}, expect=200)
+        r.send("standby status with null gen", SB, S, "/v0/status", {"sigil": sh, "gen": None}, expect=200)
+        for bad in (-1, 1 << 62, "0", True, 1.5, [0]):
+            r.send(f"standby status with gen {bad!r:.12}", SB, S, "/v0/status", {"sigil": sh, "gen": bad}, expect=400)
         for v in TYPE_FUZZ:
             r.send(f"standby status sigil {v!r:.20}", SB, S, "/v0/status", {"sigil": v})
         # probe: no URLs, a dead URL, the heir witnesses (alive).
