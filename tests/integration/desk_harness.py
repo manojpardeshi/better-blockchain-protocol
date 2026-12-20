@@ -14,7 +14,7 @@ import sys
 import urllib.request
 
 from sigil import wallet_store
-from tests.integration.compat_harness import free_port, write_token
+from tests.integration.compat_harness import free_port, port_in_use_error, write_token
 from tests.integration.harness import MIXED, ROOT, IntegrationCase, _env, poll
 
 
@@ -71,10 +71,29 @@ class DeskFleet:
 
     def start_desk(self, i: int, env: dict | None = None) -> None:
         d = self.desks[i]
-        with open(d["log"], "a") as log:
-            self.procs[i] = subprocess.Popen(self.command(i), cwd=ROOT, env={**_env(), **self.extra_env, **(env or {})},
-                                             stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        self.wait_ready(i)
+        for attempt in range(8):
+            with open(d["log"], "a") as log:
+                self.procs[i] = subprocess.Popen(self.command(i), cwd=ROOT, env={**_env(), **self.extra_env, **(env or {})},
+                                                 stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            try:
+                self.wait_ready(i)
+            except AssertionError as exc:
+                # The port was picked at ``setup`` and taken since: on the first start only, move the desk
+                # (its URL is in its config, which its witness advertises, so the witness restarts too).
+                if d.get("served") or attempt == 7 or not port_in_use_error(str(exc)):
+                    raise
+                self.procs.pop(i, None)
+                d["port"] = free_port()
+                d["url"] = f"http://127.0.0.1:{d['port']}"
+                with open(d["config"]) as f:
+                    cfg = json.load(f)
+                cfg["url"] = d["url"]
+                with open(d["config"], "w") as f:
+                    json.dump(cfg, f)
+                self.c.restart(i)
+                continue
+            d["served"] = True
+            return
 
     def wait_ready(self, i: int, timeout: float = 30) -> None:
         d = self.desks[i]

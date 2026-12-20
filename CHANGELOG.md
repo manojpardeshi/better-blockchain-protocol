@@ -6,6 +6,17 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- **Chaos harness: open items re-examined** (docs/VERIFICATION.md §4c "Chaos open items re-examined"). New liveness class
+  `known:seal-short-by-conviction` (the documented residual of a seal whose quorum counted a since-convicted member), with a
+  strict detector and tests (`test_undelivered_class`); a deterministic proof of run 43's deep-confirmation refusal
+  (`test_deep_confirmation`); S3 no longer counts a swap complete at the witnesses that one party never finalised twice
+  (`test_supply`); a refused final payment is an undelivered payment, not a failed final payment; `--stamps` revives a desk
+  still armed with a crash point or found dead, kills no desk after the heal and tops a wallet up in stamps between settle
+  passes (`test_stamps_settle`); the chaos cluster moves a process whose port was taken (`test_port_conflict`); integration
+  helpers hold the ports they pick and move a first start on a taken port (`test_port_hold`). Diagnostics added to
+  `STAMPS-paid-order-lost`, `bond-unclaimed`, `pledge-unsettled` and `final-payment-failed`. Chaos on this code: 186 plain
+  runs, 64 `--stamps`, 63 `--tls`, 52 `--bonds`: no safety violation; the original S6 hit, `STAMPS-paid-order-lost` and
+  `bond-unclaimed` are not reproduced and not explained. No product code changed.
 - **WIRE CHANGE (additive): the stamp desk's advertisement is signed by its witness (WIRE.md "Signed advertisement", PAID_STAMPS 15.1).**
   `GET /v0/info` carries `desk_auth: {issued, expires, sig}`: the witness key's signature (domain `desk-advert`) over the witness,
   constellation, version, stamp public key, desk advertisement and a 300 s validity, signed afresh on every call by both the Python

@@ -38,7 +38,8 @@ from sigil.wallet import Wallet, request_seal
 from sigil.witness import Rejected
 from sigil.witnessd import load_key
 from tests.integration.chaos.cluster import build_skew_shim
-from tests.integration.harness import ROOT, Constellations, IntegrationCase, _env, free_port, manual_spend, poll
+from tests.integration.compat_harness import free_port, port_in_use_error
+from tests.integration.harness import ROOT, Constellations, IntegrationCase, _env, manual_spend, poll
 from tests.integration.harness import common as bench
 
 PASSPHRASE = "bond daemons test passphrase"
@@ -133,28 +134,36 @@ class BondClaimDaemons(IntegrationCase):
         return path
 
     def start_auditor(self, i: int, key: str, policy: str) -> str:
-        port = free_port()
-        log = open(self.file(f"auditor{i}.log"), "w")
-        self.addCleanup(log.close)
-        # No opt-out flag: the auditor runs with the secure defaults.
-        p = subprocess.Popen([sys.executable, "-m", "sigil.auditor", "run", "--key", key, "--directory",
-                              self.directory_file, "--policy", policy, "--db", self.file(f"auditor{i}.db"),
-                              "--host", "127.0.0.1", "--port", str(port)],
-                             cwd=ROOT, env=_env(), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        self.procs.append(p)
-        url = f"http://127.0.0.1:{port}"
+        for attempt in range(8):
+            port = free_port()
+            log = open(self.file(f"auditor{i}.log"), "w")
+            self.addCleanup(log.close)
+            # No opt-out flag: the auditor runs with the secure defaults.
+            p = subprocess.Popen([sys.executable, "-m", "sigil.auditor", "run", "--key", key, "--directory",
+                                  self.directory_file, "--policy", policy, "--db", self.file(f"auditor{i}.db"),
+                                  "--host", "127.0.0.1", "--port", str(port)],
+                                 cwd=ROOT, env=_env(), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+            self.procs.append(p)
+            url = f"http://127.0.0.1:{port}"
 
-        def up():
-            if p.poll() is not None:
-                with open(self.file(f"auditor{i}.log")) as f:
-                    raise RuntimeError(f"auditor {i} exited with {p.returncode}: {f.read()[-1500:]}")
+            def up():
+                if p.poll() is not None:
+                    with open(self.file(f"auditor{i}.log")) as f:
+                        raise RuntimeError(f"auditor {i} exited with {p.returncode}: {f.read()[-1500:]}")
+                try:
+                    with urllib.request.urlopen(url + "/v0/audit/info", timeout=1) as r:
+                        return json.loads(r.read())["ok"]["pk"]
+                except (OSError, ValueError, KeyError):
+                    return None
             try:
-                with urllib.request.urlopen(url + "/v0/audit/info", timeout=1) as r:
-                    return json.loads(r.read())["ok"]["pk"]
-            except (OSError, ValueError, KeyError):
-                return None
-        poll(up, timeout=30, what=f"auditor {i}")
-        return url
+                poll(up, timeout=30, what=f"auditor {i}")
+                return url
+            except RuntimeError as exc:
+                # The port was picked just before and taken since (a process that binds without
+                # SO_REUSEADDR): this is its first start, so move it.
+                if attempt == 7 or not port_in_use_error(str(exc)):
+                    raise
+        raise AssertionError("unreachable")
 
     # ------------------------------------------------------------------- world
 

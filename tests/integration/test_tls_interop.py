@@ -13,7 +13,8 @@ import urllib.request
 from sigil.server import RemoteNetwork, RemoteWitness, Unreachable, tls_client_context
 from sigil.wallet import Wallet
 from sigil.witness import Rejected
-from tests.integration.harness import MIXED, ROOT, Constellations, IntegrationCase, _env, free_port, poll
+from tests.integration.compat_harness import free_port
+from tests.integration.harness import MIXED, ROOT, Constellations, IntegrationCase, _env, poll
 from tests.tls_pki import Pki
 
 

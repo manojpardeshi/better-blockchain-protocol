@@ -71,6 +71,47 @@ def rust_available() -> bool:
     return os.path.exists(RUST_BIN) and os.access(RUST_BIN, os.X_OK)
 
 
+SEAL_NEEDS_CONVICTED = "known:seal-short-by-conviction"
+
+
+def classify_undelivered(last_error: str | None, seals: list) -> str:
+    """``SEAL_NEEDS_CONVICTED`` for the documented residual, else ``payment-undelivered``.
+
+    The residual (VERIFICATION §4c, SPEC §3.6 and §4.2): a seal reached its quorum with the vote of a
+    member the payee has since convicted, and cannot be replaced, because too few of the home's
+    non-convicted members can still vote for the binding (an honest member never bound it, and its
+    authorisation is past expiry; a bonded home cannot be rotated away). Every part must hold, from
+    ``_seal_view`` rows, else the entry stays a plain, failing ``payment-undelivered``:
+
+    * the payee's refusal is exactly ``seal lacks a quorum of valid votes``;
+    * there is at least one seal short for the payee, and each short seal had a raw quorum
+      (``valid_members >= quorum``) that the conviction alone removed (``convicted_among >= 1``,
+      ``valid_members - convicted_among < quorum``), so a seal short for any other reason (too few
+      votes, an unknown charter, a forged vote) is never absorbed;
+    * no row of another kind (a deep-confirmation row, an error string) is present;
+    * for each short seal fewer non-convicted members than the quorum are bound to the transition now
+      (``reinforce_seals`` would otherwise have been able to get a fresh seal).
+    """
+    if not last_error or "seal lacks a quorum of valid votes" not in last_error:
+        return "payment-undelivered"
+    short = 0
+    for row in seals:
+        if not isinstance(row, dict) or "deep" in row:
+            return "payment-undelivered"
+        sh = row.get("short")
+        if sh is None:
+            continue
+        q = sh["quorum"]
+        if not (row["valid_members"] >= q and row["convicted_among"] >= 1
+                and row["valid_members"] - row["convicted_among"] < q):
+            return "payment-undelivered"
+        bound = sum(1 for m in sh["now"] if m[2] == sh["tid"] and m[0] not in sh["convicted"])
+        if bound >= q:
+            return "payment-undelivered"
+        short += 1
+    return SEAL_NEEDS_CONVICTED if short else "payment-undelivered"
+
+
 @dataclass
 class Config:
     seed: int
@@ -1308,7 +1349,7 @@ class ChaosRun:
                 if hasattr(wallet, "seal"):
                     observers.enter_context(self.recovery_seals.observe_wallet(wallet, self.payee_of))
             deadline = self._settle_pledges()
-        self._check_final_payments(deadline)
+            self._check_final_payments(deadline)   # observed too: a final payment that fails shows the re-seals it saw
         for m in self.modes:
             m.settle(deadline)
 
@@ -1329,6 +1370,8 @@ class ChaosRun:
             self._safe("settle-swaps", self._settle_swaps)
             if not busy:
                 break
+            for m in self.modes:
+                m.settle_tick()
             time.sleep(1.0)
         for name, w in self.wallets.items():
             for s, (g, tid, exp) in self._live_pledges(w).items():
@@ -1341,10 +1384,7 @@ class ChaosRun:
                 self.liveness.append({"kind": kind, "wallet": name, "sigil": s, "gen": g, "tid": tid,
                                       **self._diagnose(w, s, g, tid)})
         for payer, payee, tid, refs in self.undelivered:
-            self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid,
-                                  "last_error": self.why_undelivered.get(tid),
-                                  "registry": self._registry_view(payer, payee),
-                                  "seals": self._seal_view(payer, payee, tid)})
+            self.liveness.append(self._undelivered_entry(payer, payee, tid))
         return deadline
 
     def _check_final_payments(self, deadline: float) -> None:
@@ -1357,15 +1397,24 @@ class ChaosRun:
                 continue
             asset = sorted(assets)[0]
             ok, err = False, None
+            errs: Counter = Counter()   # what the attempts said: the last alone ("insufficient funds") hides why
             mine = max(deadline, time.monotonic()) + 30
             while time.monotonic() < mine and not ok:
                 try:
                     refs, outputs = w.payment_outputs(asset, 1, to.address())
                     tid = self._transact(w, refs, outputs, to)
-                    ok = self._deliver(w, to, tid, [model.ref(tid, 0)])
+                    # The wallet paid: that is what this checks. A delivery the payee refuses is its own entry
+                    # (``payment-undelivered`` or its known class, ``_check_final_payments`` below) and must not
+                    # make the wallet pay again until it has no funds left (seen: "insufficient funds" after
+                    # ``known:seal-short-by-conviction`` refusals of every final payment).
+                    self._deliver(w, to, tid, [model.ref(tid, 0)])
+                    ok = True
                 except EXPECTED as e:
                     err = repr(e)
+                    errs[repr(e)[:90]] += 1
                     self._safe("final-payment", w.release_expired_pledges)
+                    for m in self.modes:
+                        m.settle_tick()
                     time.sleep(1)
                 except Exception as e:  # noqa: BLE001
                     err = repr(e)
@@ -1378,6 +1427,7 @@ class ChaosRun:
                                       "coins": self._resurrected(w)})
             elif not ok:
                 self.liveness.append({"kind": "final-payment-failed", "wallet": name, "error": err,
+                                      "attempt_errors": dict(errs),
                                       "holdings": self._holding_view(w),
                                       "pledges": [{"sigil": s, "gen": g, "tid": t, **self._diagnose(w, s, g, t)}
                                                   for s, (g, t, _e) in self._live_pledges(w).items()]})
@@ -1385,10 +1435,14 @@ class ChaosRun:
         todo, self.undelivered = self.undelivered, []
         for payer, payee, tid, refs in todo:
             if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
-                self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid,
-                                      "last_error": self.why_undelivered.get(tid),
-                                      "registry": self._registry_view(payer, payee),
-                                      "seals": self._seal_view(payer, payee, tid)})
+                self.liveness.append(self._undelivered_entry(payer, payee, tid))
+
+    def _undelivered_entry(self, payer: str, payee: str, tid: str) -> dict:
+        """The liveness entry of a payment that could not be delivered: the documented residual of a seal
+        whose quorum counted a since-convicted member has its own class (``classify_undelivered``)."""
+        last_error, seals = self.why_undelivered.get(tid), self._seal_view(payer, payee, tid)
+        return {"kind": classify_undelivered(last_error, seals), "payer": payer, "payee": payee, "tid": tid,
+                "last_error": last_error, "registry": self._registry_view(payer, payee), "seals": seals}
 
     def _registry_view(self, *names: str) -> dict:
         """Charter-chain lengths per wallet against the operator's registry file (diagnosis)."""
@@ -1431,14 +1485,16 @@ class ChaosRun:
         reg, conv = rw.network.registry, rw.policy.convicted
         try:
             # What ``Wallet.receive`` verifies: the union, the payee's own entries winning.
-            merged = Dossier().merge(rw.dossier).merge(pw.dossier.ancestry([tid]))
-            seals = [sl for k, sl in merged.seals.items() if k in pw.dossier.ancestry([tid]).seals]
+            # What the harness delivered (``kept``): a stamp client prunes a spent payment's history from the wallet.
+            sent = self.kept.get(tid) or pw.dossier.ancestry([tid])
+            merged = Dossier().merge(rw.dossier).merge(sent)
+            seals = [sl for k, sl in merged.seals.items() if k in sent.seals]
             ours = {k for k, sl in merged.seals.items() if sl is rw.dossier.seals.get(k)}
         except Exception as e:  # noqa: BLE001
             return [repr(e)]
         # The deep-confirmation view: what the home's current members say of every consumed input.
         try:
-            anc = pw.dossier.ancestry([tid])
+            anc = sent
             for t, tx in anc.transitions.items():
                 for r, (sg, g) in zip(tx["body"]["inputs"], tx["header"]["inputs"]):
                     home = anc.output(r)["home"]
@@ -1476,7 +1532,8 @@ class ChaosRun:
                     except Exception:  # noqa: BLE001 - diagnosis only
                         continue
                 row["short"] = {"sigil": seal["sigil"][:8], "gen": seal["gen"], "tid": seal["tid"][:8],
-                                "now": nows}
+                                "now": nows, "quorum": quorum(len(members)),
+                                "convicted": sorted(pk[:6] for pk in good & set(conv))}
             out.append(row)
         return out
 
@@ -1518,6 +1575,8 @@ class ChaosRun:
             out["recovery_seals"] = self.recovery_seals.report(w.name, tid)
         if tid in w.pending:
             out["settling"] = bool(w.pending[tid].get("settling"))
+        if getattr(w, "stamps", None):   # a stamped home: a wallet without stamps for a member cannot get its vote
+            out["stamps_left"] = {pk[:6]: len(v) for pk, v in w.stamps.items()}
         if h is not None:
             sts = []
             for rw in w.network.all_witnesses(h["parcel"]["home"]):
@@ -1613,32 +1672,54 @@ class ChaosRun:
         for m in self.modes:
             self.violations += m.check()
 
-    def _check_wallets(self, registry) -> None:
-        # S3: supply conserved per honest asset; nothing credited twice.
-        totals = Counter()
-        seen: dict = {}
-        for name, w in self.wallets.items():
-            for pid, h in w.holdings.items():
+    @staticmethod
+    def supply_view(wallets: dict, assets, consumed: dict, done: set):
+        """``(held, stale, unheld)`` per honest asset, for S3.
+
+        ``held``: the honest assets in the wallets' holdings, except ``stale`` ones: a holding the witnesses have
+        consumed (a transition that every input of which was sealed) and that its wallet still keeps pledged to a
+        transition of its own in ``pending``: a swap complete at the witnesses that this wallet never finalised
+        (the ``known:swap-unfinishable`` finding, ``Findings.test_swap_interrupted_after_kill_switches_never_settles``).
+        Counting it while a counterparty that did finalise holds and spends the swap's outputs counts the
+        exchanged value twice (chaos ``--tls`` seed 2: 957 stale beside 17 gained, 1017 against a supply of 1000).
+        ``unheld``: the honest-owned outputs of such completed pending transitions that no wallet holds and no
+        sealed transition has consumed: value in transit, owed to a wallet that never finalised. An asset's
+        ``held + unheld`` is then what the witnesses' own ledger says exists. Any holding that is not consumed,
+        any holding of an unpledged wallet and any output that no pending transition accounts for still counts
+        as before, so a wallet that credits a coin twice or out of nothing is still caught.
+        """
+        held, stale, unheld = Counter(), Counter(), Counter()
+        mine = set()
+        refs_held = set()
+        for w in wallets.values():
+            mine |= set(w.keys)
+            for h in w.holdings.values():
+                refs_held.add((h["ref"]["tx"], h["ref"]["i"]))
+        for w in wallets.values():
+            for h in w.holdings.values():
                 p = h["parcel"]
-                if p["asset"] in self.assets and locks.keys_in(p["lock"]) & set(w.keys):
-                    totals[p["asset"]] += p["amount"]
-                if h["sigil"] in seen and seen[h["sigil"]] != name:
-                    self.violations.append({"kind": "S3-parcel-held-twice", "sigil": h["sigil"],
-                                            "wallets": [seen[h["sigil"]], name]})
-                seen[h["sigil"]] = name
-        in_transit = Counter()
-        for payer, payee, tid, refs in self.undelivered:
-            for r in refs:
-                p = (self.kept.get(tid) or self.wallets[payer].dossier).output(r)
-                in_transit[p["asset"]] += p["amount"]
-        for asset, supply in self.assets.items():
-            got = totals[asset] + in_transit[asset]
-            if got > supply:
-                self.violations.append({"kind": "S3-inflation", "asset": asset, "supply": supply, "held": got})
-            elif got < supply:
-                self.liveness.append({"kind": "S3-value-not-accounted", "asset": asset, "supply": supply,
-                                      "held": totals[asset], "in_transit": in_transit[asset]})
-        # S4: every honest holding verifies with a fresh verifier, and is not consumed.
+                if p["asset"] in assets and locks.keys_in(p["lock"]) & set(w.keys):
+                    if h["sigil"] in consumed and h["sigil"] in w.pledged and w.pledged[h["sigil"]][1] in w.pending \
+                            and w.pledged[h["sigil"]][1] in done:
+                        stale[p["asset"]] += p["amount"]
+                    else:
+                        held[p["asset"]] += p["amount"]
+        counted = set()
+        for w in wallets.values():
+            for tid, pend in w.pending.items():
+                if tid not in done:
+                    continue
+                for i, o in enumerate(pend["body"]["outputs"]):
+                    ref = (tid, i)
+                    if (ref in refs_held or ref in counted or o["asset"] not in assets
+                            or not locks.keys_in(o["lock"]) & mine or model.sigil_of(o) in consumed):
+                        continue
+                    counted.add(ref)
+                    unheld[o["asset"]] += o["amount"]
+        return held, stale, unheld
+
+    def _check_wallets(self, registry) -> None:
+        # What the witnesses completed: the transitions every input of which was sealed (also used by S4).
         sealed = self.obs.seals(registry, [s for w in self.wallets.values() for s in w.dossier.seals.values()])
         consumed = {}
         headers = dict(self.obs.headers)
@@ -1646,10 +1727,37 @@ class ChaosRun:
             for tid, tx in w.dossier.transitions.items():
                 headers[tid] = tx["header"]
         sealed_set = {(s, g, t) for (s, g), ts in sealed.items() for t in ts}
+        done = set()
         for t, h in headers.items():
             if h.get("inputs") and all((s, g, t) in sealed_set for s, g in h["inputs"]):
+                done.add(t)
                 for s, _g in h["inputs"]:
                     consumed[s] = t
+        # S3: supply conserved per honest asset; nothing credited twice.
+        seen: dict = {}
+        for name, w in self.wallets.items():
+            for pid, h in w.holdings.items():
+                if h["sigil"] in seen and seen[h["sigil"]] != name:
+                    self.violations.append({"kind": "S3-parcel-held-twice", "sigil": h["sigil"],
+                                            "wallets": [seen[h["sigil"]], name]})
+                seen[h["sigil"]] = name
+        totals, stale, unheld = self.supply_view(self.wallets, self.assets, consumed, done)
+        in_transit = Counter()
+        for payer, payee, tid, refs in self.undelivered:
+            for r in refs:
+                p = (self.kept.get(tid) or self.wallets[payer].dossier).output(r)
+                in_transit[p["asset"]] += p["amount"]
+        for asset, supply in self.assets.items():
+            got = totals[asset] + in_transit[asset] + unheld[asset]
+            if got > supply:
+                self.violations.append({"kind": "S3-inflation", "asset": asset, "supply": supply, "held": got})
+            elif got < supply:
+                self.liveness.append({"kind": "S3-value-not-accounted", "asset": asset, "supply": supply,
+                                      "held": totals[asset], "in_transit": in_transit[asset],
+                                      "unfinalised_swap_outputs": unheld[asset]})
+            if stale[asset]:
+                self.ops["s3-stale-pending-input-value"] += stale[asset]
+        # S4: every honest holding verifies with a fresh verifier, and is not consumed.
         policy = TrustPolicy(registry, set(registry.ids()))
         for name, w in self.wallets.items():
             fresh = Verifier(policy)
@@ -1680,6 +1788,7 @@ class ChaosRun:
             "faults": dict(self.faults),
             "proxy": dict(stats),
             "kills": self.c.kills,
+            "moved_ports": self.c.moved_ports,
             "votes_observed": len(self.obs.votes),
             "transitions_observed": len(self.obs.headers),
             "modes": {m.name: m.summary() for m in self.modes},

@@ -82,6 +82,7 @@ class ChaosCluster(Cluster):
         self.mounts: list[str] = []
         self.disk_full: dict[int, str] = {}  # i -> "tmpfs" | "fsize"
         self.kills = 0
+        self.moved_ports = 0               # processes moved to a new port because theirs was taken
         self.rogue: set = set()            # TLS mode: processes holding a certificate of the rogue CA now
         self.rogue_ever: set = set()       # ... and ever
         self.tls = None                    # mode_tls.TlsPlan when the whole cluster speaks HTTPS
@@ -274,11 +275,57 @@ class ChaosCluster(Cluster):
         with self.lock:
             self.down.discard(i)
 
+    PORT_RETRIES = 8
+
+    def _exited_on_taken_port(self, i: int) -> bool:
+        """Did the process's last start end because its listen address was already taken? (the log after the
+        last ``--- start`` marker names ``Address already in use`` in Python's and in Rust's words)"""
+        try:
+            with open(self.witnesses[i]["log"], errors="replace") as f:
+                text = f.read()
+        except OSError:
+            return False
+        low = text[text.rfind("--- start"):].lower()
+        return "address already in use" in low or "os error 98" in low or "errno 98" in low
+
+    def _move_port(self, i: int) -> None:
+        """Give process ``i`` a new listen port (and operator port) and point its proxies at it.
+
+        ``free_port`` only says a port was free *at that moment*: between picking it and starting the process
+        another process on the machine (a second chaos loop's proxy or client, an outgoing connection's ephemeral
+        port) may bind it, and so may anything in the window while a killed process is down. Everything reaches a
+        process through its proxies, so moving it is invisible to the run."""
+        with self.lock:
+            w = self.witnesses[i]
+            for key in ("port", "admin_port"):
+                if key not in w:
+                    continue
+                while True:
+                    port = free_port(self.host)
+                    if port not in self._taken():
+                        break
+                w[key] = port
+            for px in (self.proxies.get(i), self.probes.get(i)):
+                if px is not None:
+                    px.backend = (self.host, w["port"])
+            ap = self.admin_proxies.get(i)
+            if ap is not None and "admin_port" in w:
+                ap.backend = (self.host, w["admin_port"])
+
     def wait_ready(self, i: int, timeout: float = 30) -> None:
+        moves = 0
         deadline = time.monotonic() + timeout
         while True:
             p = self.procs.get(i)
             if p is not None and p.poll() is not None:
+                if moves < self.PORT_RETRIES and self._exited_on_taken_port(i):
+                    moves += 1
+                    self.moved_ports += 1
+                    self._move_port(i)
+                    self.procs.pop(i, None)
+                    self.start(i)
+                    deadline = time.monotonic() + timeout
+                    continue
                 raise RuntimeError(f"{self.witnesses[i]['name']} exited with {p.returncode}; see {self.witnesses[i]['log']}")
             try:
                 ctx = tls_client_context(self.tls.bundle) if self.tls is not None else None   # a rogue certificate is still "up"

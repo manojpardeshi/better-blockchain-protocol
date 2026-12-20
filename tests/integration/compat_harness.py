@@ -8,6 +8,7 @@ re-exported from there. ``Daemon`` runs one witness or standby member of either 
 from explicit files (used where two processes must share a key, e.g. wire twins).
 """
 
+import atexit
 import json
 import os
 import shutil
@@ -17,6 +18,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -47,10 +49,57 @@ requires_rust = unittest.skipUnless(rust_available() or os.environ.get("SIGIL_RE
                                     "cargo build --release --locked --manifest-path rust/Cargo.toml")
 
 
+_HELD: dict = {}          # port -> the socket reserving it, oldest first
+_HELD_LOCK = threading.Lock()
+_HELD_MAX = 512           # more than any one test run keeps live; the oldest is let go beyond this
+
+
+def _release_held() -> None:
+    for s in list(_HELD.values()):
+        s.close()
+    _HELD.clear()
+
+
+atexit.register(_release_held)
+
+
 def free_port(host: str = "127.0.0.1") -> int:
-    with socket.socket() as s:
+    """A port nobody else will be handed, held until the process ends (or the 512th later call).
+
+    Picking a free port, closing it and binding it later races with every other process on the
+    machine (another test's ``bind(0)``, an outgoing connection's ephemeral port). The socket here
+    stays bound, with ``SO_REUSEADDR`` and never listening, so the OS gives the port to no one
+    else; a daemon that binds it as the daemons do (``SO_REUSEADDR``, as ``http.server`` and
+    Rust's ``TcpListener`` set it on Linux) can still bind and listen on it. The same port is never
+    returned twice by this function. ``port_in_use_error`` and ``Daemon.start`` cover what is left
+    (a process that binds the port without ``SO_REUSEADDR``).
+    """
+    while True:
+        s = socket.socket()
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         s.bind((host, 0))
-        return s.getsockname()[1]
+        port = s.getsockname()[1]
+        with _HELD_LOCK:
+            if port not in _HELD:
+                _HELD[port] = s
+                while len(_HELD) > _HELD_MAX:
+                    _HELD.pop(next(iter(_HELD))).close()
+                return port
+        s.close()
+
+
+def release_port(port: int) -> None:
+    """Let go of a port ``free_port`` held (a test that needs to bind it itself)."""
+    with _HELD_LOCK:
+        s = _HELD.pop(port, None)
+    if s is not None:
+        s.close()
+
+
+def port_in_use_error(text: str) -> bool:
+    """Whether a daemon's output says its listen address was already taken (Python or Rust wording)."""
+    low = text.lower()
+    return "address already in use" in low or "os error 98" in low or "errno 98" in low
 
 
 def make_tmpdir(case, prefix: str) -> str:
@@ -157,7 +206,10 @@ def wait_http(url: str, timeout: float = 30, proc: subprocess.Popen | None = Non
     deadline = time.monotonic() + timeout
     while True:
         if proc is not None and proc.poll() is not None:
-            tail = open(log).read()[-2000:] if log and os.path.exists(log) else ""
+            tail = ""
+            if log and os.path.exists(log):
+                with open(log, errors="replace") as f:
+                    tail = f.read()[-2000:]
             raise RuntimeError(f"process exited with {proc.returncode}: {tail}")
         try:
             with urllib.request.urlopen(url + "/v0/info", timeout=1) as r:
@@ -183,10 +235,15 @@ class Daemon:
         self.port = port or free_port(host)
         self.proc: subprocess.Popen | None = None
         self.initialised = False
+        self.served = False
 
     @property
     def url(self) -> str:
         return f"http://{self.host}:{self.port}"
+
+    @property
+    def admin_port(self) -> int | None:
+        return int(self.args[self.args.index("--admin-port") + 1]) if "--admin-port" in self.args else None
 
     def command(self) -> list:
         sub = "standby" if self.role == "standby" else "run"
@@ -219,12 +276,27 @@ class Daemon:
         if not self.initialised and not os.path.lexists(self.store):
             self.init()
         self.initialised = True
-        with open(self.log, "a") as log:
-            self.proc = subprocess.Popen(self.command(), env=env(), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-                                         stdin=subprocess.DEVNULL)
-        if wait:
-            wait_http(self.url, proc=self.proc, log=self.log)
-        return self
+        for attempt in range(8):
+            with open(self.log, "a") as log:
+                self.proc = subprocess.Popen(self.command(), env=env(), cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL)
+            if not wait:
+                return self
+            try:
+                wait_http(self.url, proc=self.proc, log=self.log)
+                self.served = True
+                return self
+            except RuntimeError as exc:
+                # The port was picked earlier and taken since (by a process that binds without
+                # SO_REUSEADDR, so the hold in ``free_port`` did not stop it): on the first start only,
+                # move the daemon, as ``tests/desk_support.py`` does. A restart keeps its port.
+                if self.served or attempt == 7 or not port_in_use_error(str(exc)):
+                    raise
+                self.proc = None
+                self.port = free_port(self.host)
+                if "--admin-port" in self.args:
+                    self.args[self.args.index("--admin-port") + 1] = str(free_port(self.host))
+        raise AssertionError("unreachable")
 
     def stop(self, sig: int = signal.SIGTERM, timeout: float = 15) -> int | None:
         p, self.proc = self.proc, None

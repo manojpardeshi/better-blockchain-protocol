@@ -865,6 +865,96 @@ seal (`convicted_among` 1 of 4): the payee's policy correctly refuses a seal tha
 convicted member's vote; not diagnosed further. Its harness anomaly (`Unreachable ... malformed STATUS reply` from the
 diagnostic itself, a Byzantine member answering differently on a second read) is fixed (one read per member).
 
+**Chaos open items re-examined (head `claude/sleepy-pascal-1p0p3x` at 70047b5 plus the harness commits of this round; one
+machine, 4 cores shared with other jobs, at most two chaos loops at a time).** Each item below says what was *reproduced*
+(a deterministic test or a kept run) and what is only *inferred*.
+
+*Soak on this code.* Plain: **186 runs** (seed 3 ninety-two times, 91 other seeds, seed 86 four times), 7,413 + 8,093
+operations, 5,338 SIGKILLs, 322 pledge releases; **0 violations, 0 `uncertain` (S6) entries, 0 anomalies**. `--stamps`
+64 runs (seeds 1 to 40, 101 to 125 partly), `--tls` 63, `--bonds` 52. Of these, on the merged integration head (signed
+desk adverts, refunds, the hostname rule): plain 72, `--stamps` 27, `--tls` 27, `--bonds` 16; the rest on the head before the
+merge (the sigil/ code of the two heads differs in the stamp desk, TLS names, charter evidence and memo commitments; plain
+runs do not exercise the first two). Violations: one `S3-inflation` (`--tls` seed 2: harness accounting, below), three on the
+stamps desk (`--stamps` seed 101: two `STAMPS-paid-order-lost` and one `STAMPS-desk-income-mismatch`: below); none else.
+This is **not** the 300 plain runs aimed at (186 fit in the time). *What it rules out:* with 0 S6 hits in 186 plain runs
+the 95% upper bound on the rate is 3/186, about 1 in 62; the old rate of 1 in 130 would give 0 hits in 186 runs 24% of the
+time ((1 - 1/130)^186), so these runs do **not** reject it; 389 clean runs would. Together with the 400 clean runs on the older
+head the count is larger but not on this code (the wallet top-up, rule 3a and 3b came after them). So: nothing here
+contradicts the earlier fail-closed fix, nothing proves the original hit gone, and **its cause is not found** (it was not
+reproduced).
+
+1. **`STAMPS-paid-order-lost`: not reproduced; two real harness defects of the same family found and fixed; the original
+   stays unexplained.** `--stamps` seed 101 on the merged head ended with two paid orders unfinished and the desk's
+   income short; the desk's log ended without `stopping` (it was not running at the check) and every resume got
+   `Remote end closed connection` from its proxy for the five minutes after: **a dead desk through the settle**. Cause
+   (reproduced by `test_stamps_settle.DeskArmedAtTheHeal`, with its mutation): a desk restarted armed with a crash point
+   (`SIGIL_DESK_CRASH_AT`) before the heal is alive at the heal, reaches the point during the heal's own stamp top-up or a
+   resume and exits; `restart_desk` gives up once `stop` is set and `Run.heal` had already restarted what was down, so it
+   stayed dead and its buyers' paid orders could not finish (`STAMPS-paid-order-lost` + `STAMPS-buyer-charged-wrongly` +
+   `STAMPS-desk-income-mismatch` on that desk, as a lead from the stamps work suggested; confirmed). Fixes: the heal
+   restarts armed desks unarmed and starts dead ones (`revive_desks`), a desk kill a proxy hook delays past the heal is
+   dropped, and a dead desk is started between settle passes (`KillAfterTheHeal`). Whether seed 101's own desk was killed
+   by a late hook or reached an armed point is **inferred** (the return code was not recorded; it now is,
+   `desks_dead_at_check`). **Does this explain the original hit (and PAID_STAMPS §13's unfinished order)? Possibly, not
+   proven:** that run's evidence was not kept; a dead desk gives all three signatures when the order was paid, and the
+   original is recorded as paid-order-lost alone (inferred, "not kept"), so it would have to have been a desk that died
+   after serving the rest; on 64 `--stamps` runs the product sweep and chaos found no loss by a *live* desk. A second
+   family: `--stamps` seeds 25 and 32 ended `pledge-unsettled` / `final-payment-failed` with every wallet's stamps at 0:
+   each recovery pass re-seals each pending payment and costs a stamp per member, and the 64-per-member top-up at the heal
+   ran out (reproduced as the counted `stamps_left`, fixed by `settle_tick`; the original seed 25 did not recur in two
+   reruns). The check's own `settle` detail (seconds, rounds, load average) now says if the harness gave up early.
+2. **`bond-unclaimed` (A-6): not reproduced.** 52 `--bonds` runs (seeds 1 to 40 once each, 101 to 112 once each) and
+   twenty earlier ones: 0 `bond-unclaimed`. The entry now carries the last refusal a claimer got, whether the auditors
+   ran, the end of each auditor's log and the load, so a recurrence can be read. **Unexplained.** (The documented seed 9
+   instance was the missing clock shim, fixed earlier.)
+3. **Run 170's short-quorum seal: the mechanism is reproduced; that run's own state is not.** `test_undelivered_class`
+   builds it for real (`Network`, one `Equivocator` in four, the third honest member never saw the request): a seal of
+   exactly three votes (the Byzantine member's and two honest ones), the payee learns the proof of equivocation, the seal
+   has two counted votes of three, the authorisation has expired so the missing member cannot bind, and
+   `reinforce_seals` finds no quorum: refused for good. A real plain run showed the same shape (seed 21: a home of seven,
+   quorum 5, a seal of exactly 5 votes with the convicted member's, 4 non-convicted members bound, 2 never bound): so
+   it is a property of the protocol, not of `--bonds`. Run 170 (plain seed 86; four reruns clean) cannot be read now.
+4. **The residual has its own class: `known:seal-short-by-conviction`** (`run.classify_undelivered`). It applies only when
+   the payee's refusal is exactly "seal lacks a quorum of valid votes", at least one seal is short for the payee, every
+   short seal had a raw quorum that the conviction alone removed, no deep-confirmation row or error string is beside it,
+   and fewer than a quorum of non-convicted members are bound to the transition now (so `reinforce_seals` could not have
+   succeeded). Anything else stays a failing `payment-undelivered` (11 negative cases in `Classifier`, plus a mutation
+   showing why a looser rule would hide them). It fired (13 entries) in 5 of the 186 plain runs, (12 entries) in 4 `--stamps` runs and (147 entries, one run with 143
+   payments on one ancestor) in 2 `--tls` runs. The same round fixed the diagnosis
+   itself, which raised `KeyError` when a stamp client had pruned the payment from the payer's wallet (stamps seed 111).
+   The residual is a **liveness weakness of the protocol**, not only of the harness: one Byzantine member inside the
+   fault budget plus a member's absence at sealing time makes a validly sealed payment permanently undeliverable; it
+   surfaces in about 3% of plain runs here (5 of 186).
+5. **Run 43 ("deep confirmation failed"): proven.** `test_deep_confirmation` builds the state (a swap dies, its abort
+   reaches no standby member, the coin is spent to bob, the home dies, the committee takes over) and drives the
+   harness's own delivery: the new members hold the coin CONTESTED, carol's refusal is correct (a payee that skips deep
+   confirmation would accept), the intermediate payer shows no proof, the aborter's `represent_releases` heals it, and the
+   harness delivers when the aborter is among its wallets and reports `payment-undelivered` when not. Still inferred:
+   that run 43 *itself* was this state (it showed three of four members contested and one bound, a mixed state this
+   construction does not make).
+6. **Original S6 hit: not reproduced, cause not found.** See the soak above.
+7. **Pick-then-bind port races.** `compat_harness.free_port` now holds the picked port (a bound, non-listening
+   `SO_REUSEADDR` socket the daemons bind alongside), `Daemon.start`, the desk fleet and the auditor start in
+   `test_bond_claim_daemons` move a first start to a new port on "Address already in use", and the chaos cluster's
+   `wait_ready` does the same for a process that exited on a taken port, restarts included (`moved_ports` per run):
+   it was a real failure in a `--stamps` run (seed 30: the Byzantine double could not bind: harness anomaly) while two chaos
+   loops shared the machine. Tests: `test_port_hold`, `test_port_conflict` (with mutation). Not changed: `bench/common.py`'s
+   own `free_port` (used by the bench scripts), `testnet/launcher.py` (excludes duplicates, product-adjacent) and the
+   red-team tests that already hold their socket.
+
+*Other harness findings of this soak (all in the harness, none a safety defect).* `S3-inflation` at `--tls` seed 2: a swap
+complete at the witnesses (every input sealed) that one party never finalised, while a counterparty finalised and spent its
+outputs, so one party's consumed input and the other's gain were both counted (1017 against 1000); the witnesses' ledger summed
+to exactly 1000 (60 held, 940 owed). It is the known `known:swap-unfinishable` finding seen through S3;
+`supply_view` sets aside only a holding that is consumed and pledged to a completed pending transition, and counts
+the owed outputs (`test_supply`; on the kept wallets it gives 60 + 940). A final payment the payee refuses was counted as a
+failed final payment and made the wallet pay again until it had no funds (plain seed 65, `--tls` seed 115, `--stamps` seed
+32): now an undelivered payment, not a failed final payment. **Unexplained:** one `final-payment-failed` at plain seed 3
+(carol, a pledged payment pending 5 s past expiry whose inputs the home had already consumed): 1 in 92 seed-3 runs,
+not reproduced; each attempt's error is now kept. The integration test `test_admission.test_open_listener_limits_each_client_separately`
+is load-sensitive (a ratio of throttled to served requests): it failed on the base head too when the machine was busy; not
+changed.
+
 **Opt-in chaos modes** (`chaos/mode_tls.py`, `mode_stamps.py`, `mode_bonds.py`; `--tls`, `--stamps`, `--bonds`,
 combinable, default off so every seed of a plain run keeps its meaning; none is drawn by `Config.random`, and each mode
 has its own seeded RNG so enabling one does not reshuffle the faults of the others). They add what the plain runs left
@@ -908,7 +998,7 @@ auditors under a private CA, `claim-bond` built its auditor clients without the 
 reachable auditor of this bond", so no bond could be claimed over TLS; it now passes the wallet network's CA. No
 other product defect was found by the modes.
 
-**`STAMPS-paid-order-lost`, one hit, root cause not found (open).** One `--tls --stamps --bonds` run (seed 1, code
+**`STAMPS-paid-order-lost`, one hit, root cause not found (open; see "Chaos open items re-examined" above for a dead-desk cause of the same signature found since, not proven to be this one).** One `--tls --stamps --bonds` run (seed 1, code
 before the final head) ended with a CLI buyer's paid order unfinished after the faults stopped and every order was
 resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about it, and what is and is not known:
 

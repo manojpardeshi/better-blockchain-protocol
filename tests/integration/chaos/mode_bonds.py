@@ -867,9 +867,24 @@ class BondsMode(Mode):
                 elif not (b and b["ok"] and b["unspent"] is True):
                     out.append({"kind": "BOND-honest-bond-spent", "holder": a.name, "witness": w["witness"][:12], "bond": b})
         if self.proof_seen and not claimed:
-            run.liveness.append({"kind": "bond-unclaimed", "warps": self.warps,
+            run.liveness.append({"kind": "bond-unclaimed", "warps": self.warps, **self._unclaimed_detail(),
                                  "steps": {k: v for k, v in self.stats.items() if k.startswith(("claim", "settle-claim"))}})
         return out
+
+    def _unclaimed_detail(self) -> dict:
+        """Why no claim completed, from the run alone: the last refusal a claimer got, whether the auditors ran, the
+        end of each auditor's log, and the machine's load (a claim step that only timed out under load is not a
+        finding: re-run it alone)."""
+        logs = {}
+        for i in self.auditors:
+            try:
+                with open(self.c.witnesses[i]["log"], "rb") as f:
+                    logs[self.c.witnesses[i]["name"]] = f.read()[-1500:].decode("utf-8", "replace")
+            except OSError as e:
+                logs[self.c.witnesses[i]["name"]] = repr(e)
+        return {"last_failure": self.last_failure, "auditors_alive": [self.c.alive(i) for i in self.auditors],
+                "max_settle_warps": MAX_SETTLE_WARPS, "loadavg": [round(x, 1) for x in os.getloadavg()],
+                "auditor_log_tails": logs}
 
     def finish(self) -> None:
         self.stop.set()

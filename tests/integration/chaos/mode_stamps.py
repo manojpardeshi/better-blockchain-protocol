@@ -214,6 +214,7 @@ class StampsMode(Mode):
             f.write("chaos-stamp-token\n")
         self.S = self.D = self.dc = None
         self.dir_all = os.path.join(self.dir, "directory.json")
+        self.armed: set = set()         # desks running with a crash point they have not reached yet
         self.desks: list = []           # indices into c.witnesses
         self.stamped: list = []         # indices of the stamped witnesses that have a desk
         self.treasury = None
@@ -376,8 +377,8 @@ class StampsMode(Mode):
 
     def kill_desk(self, i: int, downtime: float) -> None:
         c = self.c
-        if not c.alive(i):
-            return
+        if not c.alive(i) or self.stop.is_set():
+            return   # (a kill a proxy hook delayed past the heal must not leave a desk dead through the settle)
         c.kill(i)
         self.run.faults["desk-sigkill"] += 1
         t = threading.Timer(downtime, self.restart_desk, args=(i,))
@@ -389,6 +390,10 @@ class StampsMode(Mode):
         """A desk refuses to start while its witness is unreachable: try again, as a supervisor would."""
         c = self.c
         c.witnesses[i]["env"] = dict(env or {})
+        if (env or {}).get("SIGIL_DESK_CRASH_AT"):
+            self.armed.add(i)
+        else:
+            self.armed.discard(i)
         for _ in range(40):
             if self.stop.is_set() or c.alive(i):
                 return
@@ -494,11 +499,34 @@ class StampsMode(Mode):
                 b.thread.join(30)
         for i in self.desks:
             self.c.witnesses[i]["env"] = {}
+        self.revive_desks()
+
+    def revive_desks(self) -> None:
+        """After the faults, every desk runs and none is armed. A desk restarted with a crash point
+        (``SIGIL_DESK_CRASH_AT``) that has not reached it yet would reach it during the settle, when a buyer's
+        resume runs, and die; ``restart_desk`` (the timer a kill sets) gives up once ``stop`` is set, so it then
+        stayed dead and its buyers' paid orders could not finish: ``STAMPS-paid-order-lost`` with
+        ``STAMPS-buyer-charged-wrongly`` and ``STAMPS-desk-income-mismatch`` on that desk's account. So: an armed
+        desk that is running is restarted unarmed, a dead one is started."""
+        for i in self.desks:
+            if i in self.armed and self.c.alive(i):
+                self.c.kill(i)
+                self.count("desk-disarmed")
+            for _ in range(40):
+                if self.c.alive(i):
+                    break
+                self.c.witnesses[i]["env"] = {}
+                if self.c.restart(i):
+                    self.count("desk-revived")
+                    break
+                time.sleep(0.5)
+            self.armed.discard(i)
 
     def heal_end(self) -> None:
         """A user keeps stamps: every witness request costs one, and so does each re-seal a wallet's recovery makes of
         a pending payment, so a wallet that ran its pool dry cannot settle its pledges until it buys more. Top the
         workload wallets up before the settle phase; the lowest pool found is reported (``pool-min-at-heal``)."""
+        self.revive_desks()   # (a desk armed with a crash point may have died since heal_begin)
         run = self.run
         low = None
         for name, w in run.wallets.items():
@@ -512,6 +540,25 @@ class StampsMode(Mode):
                         break
         if low is not None:
             self.stats["pool-min-at-heal"] = low
+
+    def settle_tick(self) -> None:
+        """A user whose stamps ran out buys more: the wallet's recovery (every re-seal of a pending payment costs one
+        stamp per member it asks) must not be starved by the harness's one-off top-up at the heal. Seen in
+        ``--stamps`` seeds 25 and 32: ``pledge-unsettled`` / ``final-payment-failed`` with ``stamps_left`` 0 for every
+        member after about a hundred recovery passes over several pending payments, though the wallet had been given
+        ``RECOVERY_POOL`` stamps per member at the heal. Called between the passes of the settle phase."""
+        run = self.run
+        for i in self.desks:   # backstop: a desk that is down while the faults are over is started again
+            if not self.c.alive(i):
+                self.revive_desks()
+                break
+        for name, w in list(run.wallets.items()):
+            ws = [x for x in w.network.all_witnesses(self.S) if x.stamps is not None]
+            if not ws or min(len(w.stamps.get(x.pk, ())) for x in ws) >= LOW:
+                continue
+            with run._locked(name):
+                self._buy(w, RECOVERY_POOL)
+            self.count("settle-topup")
 
     def settle(self, deadline: float) -> None:
         """Every order a buyer paid completes: resume them all, in process and through the CLI, until none is left.
@@ -584,6 +631,12 @@ class StampsMode(Mode):
             except sqlite3.Error as e:
                 rows.append({"desk": d["name"], "error": repr(e)[:100]})
         detail["desk_rows"] = rows
+        # Whether the harness gave up early or the order is stuck: how long and how often it tried, and how busy
+        # the machine was (a load-induced timeout is not a finding; re-run it alone).
+        detail["settle"] = {k: self.stats.get(k) for k in ("settle-seconds", "settle-rounds", "settle-left",
+                                                           "settle-cli-failed-runs")}
+        detail["desks_dead_at_check"] = self.stats.get("desks-dead-at-check", [])
+        detail["loadavg"] = [round(x, 1) for x in os.getloadavg()]
         tail = ""
         try:
             with open(os.path.join(self.dir, f"{name}.log"), "rb") as f:   # the CLI buyers' own log
@@ -599,6 +652,11 @@ class StampsMode(Mode):
         for i in self.desks:   # stop the desks: their files are read, not shared
             if c.alive(i):
                 c.kill(i, signal.SIGTERM)
+            else:   # a desk that is not running now was not running when the buyers resumed: how did it end?
+                p = c.procs.get(i)
+                self.stats.setdefault("desks-dead-at-check", []).append(
+                    {"desk": c.witnesses[i]["name"], "returncode": None if p is None else p.returncode,
+                     "armed": i in self.armed, "down": i in c.down, "env": dict(c.witnesses[i].get("env") or {})})
         net = cli._network(self.dir_all)
         # -- every buyer: its orders and its DESKCOIN
         buyers: dict = {}
