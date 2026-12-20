@@ -597,12 +597,11 @@ def _open_desks(b: "Buyer", wallet, cid: str, timeout: float) -> None:
     whose desk describes itself consistently; the others go to ``b.errors`` / ``b.skipped``."""
     for witness in wallet.network.all_witnesses(cid):
         refresh = getattr(witness, "refresh_desk", None)
-        if refresh is not None:
+        if refresh is not None and witness.advert_needs_refresh(int(wallet.clock())):
             try:
-                refresh()   # the signature on an advertisement is short-lived: read it afresh
-            except Unreachable as e:
-                b._error(witness, str(e), paid=False)
-                continue
+                refresh()   # the signature on an advertisement is short-lived: read it afresh when it is about to lapse
+            except Unreachable:
+                pass   # the advertisement held is judged as it stands (``advert_problem``): expired is an error, valid is used
         if witness.stamps is None:
             continue
         if witness.desk is None:

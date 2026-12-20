@@ -116,6 +116,25 @@ class Honest(AdvertCase):
         self.assertEqual(out["errors"], [])
         self.assertEqual([len(self.bob.stamps[x.pk]) for x in self.w.witnesses], [2, 2])
 
+    def test_a_valid_advertisement_is_not_read_again_so_a_paid_order_does_not_depend_on_the_witness_endpoint(self):
+        clients = self.w.remote_witnesses()
+        with mock.patch.object(RemoteWitness, "_info", side_effect=AssertionError("must not ask /v0/info again")):
+            out = self.buy(clients)
+        self.assertEqual(out["errors"], [])
+
+    def test_an_advertisement_about_to_lapse_is_read_again_and_a_failure_to_do_so_falls_back_to_what_is_held(self):
+        from sigil.server import Unreachable
+        clients = self.w.remote_witnesses()
+        self.w.clock.advance(advert.ADVERT_TTL - 30)          # 30 s left: refresh, which fails
+        with mock.patch.object(RemoteWitness, "_info", side_effect=Unreachable("down")):
+            out = self.buy(clients)
+        self.assertEqual(out["errors"], [])                    # still valid: used as held
+        self.w.clock.advance(60)                               # now lapsed: refused, never used
+        with mock.patch.object(RemoteWitness, "_info", side_effect=Unreachable("down")):
+            out = self.buy(clients)
+        self.assertEqual(len(out["errors"]), 2)
+        self.assertTrue(all("expired" in e["error"] for e in out["errors"]))
+
     def test_info_carries_the_signature_and_it_binds_witness_stamp_key_and_desk(self):
         info = RemoteWitness(self.w.wsrv[0].url)._get("info")
         auth = info["desk_auth"]

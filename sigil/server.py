@@ -842,6 +842,15 @@ class RemoteWitness:
             self.stamps = _RemoteStamps(key)
         self._read_desk(info)
 
+    def advert_needs_refresh(self, now: int, margin: int = 60) -> bool:
+        """Does the signature held expire within ``margin`` seconds (or is it unusable)? An unsigned
+        advertisement never expires, so it is never read again: a buyer must not depend on this endpoint
+        answering more often than it has to (an order already paid must stay resumable)."""
+        a = self.desk_auth
+        if self.desk is None or a is None:
+            return False
+        return not (isinstance(a, dict) and _is_int(a.get("expires")) and a["expires"] - now > margin)
+
     def desk_problem(self, now: int) -> str | None:
         """Why the advertisement this client holds cannot be trusted, or ``None``. See
         ``sigil.advert``: a signature must verify under the witness key (a bad one is never excused),
