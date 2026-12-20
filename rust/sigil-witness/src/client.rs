@@ -179,6 +179,29 @@ fn host_of(hostport: &str) -> &str {
         .unwrap_or(host)
 }
 
+/// The name the TLS handshake verifies for URL host `host` (no brackets); the twin of Python's
+/// `sigil.server.tls_server_name`, pinned by `tests/tls_name_cases.json`.
+///
+/// A-labels only: a non-ASCII host is refused (RFC 6125 / 9525 compare A-labels; mapping a U-label is
+/// IDNA, whose tables differ between stacks, so a mapping could make one stack accept a name the other
+/// refuses; write `xn--...`). One trailing dot is the root label (RFC 1034 3.1) and is dropped; two
+/// dots, a lone dot, or a dotted-quad IPv4 with a trailing dot are refused. A certificate name with a
+/// trailing dot never matches.
+pub fn tls_server_name(host: &str) -> Result<String, String> {
+    if !host.is_ascii() {
+        return Err(format!(
+            "host is not ASCII (write internationalised names as xn-- A-labels): {host:?}"
+        ));
+    }
+    match host.strip_suffix('.') {
+        None => Ok(host.to_string()),
+        Some(h) if h.is_empty() || h.ends_with('.') || h.parse::<std::net::Ipv4Addr>().is_ok() => {
+            Err(format!("malformed absolute host name: {host:?}"))
+        }
+        Some(h) => Ok(h.to_string()),
+    }
+}
+
 /// Run the TLS handshake step by step so the exchange deadline bounds it too (a peer trickling
 /// handshake bytes cannot hold the prober).
 fn handshake(
@@ -267,7 +290,8 @@ pub fn post_to(
             Some(config) => config.clone(),
             None => default_tls().map_err(|e| format!("{url}: {e}"))?,
         };
-        let name = ServerName::try_from(host_of(hostport).to_string())
+        let name = tls_server_name(host_of(hostport))
+            .and_then(|h| ServerName::try_from(h).map_err(|e| e.to_string()))
             .map_err(|e| format!("{url}: {e}"))?;
         let conn = ClientConnection::new(config, name).map_err(|e| format!("{url}: {e}"))?;
         let mut stream = StreamOwned::new(conn, tcp);

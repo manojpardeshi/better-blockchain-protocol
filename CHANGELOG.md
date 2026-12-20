@@ -5,6 +5,34 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+- **WIRE CHANGE (additive): the stamp desk's advertisement is signed by its witness (WIRE.md "Signed advertisement", PAID_STAMPS 15.1).**
+  `GET /v0/info` carries `desk_auth: {issued, expires, sig}`: the witness key's signature (domain `desk-advert`) over the witness,
+  constellation, version, stamp public key, desk advertisement and a 300 s validity, signed afresh on every call by both the Python
+  and the Rust witness (golden vectors regenerated: a new `desk_advert` section, the others unchanged). The buyer
+  (`buy-stamps`, `Buyer.advert_problem`) refuses a signature that does not verify, a witness the charter does not name, a replay past
+  `expires`, and a stripped signature over plain http from a non-loopback address; an unsigned advertisement (an older witness) is taken
+  only over https, on loopback, or with the new `--allow-unsigned-desk`. No charter change. Old buyers ignore the field. Operators:
+  upgrade witnesses before buyers that use plain http across a network.
+- **WIRE CHANGE (additive): refunds (`POST /v0/desk/refund`, `sigil.cli refund-stamps`, PAID_STAMPS 15.2).** A paid, undelivered purchase, or
+  a payment shown after `expires + pay_grace`, is paid back to a fresh address of the payer's, exactly once and never together with
+  the stamps (`paid` to `refunding` to `refunded`, bound durably; a delivered purchase never refunds; a refunded one never signs).
+  Written ahead and finished by `recover()` after a crash; every refund crash point is swept. Desk database schema 2 (upgraded in
+  place; an older desk refuses it). A dead or dishonest desk still keeps the money (PAID_STAMPS 15.4).
+- **WIRE CHANGE (additive): a desk payment commits to its orders' blinded values** (transition memo `desk-orders:<digest>`, `commitments` in
+  `purchase` and `refund`), so a purchase seen on a plain-http wire cannot be sold again with an attacker's values (PAID_STAMPS 15.5).
+  Payments without the memo (older buyers) are accepted as before.
+- A real `macos-latest` CI job runs the durability primitives unmocked (`tests/test_durability_darwin.py`, `rust/sigil-witness/tests/file_flush.rs`) and the
+  store tests of both languages. It has not run yet: no macOS was available when it was written.
+- Mutants `advert1` to `advert3`, `commit1`, `refund1` to `refund3` in `tests/mutants.py`.
+
+### Fixed
+- **TLS host names agree in Python and Rust** (WIRE.md "Client verification"): the URL host must be ASCII (an IDN is written as its A-label; no
+  IDNA mapping, whose tables differ between stacks), and one trailing dot is the root label and is dropped before verification (RFC 1034);
+  `https://w.example.` now verifies in both stacks, a U-label host is refused by both (and by `split_member_url` and the Rust probe-URL validator).
+  The two `expect_py`/`expect_rust` overrides of `tests/tls_name_cases.json` are gone; 6 rows and a name-normalisation table, run by both suites, were added.
+  A Python buyer or client given a non-ASCII host URL that used to work (IDNA-encoded) must now use `xn--`.
+
 ### Verification
 - **Rust witness proofs.** `tests/refinement_bfs.rs` compiles again (the model's `Record.settled` and `Loaded`'s new fields) and
   passes: the variant without the one-second-later SPEND (150 ops) reaches the same fixpoint as before, 521 states and 78,150

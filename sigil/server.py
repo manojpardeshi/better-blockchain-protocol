@@ -22,6 +22,7 @@ listener; the clients verify server certificates (system trust, or ``cafile``) a
 have no option to skip that.
 """
 
+import ipaddress
 import hmac
 import http.client
 import json
@@ -32,6 +33,7 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from .advert import ADVERT_TTL, check_advert, sign_advert
 from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quorum, serves_evidence,
                       successor_clause)
 from .crypto import verify
@@ -98,6 +100,39 @@ def tls_client_context(cafile: str | None = None) -> ssl.SSLContext:
     return ctx
 
 
+def tls_server_name(host: str) -> str:
+    """The name a client's TLS handshake verifies for URL host ``host`` (text, no brackets).
+
+    One rule, the same in the Rust prober (``client::tls_server_name``), pinned by
+    ``tests/tls_name_cases.json``:
+
+    * **A-labels only.** A host with a non-ASCII character is refused. RFC 6125 / 9525 compare
+      A-labels; mapping a U-label to one is IDNA, and the two stacks' tables differ (Python's built-in
+      codec is IDNA 2003, which turns ``stra\u00dfe`` into ``strasse``), so a mapping would let one stack
+      accept a name the other refuses. A Sigil URL is machine configuration: write ``xn--...``.
+    * **One trailing dot is the root label** (RFC 1034 3.1) and is dropped, so ``good.example.`` is
+      verified as ``good.example`` (what browsers do). Two dots, or a dot alone, are refused; a
+      dotted-quad IPv4 with a trailing dot is refused rather than read as an address.
+    * A certificate name with a trailing dot never matches (unchanged).
+
+    Raises ``ValueError``."""
+    if not host.isascii():
+        raise ValueError(f"host is not ASCII (write internationalised names as xn-- A-labels): {host!r}")
+    if host.endswith("."):
+        host = host[:-1]
+        if not host or host.endswith(".") or _is_ipv4(host):
+            raise ValueError(f"malformed absolute host name: {host + '.'!r}")
+    return host
+
+
+def _is_ipv4(host: str) -> bool:
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        return False
+
+
 def split_member_url(url: str):
     """``urlsplit`` of a witness, standby or desk URL, refusing every spelling on which parsers differ.
 
@@ -113,6 +148,7 @@ def split_member_url(url: str):
         raise ValueError(f"not an http(s) URL: {url!r}")
     if "@" in u.netloc or "%" in u.netloc or u.netloc.endswith(":"):
         raise ValueError(f"URL with user information, a zone id or an empty port: {url!r}")
+    tls_server_name(u.hostname)   # raises ValueError for a non-ASCII or malformed absolute host
     if u.port == 0:
         raise ValueError(f"URL with port 0: {url!r}")   # ``.port`` itself raises for 65536 and non-numbers
     return u
@@ -371,9 +407,14 @@ class WitnessServer:
 
     def info(self) -> dict:
         w = self.witness
+        stamps = _pub_out(w.stamps.public) if w.stamps is not None else None
+        # The advertisement is signed afresh on every call (docs/WIRE.md "Stamp desk", sigil/advert.py).
+        # (the normalised form a client reads: ``_desk_advert``).
+        desk = _desk_advert(self.desk)
+        auth = (sign_advert(w.kp, w.cid, w.version, stamps, desk, int(w.clock()), ADVERT_TTL)
+                if desk is not None else None)
         return {"pk": w.pk, "constellation": w.cid, "version": w.version, "frozen": w.frozen,
-                "stamps": _pub_out(w.stamps.public) if w.stamps is not None else None, "features": FEATURES,
-                "desk": self.desk}
+                "stamps": stamps, "features": FEATURES, "desk": self.desk, "desk_auth": auth}
 
     def bonds_reply(self) -> bytes:
         """The body of ``GET /v0/bonds``: ``{"ok": <the bonds file>}``, byte for byte as the file
@@ -780,8 +821,57 @@ class RemoteWitness:
             if key is None:
                 raise self._malformed("info")
             self.stamps = _RemoteStamps(key)
-        self.desk = _desk_advert(info.get("desk"))  # the stamp desk it advertises (None: none)
+        self._read_desk(info)
         self.features = info.get("features") if isinstance(info.get("features"), list) else []
+
+    def _read_desk(self, info: dict) -> None:
+        self.desk = _desk_advert(info.get("desk"))  # the stamp desk it advertises (None: none)
+        auth = info.get("desk_auth")
+        # Anything but null is "signed" and must verify: a malformed value is never read as "unsigned".
+        self.desk_auth = auth if self.desk is not None and auth is not None else None
+        self.info_cid, self.info_version = info.get("constellation"), info.get("version")
+
+    def refresh_desk(self) -> None:
+        """Ask ``/v0/info`` afresh for the desk advertisement and its signature (a client kept for a
+        long time would otherwise show a signature past its expiry). The witness key must not change."""
+        info = self._info()
+        if info.get("pk") != self.pk:
+            raise Unreachable(f"{self.url}: the witness key changed")
+        stamps = info.get("stamps")
+        if stamps is not None:
+            key = _stamp_key(stamps)
+            if key is None:
+                raise self._malformed("info")
+            self.stamps = _RemoteStamps(key)
+        self._read_desk(info)
+
+    def advert_needs_refresh(self, now: int, margin: int = 60) -> bool:
+        """Does the signature held expire within ``margin`` seconds (or is it unusable)? An unsigned
+        advertisement never expires, so it is never read again: a buyer must not depend on this endpoint
+        answering more often than it has to (an order already paid must stay resumable)."""
+        a = self.desk_auth
+        if self.desk is None or a is None:
+            return False
+        return not (isinstance(a, dict) and _is_int(a.get("expires")) and a["expires"] - now > margin)
+
+    def desk_problem(self, now: int) -> str | None:
+        """Why the advertisement this client holds cannot be trusted, or ``None``. See
+        ``sigil.advert``: a signature must verify under the witness key (a bad one is never excused),
+        and an unsigned advertisement is taken only over https or on loopback, or if the operator says so
+        through ``allow_unsigned_desk`` of the buyer (checked by the caller via ``unsigned_ok``)."""
+        if self.desk is None:
+            return None
+        if self.desk_auth is None:
+            return "unsigned"
+        stamps = _pub_out(self.stamps.public) if self.stamps is not None else None
+        return check_advert(self.pk, self.info_cid, self.info_version, stamps, self.desk, self.desk_auth, now)
+
+    @property
+    def unsigned_ok(self) -> bool:
+        """Is an unsigned advertisement as authentic as the connection that carried it (https with a
+        verified certificate, or a loopback address no network attacker is on the path of)?"""
+        u = split_member_url(self.url)
+        return u.scheme == "https" or is_loopback(u.hostname)
 
     def __repr__(self):
         return f"RemoteWitness({self.url}, {self.pk[:8]})"
@@ -834,7 +924,7 @@ class RemoteWitness:
                 raw = socket.create_connection((u.hostname, u.port or 443), self.timeout)
                 dups.append(raw.dup())
                 held.append(dups[0])
-                conn.sock = tls_client_context(self.cafile).wrap_socket(raw, server_hostname=u.hostname)
+                conn.sock = tls_client_context(self.cafile).wrap_socket(raw, server_hostname=tls_server_name(u.hostname))
             else:
                 conn.connect()
             held.append(conn.sock)

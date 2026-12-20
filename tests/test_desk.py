@@ -442,7 +442,7 @@ class DeskSetupTests(unittest.TestCase):
     def test_store_schema_and_reopen(self):
         w = DeskWorld(self)
         store = DeskStore(w.db_path)
-        self.assertEqual(store.meta("schema"), "1")
+        self.assertEqual(store.meta("schema"), "2")
         store.set_meta("schema", "9")
         store.close()
         from sigil.desk import DeskConfigError

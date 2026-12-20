@@ -373,7 +373,15 @@ def cmd_buy_stamps(args):
     save = lambda: wallet_store.save(w, args.wallet)  # noqa: E731
     return buy_stamps(w, save, args.cid, args.count, max_price=args.max_price, starter=args.starter,
                       exact=args.exact, change_home=args.change_home, resume_only=args.resume,
-                      top_up=args.top_up)
+                      top_up=args.top_up, allow_unsigned_desk=args.allow_unsigned_desk)
+
+
+def cmd_refund_stamps(args):
+    """Ask the desks to give back the payment of every paid order that was not delivered (PAID_STAMPS section 15)."""
+    from .stampdesk_client import refund_stamps
+    w = _load(args)
+    save = lambda: wallet_store.save(w, args.wallet)  # noqa: E731
+    return refund_stamps(w, save, args.cid, purchase_id=args.purchase_id, allow_unsigned_desk=args.allow_unsigned_desk)
 # --- end buy-stamps -----------------------------------------------------------------------------
 
 
@@ -881,7 +889,7 @@ def cmd_exposure(args):
     return out
 
 
-STATE_CHANGING = {"address", "bond-address", "unbond", "issue", "mint", "pay", "recover-payment", "receive", "trust", "buy-stamps",
+STATE_CHANGING = {"address", "bond-address", "unbond", "issue", "mint", "pay", "recover-payment", "receive", "trust", "buy-stamps", "refund-stamps",
                   "encrypt-keys", "change-passphrase", "backup", "gossip", "bonds", "claim-bond", "exposure", "evidence"}
 
 
@@ -944,8 +952,15 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--exact", action="store_true", help="pay with a coin of exactly the price")
     s.add_argument("--change-home", help="constellation for the change output of the payment")
     s.add_argument("--resume", action="store_true", help="finish unfinished orders only; buy nothing new")
+    s.add_argument("--allow-unsigned-desk", action="store_true",
+                   help="accept a desk advertisement the witness did not sign even over plain http from a non-loopback "
+                        "address (a witness from before signed adverts; anyone on the path can then swap the desk)")
     s.add_argument("--top-up", action="store_true",
                    help="COUNT is the number of stamps to hold per witness: buy only what is missing (e.g. after a desk was down)")
+    s = sub.add_parser("refund-stamps", help="have the desks of CID return the payment of orders paid but not delivered")
+    s.set_defaults(fn=cmd_refund_stamps); s.add_argument("cid")
+    s.add_argument("--purchase-id", help="refund only this order (default: every paid, undelivered order)")
+    s.add_argument("--allow-unsigned-desk", action="store_true", help="as for buy-stamps")
     s = sub.add_parser("encrypt-keys", help="encrypt a plaintext keys.json"); s.set_defaults(fn=cmd_encrypt_keys)
     s = sub.add_parser("change-passphrase", help="re-encrypt keys.json under a new passphrase")
     s.set_defaults(fn=cmd_change_passphrase)

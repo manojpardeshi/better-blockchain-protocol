@@ -30,6 +30,14 @@ pub fn validate_probe_url(url: &str) -> Result<(), String> {
     if authority.host().is_empty() || authority.as_str().contains('@') {
         return Err(invalid());
     }
+    // Non-ASCII hosts and malformed absolute names are refused exactly as the Python clients do
+    // (`sigil.server.tls_server_name`), whatever the scheme.
+    let host = authority.host();
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    crate::client::tls_server_name(bare).map_err(|e| format!("{url:?}: {e}"))?;
     if authority.port_u16().filter(|p| *p != 0).is_none() {
         return Err(format!(
             "{url:?}: standby heartbeat probes require an explicit nonzero port"

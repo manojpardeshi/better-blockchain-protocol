@@ -18,7 +18,7 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
-use sigil_witness::client::{post_to, tls_config};
+use sigil_witness::client::{post_to, tls_config, tls_server_name};
 use sigil_witness::json::{parse_str, Json};
 
 const TABLE: &str = include_str!("../../../tests/tls_name_cases.json");
@@ -344,4 +344,22 @@ fn a_server_that_selects_tls_1_1_is_refused() {
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
+}
+
+/// `tls_server_name` over the table Python's `sigil.server.tls_server_name` is tested with.
+#[test]
+fn the_server_name_table_matches_python() {
+    let table = parse_str(TABLE).unwrap();
+    let rows = table
+        .get("server_names")
+        .and_then(|t| t.get("cases"))
+        .and_then(Json::as_arr)
+        .unwrap();
+    assert!(rows.len() > 10);
+    for row in rows {
+        let row = row.as_arr().unwrap();
+        let host = row[0].as_str().unwrap();
+        let want = row[1].as_str().map(str::to_string);
+        assert_eq!(tls_server_name(host).ok(), want, "host {host:?}");
+    }
 }
