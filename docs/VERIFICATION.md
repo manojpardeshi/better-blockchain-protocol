@@ -1179,6 +1179,36 @@ verified once per node, a chain past Python's recursion limit is walked iterativ
 references and a 100,000-deep nested body give `InvalidDossier`. The fuzzer now also inflates
 dossiers (many inputs, outputs, votes, junk transitions, charter chains) under tight limits.
 
+## 4e. Desk advertisements, order commitments and refunds (tests, not proofs)
+
+Evidence for PAID_STAMPS section 15; none of it is a formal model.
+
+* **Signed advertisement** (`tests/test_desk_advert.py`, 17 tests): a man in the middle proxy rewrites `GET /v0/info` between the buyer and a real witness
+  server. Refused, with nothing sent to the attacker's desk and the other witness bought from as usual: a swapped desk under the
+  genuine signature, a swapped stamp key, a lengthened validity, an advertisement signed by a stranger's key, one witness's advertisement
+  shown as another's, five malformed `desk_auth` values, a witness the charter does not name, a capture replayed after `expires`,
+  a future date, an over-long validity, and a stripped signature on plain http off loopback. The unsigned cases that are taken (https, loopback,
+  `--allow-unsigned-desk`) are tested too, and a bad signature is shown not to be excused by any of them. The Rust witness signs the same bytes:
+  `tests/vectors.json` `desk_advert` (Rust `desk_advert_signatures_match_reference`) and the four-witness mixed Rust and Python flow of
+  `tests/integration/test_stamp_desk.py`, where the Python buyer verifies the Rust signature.
+* **Commitments** (`tests/test_desk_commit.py`): every variant of an attacker's purchase (own blinded values with no, the buyer's, reversed or
+  forged `commitments`) is refused before the desk binds anything, and the buyer's own purchase then succeeds.
+* **Refunds** (`tests/test_desk_refund.py`, 16 tests): a paid purchase whose witness is down is refunded in full and signs nothing afterwards; the
+  refund is idempotent, goes only to the first address and needs the bound blinded list; a delivered purchase is not refunded and still re-delivers;
+  a payment shown after the grace period is taken and refunded; bad addresses; a crash at **each** of the four `REFUND_CRASH_POINTS` (the desk restarted on
+  its files, the payer asks again) leaves the payer paid back exactly once, the desk with nothing, and the purchase unable to sign; recovery alone finishes a bound
+  refund; old refunds release their history; schema 1 databases are upgraded; the buyer (`refund-stamps`) refunds one desk of two while the other
+  delivers, repeats a lost reply with the same address, and recovers a payment two desks never saw in time.
+* **Mutants** (`tests/mutants.py`, run by `tests/test_mutants.py`): `advert1` (signature not checked), `advert2` (unsigned always taken), `advert3` (expiry
+  ignored), `commit1` (memo not checked), `refund1` (a delivered purchase refundable), `refund2` (a refunded purchase still signs), `refund3` (a second address
+  accepted); each makes its test fail.
+* **TLS host names** (`tests/tls_name_cases.json`: 57 cases and a `server_names` table of 18 hosts, run by `tests/test_tls_names.py` and
+  `rust/sigil-witness/tests/tls_names.rs`): no row carries an `expect_py` or `expect_rust` override any more.
+
+What this does not show: a refund from a dishonest or dead desk (impossible); that two honest desks and a buyer agree under concurrent refunds and purchases
+for one `purchase_id` beyond the per-purchase lock (the sweep is single-threaded, as the existing desk sweeps are); chaos runs with refunds (the chaos stamps mode does not call
+`refund-stamps`).
+
 ## 5. What is **not** verified (the honest gaps)
 
 The results above concern the **witness protocol and its abstract model** under
