@@ -133,6 +133,8 @@ pub struct Charter {
     pub successor: Option<Successor>,
     /// `H("checkpoint", S)` of the version's checkpoint set, if it has one (SPEC §5.7).
     pub checkpoint: Option<String>,
+    /// The charter declares that every member serves STATUS evidence (SPEC §3.7).
+    pub evidence: bool,
 }
 
 impl Charter {
@@ -171,6 +173,11 @@ impl Charter {
             Some(c) if is_hash(c) => c.as_str().map(str::to_string),
             Some(_) => return Err("malformed checkpoint".into()),
         };
+        let evidence = match body.get("evidence") {
+            None => false,
+            Some(Json::Bool(true)) => true,
+            Some(_) => return Err("malformed evidence flag".into()),
+        };
         let keys = witnesses
             .iter()
             .filter_map(|w| decode_pk(w).map(|k| (w.clone(), k)))
@@ -182,6 +189,7 @@ impl Charter {
             keys,
             successor,
             checkpoint,
+            evidence,
         })
     }
 

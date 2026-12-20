@@ -204,7 +204,10 @@ class StillBlocks(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "already bound to another transition"):
             sc.alice.authorise(*sc.next_payment())
 
-    def test_a_release_made_under_an_earlier_charter_does_not_count(self):
+    def test_a_release_survives_a_rotation_a_lone_late_report_is_set_aside(self):
+        # SPEC §4 rule 3a across a charter change: what the new members inherited by ADOPT is in their own
+        # reports, so the count decides. Here no honest new member holds the released transition; one
+        # faulty new member shows it (a late vote), and that is set aside as before the rotation.
         sc = Scene()
         tid, deliver = sc.authorise()
         sc.expire()
@@ -214,6 +217,21 @@ class StillBlocks(unittest.TestCase):
         members[0].__class__ = Equivocator                         # a new member votes whatever it is asked
         deliver(members)                                           # (a member of the version after the release)
         self.assertEqual([v["tid"] for v in members[0].status(sc.sigil)["votes"]][-1:], [tid])
+        self.assertTrue(sc.alice.released)
+        sc.alice.authorise(*sc.next_payment())                     # not frozen
+
+    def test_a_release_does_not_hide_a_binding_the_new_members_inherited(self):
+        # A faulty OLD member that bound the released transition late hands that binding to every new member
+        # by ADOPT (SPEC §5.4), whatever the expiry: now more than f members show it, so it blocks.
+        sc = Scene(byz=())
+        tid, deliver = sc.authorise()
+        sc.expire()
+        self.assertTrue(sc.alice.unpledge_if_unbound(sc.sigil))
+        sc.members[0].clock = lambda: 0                            # a faulty member that binds after expiry
+        deliver(sc.members[:1])                                    # only member 0 binds it, late (and logs it)
+        sc.net.rotate(sc.X, [KeyPair.generate() for _ in range(4)])
+        new = sc.net.all_witnesses(sc.X)
+        self.assertGreater(sum(1 for m in new if m.status(sc.sigil)["tid"] == tid), 1)
         with self.assertRaisesRegex(ValueError, "already bound to another transition"):
             sc.alice.authorise(*sc.next_payment())
 

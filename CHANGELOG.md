@@ -20,6 +20,35 @@ All notable changes to this project are documented in this file. The format is b
   message; no other production behaviour changed.
 
 ### Changed
+- **Evidence by default through the charter; release records across charter changes; standby STATUS evidence; a proof of the wallet guard.**
+  *Charter flag (additive, SPEC §3.7, §4 rule 3b, WIRE.md).* A charter body may carry `"evidence": true`: a declaration that every
+  member serves STATUS evidence. A wallet then sets aside evidence-less reports of that home under rule 3a's count with no
+  local setting (`cli evidence --require` remains and is now only for homes whose charter lacks the flag). A body without the
+  key hashes exactly as before and an older build ignores it, so old charters, old wallets and old witnesses keep today's
+  behaviour; an older witness also refuses FREEZE for the version that introduces the flag (its body is not one it knows).
+  `/v0/info` announces `features: ["checkpoint", "evidence"]`; `RemoteNetwork.rotate`/`succeed` carry the flag over (or set/drop it,
+  `evidence=True/False`) and refuse if a new member does not announce the feature; `witnessd genesis --evidence` (Python and Rust).
+  The wallet can no longer turn the posture on for a home that nobody upgraded, which removes the holder's "enabled too early"
+  error mode; it does **not** prove the claim: a charter that declares evidence of a home with an honest un-upgraded member
+  still lets that member's live binding be set aside (split votes, never two seals), which SPEC §4 rule 3b "What remains" (b)
+  states. Golden vectors regenerated (`evidence` script: FREEZE with the flag, without it, with malformed flags; standby STATUS
+  steps), 2 real-daemon tests (`tests/integration/test_evidence_charter.py`: Rust and Python `genesis --evidence` agree; a mixed
+  flagged home pays and rotates with the flag).
+  *Release records survive a rotation or succession (SPEC §4 rule 3a).* The record names the charter hash at release; it now
+  counts under that charter or any later version of the same constellation (it must be in the home's chain). A binding the new
+  members inherited by ADOPT from one faulty old member shows in their own reports and is counted, so the "at most f" count
+  decides: a lone late report after a rotation is set aside, a binding that all honest new members hold blocks. Changed test:
+  `tests/test_byzantine_late_vote.py::StillBlocks.test_a_release_made_under_an_earlier_charter_does_not_count` asserted the old
+  behaviour and is replaced by two tests (a lone report is set aside; an inherited binding blocks).
+  *Standby STATUS evidence (WIRE.md, SPEC §5.3).* `POST /v0/status` of a standby member takes `gen` and returns `auths` for its
+  mirrored bindings at that generation (Python and Rust); the wallet ignores a standby claim of the pledged binding whose
+  authorisation does not verify (a faulty member) and still treats a claim with valid or no evidence as a hold.
+  *f reports plus one silent member still blocks: inherent.* The silent member may be the honest holder of a transition that
+  sealed with the reporters; `MC_wallet_guard_silent_mutant` and `MC_walletp_silent_mutant` show a count that ignores silence signs
+  over a sealed transition. Nothing was weakened.
+  *Proof.* `formal/SigilWalletProofs.tla` (TLAPS, 324 obligations, `SIGIL_WALLET_PROOF=1 formal/check.sh`, CI job `wallet-proof`)
+  proves `GuardSound`, `GuardNoLive` and `UnpledgeSound` for every n and f under stated assumptions, also with ADOPT; TLC instances
+  and four guard mutants in `MC_walletp*.cfg`.
 - **WIRE CHANGE (additive): STATUS returns the authorisation behind a binding or vote (SPEC §4 rule 3b, §5.3, WIRE.md).**
   `POST /v0/status` takes an optional `gen` and then also returns `auths: [{gen, tid, auth}]` (at most 4, `auth` = the stored
   `{home, lock, salt, unlock, header}` of the `bind` log entry, byte for byte); without `gen` the reply is unchanged, and a

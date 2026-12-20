@@ -11,7 +11,7 @@ import time
 from collections import OrderedDict, defaultdict
 
 from . import locks, model
-from .charter import charter_hash, faults, quorum, taken_over
+from .charter import charter_hash, faults, quorum, serves_evidence, taken_over
 from .crypto import KeyPair
 from .exposure import cap_for, held_at
 from .locks import keys_in, sign_unlock
@@ -225,9 +225,11 @@ class Wallet:
         # released (SPEC §4 rule 3), with the home's charter at that moment. Only these may be
         # outvoted by a short report in ``_bound_elsewhere``; forgetting one is the safe direction.
         self.released: OrderedDict[str, dict] = OrderedDict()
-        # Homes whose members are all known to serve STATUS evidence (SPEC §4 rule 3b): a report of a
+        # Homes the holder declares evidence-required (SPEC §4 rule 3b), in addition to the homes whose
+        # charter says so (``evidence: true``, SPEC §3.7, which needs no setting here): a report of a
         # binding or vote that carries none is then set aside under the same count as rule 3a. Off by
-        # default: until every member of a home is upgraded, an honest member may have none.
+        # default for a charter without the flag: until every member of a home is upgraded, an honest
+        # member may have none.
         self.evidence_required: set[str] = set()
         # Reports a member made that its own evidence disproves (bounded, newest last, memory only).
         self.false_reports: list[dict] = []
@@ -991,9 +993,13 @@ class Wallet:
         """
         s, g = h["sigil"], h["gen"]
         home = h["parcel"]["home"]
-        required = home in self.evidence_required
         charter = self.network.registry.latest(home)
-        here = charter_hash(charter) if charter is not None else None
+        # Evidence-less reports are set aside (rule 3b) for a home the holder declared evidence-required
+        # and for one whose charter declares that every member serves evidence (SPEC §3.7).
+        required = home in self.evidence_required or (charter is not None and serves_evidence(charter))
+        # A release made under this charter or any earlier version of the same constellation (rule 3a):
+        # what the successor's members inherited by ADOPT shows up in their own reports and is counted.
+        lineage = {charter_hash(c["body"]) for c in self.network.registry.chain(home)}
         released = self.released.get(s, {}).get(g, {})
         answered: set = set()
         set_aside: set = set()
@@ -1022,7 +1028,7 @@ class Wallet:
                         continue
                 if charter is None:
                     return True
-                if x != CONTESTED and released.get(x) == here:
+                if x != CONTESTED and released.get(x) in lineage:
                     set_aside.add(w.pk)           # rule 3a: a released transition
                 elif ok or not required:
                     return True                   # a real authorisation, or no evidence where it is not required
@@ -1372,13 +1378,19 @@ class Wallet:
             committee_members = {m.pk: m for m in self.network.committee(home)}
             for pk in committee["committee"]:
                 m = committee_members.get(pk)
-                try:
-                    st = m.status(sigil) if m is not None else None
-                except Rejected:
-                    st = None
+                st = self._status(m, sigil, gen) if m is not None else None
                 if st is None:
                     return False  # unreachable: it might hold the binding
                 if [gen, tid] in st["bindings"]:
+                    # SPEC §5.3: a member returns the authorisation behind a binding it mirrors. One
+                    # that names this very binding with an authorisation that does not verify is
+                    # faulty (an honest member keeps only what it verified), so its claim counts for
+                    # nothing; a claim with valid evidence or with none (an older member) holds.
+                    mine = [a for a in (st.get("auths") or []) if isinstance(a, dict)
+                            and a.get("gen") == gen and a.get("tid") == tid]
+                    if mine and not any(verify_status_auth(sigil, gen, tid, a) for a in mine):
+                        self._note_false_report(m, sigil, gen, tid, "a mirrored binding whose authorisation does not verify")
+                        continue
                     return False
         # Every answer above came from the version we believe is current. If a member says its
         # version is retired (frozen for a successor, or a standby member fenced for one), a
@@ -1401,7 +1413,8 @@ class Wallet:
         del self.pledged[sigil]
         # Remember what was released and under which charter: the members answered "no binding" and
         # none can newly bind it (expiry + skew), so a later report of it by a few members is not
-        # evidence of an honest binding (``_bound_elsewhere``). A rotation or succession since voids it.
+        # evidence of an honest binding (``_bound_elsewhere``). It survives a rotation or succession: the
+        # members that inherited a binding by ADOPT report it, and are counted there.
         rec = self.released.setdefault(sigil, {})
         rec.setdefault(gen, {})[tid] = charter_hash(charter)
         self.released.move_to_end(sigil)

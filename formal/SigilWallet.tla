@@ -61,7 +61,8 @@
 (*                     proves the member faulty.  A report with valid evidence  *)
 (*                     blocks unless it is of a released tid (rule 3a).  One    *)
 (*                     with none ("unavailable") blocks, unless EvidenceRequired*)
-(*                     (the home is in Wallet.evidence_required): then it is set *)
+(*                     (the home is in Wallet.evidence_required, or its charter declares *)
+(*                     evidence: true, SPEC 3.7): then it is set *)
 (*                     aside under the same count as rule 3a.  FALSE = no evidence*)
 (*                     is read (the code before this change; also the mutant     *)
 (*                     "ignores evidence validity").  Honest members always have *)
@@ -72,6 +73,10 @@
 (*                     (MUTATION) does not count evidence-less reports in the     *)
 (*                     margin.  FabNeverBlocks: reports of invented tids alone    *)
 (*                     never stop a signature (a reachability-style invariant).   *)
+(*   SilentFree        TRUE (MUTATION) does not count the silent members in the  *)
+(*                     margin: f reports plus one silent member would then pass *)
+(*                     (SPEC 4 rule 3a "Cost that remains": that block is not  *)
+(*                     a defect, see MC_wallet_guard_silent_mutant.cfg).        *)
 (* Pure mutations (each must be caught): IgnoreExpiry (unpledge without the  *)
 (* expiry condition), StatusAnswers < |Honest| (unpledge trusting only some *)
 (* members' STATUS), AbortNoProof (abort without a death proof).            *)
@@ -88,7 +93,7 @@ CONSTANTS
     GenCheck, RetainPending, AbortNeedsQuorum, SaveOnAuthorise, CrashOn,
     IgnoreExpiry, StatusAnswers, AbortNoProof,
     BoundCheck, GuardMargin, RecordCheck, MaxSilent, Probe,
-    EvidenceCheck, EvidenceRequired, CkptOn, LegacyHonest, UnsafeU
+    EvidenceCheck, EvidenceRequired, CkptOn, LegacyHonest, UnsafeU, SilentFree
 
 ASSUME Honest \cap Byz = {}
 ASSUME Q \in Nat /\ Cardinality(Byz) < Q /\ Q <= Cardinality(Honest \cup Byz)
@@ -259,7 +264,7 @@ Passes(t, g, Silent, ShowB, K) ==
         counted == { p[1] : p \in { q \in live : ~(UnsafeU /\ eff(q) = "U") } }
     IN \/ ~BoundCheck \/ live = {}
        \/ /\ \A p \in live : ~blk(p)
-          /\ Cardinality(counted) + Cardinality(Silent) <= GuardMargin
+          /\ Cardinality(counted) + (IF SilentFree THEN 0 ELSE Cardinality(Silent)) <= GuardMargin
 
 \* The adversary's choice that makes the wallet sign, ``mode`` picking what is asked of it: 0 nothing; 1
 \* a report was set aside (the exception was used); 2 and 3 as 1 for the ghosts: an answering HONEST

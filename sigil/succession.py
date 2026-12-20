@@ -38,8 +38,8 @@ from .encoding import canonical
 from .model import ack_payload, transition_id
 from .proofs import proves_dead, verify_heartbeat
 from .store import WitnessStore, charter_entries, restore_charters
-from .witness import (MAX_AUTH_BYTES, MAX_GEN, MAX_PROOF_BYTES, Rejected, _encoding, _too_big, authorises,
-                      classify_evidence)
+from .witness import (MAX_AUTH_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
+                      Rejected, _bind_key, _encoding, _too_big, authorises, classify_evidence)
 
 # Distinct transitions a member mirrors per (sigil, generation). An honest owner binds
 # one transition per generation, and re-pledges another only after the first expired
@@ -384,7 +384,8 @@ class Standby:
         try:
             well_formed = (next_charter == charter_body(next_charter["name"], next_charter["version"],
                                                         next_charter["witnesses"], next_charter["prev"],
-                                                        next_charter.get("successor"), next_charter.get("checkpoint"))
+                                                        next_charter.get("successor"), next_charter.get("checkpoint"),
+                                                        next_charter.get("evidence"))
                            and all(isinstance(k, str) for k in next_charter["witnesses"]))
         except (KeyError, TypeError, ValueError, AttributeError):
             well_formed = False
@@ -422,15 +423,36 @@ class Standby:
 
     # ----------------------------------------------------------------- query
 
-    def status(self, sigil) -> dict:
+    def status(self, sigil, gen=None) -> dict:
         """STATUS: the ``[gen, tid]`` of every binding of ``sigil`` in our mirror log.
 
         A holder asks before it concludes an expired pledge bound nothing (SPEC §4 rule 3):
-        a binding we mirrored is inherited by a successor if the home is taken over.
+        a binding we mirrored is inherited by a successor if the home is taken over. With ``gen``
+        the reply also carries ``auths`` (SPEC §5.3): for each binding at ``gen`` (at most
+        MAX_STATUS_AUTHS, among the first MAX_STATUS_SCAN ``bind`` entries of the sigil's log)
+        the entry ``{gen, tid, auth}`` with the owner authorisation from the mirror log.
         """
         if isinstance(sigil, (list, dict)):
             raise TypeError("unhashable sigil")
-        return {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ()))}
+        if gen is not None and not (_is_int(gen) and 0 <= gen < MAX_GEN_VALUE):
+            raise TypeError("gen must be an integer below 2**62")
+        out = {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ()))}
+        if gen is not None:
+            wanted = [(g, t) for g, t in sorted(self._by_sigil.get(sigil, ())) if g == gen]
+            found: dict = {}
+            scanned = 0
+            for e in self.mirror.get(sigil, ()):
+                if scanned >= MAX_STATUS_SCAN or len(found) >= len(wanted):
+                    break
+                if not isinstance(e, dict) or e.get("kind") != "bind":
+                    continue
+                scanned += 1
+                k = _bind_key(sigil, e)
+                if k in wanted and k not in found:
+                    found[k] = e["auth"]
+            out["auths"] = [{"gen": g, "tid": t, "auth": found[(g, t)]}
+                            for g, t in wanted if (g, t) in found][:MAX_STATUS_AUTHS]
+        return out
 
     def snapshot(self) -> dict:
         """Our mirror log, in FREEZE snapshot format (SPEC §5.4)."""

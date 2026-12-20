@@ -326,6 +326,7 @@ impl Who {
                 "succeed" => m.succeed(&a[0], a.get(1), a.get(2)),
                 "settled_records" => (Ok(m.settled_records()), 0),
                 "snapshot" => (Ok(m.snapshot()), 0),
+                "status" => m.status_at(&a[0], a.get(1)),
                 "gossip" => m.gossip(&a[0]),
                 "charters" => (Ok(m.registry().to_json()), 0),
                 op => panic!("unknown standby op {op}"),
@@ -387,6 +388,13 @@ impl Who {
                 ("standby", o(opt(kv, "checkpoint", a.get(3))))
             }
             (Member::S(_), "mirror") => ("mirror", o(vec![("request", a[0].clone())])),
+            (Member::S(_), "status") => {
+                let mut body = vec![("sigil", a[0].clone())];
+                if let Some(g) = a.get(1) {
+                    body.push(("gen", g.clone()));
+                }
+                ("status", o(body))
+            }
             (Member::S(_), "note_release") => (
                 "note_release",
                 o(vec![("sigil", a[0].clone()), ("entry", a[1].clone())]),

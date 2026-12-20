@@ -32,7 +32,8 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .charter import Registry, charter_body, charter_hash, checkpoint_hash, quorum, successor_clause
+from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quorum, serves_evidence,
+                      successor_clause)
 from .crypto import verify
 from .encoding import ADMIN_DEPTH, MAX_DEPTH, portable
 from .gossip import GossipStore
@@ -48,7 +49,7 @@ MAX_RESPONSE = 16 << 20   # largest gossip snapshot a client reads from one witn
 # Protocol features a daemon announces in /v0/info. "checkpoint": it understands charter
 # checkpoints (SPEC §5.7); a driver puts a checkpoint in a charter only if every member that
 # must adopt or stand by for it announces this, since an older version would ignore the set.
-FEATURES = ["checkpoint"]
+FEATURES = ["checkpoint", "evidence"]
 # ``sell_stamp`` is an operator call too (docs/WIRE.md "Stamps are sold through a desk"): it is
 # the only one a scoped ``stamp_token`` authorises, so the stamp desk never holds a token that
 # can also freeze or adopt.
@@ -562,7 +563,9 @@ class StandbyServer(WitnessServer):
             if method == "note_release":
                 return s.note_release(body["sigil"], body["entry"])
             if method == "status":
-                return s.status(body["sigil"])
+                if body.get("gen") is None:
+                    return s.status(body["sigil"])
+                return s.status(body["sigil"], body["gen"])
             if method == "gossip":
                 out = self.gossip.merge(body)
                 s.remember_charters()
@@ -1142,13 +1145,22 @@ class RemoteStandby(RemoteWitness):
             raise self._malformed("probe")
         return out["answered"]
 
-    def status(self, sigil: str) -> dict:
-        """The ``{bindings: [[gen, tid], ...]}`` of ``sigil`` in the member's mirror log."""
-        st = self._call("status", {"sigil": sigil})
+    def status(self, sigil: str, gen: int | None = None) -> dict:
+        """The ``{bindings: [[gen, tid], ...]}`` of ``sigil`` in the member's mirror log. With ``gen`` the
+        member also returns the owner authorisations behind its bindings at ``gen`` (SPEC §5.3,
+        ``auths``); an older member ignores ``gen`` and sends none, and a malformed ``auths`` is
+        dropped, as for a witness: the binding then simply has no evidence."""
+        st = self._call("status", {"sigil": sigil} if gen is None else {"sigil": sigil, "gen": gen})
         if not (isinstance(st, dict) and isinstance(st.get("bindings"), list)
                 and all(isinstance(b, list) and len(b) == 2 and _is_int(b[0]) and isinstance(b[1], str)
                         for b in st["bindings"])):
             raise self._malformed("STATUS")
+        if gen is None:
+            st.pop("auths", None)
+        elif isinstance(st.get("auths"), list):
+            st["auths"] = [a for a in st["auths"][:MAX_STATUS_AUTHS] if _auth_shaped(a)]
+        else:
+            st.pop("auths", None)
         return st
 
     def info(self) -> dict:
@@ -1160,6 +1172,22 @@ class RemoteStandby(RemoteWitness):
         if not isinstance(fenced, bool):
             raise self._malformed("info")
         return fenced
+
+
+def _gate_evidence(cur: dict, evidence: bool | None, joining: list):
+    """The ``evidence`` flag of the next charter (SPEC §3.7): ``True`` declares that every member serves
+    STATUS evidence, so a wallet sets aside evidence-less reports of the home by default (§4 rule 3b).
+    ``evidence=None`` carries the current charter's flag over; ``False`` drops it; ``True`` sets it. A
+    flag is put in only if every member that will adopt or stand by announces the ``evidence`` feature
+    (``/v0/info``): an older daemon cannot serve evidence, and its honest live binding would then be set
+    aside. The announcement is the daemon's own claim, as for ``checkpoint``."""
+    want = serves_evidence(cur) if evidence is None else evidence
+    if not want:
+        return None
+    if all("evidence" in getattr(m, "features", []) for m in joining):
+        return True
+    raise RuntimeError("a new member or standby member does not announce the evidence feature (SPEC §3.7); "
+                       "a charter must not declare evidence of a home with a member that cannot serve it")
 
 
 def _gate_checkpoint(ck: list, cur: dict, joining: list) -> list:
@@ -1322,8 +1350,11 @@ class RemoteNetwork:
         return [w for w in self.all_witnesses(cid) if w.pk not in self.down]
 
     def rotate(self, cid: str, new_urls: list, admin_token, *, committee_urls: list | None = None,
-               dead_man: int | None = None, compact: bool = True) -> int:
+               dead_man: int | None = None, compact: bool = True, evidence: bool | None = None) -> int:
         """Rotate ``cid`` to the witnesses serving at ``new_urls``; returns the new version.
+
+        ``evidence`` (SPEC §3.7): ``None`` carries the current charter's ``evidence`` flag over (refusing if a
+        new member does not announce the feature), ``True`` sets it, ``False`` drops it.
 
         As ``Network.rotate``: every reachable current member freezes for the
         next charter and signs it, and every new member adopts the union of the
@@ -1362,7 +1393,7 @@ class RemoteNetwork:
             except Rejected:
                 continue
         plan_key = (cid, charter_hash(cur), tuple(w.pk for w in new), tuple(m.pk for m in standbys),
-                    dead_man, compact)
+                    dead_man, compact, evidence)
         plans = getattr(self, "_rotation_plans", None)
         if plans is None:
             plans = self._rotation_plans = {}
@@ -1381,7 +1412,7 @@ class RemoteNetwork:
             ck = plan_checkpoint(cur, answers, compact and all_answered)
             ck = _gate_checkpoint(ck, cur, new + standbys)
             nxt = charter_body(cur["name"], cur["version"] + 1, [w.pk for w in new], charter_hash(cur), succ,
-                               checkpoint_hash(ck) if ck else None)
+                               checkpoint_hash(ck) if ck else None, _gate_evidence(cur, evidence, new + standbys))
             plans[plan_key] = (ck, nxt)
         sigs, snapshots = {}, []
         for w in olds:
@@ -1408,7 +1439,7 @@ class RemoteNetwork:
             plans.pop(plan_key, None)
 
     def succeed(self, cid: str, new_urls: list, admin_token, *, committee_urls: list | None = None,
-                dead_man: int | None = None) -> int:
+                dead_man: int | None = None, evidence: bool | None = None) -> int:
         """Dead-man takeover of ``cid`` (SPEC §5.5); returns the new version.
 
         The current version's standby members sign the next charter alone, each
@@ -1430,7 +1461,7 @@ class RemoteNetwork:
                 continue
         ck = _gate_checkpoint(plan_checkpoint(cur, settled_answers(members), compact=False), cur, new + standbys)
         nxt = charter_body(cur["name"], cur["version"] + 1, [w.pk for w in new], charter_hash(cur), succ,
-                           checkpoint_hash(ck) if ck else None)
+                           checkpoint_hash(ck) if ck else None, _gate_evidence(cur, evidence, new + standbys))
         # Two phases: a member that signs fences at once (SPEC §5.5), so asking members one by
         # one could fence a minority and leave a live home unable to collect an ack quorum.
         # First ask each (read-only) whether it considers the version dead; send SUCCEED only
