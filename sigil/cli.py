@@ -118,17 +118,23 @@ def _need_passphrase(args, **kw) -> str:
     return pw
 
 
+_LOADED: list = []   # wallets loaded by the running command: ``main`` reports their stamp-pool alerts
+
+
 def _load(args, *, recovery_tid: str | None = None, local: bool = False, keys: bool = True) -> Wallet:
     """Load the wallet. ``keys=False`` (read-only commands) never asks for the passphrase."""
     if not wallet_store.exists(args.wallet):
         raise CliError(f"no wallet at {args.wallet} (run init)")
     pw = _passphrase(args) if keys and wallet_store.keys_encrypted(args.wallet) else None
     if local:
-        return wallet_store.load(args.wallet, Network(), pw, keys=keys)
+        w = wallet_store.load(args.wallet, Network(), pw, keys=keys)
+        _LOADED.append(w)
+        return w
     if recovery_tid is None:
         w = wallet_store.load(args.wallet, _network(args.directory), pw, keys=keys)
     else:
         w = wallet_store.load_for_recovery(args.wallet, recovery_tid, lambda: _network(args.directory), pw)
+    _LOADED.append(w)
     if not keys:
         return w
     # Every authorisation is saved before any witness sees it (also on retries).
@@ -381,7 +387,8 @@ def cmd_refund_stamps(args):
     from .stampdesk_client import refund_stamps
     w = _load(args)
     save = lambda: wallet_store.save(w, args.wallet)  # noqa: E731
-    return refund_stamps(w, save, args.cid, purchase_id=args.purchase_id, allow_unsigned_desk=args.allow_unsigned_desk)
+    return refund_stamps(w, save, args.cid, purchase_id=args.purchase_id, allow_unsigned_desk=args.allow_unsigned_desk,
+                         change_home=args.change_home)
 # --- end buy-stamps -----------------------------------------------------------------------------
 
 
@@ -960,6 +967,8 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("refund-stamps", help="have the desks of CID return the payment of orders paid but not delivered")
     s.set_defaults(fn=cmd_refund_stamps); s.add_argument("cid")
     s.add_argument("--purchase-id", help="refund only this order (default: every paid, undelivered order)")
+    s.add_argument("--change-home", help="constellation of the refund address (must be trusted by the desk and this wallet; "
+                   "default: the wallet's home if the desk trusts it, else one the desk trusts)")
     s.add_argument("--allow-unsigned-desk", action="store_true", help="as for buy-stamps")
     s = sub.add_parser("encrypt-keys", help="encrypt a plaintext keys.json"); s.set_defaults(fn=cmd_encrypt_keys)
     s = sub.add_parser("change-passphrase", help="re-encrypt keys.json under a new passphrase")
@@ -1007,9 +1016,14 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def _stamp_alerts() -> dict:
+    return {pk: a for w in _LOADED for pk, a in w.stamp_alerts.items()}
+
+
 def main(argv=None, out=None) -> int:
     """Run one command. Returns 0 on success, 1 on error (message on stderr as JSON)."""
     out = out or sys.stdout
+    _LOADED.clear()
     p = parser()
     args = p.parse_args(argv)
     if args.directory is None and args.cmd not in ("balance", "assets", "pending", "recover-payment",
@@ -1023,8 +1037,17 @@ def main(argv=None, out=None) -> int:
         else:
             result = args.fn(args)
     except (CliError, InvalidDossier, SealFailed, ValueError, OSError, wallet_store.WalletBusy) as e:
+        for a in _stamp_alerts().values():
+            print(f"warning: {a['message']}", file=sys.stderr)
         print(json.dumps({"error": type(e).__name__, "message": str(e)}), file=sys.stderr)
         return 1
+    alerts = _stamp_alerts()
+    if alerts:
+        # A pool that ran low or empty while sealing (recovery included) is told, not left to stall silently.
+        if isinstance(result, dict):
+            result = dict(result, stamp_warnings=sorted(alerts.values(), key=lambda a: a["witness"]))
+        for a in alerts.values():
+            print(f"warning: {a['message']}", file=sys.stderr)
     print(json.dumps(result, sort_keys=True, indent=2), file=out)
     return 0
 

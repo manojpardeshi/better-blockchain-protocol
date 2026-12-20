@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed
+- **`refund-stamps` can name the refund address's home (`--change-home`) and picks one the desk trusts by itself** (PAID_STAMPS 15.2).
+  Before, the refund address was at the wallet's home, and a desk that does not trust it answered a non-retryable 400, so such a
+  buyer could never be refunded. Now: `--change-home`, else the wallet's home if the desk's advertised `trusted` set has it, else
+  the home the order was paid at, else the first trusted one the wallet also trusts; with none, refused locally before sending.
+  A 400 forgets the unbound recorded address, so a retry is not stuck with it. `stampdesk_client.refund_stamps(change_home=)`.
+  The expected-failure test in `test_product_defects` now passes and its marker is gone. No wire change.
+- **A wallet's recovery pass no longer burns its stamp pool on unreachable members, and says when the pool is low** (PAID_STAMPS 16).
+  Bounded per-pass backoff per member; a stamp whose request failed with a refused connection goes back to the pool; low or
+  exhausted pools are reported in `Wallet.stamp_alerts`, as `warning:` lines on stderr and as `stamp_warnings` in the JSON result of
+  any CLI command (additive output field). No wire change.
+
 ### Added
 - **Chaos harness, round 3** (docs/VERIFICATION.md §4c "Chaos round 3"; harness only, no product change). Two variants: `--evidence`
   (charters carry `evidence: true`, wallets have no `evidence_required`, a Byzantine member that fabricates STATUS reports in every

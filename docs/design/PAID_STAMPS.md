@@ -488,6 +488,7 @@ the backup list (desk wallet dir, `desk.db`, `desk-key.json`).
 
 ```
 buy-stamps CID COUNT [--max-price P] [--starter] [--exact] [--change-home CID2] [--resume]
+refund-stamps CID [--purchase-id ID] [--change-home CID2]   (section 15.2)
 ```
 
 Output (JSON): `{"stamps": {witness_pk: n_held}, "spent": {asset: amount}, "orders": [...]}`.
@@ -1154,6 +1155,18 @@ constellation the desk trusts). The state machine gains `refunding` and `refunde
   paid, undelivered order. The refund address is recorded in the order before the request leaves, so a lost reply is
   repeated with the same address; the refund is deep-confirmed like any payment; the order ends `done` with `refunded: true`.
   A later `buy-stamps --top-up` buys what is missing.
+* **Where the refund address lives.** `refund-stamps CID [--purchase-id ID] [--change-home CID2]`. The desk refuses (HTTP 400,
+  not retryable) a refund address at a constellation it does not trust, so a buyer whose wallet home is not one could never
+  be refunded. The buyer takes the desk's trusted set from its advertisement (`/v0/info` `trusted`, checked as for a purchase)
+  and picks the home of the new address: `--change-home` if given; else the wallet's home when the desk trusts it; else the
+  home the order was paid at; else the first (sorted) constellation the desk trusts. Every candidate must also be trusted by
+  the wallet's own policy, or it could not take the refund. With no acceptable home (or an explicit `--change-home` that is
+  not one) the order is refused locally, **before anything is sent or recorded**. The first address bound is still the only
+  one the refund ever goes to (a different address is `conflict`, 409): the buyer keeps a recorded address after any
+  answer but a 400, which the desk gives while validating, before it binds anything, so after a 400 the recorded address
+  was never bound and is forgotten, and a retry (with another `--change-home`) is not stuck with it. Choosing the home gives
+  a third party nothing: a refund request must carry the purchase's blinded list, which only the buyer holds
+  (`tests/redteam/test_desk_redteam.py` `Desk11RefundRedirect`; `tests/test_desk_refund.py` `RefundHome`).
 
 ### 15.3 A non-delivery proof
 
@@ -1199,3 +1212,27 @@ front-runnable on plain http. A desk cannot require the memo without refusing th
 yet. A buyer of this version always sets it. Over https the desk and buyer channel is authentic and the attack needs
 the wire. Tests: `tests/test_desk_commit.py` (every variant of the attacker's request is refused, the buyer's goes
 through; mutant `commit1`).
+
+## 16. Stamps spent while a wallet recovers pending payments
+
+A witness that requires stamps redeems the stamp a request carries when it arrives, before it looks at anything else, and
+whatever it then answers (`Witness.spend`). A wallet's recovery pass (`Wallet.release_expired_pledges`: re-seal of pending
+transitions, `top_up_seals`) asks every member of a pending payment's home again, a stamp each. With many pending payments and a
+member that does not answer, every request is a stamp gone for nothing, and once the pool is empty recovery stalls with no
+sign. Three changes (`Wallet`, `_StampLedger`; no wire change, no change in what a witness accepts):
+
+* **Backoff.** In a pass, a member that did not answer is not asked (so no stamp is spent on it) for the next 1, 2, 4, ... at most
+  8 requests of that pass; any answer, even a refusal, resets it. The backoff ends with the pass: the next pass asks again.
+* **A stamp that provably never left is kept.** If the request failed with `ConnectionRefusedError` (the TCP connect was refused:
+  no byte of the request went anywhere) the stamp goes back to the pool. Timeouts, resets and malformed replies might have
+  arrived and are treated as spent. *Soundness:* the witness decides, not the client. It redeems a serial once and refuses it for
+  ever after (`StampMint.redeem`), so a client that "returns" a stamp the witness did redeem gets `missing or spent stamp` on
+  its next use and gains nothing; a client keeping a stamp the witness never saw has simply not used it. Reuse cannot let a
+  client use one stamp twice at an honest witness. Not done: reuse after a timeout (the stamp may have been redeemed; the retry
+  would burn another request for nothing) and a proxy's refusal (HTTP 502/503, which says nothing about whether the witness saw it).
+* **A low or empty pool is reported.** `Wallet.stamp_alerts` (witness key to `{state: low|exhausted, left, message}`) is set when a
+  spend leaves at most 3 stamps (in a recovery pass) or a request must go out with none to a witness that requires one. Every CLI
+  command that loaded a wallet prints it on stderr as `warning: ...` and adds `stamp_warnings` (a list of those objects) to its
+  JSON result. An alert goes away when the pool is refilled (`buy-stamps`). Memory only.
+
+Tests: `tests/test_recovery_stamps.py`, `tests/test_cli.py` (`test_a_stamp_pool_that_ran_low_is_reported_to_the_caller`).

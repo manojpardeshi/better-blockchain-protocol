@@ -53,7 +53,7 @@ def mirror_acks(network: Network, req: dict) -> list:
     return acks
 
 
-def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozenset()) -> dict:
+def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozenset(), ledger=None) -> dict:
     """Ask every witness of the sigil's home to vote; assemble a seal.
 
     ``convicted`` are witnesses the caller no longer counts (SPEC §3.6): a seal that only
@@ -61,6 +61,10 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
 
     For a home with a successor committee, the committee's mirror acks are
     collected first and carried in the request (SPEC §5.5).
+
+    ``ledger`` (a wallet's ``_StampLedger``) is told what became of each stamp: it may skip a member known to
+    be unreachable (no stamp is spent on it), take a stamp back that provably never left, and records a low or
+    empty pool (PAID_STAMPS section 16).
     """
     tid = model.transition_id(req["header"])
     gen = next(g for s, g in req["header"]["inputs"] if s == req["sigil"])
@@ -70,6 +74,8 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
     by_version: dict[int, list] = defaultdict(list)
     conflicts = []
     for w in network.witnesses(req["home"]):
+        if ledger is not None and ledger.skip(w):
+            continue
         r = dict(req)
         stamp = stamp_for(w) if stamp_for else None
         if stamp is not None:
@@ -77,11 +83,17 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
         try:
             v = w.spend(r)
         except Conflict as e:
+            if ledger is not None:
+                ledger.outcome(w, stamp, e)
             if e.vote is not None:
                 conflicts.append(e.vote)
             continue
-        except Rejected:
+        except Rejected as e:
+            if ledger is not None:
+                ledger.outcome(w, stamp, e)
             continue
+        if ledger is not None:
+            ledger.outcome(w, stamp, None)
         if (verify_vote(v) and v["sigil"] == req["sigil"] and v["tid"] == tid
                 and v["gen"] == gen and v["constellation"] == req["home"]):
             by_version[v["version"]].append(v)
@@ -91,6 +103,86 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
         if verify_seal(seal, network.registry, convicted):
             return seal
     raise SealFailed(req["sigil"], [v for vs in by_version.values() for v in vs], conflicts)
+
+
+STAMP_LOW = 3          # a pool this small (or smaller) after a spend is reported as low
+BACKOFF_MAX = 8        # requests skipped at most, per member, after repeated failures in one recovery pass
+
+
+class _StampLedger:
+    """What a wallet knows about its stamp pool while sealing (memory only; PAID_STAMPS section 16).
+
+    A stamp-requiring witness burns the stamp a request carries on arrival, whatever it answers, so a request
+    that fails is a stamp gone. Three things follow, none of which changes what a witness accepts:
+
+    * in a recovery pass (``Wallet.release_expired_pledges``) a member that did not answer is not asked, and so
+      no stamp is spent on it, for the next 1, 2, 4, ... (at most ``BACKOFF_MAX``) requests of the pass; the
+      backoff ends with the pass, so the next pass asks again;
+    * a stamp whose request failed with a refused connection (``ConnectionRefusedError``: the TCP connect was
+      refused, so not one byte of the request, stamp included, reached anything) goes back to the pool. Any
+      other failure (timeout, reset, malformed reply) might have arrived and the stamp is treated as spent. A
+      client cannot gain by lying about this: an honest witness redeems a serial once and refuses it ever after;
+    * a pool that runs low or empty is recorded in ``alerts`` for the caller (the CLI prints it).
+    """
+
+    def __init__(self, wallet):
+        self.w = wallet
+        self.depth = 0
+        self.fails: dict[str, int] = {}
+        self.skips: dict[str, int] = {}
+        self.alerts: dict[str, dict] = {}
+
+    def begin(self) -> None:
+        self.depth += 1
+
+    def end(self) -> None:
+        self.depth -= 1
+        if self.depth == 0:
+            self.fails.clear()
+            self.skips.clear()
+
+    def skip(self, witness) -> bool:
+        """Is ``witness`` to be left out of this request (backing off after a failure in this pass)?"""
+        if self.depth == 0 or self.skips.get(witness.pk, 0) <= 0:
+            return False
+        self.skips[witness.pk] -= 1
+        return True
+
+    def took(self, witness) -> None:
+        """A stamp was taken from the pool for ``witness``: note a pool now low."""
+        left = len(self.w.stamps.get(witness.pk, ()))
+        if left <= STAMP_LOW:
+            self._alert(witness, "exhausted" if left == 0 else "low", left)
+
+    def missing(self, witness) -> None:
+        """A request goes out with no stamp to a witness that requires one."""
+        if getattr(witness, "stamps", None) is not None:
+            self._alert(witness, "exhausted", 0)
+
+    def _alert(self, witness, state: str, left: int) -> None:
+        if self.depth == 0 and state == "low":
+            return          # ordinary use: only a recovery pass, or an empty pool, is worth a warning
+        word = "exhausted" if state == "exhausted" else "low"
+        self.alerts[witness.pk] = {
+            "state": state, "left": left, "witness": witness.pk,
+            "message": f"stamp pool for witness {witness.pk[:12]} is {word} ({left} left): payments that need "
+                       "its vote, recovery of pending ones included, will stall until stamps are bought"}
+
+    def outcome(self, witness, stamp, error) -> None:
+        pk = witness.pk
+        if error is None or not _is_unreachable(error):
+            self.fails.pop(pk, None)
+            self.skips.pop(pk, None)
+            return
+        if stamp is not None and isinstance(error.__cause__, ConnectionRefusedError):
+            self.w.stamps[pk].append(stamp)       # never left this machine: still ours, and unseen by the witness
+        n = self.fails[pk] = self.fails.get(pk, 0) + 1
+        if self.depth > 0:
+            self.skips[pk] = min(2 ** (n - 1), BACKOFF_MAX)
+
+
+def _is_unreachable(error) -> bool:
+    return type(error).__name__ == "Unreachable"
 
 
 def find_death_proof(network: Network, header: dict, tid: str, parcels: dict) -> dict | None:
@@ -237,6 +329,7 @@ class Wallet:
         # wallet here so a crash can never forget a pledge (wallet_store.save).
         self.on_pledge = on_pledge
         self.stamps: dict[str, list] = defaultdict(list)
+        self._ledger = _StampLedger(self)
         # purchase_id -> order of a stamp purchase from a desk (sigil/stampdesk_client.py): the
         # serials and blinding factors without which a paid-for signature cannot be unblinded.
         self.stamp_orders: dict[str, dict] = {}
@@ -654,7 +747,24 @@ class Wallet:
 
     # --------------------------------------------------------------- spending
 
+    @property
+    def stamp_alerts(self) -> dict:
+        """Witness key -> ``{state: low|exhausted, left, message}``: stamp pools that ran low or empty while
+        sealing, most of all in a recovery pass. Memory only; one is dropped once its pool is refilled."""
+        alerts = self._ledger.alerts
+        for pk in [k for k in alerts if len(self.stamps.get(k, ())) > STAMP_LOW]:
+            del alerts[pk]
+        return alerts
+
     def release_expired_pledges(self) -> list:
+        """``_release_expired_pledges`` as one recovery pass: a member that does not answer is backed off in it."""
+        self._ledger.begin()
+        try:
+            return self._release_expired_pledges()
+        finally:
+            self._ledger.end()
+
+    def _release_expired_pledges(self) -> list:
         """Settle every expired pledge; returns the sigils that are free again.
 
         A pledge that provably bound nothing is dropped (SPEC §4 rule 3).
@@ -1054,7 +1164,7 @@ class Wallet:
             req = {"sigil": s, "header": header, "home": p["home"], "lock": p["lock"],
                    "salt": p["salt"], "unlock": unlocks.get(s, locks.empty_unlock())}
             try:
-                seals.append(request_seal(self.network, req, self._stamp_for, self.policy.convicted))
+                seals.append(request_seal(self.network, req, self._stamp_for, self.policy.convicted, self._ledger))
                 self.note_seals(seals[-1:])
                 self._note_thin(seals[-1], req)
             except SealFailed as e:
@@ -1115,7 +1225,7 @@ class Wallet:
             have = {v["witness"] for v in seal["votes"]}
             new = []
             for w in self.network.witnesses(req["home"]):
-                if w.pk in have:
+                if w.pk in have or self._ledger.skip(w):
                     continue
                 r = dict(req)
                 stamp = self._stamp_for(w)
@@ -1123,8 +1233,10 @@ class Wallet:
                     r["stamp"] = stamp
                 try:
                     v = w.spend(r)
-                except Rejected:
+                except Rejected as e:
+                    self._ledger.outcome(w, stamp, e)
                     continue
+                self._ledger.outcome(w, stamp, None)
                 if (verify_vote(v) and v["sigil"] == seal["sigil"] and v["tid"] == seal["tid"]
                         and v["gen"] == seal["gen"] and v["constellation"] == seal["constellation"]
                         and v["version"] == seal["version"]):
@@ -1177,7 +1289,7 @@ class Wallet:
                     p = dossier.output(r)
                     req = {"sigil": s, "header": tx["header"], "home": p["home"], "lock": p["lock"],
                            "salt": p["salt"], "unlock": tx["unlocks"][s]}
-                    fresh = request_seal(self.network, req, self._stamp_for, convicted)
+                    fresh = request_seal(self.network, req, self._stamp_for, convicted, self._ledger)
                 except SealFailed as e:
                     self.note_votes(e.votes + e.conflicts)
                     continue
@@ -1610,8 +1722,15 @@ class Wallet:
                 except (Rejected, ValueError):  # ValueError: an invalid blind signature
                     break
                 got = sold[w.pk] = got + 1
+            if got:
+                self._ledger.alerts.pop(w.pk, None)
         return sold
 
     def _stamp_for(self, w):
         pool = self.stamps.get(w.pk)
-        return pool.pop() if pool else None
+        if not pool:
+            self._ledger.missing(w)
+            return None
+        stamp = pool.pop()
+        self._ledger.took(w)
+        return stamp
