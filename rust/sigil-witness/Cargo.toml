@@ -43,3 +43,6 @@ failpoints = []
 sigil-witness = { path = ".", features = ["failpoints"] }
 # A throwaway CA and server certificate for tests/tls.rs.
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
