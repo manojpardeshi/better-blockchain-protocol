@@ -89,15 +89,16 @@ def classify_undelivered(last_error: str | None, seals: list, faulty: set | None
       ``valid_members - convicted_among < quorum``), so a seal short for any other reason (too few
       votes, an unknown charter, a forged vote) is never absorbed;
     * no row of another kind (a deep-confirmation row, an error string) is present;
-    * for each short seal fewer non-convicted members than the quorum are bound to the transition now
-      (``reinforce_seals`` would otherwise have been able to get a fresh seal);
+    * for at least one short seal fewer non-convicted members than the quorum are bound to the transition now
+      (``reinforce_seals`` could otherwise get a fresh seal for each: then the refusal would be a real failure);
+      other short seals may be repairable, they do not rescue a payment with one that is not;
     * ``faulty`` (the first six hex digits of the Byzantine members' keys, when the caller knows them): every
       convicted member that counted in a short seal is one of them. A conviction of a member the harness runs
       honestly is not this residual but an honest member that equivocated, and stays a failing entry.
     """
     if not last_error or "seal lacks a quorum of valid votes" not in last_error:
         return "payment-undelivered"
-    short = 0
+    short = doomed = 0
     for row in seals:
         if not isinstance(row, dict) or "deep" in row:
             return "payment-undelivered"
@@ -111,10 +112,14 @@ def classify_undelivered(last_error: str | None, seals: list, faulty: set | None
         if faulty is not None and not set(sh["convicted"]) <= faulty:
             return "payment-undelivered"
         bound = sum(1 for m in sh["now"] if m[2] == sh["tid"] and m[0] not in sh["convicted"])
-        if bound >= q:
-            return "payment-undelivered"
         short += 1
-    return SEAL_NEEDS_CONVICTED if short else "payment-undelivered"
+        # A short seal that a quorum of non-convicted members still holds is one ``reinforce_seals`` repairs; it does
+        # not save a payment with another seal that cannot be repaired (chaos plain seed 50: two inputs, one seal
+        # with 3 of 4 needed members bound and another with 4: the payment is refused all the same, because the
+        # repaired seal is kept in a copy and the dossier still fails on the first). The payment is the residual
+        # if at least one short seal cannot be repaired and every short seal is of the residual's shape.
+        doomed += bound < q
+    return SEAL_NEEDS_CONVICTED if short and doomed else "payment-undelivered"
 
 
 @dataclass
@@ -1866,11 +1871,11 @@ class ChaosRun:
                     "released": [asdict(r) for r in self.released],
                     "violations": self.violations, "uncertain": self.uncertain,
                     "votes": [{"seen_order": obs.vote_seen.get(k), "existed_by_order": obs.vote_window.get(k), **v}
-                              for k, v in obs.votes.items()],
+                              for k, v in list(obs.votes.items())],
                     "status_log": [{"pk": k[0], "sigil": k[1], "in": a, "out": b, "held": sorted(map(list, h))}
-                                   for k, rows in obs.status_log.items() for a, b, h in rows],
+                                   for k, rows in list(obs.status_log.items()) for a, b, h in list(rows)],
                     "requests": [{"pk": k[0], "sigil": k[1], "tid": k[2], "in": a, "out": b, "expires": e, "status": st}
-                                 for k, rows in obs.req_log.items() for a, b, e, st in rows],
+                                 for k, rows in list(obs.req_log.items()) for a, b, e, st in list(rows)],
                     "order_ns": obs.order_ns, "notes": obs.notes[-200:],
                 }
             with open(os.path.join(out, "ledger.json"), "w") as f:

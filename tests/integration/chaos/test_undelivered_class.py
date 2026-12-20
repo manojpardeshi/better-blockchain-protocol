@@ -161,6 +161,20 @@ class Classifier(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(classify_undelivered(err, copy.deepcopy(seals)), plain)
 
+    def test_a_payment_with_one_unrepairable_short_seal_and_one_repairable_is_still_the_residual(self):
+        """Chaos plain seed 50 (twice): two inputs of one payment, one seal short with 3 of the 4 needed non-convicted
+        members bound (not repairable), another short with 4 bound (``reinforce_seals`` repairs it, in a copy). The
+        payment stays refused for the first seal's sake; the old classifier called all of these failures."""
+        repairable = self.row(short={"tid": "t2", "now": [["aaaaaa", 0, "t2"], ["cccccc", 0, "t2"], ["eeeeee", 0, "t2"],
+                                                           ["ffffff", 0, "t2"], ["bbbbbb", 0, ""]]})
+        unrepairable = self.row()
+        for seals in ([repairable, unrepairable], [unrepairable, repairable]):
+            self.assertEqual(classify_undelivered(self.ERR, copy.deepcopy(seals)), SEAL_NEEDS_CONVICTED)
+        # but if every short seal is repairable nothing excuses the refusal, and a seal of another shape beside them still fails
+        self.assertEqual(classify_undelivered(self.ERR, [repairable]), "payment-undelivered")
+        self.assertEqual(classify_undelivered(self.ERR, [repairable, unrepairable, self.row(valid_members=2)]),
+                         "payment-undelivered")
+
     def test_the_convicted_member_must_be_one_the_harness_runs_as_byzantine(self):
         """Audit of the class: a conviction of a member the harness runs honestly is an honest member that
         equivocated (an S2-type defect), not the documented residual."""
