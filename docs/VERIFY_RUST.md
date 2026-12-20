@@ -23,7 +23,7 @@ tests (§6), including in CI.
 | Kind of evidence | Scope | Result |
 |---|---|---|
 | Kani proofs on the transcription of the record logic | every record state (unbounded i128 generations), vote histories of ≤ 2 votes | each SPEND/RELEASE step is a TLA+ `Spend`/`Release` step or a stutter, and an invariant implying one tid per `(sigil, gen)` is inductive |
-| Kani proofs on shipped functions | quorum arithmetic (all `usize`) | proved. The `votes_of_seal`, lock and parser harnesses do not complete within 600 s (time or memory); see §2 |
+| Kani proofs on shipped functions | quorum arithmetic (all `usize`); the pure rules of the contested RELEASE and the lone-survivor binding (`witness::{after_kills, skip_own_votes, abstains_at, votes_not_above, lone_top}`, lists of ≤ 3, any generation); the clock-dependent lock leaves (`locks::{time_after, time_before}`, all i128) | proved, each against the TLA+ guard it implements (`ReleaseCand`, `ResolveTop`, `ResolveOK`, `LoneLocal`, `LoneSurvivor`). The `votes_of_seal`, whole-lock-evaluator and parser harnesses still do not complete (time or memory, now at 600–900 s each, with stubs and tighter bounds tried); see §2 |
 | Exhaustive bounded checks of shipped functions | lock evaluation: 72,009 locks × 6 clock readings; parser: all 3.4 M inputs of ≤ 5 bytes over a 20-symbol alphabet | locks are monotone in time and match the spec semantics; the parser never panics on these, and 9,360 inputs of the form `"\u` + ≤ 5 bytes panic (bug 1) |
 | Bounded exhaustive check of the real witness | every state reachable with a 171-op alphabet (3 sigils, 7 headers, gens 0..3, two clock readings, 84 death-proof shapes), and with a 363-op alphabet (276 proof shapes, one clock reading) | 6,067 states / 1,037,457 checked transitions, and 521 / 189,123; no violation. All 10 non-equivalent seeded mutants are killed (§3.4) |
 | Fuzzing (libFuzzer) | 5 targets, 40 min each, plus a 5-min re-run (original campaign); 8 targets, 60 s and 10 min each on the current tree (§4.1) | 65.0 M executions in the original campaign, 1 crash (bug 1); 30.3 M executions and no crash in the 10-minute pass on the current tree |
@@ -75,15 +75,18 @@ so the cryptographic assumption (Ed25519 unforgeability) is the only one used.
 `cd rust/sigil-witness/proofs && ./kani.sh --completing` runs the five harnesses below that
 finish, one `cargo kani --harness` each, with a wall-clock limit per harness, and exits 1 on a
 failed, errored, out-of-memory or timed-out one; `./kani.sh --all` also runs the others (logs in
-`proofs/kani-logs/`). `cargo kani` alone runs all 16, including the ones that do not finish (harnesses in
-`src/kani_proofs.rs`).
+`proofs/kani-logs/`). `cargo kani` alone runs all 24, including the 11 that do not finish (harnesses in
+`src/kani_proofs.rs`). `./kani.sh --completing` now runs 13 harnesses (the five above plus the eight
+below marked *new*); `Cargo.toml` enables Kani's unstable `stubbing` feature for the harnesses that stub a
+function.
 
 **Measured on this tree.** Kani 0.68.0 (its bundled toolchain is nightly-2026-08-21, rustc
 1.100.0-nightly) compiles the current dependency graph unchanged: `ed25519-dalek` 3 /
 `curve25519-dalek` 5.1, `sha2` 0.11, the TLS crates and the workspace's MSRV 1.89 are no obstacle,
 so the pin did not need to move. Times are wall-clock seconds of `kani.sh` on a 4-core machine
 shared with other jobs, with the crate already built (a first run adds about 20 s of
-compilation). The five completing harnesses together take about 15 s.
+compilation). The original five completing harnesses together take about 15 s; the eight new ones add about
+2 minutes (the times below are from a machine with a load average of 11–17, so they are upper bounds).
 
 | Harness | Code | Bounds / assumptions | Result | Time |
 |---|---|---|---|---|
@@ -92,10 +95,25 @@ compilation). The five completing harnesses together take about 15 s.
 | `init_satisfies_invariant` | transcription | | **SUCCESSFUL**: `Init` satisfies `inv`, and α(empty) = TLA+ `Init` | 1 s |
 | `spend_refines_tla_and_preserves_invariant` | `model_rust::spend_core` | every record (gen any i128 in [0, 2^62], tid any of 6 or CONTESTED, vote, abstain free), absent records, any authorisation/expiry outcome, `0 ≤ g < 2^62`, any tid; histories of ≤ 2 earlier votes | **SUCCESSFUL**: stutter, or exactly TLA+ `Spend`; a conflict carries only our vote for another tid at the same gen; `inv` preserved | 6 s |
 | `release_refines_tla_and_preserves_invariant` | `model_rust::release_core` | same | **SUCCESSFUL**: only from bound non-contested records with a valid proof; exactly TLA+ `Release`; `gen + 1` never overflows; `inv` preserved | 4 s |
+| **new** `lone_top_is_lone_local` | **real** `witness::lone_top` (the "top of the evidence" test of `lone_survivor`, extracted unchanged from it) | binds: ≤ 3 `(gen, tid)` pairs, gens any i128 in [0, 2^62], tids any `u8`; `g`, `t`, "a seal settles generation g" free | **SUCCESSFUL**: equals `LoneLocal`'s conjunct "every `b2 # b` has `b2[1] < b[1]`, or `Sealed(b) /\ b2[1] = b[1]`" | 11 s (+ 80 s first build) |
+| **new** `votes_not_above_is_resolve_ok` | **real** `witness::votes_not_above` (used by `sealed_candidate` and `lone_survivor`) | ≤ 3 votes, each with a generation or none | **SUCCESSFUL**: equals `ResolveOK` / `LoneLocal`'s `\A o \in Own : o[1] <= b[1]`; a vote whose generation cannot be read makes it fail (closed) | 6 s |
+| **new** `abstains_at_is_spec_abst` | **real** `witness::abstains_at` | ≤ 3 votes `(gen, tid)` | **SUCCESSFUL**: equals `\E o \in Own : o[1] = b[1] /\ o[2] # b[2]`; an unreadable generation never matches, a missing tid counts as another tid | 9 s |
+| **new** `after_kills_composes_release_cand` | **real** `witness::after_kills` (the generation after a contested RELEASE killed candidates, also `top` of `sealed_candidate`) | ≤ 3 killed generations, any gen | **SUCCESSFUL**: result ≥ old generation and above every killed one, and is the least such; each running prefix is an admissible `ng` of a one-candidate `ReleaseCand` step (`CandGenOK`: `ng >= g0`, `ng > c[1]`) | 18 s |
+| **new** `contested_release_unbound_gen_is_release_cand` | **real** `after_kills` + `skip_own_votes` | ≤ 3 killed, ≤ 3 own votes | **SUCCESSFUL**: when every candidate died (no seal, no lone survivor) the new generation also satisfies the last step's guard `rest = {} => \A o \in Own : o[1] < ng`, and is never raised further than that needs | 23 s |
+| **new** `seal_top_is_resolve_top_and_ok` | **real** `after_kills`, `votes_not_above` | ≤ 3 killed, ≤ 3 own votes | **SUCCESSFUL**: `sealed_candidate`'s `top <= g + 1 && votes_not_above(g)` is exactly `ResolveTop /\ ResolveOK` of `ResolveContested` | 14 s |
+| **new** `lone_survivor_binding_never_equivocates` | real `lone_top`, `votes_not_above`, `abstains_at` + transcription `spend_core` | ≤ 3 evidence binds, ≤ 3 own votes, tids < 6; guards assumed true; `g < 2^62` | **SUCCESSFUL**: the record `lone_survivor` writes (`gen = g`, bound to `t`, `abstain = abstains_at(..)`) has every own vote at or below `g`, abstains if one at `g` names another tid, and from it `spend_core` never signs a vote at a generation where the history holds another tid. Four `cover!`s are satisfied (the checks are not vacuous) | 29 s |
+| **new** `time_leaves_are_monotone` | **real** `locks::{time_after, time_before}` (the only code through which the clock reaches a verdict) | all `i128` times and clocks | **SUCCESSFUL**: `eval(Some(now)) ⇒ eval(None)` for `after` and `before`, both always hold with no clock, and each equals `now >= t` / `now < t` | 3 s |
 | `votes_of_seal_shapes_own_{none,w,t,wt,s,ws,ts,wts}` | real `proofs::votes_of_seal` | one entry whose own keys are the named subset of `witness`, `time`, `sig`, with no extra key or one of the five seal fields as an extra key (48 shapes in all); symbolic integer values | **no verdict**: `none` and `wts` (the smallest and the largest) were re-run with a 600 s limit and CBMC ran out of memory at a 9 GB cap after 578 s and 575 s; the other six were not re-run. Earlier runs (same code, before the dependency upgrades) exceeded 45 min each, and one formulation with symbolic key names crashed CBMC. BTreeMap code is out of practical reach of CBMC here; the property is covered by the `proofs_verify` fuzz target (asserted on every input) and the bounded exhaustive check (§3) | > 575 s |
-| `lock_eval_monotone_in_time` | real `locks::evaluate` | locks of depth ≤ 2 (≤ 2 children) over `after`/`before`/`never`/absent-`sig` leaves; any i64 times and clock | **no verdict**: timed out at 600 s (earlier: 20 min). Replaced by the exhaustive check in §3.2, which covers a larger lock space (real signatures included) | > 600 s |
-| `parse_no_panic_4` | real `json::parse` | every input of ≤ 4 bytes without `.`, `e`, `E` | **no verdict**: timed out at 600 s (earlier: CBMC out of memory after 15 min) | > 600 s |
-| `parse_unicode_escape_finds_bug_1` | real `json::parse` | `"\u` followed by 5 symbolic bytes | **no verdict**: timed out at 600 s (earlier: 20 min). Written to find bug 1, which is fixed, so a completed run would now be SUCCESSFUL | > 600 s |
+| | | | **Re-tried on the current tree** (where `json::Map` is a sorted vector, not a `BTreeMap`): `votes_of_seal_shapes_own_none` again has no verdict at 600 s. The other seven were not re-run; the shapes are not reduced further because each is already one concrete key set | |
+| `lock_eval_monotone_in_time` | real `locks::evaluate` | locks of depth ≤ 2 (≤ 2 children) over `after`/`before`/`never`/absent-`sig` leaves; any i64 times and clock | **no verdict**: timed out at 600 s (earlier: 20 min). Re-tried this time with `crypto::signing_message` stubbed (sound: the unlock carries no signature, so the message is never checked), which cut nothing: a **single leaf**, the shape fixed and the lock leaked to avoid its drop glue, had no verdict after 700 s, and the all-shapes version failed after 730 s when CBMC was killed for memory (CBMC unrolls `Json`'s recursive drop glue and the evaluator's `HashMap`/`RefCell` state). **Partly replaced** by the *new* `time_leaves_are_monotone` above, which proves on the real code that the only two clock-dependent leaves are monotone for every i128; that `all`/`any` are monotone in their children and the other leaves ignore the clock is a structural argument, checked exhaustively by §3.2 (72,009 locks × 6 clock readings) | > 600 s |
+| `parse_no_panic_4` | real `json::parse` | now: every **valid-UTF-8** input of ≤ 4 bytes (≤ 4 chars) without `.`, `e`, `E`, generated as symbolic `char`s | **no verdict**: timed out at 600 s. Invalid UTF-8 never reaches our code (`from_utf8` refuses it first), so this is every byte string of ≤ 4 bytes that can reach the parser; the old byte-array formulation timed out or ran out of memory. Re-tried with `Parser::err`'s `format!` compiled out under `cfg(kani)` and `f64::from_str` stubbed to a panic (so "no float is parsed" is a checked fact, not an assumption): still no verdict. A bound of 2 bytes (`parse_no_panic_2`, since removed) did not finish in 600 s either: the cost is the parser's integer/string/map code, not the input size | > 600 s |
+| `parse_unicode_escape_finds_bug_1` | real `json::parse` | `"\u` + valid UTF-8 of ≤ 5 bytes (≤ 5 chars: a multi-byte character can sit at any of the four escape digits) | **no verdict**: timed out at 600 s, same stubs as above (earlier: 20 min). Written to find bug 1, which is fixed, so a completed run would now be SUCCESSFUL. The exhaustive check of §3.2 (`parse_never_panics_after_unicode_escape`) covers this shape | > 600 s |
+
+**The new harnesses can fail.** Two mutants of the shipped functions were tried by hand and each is
+reported FAILED by the matching harness: `after_kills` without the `+ 1` (`after_kills_composes_release_cand`,
+15 s) and `lone_top` accepting every bind at or below `g` whether sealed or not (`lone_top_is_lone_local`, 5 s).
+The source was restored afterwards. `lone_survivor_binding_never_equivocates` has four `cover!`
+statements, all satisfied, so its assumptions are not contradictory.
 
 `inv` (per record) says: the generation is in range, and a bound record's generation is
 below 2^62. The stored vote is for the bound tid at the current generation and is in the
@@ -148,8 +166,14 @@ The **search** is breadth-first to a fixpoint. Each transition restores a real `
 from the parent state's full record table into a fresh redb store on tmpfs and runs one
 checked step. It then reopens the store and compares every stored field (`gen`, `tid`,
 `vote`, `abstain`, `header`) with the transcription. State identity is the record table
-without `log`; `log` is write-only in `witness.rs`, and §3.3 checks that dropping it
-changes no reply. Initial states are the empty store plus one a successor's ADOPT could
+without `log`, and every restored record has an empty log. **That is no longer a claim
+that the log never matters**: `log` was write-only when this check was written, but STATUS
+with a generation (`status_auths`) and the contested RELEASE (`sealed_candidate`,
+`lone_survivor`'s `classify_evidence`) read it now. The search therefore covers the
+vote/bind/release record logic from log-less records (the state after a restart from a
+compacted store), and not those log readers; they are covered by `tests/status_evidence.rs`,
+the Kani harnesses on their pure rules (§2), and, for STATUS evidence, by the checks `Op::Status`
+runs (below). Initial states are the empty store plus one a successor's ADOPT could
 write: `a` CONTESTED, and `b` bound with `abstain` because the key already voted another
 tid at that generation.
 
@@ -158,6 +182,29 @@ tid at that generation.
 | reduced, without the one-second-later SPEND (150 ops) | 521 | 78,150 | 11 | 158 s |
 | full, without the one-second-later SPEND (363 ops) | 521 | 189,123 | 11 | 590 s |
 | **reduced, with the one-second-later SPEND (171 ops)** | **6,067** | **1,037,457** | 11 | 2,308 s (sharing the CPU with Kani) |
+| **CI variant: reduced, without the later SPEND, `SIGIL_BFS_NO_LATER=1` (150 ops), re-run on the current tree with the STATUS-evidence checks** | 521 | 78,150 | 11 | 508 s on a machine with load average 11–14; 222 s on the final tree under lighter load |
+
+`tests/refinement_bfs.rs` had stopped compiling when the record type gained `settled` and the
+store's `Loaded` gained eight fields; it builds again (`..Default::default()`, `settled: 0`), and
+nothing it checks was weakened. It found no divergence: the CI variant above passes with the same
+521 states and 78,150 transitions as before. The 171-op run (6,067 states) was **not** repeated on
+the current tree: the attempt was stopped after 29 minutes on a machine shared with three other
+jobs (it took 38 minutes in the recorded run), and it is now the `bfs` job of
+`.github/workflows/nightly-verify.yml`. The `rust` job of `test.yml` runs the 150-op variant on
+every push (`SIGIL_BFS_NO_LATER=1 cargo test --release --test refinement_bfs`) together with
+`restart_equivalence`.
+
+**STATUS with a generation.** Every `Op::Status` step now also asks STATUS for generations 0–3 and
+the record's own (`Checker::check_status_evidence`), and checks: the reply equals the plain STATUS in
+`gen`, `tid` and `votes`; at most `MAX_STATUS_AUTHS` entries, none repeated, each at the asked
+generation; each entry names a transition the transcription says the record reports there (its
+binding if bound at that generation, or a vote cast there), never another; each entry's `auth` has
+the home, lock, salt and header of the request the harness submitted for that header (not
+fabricated) and passes `authorises` for exactly the `(gen, tid)` it names; the request changed no
+state; and, on the continuous witness started from empty (`Checker::new`, where the log is
+complete), every reported transition has its entry. Records restored from a store have no log, so
+there only the first group is checked (a restored record reports no evidence, which is correct).
+`Checker::do_status_raw` (fuzzing) keeps its own check that an entry is a valid authorisation.
 
 The one-second-later SPEND was added after mutation testing (§3.4) showed that with a single
 fixed clock a fresh vote is byte-identical to the stored one, so returning a fresh vote was
@@ -195,7 +242,9 @@ real code.
 run twice: on a continuously running witness, and on one closed and reopened from its redb
 store, with logs dropped, before every step. Replies are byte-identical, and so is the final
 state. This shows persist-before-answer leaves nothing a reply depends on in memory only,
-and that `log` never influences a reply.
+and that `log` does not influence the SPEND, RELEASE and plain STATUS replies compared here. It
+does influence two replies this test does not compare: STATUS with a generation (`auths`) and a
+contested RELEASE that finds a sealed candidate or a lone survivor (§7).
 
 ### 3.4 Mutation testing of the harness
 
@@ -509,9 +558,21 @@ blocking pool were added after the work above. They are **tested, not verified**
   constellations, including both rotation regressions of `RotationRegressionTests`; all of
   §2–§5 still pass unchanged (the record type gained `candidates`, which the BFS harness now
   initialises).
+* **Partly covered since:** the generation, abstention and "top of the evidence" arithmetic of the
+  contested RELEASE and of the lone-survivor binding is proved against the TLA+ guards
+  (`ReleaseCand`, `ResolveContested`, `LoneSurvivor`) on the shipped functions, by the Kani
+  harnesses of §2 marked *new* (`lone_top`, `votes_not_above`, `abstains_at`, `after_kills`,
+  `skip_own_votes`; they were extracted unchanged from `release_inner`, `sealed_candidate` and
+  `lone_survivor` so that the harnesses run the shipped code). **Still not mechanised:** which
+  bindings of the record's log are alive, dead or sealed (`classify_evidence`, `proves_dead`,
+  `verify_seal`: signatures and `Json`, out of Kani's practical reach, so the harnesses take the
+  classification as given), the choice among the three outcomes (sealed candidate, lone survivor,
+  unbound) in `release_inner`, and the persisted record. The guard harnesses prove each
+  clause equal to the spec's; that the code applies them to the right inputs is tested only
+  (`tests/rotation.rs`, the golden scripts, scenario M of the Python rotation tests).
 * **Not covered:** the Kani transcription (`model_rust.rs`) models only SPEND and RELEASE of a
   bound or unbound record, so the refinement proofs say nothing about ADOPT, FREEZE or the
-  candidate-removing RELEASE. The bounded exhaustive check starts from a CONTESTED record
+  candidate-removing RELEASE as a whole. The bounded exhaustive check starts from a CONTESTED record
   without candidates, so it never exercises a successful contested RELEASE. The differential
   driver and the fuzz targets do not generate FREEZE, ADOPT, stamps or gossip. The rotation
   safety argument for ADOPT rests on the reference's TLA+ model (`formal/MC_rot_sibling*.cfg`)

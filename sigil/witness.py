@@ -722,7 +722,8 @@ class Witness:
         try:
             well_formed = (next_charter == charter_body(next_charter["name"], next_charter["version"],
                                                         next_charter["witnesses"], next_charter["prev"],
-                                                        next_charter.get("successor"), next_charter.get("checkpoint"))
+                                                        next_charter.get("successor"), next_charter.get("checkpoint"),
+                                                        next_charter.get("evidence"))
                            and all(isinstance(k, str) for k in next_charter["witnesses"])
                            and len(canonical({"body": next_charter, "sigs": {}})) <= MAX_CHARTER_BYTES)
         except (KeyError, TypeError, ValueError, AttributeError):

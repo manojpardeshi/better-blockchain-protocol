@@ -373,6 +373,7 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
                 "succeed" => m.succeed(&a[0], a.get(1), a.get(2)).0,
                 "settled_records" => Ok(m.settled_records()),
                 "snapshot" => Ok(m.snapshot()),
+                "status" => m.status_at(&a[0], a.get(1)).0,
                 "gossip" => m.gossip(&a[0]).0,
                 "charters" => Ok(m.registry().to_json()),
                 op => panic!("unknown standby op {op}"),
@@ -559,6 +560,15 @@ fn compaction_script_matches_reference() {
     let v = vectors();
     let n = replay_script(v.get("compaction").unwrap(), None);
     assert!(n > 50, "{n} steps");
+}
+
+/// The charter's `evidence` flag (SPEC §3.7): FREEZE takes a successor carrying `true` or none and
+/// refuses any other value of the key.
+#[test]
+fn evidence_flag_script_matches_reference() {
+    let v = vectors();
+    let n = replay_script(v.get("evidence").unwrap(), None);
+    assert!(n >= 10, "{n} steps");
 }
 
 #[test]

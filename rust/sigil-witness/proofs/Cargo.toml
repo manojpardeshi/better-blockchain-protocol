@@ -19,3 +19,7 @@ fuzz = ["dep:arbitrary"]
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+# `cargo kani` reads this: harnesses that stub a function (kani_proofs.rs) need the unstable flag.
+[package.metadata.kani.unstable]
+stubbing = true

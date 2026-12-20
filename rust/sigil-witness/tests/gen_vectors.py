@@ -1316,6 +1316,15 @@ def succession_script():
     for i in range(MAX_MIRROR_TIDS + 1):
         step("k0", "mirror", dict(req(hdr([(sC, 0)], "d%d" % i), sC, pC), version=0))
     step("k0", "mirror", dict(req(hdr([(sC, 0)], "d0"), sC, pC), version=0))   # stored: acked again
+    # STATUS of a standby member (SPEC §5.3): the bindings, and with gen the authorisation behind each
+    step("k0", "status", sA)
+    step("k0", "status", sA, 0)                                     # the stored authorisation of TA
+    step("k0", "status", sA, 1)                                     # nothing mirrored at gen 1
+    step("k0", "status", sC, 0)                                     # the cap of transitions per generation
+    step("k0", "status", "unknown", 0)
+    for bad in (-1, 1 << 62, "0", True, 1.5):
+        step("k0", "status", sA, bad)
+    step("k0", "status", [sA], 0)                                   # unhashable sigil
 
     # ---- release entries (k0 holds the binding of T2 only after mirroring it)
     pS, sS = mk("e1")
@@ -1647,6 +1656,37 @@ def desk_advert_cases() -> list:
     return out
 
 
+def evidence_script():
+    """The charter's ``evidence`` flag (SPEC §3.7): FREEZE accepts a successor that carries ``true`` or
+    none (the flag may be dropped), and refuses one whose flag is anything else. Old charter X v0 =
+    e0..e3 (itself flagged); each member freezes for one successor, so each takes one case."""
+    old = [kp(1500 + i) for i in range(4)]
+    new = [kp(1510 + i) for i in range(4)]
+    body0 = charter_body("evid", 0, [k.pk for k in old], None, evidence=True)
+    X = constellation_id(body0)
+    chain0 = [{"body": body0, "sigs": {}}]
+    reg0 = Registry()
+    reg0.add_chain(X, chain0)
+    clock = [1700000000]
+    sc = Script(clock)
+    o = [Witness(k, reg0, lambda: clock[0]) for k in old]
+    for w in o:
+        w.join(X, 0)
+    for i in range(4):
+        sc.add("e%d" % i, o[i], 1500 + i, "v0")
+    good = charter_body("evid", 1, [k.pk for k in new], charter_hash(body0), evidence=True)
+    plain = charter_body("evid", 1, [k.pk for k in new], charter_hash(body0))
+    sc.run("e0", "freeze", 1700000001, good)
+    sc.run("e0", "freeze", 1700000002, good)                         # asked again: the same answer
+    sc.run("e0", "freeze", 1700000003, plain)                        # another successor: refused
+    sc.run("e1", "freeze", 1700000004, plain)                        # the flag dropped: allowed
+    for bad in (False, "true", 1, None, [True]):
+        sc.run("e2", "freeze", 1700000005, dict(good, evidence=bad))   # not a valid flag: refused, still unfrozen
+    sc.run("e3", "freeze", 1700000006, dict(good, extra=True))       # any other key: refused
+    sc.run("e2", "freeze", 1700000007, good)
+    return sc.done(registries={"v0": {X: chain0}}, cid=X)
+
+
 def main():
     vectors = {
         "canonical": canonical_cases(), "keys": key_cases(), "model": model_cases(), "locks": lock_cases(),
@@ -1658,6 +1698,7 @@ def main():
     vectors["ratelimit"] = ratelimit_cases()
     vectors["succession"] = succession_script()
     vectors["compaction"] = compaction_script()
+    vectors["evidence"] = evidence_script()
     vectors["ed25519_edge"] = ed25519_edge_cases()
     vectors["desk_advert"] = desk_advert_cases()
     json.dump(vectors, sys.stdout, sort_keys=True, indent=None, separators=(",", ":"))

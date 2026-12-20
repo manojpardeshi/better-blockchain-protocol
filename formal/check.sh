@@ -7,6 +7,7 @@
 #   SIGIL_TLC_EXTRA="MC_proofs.cfg" formal/check.sh   add slow opt-in configs
 #   SIGIL_ROT_PROOF=1 formal/check.sh       + the rotation proof and its TLC instances
 #   SIGIL_SUCC_PROOF=1 formal/check.sh      + the succession proof and its TLC instances
+#   SIGIL_WALLET_PROOF=1 formal/check.sh    + the wallet-guard proof and its TLC instances
 #
 # Two tools:
 #   * TLAPS (tlapm) machine-checks formal/SigilProofs.tla: an UNBOUNDED proof
@@ -15,7 +16,9 @@
 #     constellations. This is the real safety result. SigilRotProofs.tla
 #     (SIGIL_ROT_PROOF=1) proves it under charter rotation, and
 #     SigilSuccProofs.tla (SIGIL_SUCC_PROOF=1) under rotation and constellation
-#     succession (dead-man takeover, SPEC 5.5).
+#     succession (dead-man takeover, SPEC 5.5). SigilWalletProofs.tla
+#     (SIGIL_WALLET_PROOF=1) proves, for arbitrary n and f, the wallet guard of
+#     SPEC 4 rules 3a/3b (GuardSound, GuardNoLive, UnpledgeSound).
 #   * TLC exhaustively checks the bounded models (the original witness model,
 #     the proof's own non-vacuity instance, charter rotation, owner-signed
 #     expiry, deep confirmation and the wallet state machine) on small
@@ -25,6 +28,7 @@
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
 #   MC_deep*   -> SigilDeep.tla     MC_wallet* -> MC_wallet.tla (SigilWallet)
+#   MC_walletp* -> MC_walletp.tla (SigilWalletProofs, needs TLAPS libs)
 #   MC_rotp_witness* -> MC_rotpw.tla   MC_rotp* -> MC_rotp.tla (SigilRotProofs)
 #   MC_ckpt*   -> MC_ckpt.tla (compaction on SigilRotProofs, three versions)
 #   MC_succ_witness* -> MC_succw.tla   MC_succ_c* -> MC_succ3.tla
@@ -130,6 +134,9 @@ if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
         if [[ "${SIGIL_SUCC_PROOF:-0}" == "1" ]]; then
             prove SigilSuccProofs.tla
         fi
+        if [[ "${SIGIL_WALLET_PROOF:-0}" == "1" ]]; then
+            prove SigilWalletProofs.tla
+        fi
     elif [[ "$(uname -s)-$(uname -m)" == "Linux-x86_64" ]]; then
         # On the platform tlapm supports, a missing prover is a failure, never
         # a silent skip: a green run must mean the proofs were checked.
@@ -144,7 +151,7 @@ fi
 # ----------------------------------------------------------------- TLC configs
 if [[ $# -gt 0 ]]; then
     CONFIGS=("$@")
-elif [[ "${SIGIL_ROT_PROOF:-0}" == "1" || "${SIGIL_SUCC_PROOF:-0}" == "1" ]]; then
+elif [[ "${SIGIL_ROT_PROOF:-0}" == "1" || "${SIGIL_SUCC_PROOF:-0}" == "1" || "${SIGIL_WALLET_PROOF:-0}" == "1" ]]; then
     CONFIGS=()
     if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
         # The rotation proof's TLC instances (slow; CI job rotation-proof).
@@ -166,6 +173,15 @@ elif [[ "${SIGIL_ROT_PROOF:-0}" == "1" || "${SIGIL_SUCC_PROOF:-0}" == "1" ]]; th
                   MC_succ_witness_lone.cfg MC_succ_witness_contested.cfg MC_succ_witness_late.cfg
                   MC_succ_witness_seal.cfg MC_succ_witness_recovery.cfg)
     fi
+    if [[ "${SIGIL_WALLET_PROOF:-0}" == "1" ]]; then
+        # The wallet-guard proof's TLC instances (CI job wallet-proof): the proved machine on n = 4 with the
+        # guard theorems as properties of every guarded signing, with ADOPT, one mutant per guard clause, and
+        # reachability probes.
+        CONFIGS+=(MC_walletp.cfg MC_walletp_rot.cfg
+                  MC_walletp_margin_mutant.cfg MC_walletp_silent_mutant.cfg
+                  MC_walletp_released_mutant.cfg MC_walletp_counted_mutant.cfg
+                  MC_walletp_witness.cfg MC_walletp_witness2.cfg)
+    fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
 else
     CONFIGS=(MC.cfg MC_all.cfg MC_lazy.cfg MC_mutant.cfg
@@ -182,7 +198,7 @@ else
              MC_wallet_crash_mutant.cfg MC_wallet_expiry_mutant.cfg MC_wallet_status_mutant.cfg
              MC_wallet_noproof_mutant.cfg MC_wallet_witness.cfg MC_wallet_witness2.cfg
              MC_wallet_guard.cfg MC_wallet_guard_cli.cfg MC_wallet_guard_swap.cfg
-             MC_wallet_guard_margin_mutant.cfg MC_wallet_guard_norecord_mutant.cfg MC_wallet_guard_nocheck_mutant.cfg
+             MC_wallet_guard_margin_mutant.cfg MC_wallet_guard_silent_mutant.cfg MC_wallet_guard_norecord_mutant.cfg MC_wallet_guard_nocheck_mutant.cfg
              MC_wallet_guard_stale_witness.cfg MC_wallet_guard_pass_witness.cfg
              MC_wallet_evid.cfg MC_wallet_evid_transition.cfg MC_wallet_evid_residual_witness.cfg
              MC_wallet_evid_noverify_mutant.cfg MC_wallet_evid_legacy_mutant.cfg MC_wallet_evid_nocount_mutant.cfg
@@ -203,6 +219,7 @@ module_for() {   # map a config name to its TLA module
         MC_rot*)    echo MC_rot.tla ;;
         MC_expiry*) echo SigilExpiry.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;
+        MC_walletp*) echo MC_walletp.tla ;;
         MC_wallet*) echo MC_wallet.tla ;;
         *)          echo MC.tla ;;
     esac
@@ -214,7 +231,7 @@ for cfg in "${CONFIGS[@]}"; do
     module="$(module_for "$name")"
     # MC_proofs*, MC_rotp*, MC_ckpt* and MC_succ* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
     libarg=()
-    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* ]]; then
+    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* || "$name" == MC_walletp* ]]; then
         if [[ -d "$STDLIB" ]] || ensure_tlapm; then
             libarg=("-DTLA-Library=$STDLIB")
         else
@@ -240,7 +257,7 @@ for cfg in "${CONFIGS[@]}"; do
         *mutant*|*witness*)   # expected to find a counterexample
             # An invariant counterexample, or (for *_live / liveness mutants) a
             # temporal-property counterexample.
-            if [[ $rc -ne 0 ]] && grep -qE "Invariant .* is violated|Temporal properties were violated" "$log"; then
+            if [[ $rc -ne 0 ]] && grep -qE "Invariant .* is violated|Temporal properties were violated|Action property .* is violated" "$log"; then
                 echo ">>> $name: counterexample found as expected (${secs}s)"
             else
                 echo ">>> $name: FAIL - expected a violation, found none (rc=$rc)" >&2

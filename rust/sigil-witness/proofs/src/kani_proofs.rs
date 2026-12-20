@@ -241,6 +241,225 @@ fn release_refines_tla_and_preserves_invariant() {
     assert!(inv(&post_core, &hist));
 }
 
+// ------------------------------------- contested RELEASE and lone survivor (real pure rules)
+//
+// `witness.rs` keeps the generation / abstention arithmetic of a contested RELEASE and the
+// "top of the evidence" test of `lone_survivor` in small pure functions (`after_kills`,
+// `skip_own_votes`, `abstains_at`, `votes_not_above`, `lone_top`), which `release_inner`,
+// `sealed_candidate` and `lone_survivor` call. These harnesses check THOSE functions against the
+// TLA+ guards of formal/SigilRotProofs.tla (`ReleaseCand`/`CandGenOK`, `ResolveTop`, `ResolveOK`,
+// `LoneLocal`, `LoneSurvivor`). What stays outside the proofs: classifying the log into live and
+// dead bindings (`classify_evidence`, needs signatures and Json), `proves_dead`, `verify_seal`;
+// those are covered by the tests, the BFS (contested initial state) and the TLA+ models.
+//
+// Bounds: generations are any i128 in [0, 2^62] (`any_gen`); lists have at most `K = 3` entries
+// (a symbolic length and symbolic elements); tids are `u8` (equality is all the rules use).
+// The rules fold over their lists, so a counterexample in a longer list would already show with
+// the at most three entries a clause compares (pairwise clauses need two); this generalisation
+// is an informal argument.
+
+use sigil_witness::witness::{abstains_at, after_kills, lone_top, skip_own_votes, votes_not_above};
+
+const K: usize = 3;
+
+fn any_len() -> usize {
+    let n: usize = kani::any();
+    kani::assume(n <= K);
+    n
+}
+
+fn any_gens() -> ([i128; K], usize) {
+    let mut a = [0i128; K];
+    for x in a.iter_mut() {
+        *x = any_gen();
+    }
+    (a, any_len())
+}
+
+/// `lone_top` is exactly `LoneLocal`'s second conjunct: every other logged bind `b2 # b` has
+/// `b2[1] < b[1]`, or `Sealed(s, b[1], b[2]) /\ b2[1] = b[1]`.
+#[kani::proof]
+#[kani::unwind(5)]
+fn lone_top_is_lone_local() {
+    let (g, t): (i128, u8) = (any_gen(), kani::any());
+    let sealed: bool = kani::any();
+    let mut binds = [(0i128, 0u8); K];
+    for b in binds.iter_mut() {
+        *b = (any_gen(), kani::any());
+    }
+    let n = any_len();
+    let got = lone_top(g, &t, sealed, binds[..n].iter().map(|(g2, t2)| (*g2, t2)));
+    let spec = binds[..n]
+        .iter()
+        .all(|&(g2, t2)| (g2, t2) == (g, t) || g2 < g || (sealed && g2 == g));
+    assert_eq!(got, spec);
+}
+
+/// `votes_not_above` is `ResolveOK` / `LoneLocal`'s third conjunct (`\A o \in Own: o[1] <= b[1]`),
+/// and a vote whose generation cannot be read makes it fail (closed).
+#[kani::proof]
+#[kani::unwind(5)]
+fn votes_not_above_is_resolve_ok() {
+    let g = any_gen();
+    let mut v = [None::<i128>; K];
+    for x in v.iter_mut() {
+        if kani::any() {
+            *x = Some(any_gen());
+        }
+    }
+    let n = any_len();
+    let got = votes_not_above(g, v[..n].iter().copied());
+    let spec = v[..n].iter().all(|x| matches!(x, Some(vg) if *vg <= g));
+    assert_eq!(got, spec);
+}
+
+/// `abstains_at` is the spec's `\E o \in Own(w, s) : o[1] = b[1] /\ o[2] # b[2]` for readable
+/// votes; an unreadable tid counts as another tid, an unreadable generation never matches.
+#[kani::proof]
+#[kani::unwind(5)]
+fn abstains_at_is_spec_abst() {
+    let (g, t): (i128, u8) = (any_gen(), kani::any());
+    let mut v = [(0i128, 0u8); K];
+    for x in v.iter_mut() {
+        *x = (any_gen(), kani::any());
+    }
+    let n = any_len();
+    let got = abstains_at(g, &t, v[..n].iter().map(|(vg, vt)| (Some(*vg), Some(vt))));
+    assert_eq!(got, v[..n].iter().any(|&(vg, vt)| vg == g && vt != t));
+    // An unreadable vote: no generation never matches; no tid at `g` always abstains.
+    assert!(!abstains_at(g, &t, [(None, Some(&t)), (None, None)]));
+    assert!(abstains_at(g, &t, [(Some(g), None)]));
+}
+
+/// `after_kills` composes `ReleaseCand`'s generation guard (`CandGenOK`: `ng >= g0`,
+/// `ng > c[1]`) over the killed candidates: the result is the least generation that is at least
+/// the old one and above every killed candidate's, and the running result after each kill
+/// (the intermediate `ng` of the spec's one-candidate-at-a-time steps) is itself admissible.
+#[kani::proof]
+#[kani::unwind(5)]
+fn after_kills_composes_release_cand() {
+    let gen = any_gen();
+    let (c, n) = any_gens();
+    let r = after_kills(gen, c[..n].iter().copied());
+    assert!(r >= gen);
+    assert!(c[..n].iter().all(|&g| r > g));
+    // Least: it is the old generation or some killed generation + 1.
+    assert!(r == gen || c[..n].iter().any(|&g| r == g + 1));
+    // Step by step: ng_i = after_kills of the first i kills is admissible for kill i.
+    let mut prev = gen;
+    for i in 0..n {
+        let ng = after_kills(gen, c[..=i].iter().copied());
+        assert!(ng >= prev && ng > c[i]);
+        prev = ng;
+    }
+    assert_eq!(prev, if n == 0 { gen } else { r });
+}
+
+/// The unbound outcome of a contested RELEASE (every candidate dead, no seal, no lone survivor):
+/// `skip_own_votes(after_kills(..))` satisfies the LAST `ReleaseCand` step's extra guard
+/// (`rest = {} => \A o \in Own : o[1] < ng`) as well as `CandGenOK`'s other two clauses.
+#[kani::proof]
+#[kani::unwind(5)]
+fn contested_release_unbound_gen_is_release_cand() {
+    let gen = any_gen();
+    let (c, n) = any_gens();
+    let (own, m) = any_gens();
+    let after = after_kills(gen, c[..n].iter().copied());
+    let ng = skip_own_votes(after, own[..m].iter().copied());
+    assert!(ng >= gen);
+    assert!(c[..n].iter().all(|&g| ng > g));
+    assert!(own[..m].iter().all(|&o| o < ng));
+    // Never lifted further than needed.
+    assert!(ng == after || own[..m].iter().any(|&o| ng == o + 1));
+    // With nothing voted the generation is unchanged by this step.
+    assert_eq!(skip_own_votes(after, []), after);
+}
+
+/// `sealed_candidate`'s `top <= g + 1` together with `votes_not_above(g)` is exactly
+/// `ResolveTop /\ ResolveOK` of `ResolveContested(w, s, b)`: every other candidate `c` (the
+/// killed ones) has `c[1] <= b[1]`, the record's generation is at most `b[1] + 1`, and the key's
+/// own votes are at most at `b[1]`.
+#[kani::proof]
+#[kani::unwind(5)]
+fn seal_top_is_resolve_top_and_ok() {
+    let gen = any_gen();
+    let g = any_gen();
+    let (killed, n) = any_gens();
+    let (own, m) = any_gens();
+    let top = after_kills(gen, killed[..n].iter().copied());
+    let got = top <= g + 1 && votes_not_above(g, own[..m].iter().map(|&o| Some(o)));
+    let resolve_top = killed[..n].iter().all(|&c| c <= g) && gen <= g + 1;
+    let resolve_ok = own[..m].iter().all(|&o| o <= g);
+    assert_eq!(got, resolve_top && resolve_ok);
+}
+
+/// `LoneSurvivor(w, s, b)` end to end on the record fields it writes: from a contested record
+/// (vote `None`, as `ContestedSilent` says) bound to `b = (g, t)` with the rule's guards
+/// (`lone_top`, `votes_not_above`) satisfied, the new record has `gen = g`, `tid = t` and
+/// `abstain = \E o : o[1] = g /\ o[2] # t`; every vote the key ever cast is then at or below `g`,
+/// one at `g` for another tid forces abstention, and from that record `spend_core` can never
+/// append a second tid at a generation where the history has another one.
+#[kani::proof]
+#[kani::unwind(5)]
+fn lone_survivor_binding_never_equivocates() {
+    let (g, t): (i128, u8) = (any_gen(), kani::any());
+    kani::assume(t < 6);
+    let sealed: bool = kani::any();
+    let mut binds = [(0i128, 0u8); K];
+    for b in binds.iter_mut() {
+        *b = (any_gen(), kani::any());
+    }
+    let n = any_len();
+    let mut own = [(0i128, 0u8); K];
+    for o in own.iter_mut() {
+        *o = (any_gen(), kani::any());
+        kani::assume(o.1 < 6);
+    }
+    let m = any_len();
+    let top = lone_top(g, &t, sealed, binds[..n].iter().map(|(g2, t2)| (*g2, t2)));
+    let own_ok = votes_not_above(g, own[..m].iter().map(|&(vg, _)| Some(vg)));
+    kani::assume(top && own_ok); // the guards of `lone_survivor`
+    kani::assume(g < GEN_LIMIT); // a binding's generation passed `authorises`
+    let abstain = abstains_at(g, &t, own[..m].iter().map(|(vg, vt)| (Some(*vg), Some(vt))));
+    let post = Core {
+        gen: g,
+        tid: Some(t as Tid),
+        vote: None,
+        abstain,
+    };
+    // Every vote of the key is at or below the new generation; one at it for another tid
+    // is the reason for abstention.
+    for &(vg, vt) in &own[..m] {
+        assert!(vg <= post.gen);
+        if vg == g && vt != t {
+            assert!(post.abstain);
+        }
+    }
+    // From the record, any later SPEND is a stutter or a vote that equivocates with nothing:
+    // no vote is created at `g` while an earlier vote at `g` names another tid.
+    let g2 = any_gen();
+    let t2: Tid = kani::any();
+    kani::assume(t2 < 6);
+    kani::cover!(abstain, "an earlier vote for another tid at g");
+    kani::cover!(
+        m > 0 && !abstain,
+        "earlier votes, none for another tid at g"
+    );
+    let (out, _, pushed) = model_rust::spend_core(Some(post), true, kani::any(), g2, t2);
+    kani::cover!(pushed.is_some(), "a later SPEND signs a fresh vote");
+    kani::cover!(
+        matches!(out, SpendOut::Vote(_)),
+        "a later SPEND returns a vote"
+    );
+    if let Some((pg, pt)) = pushed {
+        assert!(own[..m].iter().all(|&(vg, vt)| vg != pg || vt as Tid == pt));
+    }
+    if let SpendOut::Vote((vg, vt)) = out {
+        // A returned vote is for the bound tid at the bound generation.
+        assert_eq!((vg, vt), (g, t as Tid));
+    }
+}
+
 // ------------------------------------------------------------------- votes_of_seal (real)
 
 /// `proofs::votes_of_seal` never lets an entry override the seal's
@@ -353,12 +572,28 @@ fn combinator(children: Vec<Json>) -> Json {
     Json::Obj(m)
 }
 
+/// Stub for `crypto::signing_message` (canonical encoding and hashing of the unlock message,
+/// which dominates CBMC's cost). Sound here because `lock_eval_monotone_in_time` gives the unlock
+/// no signatures, preimages or equivocations, so the message is never verified against anything:
+/// the only consumer of its value is `Ctx::has_sig`, which looks `sigs` up first and finds none.
+fn stub_signing_message(_tag: &str, _obj: &Json) -> Vec<u8> {
+    Vec::new()
+}
+
 /// The claim `Witness::spend` relies on to evaluate a lock once ("the lock language is
 /// monotone"): for the REAL `locks::evaluate`, a lock that holds at some clock also holds with
 /// time conditions ignored. Bounded: locks of depth <= 2 with <= 2 children per combinator over
 /// after/before/never/sig leaves, any i64 times and clock.
+///
+/// DOES NOT COMPLETE (docs/VERIFY_RUST.md section 2): the earlier attempts ran past 600 s; with
+/// `signing_message` stubbed, the shape fixed and the lock leaked it still had no verdict after
+/// 700 s for a single leaf (CBMC unrolls `Json`'s recursive drop glue, the `HashMap`s and
+/// `RefCell`s of `Ctx` and `well_formed`), and one run of the all-shapes version below was killed
+/// for memory. `time_leaves_are_monotone` proves the part that mentions the clock, on the real
+/// code; the exhaustive check of section 3.2 covers whole locks.
 #[kani::proof]
 #[kani::unwind(8)]
+#[kani::stub(sigil_witness::crypto::signing_message, stub_signing_message)]
 fn lock_eval_monotone_in_time() {
     let lock = if kani::any() {
         time_leaf()
@@ -384,38 +619,85 @@ fn lock_eval_monotone_in_time() {
     assert!(!at_now || untimed);
 }
 
-// ------------------------------------------------------------ JSON parser panic freedom (real)
-
-/// `json::parse` never panics on any input of up to N bytes that contains no '.', 'e' or 'E'
-/// (so no float is parsed: float parsing and printing are out of Kani's reach and are covered
-/// by fuzzing and the Python differential instead). N = 7 did not finish in 20 minutes
-/// (`from_utf8`, map and integer-parsing code over symbolic bytes), so N = 4.
-fn parse_no_panic<const N: usize>() {
-    let bytes: [u8; N] = kani::any();
-    let len: usize = kani::any();
-    kani::assume(len <= N);
-    for b in &bytes[..len] {
-        kani::assume(*b != b'.' && *b != b'e' && *b != b'E');
-    }
-    let _ = sigil_witness::json::parse(&bytes[..len]);
-}
-
+/// The two clock-dependent leaves of the REAL evaluator (`locks::time_after`, `time_before`,
+/// the only code through which `now` reaches a verdict): whatever holds at a clock holds with the
+/// clock ignored, for every i128 time and clock, and with no clock both always hold. Together
+/// with `lock_eval_monotone_*` (whole evaluator, small shapes) and the structural argument that
+/// `all`/`any` are monotone in their children and every other leaf ignores `now`, this is the
+/// monotonicity claim. The structural step is an informal argument, not a proof.
 #[kani::proof]
-#[kani::unwind(6)]
-fn parse_no_panic_4() {
-    parse_no_panic::<4>();
+fn time_leaves_are_monotone() {
+    let (now, t): (i128, i128) = (kani::any(), kani::any());
+    use sigil_witness::locks::{time_after, time_before};
+    assert!(!time_after(Some(now), t) || time_after(None, t));
+    assert!(!time_before(Some(now), t) || time_before(None, t));
+    assert!(time_after(None, t) && time_before(None, t));
+    assert_eq!(time_after(Some(now), t), now >= t);
+    assert_eq!(time_before(Some(now), t), now < t);
 }
 
-/// The string-escape path with a concrete prefix: `"\u` followed by 5 arbitrary bytes.
-/// Written to find bug 1 (fixed): `Parser::hex4` sliced a `str` inside a multi-byte character, e.g.
-/// `"\u111` followed by `é`. Does not complete within 600 s (docs/VERIFY_RUST.md section 2); with
-/// the fix a completed run is SUCCESSFUL.
+// ------------------------------------------------------------ JSON parser panic freedom (real)
+//
+// `json::parse` first runs `std::str::from_utf8`: input that is not UTF-8 is an `Err` before any
+// of our code looks at it. So panic freedom for every byte string of a given length is the same
+// as panic freedom for every VALID UTF-8 string of that length (plus std's own `from_utf8`,
+// which is not ours to prove). The harnesses generate valid UTF-8 directly, as a sequence of
+// symbolic `char`s (one to four bytes each), instead of symbolic bytes that CBMC has to push
+// through the UTF-8 validator (which, with the integer and string code behind it, is what made
+// the byte-array formulation run out of memory).
+
+/// Up to `C` symbolic chars (a symbolic count), encoded; total length at most `N` bytes. Returns
+/// the buffer and its length. `.`, `e` and `E` are excluded: no float is parsed (float parsing
+/// and printing are out of Kani's reach and are covered by fuzzing and the Python differential).
+fn any_utf8<const N: usize, const C: usize>() -> ([u8; N], usize) {
+    let mut buf = [0u8; N];
+    let mut len = 0usize;
+    let n: usize = kani::any();
+    kani::assume(n <= C);
+    for i in 0..C {
+        if i >= n {
+            break;
+        }
+        let c: char = kani::any();
+        kani::assume(c != '.' && c != 'e' && c != 'E');
+        let w = c.len_utf8();
+        kani::assume(len + w <= N);
+        c.encode_utf8(&mut buf[len..len + w]);
+        len += w;
+    }
+    (buf, len)
+}
+
+/// Stub for `f64::from_str`, which `json::parse` calls only for a number that contained `.`, `e`
+/// or `E`. The inputs of these harnesses contain none of them, so the call must be unreachable:
+/// the stub panics, which Kani reports as a failure if the call can be reached at all. (This
+/// makes "no float is parsed" a checked fact of the proof, not an assumption.)
+fn stub_f64_from_str(_s: &str) -> Result<f64, std::num::ParseFloatError> {
+    panic!("a float was parsed although the input has no '.', 'e' or 'E'")
+}
+
+/// `json::parse` never panics on any valid-UTF-8 input of up to 4 bytes without `.`, `e`, `E`
+/// (equivalently, on any byte input of up to 4 bytes that is valid UTF-8; the rest is std's).
+/// The old formulation (symbolic bytes, N = 7 and N = 4) timed out or ran out of memory.
+#[kani::proof]
+#[kani::unwind(7)]
+#[kani::stub(<f64 as std::str::FromStr>::from_str, stub_f64_from_str)]
+fn parse_no_panic_4() {
+    let (buf, len) = any_utf8::<4, 4>();
+    let _ = sigil_witness::json::parse(&buf[..len]);
+}
+
+/// The string-escape path: `"\u` followed by up to 5 more bytes of valid UTF-8 (at most 5 chars).
+/// Written to find bug 1 (fixed): `Parser::hex4` sliced a `str` inside a multi-byte character,
+/// e.g. `"\u111` followed by `é`: such a character can appear at any position of the four
+/// escape digits here. With the fix this is SUCCESSFUL.
 #[kani::proof]
 #[kani::unwind(10)]
+#[kani::stub(<f64 as std::str::FromStr>::from_str, stub_f64_from_str)]
 fn parse_unicode_escape_finds_bug_1() {
-    let tail: [u8; 5] = kani::any();
+    let (tail, len) = any_utf8::<5, 5>();
     let mut input = [0u8; 8];
     input[..3].copy_from_slice(b"\"\\u");
-    input[3..].copy_from_slice(&tail);
-    let _ = sigil_witness::json::parse(&input);
+    input[3..3 + len].copy_from_slice(&tail[..len]);
+    let _ = sigil_witness::json::parse(&input[..3 + len]);
 }

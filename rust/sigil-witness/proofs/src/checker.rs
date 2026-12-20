@@ -91,6 +91,9 @@ pub struct Checker<'w> {
     pub stats: Stats,
     /// Check that every proof the oracle accepts is accepted (off for raw fuzzed proofs).
     pub check_completeness: bool,
+    /// The witness has held every bind since empty (not restored from a store): STATUS evidence
+    /// must then be complete.
+    pub log_complete: bool,
 }
 
 pub fn open_witness(
@@ -116,7 +119,9 @@ impl<'w> Checker<'w> {
     pub fn new(world: &'w World) -> Checker<'w> {
         let clock = Arc::new(AtomicI64::new(NOW as i64));
         let w = open_witness(world, Store::memory(), Loaded::default(), clock.clone());
-        Checker::with_witness(world, w, clock, BTreeMap::new())
+        let mut c = Checker::with_witness(world, w, clock, BTreeMap::new());
+        c.log_complete = true;
+        c
     }
 
     pub fn with_witness(
@@ -135,6 +140,7 @@ impl<'w> Checker<'w> {
             extra_tids: HashMap::new(),
             stats: Stats::default(),
             check_completeness: true,
+            log_complete: false,
         };
         // Votes already in a restored store are w0's own, hence genuine.
         for si in 0..world.sigils.len() {
@@ -289,6 +295,99 @@ impl<'w> Checker<'w> {
         }
     }
 
+    /// STATUS with a generation (SPEC §5.3) against the transcription: for each generation the
+    /// reply is the plain STATUS plus `auths`, and
+    /// * at most `MAX_STATUS_AUTHS` entries, no `(gen, tid)` twice, every entry at the asked
+    ///   generation;
+    /// * every entry names a transition the record reports at that generation (its binding if
+    ///   at that generation, or a vote it cast there: `shadow`), never anything else;
+    /// * every entry's `auth` is the authorisation the harness actually submitted for that
+    ///   header and sigil (same home, lock, salt and header: never fabricated), and it passes
+    ///   `authorises` for exactly the `(gen, tid)` it names;
+    /// * `complete`: the log still holds every bind (the witness ran from empty, not from a
+    ///   restored store, which drops the write-only log), so every reported transition has its
+    ///   entry, up to the cap.
+    pub fn check_status_evidence(&mut self, si: usize) {
+        self.check_status_evidence_with(si, self.log_complete);
+    }
+
+    pub fn check_status_evidence_with(&mut self, si: usize, complete: bool) {
+        let world = self.world;
+        let sigil = world.sigils[si].sigil.clone();
+        let sh = self.shadow.get(&sigil).cloned().unwrap_or_default();
+        let mut gens: Vec<i128> = vec![0, 1, 2, 3, sh.gen];
+        gens.sort();
+        gens.dedup();
+        let before = self.all_obs();
+        for g in gens {
+            let (e, _) = self.w.status_at(&Json::str(&sigil), Some(&Json::Int(g)));
+            let e = e.expect("STATUS with a generation answers");
+            let auths = e.get("auths").and_then(Json::as_arr).expect("auths");
+            assert!(auths.len() <= sigil_witness::witness::MAX_STATUS_AUTHS);
+            // What the record reports at `g`, as header indices.
+            let mut reported: Vec<u32> = Vec::new();
+            if let Some(t) = sh.tid {
+                if sh.gen == g && t != crate::model_rust::CONTESTED {
+                    reported.push(t);
+                }
+            }
+            for (vg, vt) in &sh.votes {
+                if *vg == g && !reported.contains(vt) {
+                    reported.push(*vt);
+                }
+            }
+            let mut seen: Vec<(i128, String)> = Vec::new();
+            for a in auths {
+                let ag = a.get("gen").and_then(Json::as_int).expect("gen");
+                let at = a.get("tid").and_then(Json::as_str).expect("tid");
+                assert_eq!(ag, g, "REFINEMENT: STATUS evidence at the wrong generation");
+                assert!(
+                    !seen.contains(&(ag, at.to_string())),
+                    "REFINEMENT: STATUS evidence repeats a transition"
+                );
+                seen.push((ag, at.to_string()));
+                let auth = a.get("auth").expect("auth");
+                let bound =
+                    sigil_witness::witness::authorises(&Json::str(&sigil), auth, None, false);
+                assert!(
+                    matches!(&bound, Ok(Some((bg, bt))) if *bg == ag && bt == at),
+                    "REFINEMENT: STATUS evidence is not a valid authorisation of what it names"
+                );
+                // A transition outside the world's headers (raw fuzzed requests) has nothing
+                // further to compare against.
+                let Some(hi) = world.headers.iter().position(|h| h.tid == at) else {
+                    continue;
+                };
+                assert!(
+                    reported.contains(&(hi as u32)),
+                    "REFINEMENT: STATUS evidence for a transition the record does not report at gen {g}: header {hi}"
+                );
+                let req = world.spend_request(si, hi, true, false);
+                for k in ["home", "lock", "salt", "header"] {
+                    assert_eq!(
+                        auth.get(k),
+                        req.get(k),
+                        "REFINEMENT: STATUS evidence {k} is not what was submitted"
+                    );
+                }
+            }
+            if complete {
+                let want = reported
+                    .iter()
+                    .filter(|h| (**h as usize) < world.headers.len())
+                    .count()
+                    .min(sigil_witness::witness::MAX_STATUS_AUTHS);
+                assert!(
+                    auths.len() >= want,
+                    "REFINEMENT: STATUS at gen {g} lacks evidence for a reported transition ({} of {})",
+                    auths.len(),
+                    reported.len()
+                );
+            }
+        }
+        assert_eq!(before, self.all_obs(), "REFINEMENT: STATUS changed state");
+    }
+
     pub fn step(&mut self, op: &Op) {
         self.stats.steps += 1;
         self.clock.store(NOW as i64, Ordering::SeqCst);
@@ -309,6 +408,7 @@ impl<'w> Checker<'w> {
                 let s = self.world.sigils[si].sigil.clone();
                 let o = self.obs_of(&s);
                 self.check_status_matches_shadow(&s, &o);
+                self.check_status_evidence(si);
             }
         }
     }
