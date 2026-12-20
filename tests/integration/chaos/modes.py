@@ -51,6 +51,9 @@ class Mode:
 
     def heal_end(self) -> None: ...
 
+    def settle_tick(self) -> None:
+        """Called between the passes of the settle phase (and of the final payments): what a user would do meanwhile."""
+
     def settle(self, deadline: float) -> None: ...
 
     def check(self) -> list:

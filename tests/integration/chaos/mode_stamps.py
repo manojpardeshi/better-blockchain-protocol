@@ -513,6 +513,21 @@ class StampsMode(Mode):
         if low is not None:
             self.stats["pool-min-at-heal"] = low
 
+    def settle_tick(self) -> None:
+        """A user whose stamps ran out buys more: the wallet's recovery (every re-seal of a pending payment costs one
+        stamp per member it asks) must not be starved by the harness's one-off top-up at the heal. Seen in
+        ``--stamps`` seeds 25 and 32: ``pledge-unsettled`` / ``final-payment-failed`` with ``stamps_left`` 0 for every
+        member after about a hundred recovery passes over several pending payments, though the wallet had been given
+        ``RECOVERY_POOL`` stamps per member at the heal. Called between the passes of the settle phase."""
+        run = self.run
+        for name, w in list(run.wallets.items()):
+            ws = [x for x in w.network.all_witnesses(self.S) if x.stamps is not None]
+            if not ws or min(len(w.stamps.get(x.pk, ())) for x in ws) >= LOW:
+                continue
+            with run._locked(name):
+                self._buy(w, RECOVERY_POOL)
+            self.count("settle-topup")
+
     def settle(self, deadline: float) -> None:
         """Every order a buyer paid completes: resume them all, in process and through the CLI, until none is left.
 

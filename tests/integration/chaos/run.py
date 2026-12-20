@@ -1370,6 +1370,8 @@ class ChaosRun:
             self._safe("settle-swaps", self._settle_swaps)
             if not busy:
                 break
+            for m in self.modes:
+                m.settle_tick()
             time.sleep(1.0)
         for name, w in self.wallets.items():
             for s, (g, tid, exp) in self._live_pledges(w).items():
@@ -1404,6 +1406,8 @@ class ChaosRun:
                 except EXPECTED as e:
                     err = repr(e)
                     self._safe("final-payment", w.release_expired_pledges)
+                    for m in self.modes:
+                        m.settle_tick()
                     time.sleep(1)
                 except Exception as e:  # noqa: BLE001
                     err = repr(e)
