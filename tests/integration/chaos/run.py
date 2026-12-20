@@ -1397,6 +1397,7 @@ class ChaosRun:
                 continue
             asset = sorted(assets)[0]
             ok, err = False, None
+            errs: Counter = Counter()   # what the attempts said: the last alone ("insufficient funds") hides why
             mine = max(deadline, time.monotonic()) + 30
             while time.monotonic() < mine and not ok:
                 try:
@@ -1405,6 +1406,7 @@ class ChaosRun:
                     ok = self._deliver(w, to, tid, [model.ref(tid, 0)])
                 except EXPECTED as e:
                     err = repr(e)
+                    errs[repr(e)[:90]] += 1
                     self._safe("final-payment", w.release_expired_pledges)
                     for m in self.modes:
                         m.settle_tick()
@@ -1420,6 +1422,7 @@ class ChaosRun:
                                       "coins": self._resurrected(w)})
             elif not ok:
                 self.liveness.append({"kind": "final-payment-failed", "wallet": name, "error": err,
+                                      "attempt_errors": dict(errs),
                                       "holdings": self._holding_view(w),
                                       "pledges": [{"sigil": s, "gen": g, "tid": t, **self._diagnose(w, s, g, t)}
                                                   for s, (g, t, _e) in self._live_pledges(w).items()]})
