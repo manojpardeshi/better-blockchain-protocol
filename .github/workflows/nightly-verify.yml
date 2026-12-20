@@ -67,9 +67,38 @@ jobs:
           if-no-files-found: ignore
           retention-days: 30
 
+  bfs:
+    runs-on: ubuntu-latest
+    # The default reduced alphabet of tests/refinement_bfs.rs, with the one-second-later SPEND
+    # (171 ops, 6,067 states, 1,037,457 transitions): about 38 min on a shared 4-core machine in
+    # the recorded run (docs/VERIFY_RUST.md section 3.1). `SIGIL_BFS_FULL=1` (363 ops) is longer
+    # still and is run by hand.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: bfs-registry-${{ hashFiles('rust/sigil-witness/proofs/Cargo.lock') }}
+          restore-keys: bfs-registry-
+      - name: Exhaustive refinement search, reduced alphabet with the later SPEND
+        shell: bash  # with pipefail, so a failed test fails the step through `tee`
+        run: cargo test --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test refinement_bfs -- --nocapture 2>&1 | tee bfs.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: bfs-log
+          path: bfs.txt
+          if-no-files-found: ignore
+          retention-days: 30
+
   kani:
     runs-on: ubuntu-latest
-    # Measured on a 4-core machine: the five harnesses finish in about 15 s once built; setup
+    # Measured on a loaded 4-core machine: the 13 completing harnesses take about 3 minutes once built; setup
     # downloads the Kani bundle and its toolchain (a few minutes).
     timeout-minutes: 45
     steps:

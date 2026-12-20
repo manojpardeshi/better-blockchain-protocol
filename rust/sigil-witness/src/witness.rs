@@ -212,7 +212,7 @@ pub fn authorises(
 /// The `(gen, tid)` a `bind` log entry binds, read from its own authorisation (never from the
 /// entry's `gen` key, which ADOPT keeps as it received it), or `None` (`witness._bind_key`).
 /// Entries in a log were verified when they were kept: this derives, it checks no signature.
-fn bind_key(sigil: &str, entry: &Json) -> Option<(i128, String)> {
+pub(crate) fn bind_key(sigil: &str, entry: &Json) -> Option<(i128, String)> {
     if entry.get("kind").and_then(Json::as_str) != Some("bind") {
         return None;
     }
@@ -291,6 +291,33 @@ pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
         })
         .take(MAX_STATUS_AUTHS)
         .collect()
+}
+
+/// Domain of the witness's signature on its stamp-desk advertisement (`sigil/advert.py`).
+pub const DESK_ADVERT_TAG: &str = "desk-advert";
+/// Seconds a signature on the advertisement is good for.
+pub const DESK_ADVERT_TTL: i64 = 300;
+
+/// What the witness signs for its advertisement: `{witness, constellation, version, stamps, desk,
+/// issued, expires}` (the twin of `sigil.advert.advert_payload`).
+pub fn desk_advert_payload(
+    witness: &str,
+    constellation: &Json,
+    version: &Json,
+    stamps: &Json,
+    desk: &Json,
+    issued: i64,
+    expires: i64,
+) -> Json {
+    obj([
+        ("witness", Json::str(witness)),
+        ("constellation", constellation.clone()),
+        ("version", version.clone()),
+        ("stamps", stamps.clone()),
+        ("desk", desk.clone()),
+        ("issued", Json::Int(issued as i128)),
+        ("expires", Json::Int(expires as i128)),
+    ])
 }
 
 pub type Clock = Box<dyn Fn() -> i128 + Send + Sync>;
@@ -869,10 +896,7 @@ impl Witness {
             rec.candidates.retain(|c| !killed.contains(c));
             // We never vote while contested, so the generation can rise as each candidate
             // dies; once none is left we sit past all of them, unbound.
-            rec.gen = killed
-                .iter()
-                .map(|(g, _, _)| g + 1)
-                .fold(rec.gen, i128::max);
+            rec.gen = after_kills(rec.gen, killed.iter().map(|(g, _, _)| *g));
             if let Some((g, t, h)) = sealed {
                 // The one candidate left is sealed at its generation (by any version of our
                 // home), so no other tid can ever be sealed there (SPEC §8 Lemma 1): bind to
@@ -883,10 +907,16 @@ impl Witness {
                     ("tid", Json::str(&t)),
                     ("seal", proof.get("seal").cloned().unwrap_or(Json::Null)),
                 ]));
-                rec.abstain = rec.votes.iter().any(|v| {
-                    v.get("gen").and_then(Json::as_int) == Some(g)
-                        && v.get("tid").and_then(Json::as_str) != Some(t.as_str())
-                });
+                rec.abstain = abstains_at(
+                    g,
+                    t.as_str(),
+                    rec.votes.iter().map(|v| {
+                        (
+                            v.get("gen").and_then(Json::as_int),
+                            v.get("tid").and_then(Json::as_str),
+                        )
+                    }),
+                );
                 rec.gen = g;
                 rec.tid = Some(t);
                 rec.header = Some(h);
@@ -903,10 +933,16 @@ impl Witness {
                 // have made of the same evidence together with these releases (SPEC §5.4), so
                 // bind to it. Otherwise a record contested by a release that was never mirrored
                 // could never be voted on again, though nothing is left to contest.
-                rec.abstain = rec.votes.iter().any(|v| {
-                    v.get("gen").and_then(Json::as_int) == Some(g)
-                        && v.get("tid").and_then(Json::as_str) != Some(t.as_str())
-                });
+                rec.abstain = abstains_at(
+                    g,
+                    t.as_str(),
+                    rec.votes.iter().map(|v| {
+                        (
+                            v.get("gen").and_then(Json::as_int),
+                            v.get("tid").and_then(Json::as_str),
+                        )
+                    }),
+                );
                 rec.gen = g;
                 rec.tid = Some(t);
                 rec.header = Some(h);
@@ -914,14 +950,12 @@ impl Witness {
             } else if rec.candidates.is_empty() {
                 rec.tid = None;
                 // A re-used key skips every generation it voted at (abstention).
-                if let Some(top) = rec
-                    .votes
-                    .iter()
-                    .filter_map(|v| v.get("gen").and_then(Json::as_int))
-                    .max()
-                {
-                    rec.gen = rec.gen.max(top + 1);
-                }
+                rec.gen = skip_own_votes(
+                    rec.gen,
+                    rec.votes
+                        .iter()
+                        .filter_map(|v| v.get("gen").and_then(Json::as_int)),
+                );
             }
         } else {
             let (g, t, h) = killed.into_iter().next().expect("one");
@@ -1598,20 +1632,39 @@ impl Witness {
             Some((c, v)) => (Json::str(c), Json::Int(*v)),
             None => (Json::Null, Json::Null),
         };
+        let stamps = self
+            .stamps
+            .as_ref()
+            .map(StampKey::public_json)
+            .unwrap_or(Json::Null);
+        // The advertisement is signed afresh on every call (docs/WIRE.md "Stamp desk"; the Python
+        // `sigil/advert.py` signs the same bytes, pinned by `tests/vectors.json`).
+        let desk_auth = match &self.desk {
+            Some(desk) => {
+                let issued = self.now() as i64;
+                let expires = issued + DESK_ADVERT_TTL;
+                let payload =
+                    desk_advert_payload(&self.pk, &cid, &version, &stamps, desk, issued, expires);
+                obj([
+                    ("issued", Json::Int(issued as i128)),
+                    ("expires", Json::Int(expires as i128)),
+                    ("sig", Json::str(self.kp.sign(DESK_ADVERT_TAG, &payload))),
+                ])
+            }
+            None => Json::Null,
+        };
         obj([
             ("pk", Json::str(&self.pk)),
             ("constellation", cid),
             ("version", version),
             ("frozen", Json::Bool(st.frozen)),
+            ("stamps", stamps),
             (
-                "stamps",
-                self.stamps
-                    .as_ref()
-                    .map(StampKey::public_json)
-                    .unwrap_or(Json::Null),
+                "features",
+                Json::Arr(vec![Json::str("checkpoint"), Json::str("evidence")]),
             ),
-            ("features", Json::Arr(vec![Json::str("checkpoint")])),
             ("desk", self.desk.clone().unwrap_or(Json::Null)),
+            ("desk_auth", desk_auth),
         ])
     }
 
@@ -1646,10 +1699,7 @@ fn sealed_candidate(
         return None;
     }
     let (g, t, _) = left[0];
-    let top = killed
-        .iter()
-        .map(|(kg, _, _)| kg + 1)
-        .fold(rec.gen, i128::max);
+    let top = after_kills(rec.gen, killed.iter().map(|(kg, _, _)| *kg));
     let ok = home.is_some()
         && seal.get("sigil").and_then(Json::as_str) == Some(sigil)
         && seal.get("gen").and_then(Json::as_int) == Some(*g)
@@ -1657,9 +1707,63 @@ fn sealed_candidate(
         && seal.get("constellation").and_then(Json::as_str) == home
         && top <= g + 1
         // Never step back below our own votes.
-        && rec.votes.iter().all(|v| v.get("gen").and_then(Json::as_int).is_some_and(|vg| vg <= *g))
+        && votes_not_above(
+            *g,
+            rec.votes.iter().map(|v| v.get("gen").and_then(Json::as_int)),
+        )
         && verify_seal(seal, registry, &HashSet::new(), batch);
     ok.then(|| left[0].clone())
+}
+
+// The pure rules of the contested RELEASE and the lone-survivor binding, extracted from
+// `release_inner`, `sealed_candidate` and `lone_survivor` so that the Kani harnesses in
+// `proofs/src/kani_proofs.rs` check the shipped code itself (behaviour-preserving extraction).
+
+/// The generation of a contested record after the candidates at `killed` generations died: each
+/// death lifts it past that candidate's generation (SPEC §5.2; TLA+ `ReleaseCand`'s
+/// `ng >= gen /\ ng > c[1]`, composed over the kills). Also `top` of `sealed_candidate`.
+pub fn after_kills(gen: i128, killed: impl IntoIterator<Item = i128>) -> i128 {
+    killed.into_iter().map(|g| g + 1).fold(gen, i128::max)
+}
+
+/// The generation of a contested record with no candidate left, no seal and no lone survivor:
+/// `after_kills`' result lifted past every generation the key itself voted at (a re-used key
+/// abstains there).
+pub fn skip_own_votes(gen: i128, own_vote_gens: impl IntoIterator<Item = i128>) -> i128 {
+    match own_vote_gens.into_iter().max() {
+        Some(top) => gen.max(top + 1),
+        None => gen,
+    }
+}
+
+/// `abstain` of a record bound to `(g, t)`: the key voted another tid at `g`. A vote with no
+/// readable generation or tid never matches `g`, and a missing tid counts as another tid.
+pub fn abstains_at<'a, T: PartialEq + ?Sized + 'a>(
+    g: i128,
+    t: &T,
+    votes: impl IntoIterator<Item = (Option<i128>, Option<&'a T>)>,
+) -> bool {
+    votes
+        .into_iter()
+        .any(|(vg, vt)| vg == Some(g) && vt != Some(t))
+}
+
+/// Every vote of the key is at generation `<= g` (an unreadable one fails the check).
+pub fn votes_not_above(g: i128, vote_gens: impl IntoIterator<Item = Option<i128>>) -> bool {
+    vote_gens.into_iter().all(|vg| vg.is_some_and(|vg| vg <= g))
+}
+
+/// `lone_survivor`'s "top of the evidence": every logged bind other than `(g, t)` is at a lower
+/// generation, or at `g` when a verified seal settles that generation (TLA+ `LoneLocal`).
+pub fn lone_top<'a, T: PartialEq + ?Sized + 'a>(
+    g: i128,
+    t: &T,
+    sealed_here: bool,
+    binds: impl IntoIterator<Item = (i128, &'a T)>,
+) -> bool {
+    binds
+        .into_iter()
+        .all(|(g2, t2)| (g2 == g && t2 == t) || g2 < g || (sealed_here && g2 <= g))
 }
 
 /// The one live binding of a contested record, if ADOPT would have inherited it (witness.py
@@ -1701,16 +1805,18 @@ fn lone_survivor(
     }
     let ((g, t), h) = alive[0];
     let sealed_here = ev.sealed.contains(&(*g, t.clone()));
-    let top = ev
-        .binds
-        .items
-        .iter()
-        .all(|((g2, t2), _)| (g2 == g && t2 == t) || *g2 < *g || (sealed_here && *g2 <= *g));
-    let own_ok = rec.votes.iter().all(|v| {
-        v.get("gen")
-            .and_then(Json::as_int)
-            .is_some_and(|vg| vg <= *g)
-    });
+    let top = lone_top(
+        *g,
+        t,
+        sealed_here,
+        ev.binds.items.iter().map(|((g2, t2), _)| (*g2, t2)),
+    );
+    let own_ok = votes_not_above(
+        *g,
+        rec.votes
+            .iter()
+            .map(|v| v.get("gen").and_then(Json::as_int)),
+    );
     (top && own_ok).then(|| (*g, t.clone(), h.clone()))
 }
 

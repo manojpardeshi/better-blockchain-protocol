@@ -62,6 +62,8 @@ def _m2(cls_path: str, method: str, edits: list):
 
 
 M = "tests.test_stamp_multidesk."
+A = "tests.test_desk_advert."
+RF = "tests.test_desk_refund."
 R = "tests.redteam."
 MUTANTS = {
     # name: (finding, mutation, test that must fail)
@@ -106,6 +108,28 @@ MUTANTS = {
     "multidesk_no_pay_grace": ("C9", _m("sigil.desk.Desk", "_take_payment", 'now > row["expires"] + self.pay_grace',
                                         'now > row["expires"]'),
                                M + "PartialDeliveryTests.test_a_quote_that_expired_before_the_desk_saw_the_payment_is_honoured_within_the_grace_period"),
+    "commit1_memo_not_checked": ("COMMIT-1", _m("sigil.desk.Desk", "_take_payment",
+                                                "self._check_commitment(dossier, ref, bound, commitments)", "pass"),
+                                 "tests.test_desk_commit.FrontRun.test_a_purchase_seen_on_the_wire_cannot_be_sold_again_with_other_values"),
+    "advert1_signature_not_checked": ("ADVERT-1", _m("sigil.stampdesk_client.Buyer", "advert_problem",
+                                                     "why = problem(int(self.w.clock()))", "why = None"),
+                                      A + "Forged.test_a_swapped_desk_under_the_genuine_signature_is_refused"),
+    "advert2_unsigned_always_taken": ("ADVERT-2", _m("sigil.stampdesk_client.Buyer", "advert_problem",
+                                                     "if self.allow_unsigned_desk or witness.unsigned_ok:", "if True:"),
+                                      A + "Downgrade.test_a_stripped_signature_is_refused_off_loopback_and_over_plain_http"),
+    "advert3_expiry_ignored": ("ADVERT-3", _module_function("sigil.advert", "check_advert",
+                                                            "if now >= expires:", "if False:"),
+                               A + "Replay.test_a_captured_advert_is_refused_once_it_has_expired"),
+    "refund1_delivered_refundable": ("REFUND-1", _m("sigil.desk.Desk", "refund", 'if row["state"] == "delivered":',
+                                                    "if False:"),
+                                     RF + "Refunds.test_a_delivered_purchase_is_not_refunded_and_still_re_delivers"),
+    "refund2_refunded_still_signs": ("REFUND-2", _m("sigil.desk.Desk", "purchase",
+                                                    'if row["state"] in ("refunding", "refunded"):', "if False:"),
+                                     RF + "Refunds.test_a_paid_unserved_order_is_refunded_in_full_and_signs_nothing_afterwards"),
+    "refund3_second_address_accepted": ("REFUND-3", _m("sigil.desk.Desk", "refund",
+                                                       'if self.store.get_refund(purchase_id)["address"] != addr_json:',
+                                                       "if False:"),
+                                        RF + "Refunds.test_the_refund_is_idempotent_and_only_ever_goes_to_the_first_address"),
     "wal1_unbounded_archive": ("WAL-1", _module_function("sigil.cli", "_read_archive",
                                                          "if m.issparse() or m.size > MAX_ARCHIVE_BYTES or claimed > MAX_ARCHIVE_BYTES:",
                                                          "if False:"),

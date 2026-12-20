@@ -22,6 +22,18 @@ class StampDeskTests(DeskCase):
                 w.sell_stamp(2)
             self.assertIn("admin", str(e.exception))
 
+    def test_every_witness_signs_its_desk_advertisement_rust_and_python_alike(self):
+        """The Python buyer verifies the Rust witness's signature over the same bytes (sigil/advert.py)."""
+        import time
+        self.build()
+        for i in self.sidx:
+            w = RemoteWitness(self.c.url(i))
+            self.assertIsNotNone(w.desk_auth, f"witness {i} did not sign its advertisement")
+            self.assertIsNone(w.desk_problem(int(time.time())), self.c.url(i))
+            tampered = dict(w.desk, amount=w.desk["amount"] + 1)
+            w.desk = tampered
+            self.assertIn("signature", w.desk_problem(int(time.time())))
+
     def test_cli_buys_from_desks_and_pays_in_the_stamped_constellation(self):
         self.build()
         self.cli("bob", "init", "--home", self.S, "--name", "bob")

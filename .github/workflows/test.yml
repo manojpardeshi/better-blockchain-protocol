@@ -134,9 +134,26 @@ jobs:
       # MC_succ*.cfg; see docs/VERIFICATION.md.
       - run: SIGIL_SUCC_PROOF=1 formal/check.sh
 
+  wallet-proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/sigil-tla
+          key: tla2tools-1.7.4-tlapm-1.6.0-pre-99db29f119cb
+      # The unbounded TLAPS proof of the wallet guard (formal/SigilWalletProofs.tla) and its TLC
+      # instances MC_walletp*.cfg; see docs/VERIFICATION.md.
+      - run: SIGIL_WALLET_PROOF=1 formal/check.sh
+
   rust:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -155,10 +172,54 @@ jobs:
       - run: cargo test --release --locked --manifest-path rust/Cargo.toml
       - name: Regression tests for bugs found by verification
         run: cargo test --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test bugs
+      # The bounded exhaustive refinement check of the real witness against the TLA+ model, run to
+      # a fixpoint without the one-second-later SPEND (521 states, 78,150 transitions: about 4 min
+      # on 4 free cores, 8.5 min on a loaded machine). The full reduced alphabet runs nightly
+      # (nightly-verify.yml, job bfs); docs/VERIFY_RUST.md section 3.1.
+      - name: Refinement check (exhaustive search, bounded alphabet) and restart equivalence
+        run: |
+          SIGIL_BFS_NO_LATER=1 cargo test --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test refinement_bfs
+          cargo test --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test restart_equivalence
       - name: Golden vectors still match the Python reference
         run: PYTHONPATH=. python rust/sigil-witness/tests/gen_vectors.py | cmp - rust/sigil-witness/tests/vectors.json
       - name: Interop (Python wallet against Rust witness processes)
         run: python bench/interop.py
+
+  # Real macOS, kept small: the durability code paths that are only mocked on Linux (F_FULLFSYNC for
+  # files and directories, PRAGMA fullfsync, std's File::sync_all/sync_data on Darwin). Production
+  # witnesses are Linux only (docs/OPERATOR_TESTNET.md); this job checks that the Darwin branches work
+  # on a Mac. docs/VERIFICATION.md section 4d.
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+      - name: Python store and durability tests (real Darwin primitives)
+        run: >
+          python -m unittest -v
+          tests.test_durability_darwin
+          tests.test_durability_platform.JournalMode
+          tests.test_durability_platform.Darwin
+          tests.test_durability
+          tests.test_store_full
+          tests.test_tls_names.ServerNameTable
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+      - name: Rust store and flush tests
+        run: >
+          cargo test --release --locked --manifest-path rust/Cargo.toml -p sigil-witness
+          --test durability --test file_flush --test init_store --test legacy_store
+          --test tls_names
 
   integration:
     runs-on: ubuntu-latest

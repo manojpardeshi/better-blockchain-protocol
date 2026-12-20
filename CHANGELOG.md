@@ -5,7 +5,78 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+- **WIRE CHANGE (additive): the stamp desk's advertisement is signed by its witness (WIRE.md "Signed advertisement", PAID_STAMPS 15.1).**
+  `GET /v0/info` carries `desk_auth: {issued, expires, sig}`: the witness key's signature (domain `desk-advert`) over the witness,
+  constellation, version, stamp public key, desk advertisement and a 300 s validity, signed afresh on every call by both the Python
+  and the Rust witness (golden vectors regenerated: a new `desk_advert` section, the others unchanged). The buyer
+  (`buy-stamps`, `Buyer.advert_problem`) refuses a signature that does not verify, a witness the charter does not name, a replay past
+  `expires`, and a stripped signature over plain http from a non-loopback address; an unsigned advertisement (an older witness) is taken
+  only over https, on loopback, or with the new `--allow-unsigned-desk`. No charter change. Old buyers ignore the field. Operators:
+  upgrade witnesses before buyers that use plain http across a network.
+- **WIRE CHANGE (additive): refunds (`POST /v0/desk/refund`, `sigil.cli refund-stamps`, PAID_STAMPS 15.2).** A paid, undelivered purchase, or
+  a payment shown after `expires + pay_grace`, is paid back to a fresh address of the payer's, exactly once and never together with
+  the stamps (`paid` to `refunding` to `refunded`, bound durably; a delivered purchase never refunds; a refunded one never signs).
+  Written ahead and finished by `recover()` after a crash; every refund crash point is swept. Desk database schema 2 (upgraded in
+  place; an older desk refuses it). A dead or dishonest desk still keeps the money (PAID_STAMPS 15.4).
+- **WIRE CHANGE (additive): a desk payment commits to its orders' blinded values** (transition memo `desk-orders:<digest>`, `commitments` in
+  `purchase` and `refund`), so a purchase seen on a plain-http wire cannot be sold again with an attacker's values (PAID_STAMPS 15.5).
+  Payments without the memo (older buyers) are accepted as before.
+- A real `macos-latest` CI job runs the durability primitives unmocked (`tests/test_durability_darwin.py`, `rust/sigil-witness/tests/file_flush.rs`) and the
+  store tests of both languages. It has not run yet: no macOS was available when it was written.
+- Mutants `advert1` to `advert3`, `commit1`, `refund1` to `refund3` in `tests/mutants.py`.
+
+### Fixed
+- **TLS host names agree in Python and Rust** (WIRE.md "Client verification"): the URL host must be ASCII (an IDN is written as its A-label; no
+  IDNA mapping, whose tables differ between stacks), and one trailing dot is the root label and is dropped before verification (RFC 1034);
+  `https://w.example.` now verifies in both stacks, a U-label host is refused by both (and by `split_member_url` and the Rust probe-URL validator).
+  The two `expect_py`/`expect_rust` overrides of `tests/tls_name_cases.json` are gone; 6 rows and a name-normalisation table, run by both suites, were added.
+  A Python buyer or client given a non-ASCII host URL that used to work (IDNA-encoded) must now use `xn--`.
+
+### Verification
+- **Rust witness proofs.** `tests/refinement_bfs.rs` compiles again (the model's `Record.settled` and `Loaded`'s new fields) and
+  passes: the variant without the one-second-later SPEND (150 ops) reaches the same fixpoint as before, 521 states and 78,150
+  transitions, and now runs in CI (`test.yml`, `rust` job, with `restart_equivalence`); the 171-op variant (6,067 states) is the
+  new nightly `bfs` job. No divergence was found. Its comments no longer claim that the record `log` is write-only (STATUS
+  evidence and the contested RELEASE read it). New Kani harnesses (13 of 24 complete, was 5 of 16; 11 still do not): the rules
+  behind the contested RELEASE and the lone-survivor binding are checked against the TLA+ guards on the shipped functions, which
+  were extracted unchanged from `release_inner`, `sealed_candidate` and `lone_survivor` (`after_kills`, `skip_own_votes`,
+  `abstains_at`, `votes_not_above`, `lone_top`), as are the clock leaves of locks (`time_after`, `time_before`). The
+  whole-evaluator lock, `votes_of_seal` and parser harnesses were re-tried with stubs and tighter bounds and still do not finish
+  (VERIFY_RUST §2). STATUS with a generation is checked at every step of the exhaustive search (entries never fabricated,
+  capped, only for what the record reports). Under `cfg(kani)` only, `json::Parser::err` omits the byte position from its
+  message; no other production behaviour changed.
+
 ### Changed
+- **Evidence by default through the charter; release records across charter changes; standby STATUS evidence; a proof of the wallet guard.**
+  *Charter flag (additive, SPEC §3.7, §4 rule 3b, WIRE.md).* A charter body may carry `"evidence": true`: a declaration that every
+  member serves STATUS evidence. A wallet then sets aside evidence-less reports of that home under rule 3a's count with no
+  local setting (`cli evidence --require` remains and is now only for homes whose charter lacks the flag). A body without the
+  key hashes exactly as before and an older build ignores it, so old charters, old wallets and old witnesses keep today's
+  behaviour; an older witness also refuses FREEZE for the version that introduces the flag (its body is not one it knows).
+  `/v0/info` announces `features: ["checkpoint", "evidence"]`; `RemoteNetwork.rotate`/`succeed` carry the flag over (or set/drop it,
+  `evidence=True/False`) and refuse if a new member does not announce the feature; `witnessd genesis --evidence` (Python and Rust).
+  The wallet can no longer turn the posture on for a home that nobody upgraded, which removes the holder's "enabled too early"
+  error mode; it does **not** prove the claim: a charter that declares evidence of a home with an honest un-upgraded member
+  still lets that member's live binding be set aside (split votes, never two seals), which SPEC §4 rule 3b "What remains" (b)
+  states. Golden vectors regenerated (`evidence` script: FREEZE with the flag, without it, with malformed flags; standby STATUS
+  steps), 2 real-daemon tests (`tests/integration/test_evidence_charter.py`: Rust and Python `genesis --evidence` agree; a mixed
+  flagged home pays and rotates with the flag).
+  *Release records survive a rotation or succession (SPEC §4 rule 3a).* The record names the charter hash at release; it now
+  counts under that charter or any later version of the same constellation (it must be in the home's chain). A binding the new
+  members inherited by ADOPT from one faulty old member shows in their own reports and is counted, so the "at most f" count
+  decides: a lone late report after a rotation is set aside, a binding that all honest new members hold blocks. Changed test:
+  `tests/test_byzantine_late_vote.py::StillBlocks.test_a_release_made_under_an_earlier_charter_does_not_count` asserted the old
+  behaviour and is replaced by two tests (a lone report is set aside; an inherited binding blocks).
+  *Standby STATUS evidence (WIRE.md, SPEC §5.3).* `POST /v0/status` of a standby member takes `gen` and returns `auths` for its
+  mirrored bindings at that generation (Python and Rust); the wallet ignores a standby claim of the pledged binding whose
+  authorisation does not verify (a faulty member) and still treats a claim with valid or no evidence as a hold.
+  *f reports plus one silent member still blocks: inherent.* The silent member may be the honest holder of a transition that
+  sealed with the reporters; `MC_wallet_guard_silent_mutant` and `MC_walletp_silent_mutant` show a count that ignores silence signs
+  over a sealed transition. Nothing was weakened.
+  *Proof.* `formal/SigilWalletProofs.tla` (TLAPS, 324 obligations, `SIGIL_WALLET_PROOF=1 formal/check.sh`, CI job `wallet-proof`)
+  proves `GuardSound`, `GuardNoLive` and `UnpledgeSound` for every n and f under stated assumptions, also with ADOPT; TLC instances
+  and four guard mutants in `MC_walletp*.cfg`.
 - **WIRE CHANGE (additive): STATUS returns the authorisation behind a binding or vote (SPEC §4 rule 3b, §5.3, WIRE.md).**
   `POST /v0/status` takes an optional `gen` and then also returns `auths: [{gen, tid, auth}]` (at most 4, `auth` = the stored
   `{home, lock, salt, unlock, header}` of the `bind` log entry, byte for byte); without `gen` the reply is unchanged, and a

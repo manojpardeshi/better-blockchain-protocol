@@ -280,14 +280,13 @@
   {
    "id": "trailing_dot_host",
    "host": "good.example.",
-   "expect": "reject",
+   "expect": "accept",
    "cert": {
     "dns": [
      "good.example"
     ]
    },
-   "note": "absolute name in the URL: Python refuses (fail closed), Rust strips the dot and matches the same name",
-   "expect_rust": "accept"
+   "note": "absolute name in the URL: the root label is dropped before verification (RFC 1034 3.1), both stacks accept"
   },
   {
    "id": "trailing_dot_san",
@@ -386,8 +385,7 @@
      "xn--bcher-kva.example"
     ]
    },
-   "note": "U-label in the URL: Python IDNA-encodes it and matches the A-label SAN; Rust refuses the name (fail closed)",
-   "expect_py": "accept"
+   "note": "U-label in the URL: refused by both stacks (A-labels only; IDNA mapping tables differ between stacks)"
   },
   {
    "id": "idn_alabel",
@@ -580,6 +578,149 @@
     "chain": "trust_leaf"
    },
    "note": "the CA file holds the leaf; the server presents it with the real root missing; a lone leaf is not a trust anchor in either stack (Python: VERIFY_X509_PARTIAL_CHAIN is cleared)"
+  },
+  {
+   "id": "trailing_dot_ip",
+   "host": "127.0.0.1.",
+   "expect": "reject",
+   "cert": {
+    "ip": [
+     "127.0.0.1"
+    ]
+   },
+   "note": "dotted-quad with a trailing dot is not an address and is refused, not stripped"
+  },
+  {
+   "id": "double_trailing_dot",
+   "host": "good.example..",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "two dots: malformed"
+  },
+  {
+   "id": "trailing_dot_wildcard",
+   "host": "a.good.example.",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "*.good.example"
+    ]
+   },
+   "note": "absolute name against a wildcard SAN"
+  },
+  {
+   "id": "trailing_dot_wrong_host",
+   "host": "evil.example.",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "the dot does not make another name match"
+  },
+  {
+   "id": "idn_eszett_host",
+   "host": "stra\u00dfe.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "strasse.example"
+    ]
+   },
+   "note": "IDNA 2003 maps the sharp s to ss; no mapping is done, so no match"
+  },
+  {
+   "id": "idn_fullwidth_host",
+   "host": "good\uff0eexample",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "ideographic/fullwidth full stop is not a dot: refused"
   }
- ]
+ ],
+ "server_names": {
+  "comment": "host (URL text, no brackets) -> the name the handshake verifies, or null when refused. Twin tests: tests/test_tls_names.py (sigil.server.tls_server_name), rust/sigil-witness/tests/tls_names.rs (client::tls_server_name).",
+  "cases": [
+   [
+    "good.example",
+    "good.example"
+   ],
+   [
+    "good.example.",
+    "good.example"
+   ],
+   [
+    "good.example..",
+    null
+   ],
+   [
+    ".",
+    null
+   ],
+   [
+    "",
+    ""
+   ],
+   [
+    "127.0.0.1",
+    "127.0.0.1"
+   ],
+   [
+    "127.0.0.1.",
+    null
+   ],
+   [
+    "::1",
+    "::1"
+   ],
+   [
+    "xn--bcher-kva.example",
+    "xn--bcher-kva.example"
+   ],
+   [
+    "xn--bcher-kva.example.",
+    "xn--bcher-kva.example"
+   ],
+   [
+    "b\u00fccher.example",
+    null
+   ],
+   [
+    "b\u00fccher.example.",
+    null
+   ],
+   [
+    "stra\u00dfe.example",
+    null
+   ],
+   [
+    "good\uff0eexample",
+    null
+   ],
+   [
+    "\u0431\u0443\u043a\u0432\u0430.example",
+    null
+   ],
+   [
+    "Good.Example.",
+    "Good.Example"
+   ],
+   [
+    "a.b.c.",
+    "a.b.c"
+   ],
+   [
+    "localhost.",
+    "localhost"
+   ]
+  ]
+ }
 }

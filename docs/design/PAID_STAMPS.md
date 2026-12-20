@@ -68,12 +68,12 @@ value and gains no validator.
 | T1 | Free stamps: anyone obtains unlimited stamps | Yes (section 1) | `sell_stamp` becomes an operator-authenticated call; only the desk (holding a scoped token) calls it. Residual: the **starter allowance** (section 7) is deliberately free and bounded. |
 | T2 | Replay of one payment for several batches | n/a | A quote has a fresh one-time address (`Wallet.address`). The desk's wallet refuses a second receipt of the same sigil ("address already used"), and a payment to quote A cannot be presented under quote B because the parcel's sigil must equal B's. One payment buys exactly one quote, once. |
 | T3 | Payer reuses one purchase id with different blinded values after paying | n/a | Binding rule: the first accepted `(purchase_id, blinded list)` wins; a different list gets `conflict`. |
-| T4 | Desk takes payment and does not deliver | n/a | Not preventable by protocol. Mitigations: purchase is idempotent and resumable (section 5); quote is signed by the desk key, so the payer holds signed evidence that the desk quoted a price for that address; reputation and the operator's accountability. A refund is a manual payment from the desk wallet. |
+| T4 | Desk takes payment and does not deliver | n/a | Not preventable by protocol. Mitigations: purchase is idempotent and resumable (section 5); quote is signed by the desk key, so the payer holds signed evidence that the desk quoted a price for that address; reputation and the operator's accountability. **A live desk refunds a paid, undelivered purchase on request, once, never together with the stamps (section 15.2); a dead or dishonest desk still keeps the money (15.4).** |
 | T5 | Desk and witness collude | n/a | They are the same operator, so this is **in-scope trust**: the operator can already refuse service or log everything the witness sees. The design keeps the witness blind to value; the desk (not the witness) sees payments. See linkability, section 6. |
 | T6 | Desk compromise: signs unlimited stamps | n/a | The desk holds only a token scoped to `sell_stamp` (section 8, "scoped token"), not the full admin token, which also authorises irreversible FREEZE/ADOPT. A stolen desk token still yields free stamps; it cannot rotate or freeze the witness. |
 | T7 | Payer pays, then the coin turns out unspent-elsewhere / forged history | n/a | Desk uses ordinary holder-side validation (`Wallet.receive`), including the "unspent" STATUS quorum check, and deep confirmation (section 5, step 4). The parcel is locked to a fresh desk key, so after receipt the payer cannot spend it. |
 | T8 | Resource exhaustion of the desk (huge dossiers, many quotes, replays) | n/a | Body cap, dossier limits (V1_SCOPE 5.1), quote cap per client and in total, rate limit per client (`ratelimit.RateLimiter`), starter quota per client. |
-| T9 | Lying advertisement: fake desk URL or price | n/a | The desk URL comes from `/v0/info` of the witness. The client takes the stamp **public key from the witness**, never from the desk, and verifies each unblinded stamp against it (`stamps.verify_stamp`). A fake desk can only take payment, not forge stamps. The quote is signed by the advertised `desk.pk`. |
+| T9 | Lying advertisement: fake desk URL or price | n/a | The desk URL comes from `/v0/info` of the witness. The client takes the stamp **public key from the witness**, never from the desk, and verifies each unblinded stamp against it (`stamps.verify_stamp`). A fake desk can only take payment, not forge stamps. The quote is signed by the advertised `desk.pk`. **The advertisement itself is now signed by the witness key (section 15.1)**, so a path attacker on plain http can no longer swap the desk, its key, its price or the stamp key; before this the swap was an open residual. |
 | T10 | Lost response: money paid, signatures not received | n/a | Idempotent purchase (section 5); the client persists serials and blinding factors **before** sending. |
 | T11 | Stamp consumed by a lost SPEND | Yes | Unchanged; documented (V1_SCOPE section 4). |
 
@@ -271,7 +271,8 @@ Rules (what the desk must persist **before** replying):
   spend, and a late desk would be the buyer's loss); *prove the seal time to the
   desk* (a transition carries no trusted time, so the desk could not check it).
   After `expires + pay_grace` the desk refuses with `quote expired` and the buyer
-  keeps the order, flagged `stuck`, as evidence for a manual refund (open question 5).
+  keeps the order, flagged `stuck`; `refund-stamps` can still have the desk take that late payment and
+  give it back (section 15.2), if the desk still holds the quote (the row is kept 24 h).
 * **Pruning.** `quoted` rows past `expires` and unpaid are deleted after 24 h;
   `delivered` rows are kept for `retention` (default 30 days) so that late
   retries still return the same signatures.
@@ -563,7 +564,7 @@ one batch (at most `max_batch` stamps) at one desk; a desk gets several orders w
 | quotes with different `expires` | a quote with under 60 s left is left out; the others are paid |
 | the payment is final, some desks are down or refuse | each order stays `paid` with its output; `--resume` retries each independently, as often as needed, until the desk's grace period ends |
 | a desk saw the payment only after its quote expired | honoured until `expires + pay_grace` (section 5) |
-| after `expires + pay_grace` | refused; the order is kept, `stuck`; the coin is at the desk's address: manual refund |
+| after `expires + pay_grace` | `purchase` is refused; the order is kept, `stuck`; the coin is at the desk's address: `refund-stamps` (section 15.2) has the desk take the payment and return it, while it still holds the quote (24 h) |
 | a desk changes its price after quoting | the quote (signed, stored at the desk) stands; price changes affect only new quotes |
 | one output of the payment is invalid (underpaid, wrong lock) | that desk refuses with `payment does not match the quote` and takes nothing; the other desks are unaffected; the short output stays at that desk's address |
 | the buyer dies after saving the intent, before or during the seal | resumed from the wallet: reseal or settle the recorded transaction; never a second payment |
@@ -610,7 +611,7 @@ history with the old state, which is harmless: a state never names a transaction
 | a desk wallet write cut between its files, or any database write | whatever the last completed write left | as the step before it | recoverable |
 
 Outside the contract: a payment first shown after `expires + pay_grace` is refused (the order is kept, `stuck`); a desk
-that never comes back keeps the money (no refund path); the library path (`buy_stamps` with a caller's own `save`)
+that never comes back keeps the money (a refund needs a live, honest desk, section 15.4); the library path (`buy_stamps` with a caller's own `save`)
 is only as durable as that `save`.
 
 `tests/test_stamp_crash_sweep.py` turns every row into a test: the real `sigil.cli buy-stamps` against real desk
@@ -801,8 +802,9 @@ Rust-dependent ones under `tests/integration/` using the existing
    **Measured (section 14.5):** a payment with 1 000 hops of history costs the desk
    62 ms to refuse and 121 ms of CPU to accept, against 2 ms and 7 ms at one hop;
    the amplification is about 1:1 per hop the attacker has to build.
-5. **(Refunds.)** A paid, undeliverable purchase (witness dead for good) has no
-   protocol refund. Recommendation: document it and refund manually.
+5. **(Refunds.)** *Answered by section 15:* a paid, undeliverable purchase is refunded by the desk
+   on request, exactly once, never together with its stamps. A dishonest or dead desk still keeps the money
+   (15.4).
 6. **(Price unit and denomination.)** Price is per stamp in one asset chosen by
    the operator; which asset a real deployment uses is a product and legal
    decision (RELEASE_GATES B4).
@@ -856,8 +858,8 @@ completed while implementing it.
   (`--tls --stamps --bonds`, seed 1) ended with a paid order unfinished after the faults stopped; it did not
   recur in 3 reruns and 15 earlier runs, nor in 28 runs on this head, and its cause is **not known** (docs/VERIFICATION.md section 4c). The chaos
   violation now records where an order stopped, so a recurrence can be read.
-* **Not done.** No refund path: a payment refused after the grace period, or to a desk
-  that is gone, is returned by the operator by hand (section 12, question 5). The
+* **Not done.** A payment to a desk that is gone for good, or to a dishonest one, cannot be recovered
+  (section 15.4); a refund from a live desk is implemented (section 15). The
   buyer does not prove to a desk when it sealed (no trusted time in a transition).
   Section 6, item 4 stands: the desks of one constellation learn that the same payer
   bought from each of them, and each other's price and amount.
@@ -1063,3 +1065,137 @@ signing times, durable bytes per input, orders, desk and buyer times.
 **Not measured:** target hardware; real networks; concurrent buyers against one desk; a desk
 with 10 000 open quotes; a witness under a mix of honest and attack traffic at once.
 
+## 15. Signed advertisements and refunds
+
+Two residuals of the first implementation, closed as far as the design allows. Both are code in `sigil/advert.py`,
+`sigil/desk.py` and `sigil/stampdesk_client.py`; the wire is in docs/WIRE.md "Stamp desk".
+
+### 15.1 The witness signs the advertisement
+
+**The gap.** A buyer learns the desk's URL, key, price and batch size and the witness's stamp key from `GET /v0/info`.
+Over https that is as authentic as the witness's certificate; over plain http a path attacker could replace
+the advertisement and be paid for stamps that never come (T9).
+
+**The authority.** The *witness key*: the charter names it, a buyer already trusts it for votes, and the desk and
+the witness are one operator (T5), so nothing new is trusted and no charter change is needed (a charter-listed
+desk key would have needed a charter format change; a directory-listed key would have moved the trust to a file
+the buyer must obtain out of band). `info.desk_auth = {issued, expires, sig}` is the witness's Ed25519 signature,
+domain `desk-advert`, over `{witness, constellation, version, stamps, desk, issued, expires}`. It covers the
+**stamp public key** too, which was just as swappable. Both witnesses (Python, Rust) sign afresh on every `/v0/info`
+(one signature, a few tens of microseconds); `tests/vectors.json` pins the signed bytes for both.
+
+**Buyer rules** (`Buyer.advert_problem`):
+
+* a `desk_auth` that is present must verify under the witness's key against exactly the advertisement and stamp key
+  in the same reply, the witness must be a member of its constellation's current charter, and `issued - 120 s <= now
+  < expires` with `expires - issued <= 3600 s` (the witness signs 300 s). A bad signature is **never** excused, so a
+  forged or replayed advertisement cannot be downgraded to "unsigned"; a `desk_auth` of any other shape is a bad one;
+* the signature is read afresh at every run (`RemoteWitness.refresh_desk`): a cached one would expire;
+* an advertisement with no `desk_auth` (a witness from before this change) is taken **only** over https, on loopback,
+  or with `--allow-unsigned-desk`. On plain http from a non-loopback address a path attacker could just strip the
+  signature, so it is refused with a message that names the remedies;
+* the checks are per witness: one witness's bad advertisement skips that witness (an error with `paid: false`) and the
+  others are bought from as usual; one witness's advertisement shown as another's fails (the signature names the witness).
+
+**Not downgrade-proof by a ratchet.** The wallet keeps no memory of "this witness used to sign". It does not need it
+on the rule above, because the only unsigned adverts it ever takes are ones no network attacker can have written
+(https, loopback) or ones the operator accepted by flag. A buyer using `--allow-unsigned-desk` is as exposed as before.
+
+**What a replay can still do.** An attacker who captured an advertisement can show it for at most 300 s (the window).
+During it the buyer sees a desk that *was* the witness's own desk; if the operator rotated the desk key in the last five
+minutes because the old one was stolen, a buyer in that window can still be sent to the old desk. The quote is
+still signed by that old desk key, so the buyer learns nothing new, but it can lose that payment. A nonce in the
+request would close it (a query parameter both daemons would have to bind); not done, for the cost of changing every
+`/v0/info` client for a five-minute window.
+
+**What it does not do.** The witness's own key signs, so a dishonest operator can advertise a dishonest desk (T5: in
+scope trust). The quote does not bind the blinded values: an on-path attacker on plain http *between buyer and desk*
+can still front-run a purchase (use https). The chaos harness and any tool that reads `/v0/info` are unaffected:
+`desk_auth` is a new key.
+
+Tests: `tests/test_desk_advert.py` (a man in the middle proxy that rewrites `/v0/info`: swapped desk, swapped stamp key,
+lengthened validity, a stranger's signature, another witness's advertisement, malformed `desk_auth`, a witness the charter
+does not name, an expired replay, a future date, an over-long validity, stripped signatures); the four-witness mixed
+Rust and Python flow of `tests/integration/test_stamp_desk.py` (the Python buyer verifies the Rust signature); the mutants
+`advert1`..`advert3` of `tests/mutants.py`.
+
+### 15.2 Refunds
+
+**What was guaranteed already.** A purchase is idempotent on the buyer's `purchase_id` and survives a kill of the desk
+at every crash point (`tests/test_stamp_crash_sweep.py`, section 9.1): `paid` is resumable to `delivered`, signatures are
+deterministic so a re-delivery returns the same ones, and nothing is charged twice. What it did not give is a way out when
+the desk **cannot or will not** deliver (the witness is gone for good, the signing key is retired, the payment was shown
+after `expires + pay_grace`).
+
+**Design.** `POST /v0/desk/refund {purchase_id, blinded, address, payment?}`; the desk answers with a payment
+`{purchase_id, refund: {dossier, refs}}` of the same amount to `address` (a fresh one-time address of the payer's at a
+constellation the desk trusts). The state machine gains `refunding` and `refunded` (database schema 2):
+
+* Only a purchase **the desk holds the payment of and has not delivered** is refunded: `paid`, or a `quoted` one whose
+  `payment` the payer shows (the late payment, which is taken into custody exactly like any payment, only without the
+  expiry check, and then returned). A `delivered` purchase is refused (the signatures are re-sent by repeating the
+  purchase); an unpaid one has nothing to refund.
+* **One payment, stamps or money, never both.** Binding the refund address (`paid` to `refunding`) is one durable
+  transaction, and from then on `purchase` refuses (`refunded`): nothing is signed after it. The reverse holds too:
+  `delivered` never refunds. In `paid` no signature has left the desk (it commits `delivered` before it replies, and a
+  crash after signing, `after_sign`, discards the signatures), so the payer holds nothing yet to double-claim with.
+* **Who may ask.** The requester must present the `blinded` list the purchase is bound to (a bearer fact of the buyer; an
+  attacker on plain http could read it: use https, as for everything else the desk says). The first address bound is the
+  only one the refund ever goes to; the same request repeated returns the same payment, another address is `conflict`.
+* **Crash safety.** The refund is an ordinary payment of the desk wallet, written ahead: its record (in
+  `wallet.stamp_orders["refund:<purchase_id>"]`, so it commits with the wallet's pledge) is saved before any witness sees
+  the transition; `recover()` at start finishes every `refunding` row without the payer; an interrupted seal is resumed
+  by the same status check the buyer uses (`reseal`, settled, or dead and redone). `REFUND_CRASH_POINTS` are swept in
+  `tests/test_desk_refund.py`: a crash at each leaves the payer paid back exactly once and the purchase unable to sign.
+* **Stamp blindness.** Nothing new reaches the desk: the refund request carries the blinded values the purchase already
+  carried and an address; the desk learns no serial. The refund payment is a coin the desk spends, so the payer's
+  linkability to the desk (section 6) is unchanged.
+* **The buyer.** `sigil.cli refund-stamps CID [--purchase-id ID]` (`stampdesk_client.refund_stamps`) refunds every
+  paid, undelivered order. The refund address is recorded in the order before the request leaves, so a lost reply is
+  repeated with the same address; the refund is deep-confirmed like any payment; the order ends `done` with `refunded: true`.
+  A later `buy-stamps --top-up` buys what is missing.
+
+### 15.3 A non-delivery proof
+
+A verifiable proof that a desk *did not deliver* is **not possible** and is not built: non-delivery is a negative, and a desk
+that is silent produces nothing to check. What the payer does hold is the converse, the desk-signed quote (the desk quoted
+this price for this address, section 4.2) and the sealed payment to that address (the witnesses of the payment's home
+attest it), which together prove *that the desk was paid*. That is evidence for an operator, a reputation system or a
+court, not something the protocol can act on.
+
+### 15.4 What a dishonest desk can still do
+
+* Take the payment and never answer, refuse the refund, or answer the refund with an error forever: the money is gone. Nothing
+  in the protocol can make a desk pay (the coin is locked to a key only the desk holds), only make an honest one able to.
+* Deliver stamps that do not verify (the buyer sees this and keeps the order, and can ask for a refund), or deliver and
+  deny it (the signatures come back identical if the buyer repeats the purchase).
+* Delete a purchase row (retention: delivered rows after 30 days, refunded rows after 30 days) and then say "unknown
+  purchase": a buyer that comes back after the retention without stamps or refund loses the money. The buyer cannot
+  prove it was owed.
+* Refund to its own address if asked the first time with the wrong address: the address is the payer's choice, signed by
+  nothing; whoever learns `purchase_id` and the blinded list first (a path attacker on plain http) can name the address.
+* A payment to a quote the desk has forgotten (unpaid quotes are forgotten after 24 h; the key goes with the row) is lost.
+* A desk that is down for longer than the buyer's patience, then restarts: it recovers every purchase and every bound
+  refund from its files (sections 5 and 9.1).
+
+### 15.5 The payment commits to the blinded values (front-running)
+
+**The gap.** The quote did not bind the blinded values (threat model: "front-run"): whoever saw the purchase
+on an unauthenticated wire could send the same payment to the desk first with blinded values of their own, and be sold
+the stamps the buyer paid for; the buyer's own purchase then got `conflict`.
+
+**Fix (additive).** The buyer puts a **memo** in the payment transition: `desk-orders:` + `digest("desk-orders",
+commitments)`, where `commitments` lists, in output order, `digest("desk-blinded", blinded)` of every order the
+transition pays (the same value the desk binds, section 5). A purchase sends `commitments` next to `blinded`. The desk
+checks, before it binds anything, that the memo equals the digest of `commitments` and that `commitments[i]` is this
+order's own, `i` being the output it was shown. Anyone replaying the payment with other blinded values fails one of the two,
+and the memo cannot be changed without changing the transition's id, which the witnesses sealed. The refund request carries
+the same field (a late payment is taken through the same check). The commitments are hashes of blinded values (uniformly
+random-looking numbers): each desk learns the other orders' hashes and their count, and it already learned that the
+same payer bought from them (section 6).
+
+**Downgrade.** A payment with no such memo (a buyer from before this change) is accepted as it always was, so it stays
+front-runnable on plain http. A desk cannot require the memo without refusing those buyers; there is no `--require` switch
+yet. A buyer of this version always sets it. Over https the desk and buyer channel is authentic and the attack needs
+the wire. Tests: `tests/test_desk_commit.py` (every variant of the attacker's request is refused, the buyer's goes
+through; mutant `commit1`).

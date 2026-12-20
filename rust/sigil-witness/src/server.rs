@@ -661,7 +661,7 @@ async fn sb_call(
             (Err(r), _) | (_, Err(r)) => Err(r),
         },
         "gossip" => blocking(move || s.gossip(&body)).await,
-        "status" => field(&body, "sigil").map(|x| s.status(x)),
+        "status" => field(&body, "sigil").map(|x| s.status_at(x, body.get("gen"))),
         "settled" => Ok((Ok(s.settled_records()), 0)),
         "standby" => {
             let checked = field(&body, "constellation")

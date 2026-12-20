@@ -38,7 +38,8 @@ use crate::proofs::{proves_dead, verify_heartbeat};
 use crate::store::{charter_entries, charter_entry, restore_charters, Entry, Loaded, Store};
 use crate::witness::checkpoint_for;
 use crate::witness::{
-    authorises, classify_evidence, Clock, Error, Outcome, MAX_AUTH_BYTES, MAX_GEN, MAX_PROOF_BYTES,
+    authorises, bind_key, classify_evidence, Clock, Error, Outcome, MAX_AUTH_BYTES, MAX_GEN,
+    MAX_PROOF_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
 };
 
 /// Distinct transitions a member mirrors per (sigil, generation) (`succession.MAX_MIRROR_TIDS`).
@@ -148,7 +149,8 @@ pub(crate) fn well_formed_body(b: &Json) -> bool {
     for (k, v) in m {
         let ok = KEYS.contains(&k.as_str())
             || (k == "successor" && Successor::parse(v).is_ok())
-            || (k == "checkpoint" && crate::charter::is_hash(v));
+            || (k == "checkpoint" && crate::charter::is_hash(v))
+            || (k == "evidence" && matches!(v, Json::Bool(true)));
         if !ok {
             return false;
         }
@@ -848,9 +850,29 @@ impl Standby {
     /// see a binding a successor would inherit before it concludes an expired pledge bound
     /// nothing (SPEC §4 rule 3).
     pub fn status(&self, sigil: &Json) -> Outcome {
+        self.status_at(sigil, None)
+    }
+
+    /// STATUS with an optional `gen` (SPEC §5.3): the reply also carries `auths`, the owner
+    /// authorisation behind each mirrored binding at `gen` (`{gen, tid, auth}`, at most
+    /// [`MAX_STATUS_AUTHS`], among the first [`MAX_STATUS_SCAN`] `bind` entries of the sigil's
+    /// mirror log). `Standby.status`.
+    pub fn status_at(&self, sigil: &Json, gen: Option<&Json>) -> Outcome {
         if matches!(sigil, Json::Arr(_) | Json::Obj(_)) {
             return (Err(Error::BadRequest("unhashable sigil".into())), 0);
         }
+        let gen = match gen {
+            None | Some(Json::Null) => None,
+            Some(Json::Int(g)) if (0..(1i128 << 62)).contains(g) => Some(*g),
+            Some(_) => {
+                return (
+                    Err(Error::BadRequest(
+                        "gen must be an integer below 2**62".into(),
+                    )),
+                    0,
+                )
+            }
+        };
         let st = self.state.lock().expect("state lock");
         let mut binds: Vec<(i128, String)> = sigil
             .as_str()
@@ -858,15 +880,57 @@ impl Standby {
             .map(|b| b.iter().cloned().collect())
             .unwrap_or_default();
         binds.sort();
-        let out = obj([(
+        let mut out = obj([(
             "bindings",
             Json::Arr(
                 binds
-                    .into_iter()
-                    .map(|(g, t)| Json::Arr(vec![Json::Int(g), Json::str(&t)]))
+                    .iter()
+                    .map(|(g, t)| Json::Arr(vec![Json::Int(*g), Json::str(t)]))
                     .collect(),
             ),
         )]);
+        if let (Some(g), Some(s)) = (gen, sigil.as_str()) {
+            let wanted: Vec<&(i128, String)> = binds.iter().filter(|(bg, _)| *bg == g).collect();
+            let mut found: Vec<Option<&Json>> = vec![None; wanted.len()];
+            let mut scanned = 0;
+            for e in st.mirror.get(s).map(Vec::as_slice).unwrap_or(&[]) {
+                if scanned >= MAX_STATUS_SCAN || found.iter().all(Option::is_some) {
+                    break;
+                }
+                if e.get("kind").and_then(Json::as_str) != Some("bind") {
+                    continue;
+                }
+                scanned += 1;
+                if let Some((bg, bt)) = bind_key(s, e) {
+                    if let Some(i) = wanted.iter().position(|(wg, wt)| *wg == bg && *wt == bt) {
+                        if found[i].is_none() {
+                            found[i] = e.get("auth");
+                        }
+                    }
+                }
+            }
+            let auths: Vec<Json> = wanted
+                .iter()
+                .zip(found)
+                .filter_map(|((wg, wt), a)| {
+                    a.map(|a| {
+                        obj([
+                            ("gen", Json::Int(*wg)),
+                            ("tid", Json::str(wt)),
+                            ("auth", a.clone()),
+                        ])
+                    })
+                })
+                .take(MAX_STATUS_AUTHS)
+                .collect();
+            if let Json::Obj(m) = &mut out {
+                m.insert("auths".to_string(), Json::Arr(auths));
+            }
+        } else if gen.is_some() {
+            if let Json::Obj(m) = &mut out {
+                m.insert("auths".to_string(), Json::Arr(vec![]));
+            }
+        }
         let seq = self.store.last_submitted();
         (Ok(out), seq)
     }
@@ -896,7 +960,10 @@ impl Standby {
             ("dead", Json::Bool(self.dead_locked(&st))),
             ("frozen", Json::Bool(false)),
             ("stamps", Json::Null),
-            ("features", Json::Arr(vec![Json::str("checkpoint")])),
+            (
+                "features",
+                Json::Arr(vec![Json::str("checkpoint"), Json::str("evidence")]),
+            ),
         ])
     }
 }

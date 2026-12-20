@@ -22,6 +22,7 @@ listener; the clients verify server certificates (system trust, or ``cafile``) a
 have no option to skip that.
 """
 
+import ipaddress
 import hmac
 import http.client
 import json
@@ -32,7 +33,9 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .charter import Registry, charter_body, charter_hash, checkpoint_hash, quorum, successor_clause
+from .advert import ADVERT_TTL, check_advert, sign_advert
+from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quorum, serves_evidence,
+                      successor_clause)
 from .crypto import verify
 from .encoding import ADMIN_DEPTH, MAX_DEPTH, portable
 from .gossip import GossipStore
@@ -48,7 +51,7 @@ MAX_RESPONSE = 16 << 20   # largest gossip snapshot a client reads from one witn
 # Protocol features a daemon announces in /v0/info. "checkpoint": it understands charter
 # checkpoints (SPEC §5.7); a driver puts a checkpoint in a charter only if every member that
 # must adopt or stand by for it announces this, since an older version would ignore the set.
-FEATURES = ["checkpoint"]
+FEATURES = ["checkpoint", "evidence"]
 # ``sell_stamp`` is an operator call too (docs/WIRE.md "Stamps are sold through a desk"): it is
 # the only one a scoped ``stamp_token`` authorises, so the stamp desk never holds a token that
 # can also freeze or adopt.
@@ -97,6 +100,39 @@ def tls_client_context(cafile: str | None = None) -> ssl.SSLContext:
     return ctx
 
 
+def tls_server_name(host: str) -> str:
+    """The name a client's TLS handshake verifies for URL host ``host`` (text, no brackets).
+
+    One rule, the same in the Rust prober (``client::tls_server_name``), pinned by
+    ``tests/tls_name_cases.json``:
+
+    * **A-labels only.** A host with a non-ASCII character is refused. RFC 6125 / 9525 compare
+      A-labels; mapping a U-label to one is IDNA, and the two stacks' tables differ (Python's built-in
+      codec is IDNA 2003, which turns ``stra\u00dfe`` into ``strasse``), so a mapping would let one stack
+      accept a name the other refuses. A Sigil URL is machine configuration: write ``xn--...``.
+    * **One trailing dot is the root label** (RFC 1034 3.1) and is dropped, so ``good.example.`` is
+      verified as ``good.example`` (what browsers do). Two dots, or a dot alone, are refused; a
+      dotted-quad IPv4 with a trailing dot is refused rather than read as an address.
+    * A certificate name with a trailing dot never matches (unchanged).
+
+    Raises ``ValueError``."""
+    if not host.isascii():
+        raise ValueError(f"host is not ASCII (write internationalised names as xn-- A-labels): {host!r}")
+    if host.endswith("."):
+        host = host[:-1]
+        if not host or host.endswith(".") or _is_ipv4(host):
+            raise ValueError(f"malformed absolute host name: {host + '.'!r}")
+    return host
+
+
+def _is_ipv4(host: str) -> bool:
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        return False
+
+
 def split_member_url(url: str):
     """``urlsplit`` of a witness, standby or desk URL, refusing every spelling on which parsers differ.
 
@@ -112,6 +148,7 @@ def split_member_url(url: str):
         raise ValueError(f"not an http(s) URL: {url!r}")
     if "@" in u.netloc or "%" in u.netloc or u.netloc.endswith(":"):
         raise ValueError(f"URL with user information, a zone id or an empty port: {url!r}")
+    tls_server_name(u.hostname)   # raises ValueError for a non-ASCII or malformed absolute host
     if u.port == 0:
         raise ValueError(f"URL with port 0: {url!r}")   # ``.port`` itself raises for 65536 and non-numbers
     return u
@@ -370,9 +407,14 @@ class WitnessServer:
 
     def info(self) -> dict:
         w = self.witness
+        stamps = _pub_out(w.stamps.public) if w.stamps is not None else None
+        # The advertisement is signed afresh on every call (docs/WIRE.md "Stamp desk", sigil/advert.py).
+        # (the normalised form a client reads: ``_desk_advert``).
+        desk = _desk_advert(self.desk)
+        auth = (sign_advert(w.kp, w.cid, w.version, stamps, desk, int(w.clock()), ADVERT_TTL)
+                if desk is not None else None)
         return {"pk": w.pk, "constellation": w.cid, "version": w.version, "frozen": w.frozen,
-                "stamps": _pub_out(w.stamps.public) if w.stamps is not None else None, "features": FEATURES,
-                "desk": self.desk}
+                "stamps": stamps, "features": FEATURES, "desk": self.desk, "desk_auth": auth}
 
     def bonds_reply(self) -> bytes:
         """The body of ``GET /v0/bonds``: ``{"ok": <the bonds file>}``, byte for byte as the file
@@ -562,7 +604,9 @@ class StandbyServer(WitnessServer):
             if method == "note_release":
                 return s.note_release(body["sigil"], body["entry"])
             if method == "status":
-                return s.status(body["sigil"])
+                if body.get("gen") is None:
+                    return s.status(body["sigil"])
+                return s.status(body["sigil"], body["gen"])
             if method == "gossip":
                 out = self.gossip.merge(body)
                 s.remember_charters()
@@ -777,8 +821,57 @@ class RemoteWitness:
             if key is None:
                 raise self._malformed("info")
             self.stamps = _RemoteStamps(key)
-        self.desk = _desk_advert(info.get("desk"))  # the stamp desk it advertises (None: none)
+        self._read_desk(info)
         self.features = info.get("features") if isinstance(info.get("features"), list) else []
+
+    def _read_desk(self, info: dict) -> None:
+        self.desk = _desk_advert(info.get("desk"))  # the stamp desk it advertises (None: none)
+        auth = info.get("desk_auth")
+        # Anything but null is "signed" and must verify: a malformed value is never read as "unsigned".
+        self.desk_auth = auth if self.desk is not None and auth is not None else None
+        self.info_cid, self.info_version = info.get("constellation"), info.get("version")
+
+    def refresh_desk(self) -> None:
+        """Ask ``/v0/info`` afresh for the desk advertisement and its signature (a client kept for a
+        long time would otherwise show a signature past its expiry). The witness key must not change."""
+        info = self._info()
+        if info.get("pk") != self.pk:
+            raise Unreachable(f"{self.url}: the witness key changed")
+        stamps = info.get("stamps")
+        if stamps is not None:
+            key = _stamp_key(stamps)
+            if key is None:
+                raise self._malformed("info")
+            self.stamps = _RemoteStamps(key)
+        self._read_desk(info)
+
+    def advert_needs_refresh(self, now: int, margin: int = 60) -> bool:
+        """Does the signature held expire within ``margin`` seconds (or is it unusable)? An unsigned
+        advertisement never expires, so it is never read again: a buyer must not depend on this endpoint
+        answering more often than it has to (an order already paid must stay resumable)."""
+        a = self.desk_auth
+        if self.desk is None or a is None:
+            return False
+        return not (isinstance(a, dict) and _is_int(a.get("expires")) and a["expires"] - now > margin)
+
+    def desk_problem(self, now: int) -> str | None:
+        """Why the advertisement this client holds cannot be trusted, or ``None``. See
+        ``sigil.advert``: a signature must verify under the witness key (a bad one is never excused),
+        and an unsigned advertisement is taken only over https or on loopback, or if the operator says so
+        through ``allow_unsigned_desk`` of the buyer (checked by the caller via ``unsigned_ok``)."""
+        if self.desk is None:
+            return None
+        if self.desk_auth is None:
+            return "unsigned"
+        stamps = _pub_out(self.stamps.public) if self.stamps is not None else None
+        return check_advert(self.pk, self.info_cid, self.info_version, stamps, self.desk, self.desk_auth, now)
+
+    @property
+    def unsigned_ok(self) -> bool:
+        """Is an unsigned advertisement as authentic as the connection that carried it (https with a
+        verified certificate, or a loopback address no network attacker is on the path of)?"""
+        u = split_member_url(self.url)
+        return u.scheme == "https" or is_loopback(u.hostname)
 
     def __repr__(self):
         return f"RemoteWitness({self.url}, {self.pk[:8]})"
@@ -831,7 +924,7 @@ class RemoteWitness:
                 raw = socket.create_connection((u.hostname, u.port or 443), self.timeout)
                 dups.append(raw.dup())
                 held.append(dups[0])
-                conn.sock = tls_client_context(self.cafile).wrap_socket(raw, server_hostname=u.hostname)
+                conn.sock = tls_client_context(self.cafile).wrap_socket(raw, server_hostname=tls_server_name(u.hostname))
             else:
                 conn.connect()
             held.append(conn.sock)
@@ -1142,13 +1235,22 @@ class RemoteStandby(RemoteWitness):
             raise self._malformed("probe")
         return out["answered"]
 
-    def status(self, sigil: str) -> dict:
-        """The ``{bindings: [[gen, tid], ...]}`` of ``sigil`` in the member's mirror log."""
-        st = self._call("status", {"sigil": sigil})
+    def status(self, sigil: str, gen: int | None = None) -> dict:
+        """The ``{bindings: [[gen, tid], ...]}`` of ``sigil`` in the member's mirror log. With ``gen`` the
+        member also returns the owner authorisations behind its bindings at ``gen`` (SPEC §5.3,
+        ``auths``); an older member ignores ``gen`` and sends none, and a malformed ``auths`` is
+        dropped, as for a witness: the binding then simply has no evidence."""
+        st = self._call("status", {"sigil": sigil} if gen is None else {"sigil": sigil, "gen": gen})
         if not (isinstance(st, dict) and isinstance(st.get("bindings"), list)
                 and all(isinstance(b, list) and len(b) == 2 and _is_int(b[0]) and isinstance(b[1], str)
                         for b in st["bindings"])):
             raise self._malformed("STATUS")
+        if gen is None:
+            st.pop("auths", None)
+        elif isinstance(st.get("auths"), list):
+            st["auths"] = [a for a in st["auths"][:MAX_STATUS_AUTHS] if _auth_shaped(a)]
+        else:
+            st.pop("auths", None)
         return st
 
     def info(self) -> dict:
@@ -1160,6 +1262,22 @@ class RemoteStandby(RemoteWitness):
         if not isinstance(fenced, bool):
             raise self._malformed("info")
         return fenced
+
+
+def _gate_evidence(cur: dict, evidence: bool | None, joining: list):
+    """The ``evidence`` flag of the next charter (SPEC §3.7): ``True`` declares that every member serves
+    STATUS evidence, so a wallet sets aside evidence-less reports of the home by default (§4 rule 3b).
+    ``evidence=None`` carries the current charter's flag over; ``False`` drops it; ``True`` sets it. A
+    flag is put in only if every member that will adopt or stand by announces the ``evidence`` feature
+    (``/v0/info``): an older daemon cannot serve evidence, and its honest live binding would then be set
+    aside. The announcement is the daemon's own claim, as for ``checkpoint``."""
+    want = serves_evidence(cur) if evidence is None else evidence
+    if not want:
+        return None
+    if all("evidence" in getattr(m, "features", []) for m in joining):
+        return True
+    raise RuntimeError("a new member or standby member does not announce the evidence feature (SPEC §3.7); "
+                       "a charter must not declare evidence of a home with a member that cannot serve it")
 
 
 def _gate_checkpoint(ck: list, cur: dict, joining: list) -> list:
@@ -1322,8 +1440,11 @@ class RemoteNetwork:
         return [w for w in self.all_witnesses(cid) if w.pk not in self.down]
 
     def rotate(self, cid: str, new_urls: list, admin_token, *, committee_urls: list | None = None,
-               dead_man: int | None = None, compact: bool = True) -> int:
+               dead_man: int | None = None, compact: bool = True, evidence: bool | None = None) -> int:
         """Rotate ``cid`` to the witnesses serving at ``new_urls``; returns the new version.
+
+        ``evidence`` (SPEC §3.7): ``None`` carries the current charter's ``evidence`` flag over (refusing if a
+        new member does not announce the feature), ``True`` sets it, ``False`` drops it.
 
         As ``Network.rotate``: every reachable current member freezes for the
         next charter and signs it, and every new member adopts the union of the
@@ -1362,7 +1483,7 @@ class RemoteNetwork:
             except Rejected:
                 continue
         plan_key = (cid, charter_hash(cur), tuple(w.pk for w in new), tuple(m.pk for m in standbys),
-                    dead_man, compact)
+                    dead_man, compact, evidence)
         plans = getattr(self, "_rotation_plans", None)
         if plans is None:
             plans = self._rotation_plans = {}
@@ -1381,7 +1502,7 @@ class RemoteNetwork:
             ck = plan_checkpoint(cur, answers, compact and all_answered)
             ck = _gate_checkpoint(ck, cur, new + standbys)
             nxt = charter_body(cur["name"], cur["version"] + 1, [w.pk for w in new], charter_hash(cur), succ,
-                               checkpoint_hash(ck) if ck else None)
+                               checkpoint_hash(ck) if ck else None, _gate_evidence(cur, evidence, new + standbys))
             plans[plan_key] = (ck, nxt)
         sigs, snapshots = {}, []
         for w in olds:
@@ -1408,7 +1529,7 @@ class RemoteNetwork:
             plans.pop(plan_key, None)
 
     def succeed(self, cid: str, new_urls: list, admin_token, *, committee_urls: list | None = None,
-                dead_man: int | None = None) -> int:
+                dead_man: int | None = None, evidence: bool | None = None) -> int:
         """Dead-man takeover of ``cid`` (SPEC §5.5); returns the new version.
 
         The current version's standby members sign the next charter alone, each
@@ -1430,7 +1551,7 @@ class RemoteNetwork:
                 continue
         ck = _gate_checkpoint(plan_checkpoint(cur, settled_answers(members), compact=False), cur, new + standbys)
         nxt = charter_body(cur["name"], cur["version"] + 1, [w.pk for w in new], charter_hash(cur), succ,
-                           checkpoint_hash(ck) if ck else None)
+                           checkpoint_hash(ck) if ck else None, _gate_evidence(cur, evidence, new + standbys))
         # Two phases: a member that signs fences at once (SPEC §5.5), so asking members one by
         # one could fence a minority and leave a live home unable to collect an ack quorum.
         # First ask each (read-only) whether it considers the version dead; send SUCCEED only

@@ -88,7 +88,7 @@ class Cluster:
         self.registry = os.path.join(self.dir, "registry.json")
 
     def create(self, name: str, kinds: list, extra_args: dict | None = None, committee: list | None = None,
-               dead_man: int | None = None, standby_args: dict | None = None) -> str:
+               dead_man: int | None = None, standby_args: dict | None = None, evidence: bool = False) -> str:
         """Version 0 of a constellation; ``committee`` (kinds) and ``dead_man`` give it a
         successor committee, whose standby members get ``standby_args[kind]``."""
         keys = [os.path.join(self.dir, "keys", f"{name}-{i}.json") for i in range(len(kinds))]
@@ -99,7 +99,8 @@ class Cluster:
             witnessd("keygen", "--out", k)
         succ = ["--committee", *(os.path.splitext(k)[0] + ".pub" for k in ckeys), "--dead-man", str(dead_man)] if ckeys else []
         cid = witnessd("genesis", "--name", name, "--out", self.registry,
-                       "--keys", *(os.path.splitext(k)[0] + ".pub" for k in keys), *succ)
+                       "--keys", *(os.path.splitext(k)[0] + ".pub" for k in keys), *succ,
+                       *(["--evidence"] if evidence else []))
         for i, (k, kind) in enumerate(zip(ckeys, committee or [])):
             self.witnesses.append(self._standby(f"{name}-k{i}", cid, k, kind, (standby_args or {}).get(kind, [])))
         for i, (k, kind) in enumerate(zip(keys, kinds)):
@@ -205,6 +206,8 @@ class Cluster:
                   "--port", str(w["port"])]
         if w.get("listen", self.host) not in ("127.0.0.1", "::1", "localhost"):
             common.append("--insecure-http")  # a non-loopback test bind: plain HTTP must be asked for
+        if w["kind"] == "rust_old":   # a build from before a protocol change (SIGIL_OLD_WITNESS_BIN), for compatibility tests
+            return [*self.wrap, os.environ["SIGIL_OLD_WITNESS_BIN"], *common, *w["args"]]
         if w["kind"] == "rust":
             return [*self.wrap, RUST_BIN, *common, *w["args"]]
         return [*self.wrap, sys.executable, "-m", "sigil.witnessd", *common, *w["args"]]
@@ -220,6 +223,8 @@ class Cluster:
         else:
             cmd += (["--adopt"] if "--adopt" in w["args"] else []) + (
                 ["--stamps"] if "--stamps" in w["args"] and "--init-stamps" not in w["args"] else [])
+        if w["kind"] == "rust_old":
+            return [os.environ["SIGIL_OLD_WITNESS_BIN"], *cmd]
         if w["kind"].startswith("rust"):   # "rust", and the mutated binaries "rustm:<name>"
             return [RUST_BIN, *cmd]
         return [sys.executable, "-m", "sigil.witnessd", *cmd]

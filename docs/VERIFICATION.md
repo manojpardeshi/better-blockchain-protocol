@@ -292,6 +292,38 @@ is what the model produces when the Byzantine predecessor that supplied them
 omits them. The code therefore still refines the proved specs (rotation and
 succession).
 
+### 1d. The wallet guard, unbounded (`formal/SigilWalletProofs.tla`)
+
+`SigilWalletProofs.tla` proves, for **any number of members and transitions** (n members,
+f = ⌊(n−1)/3⌋, q = n − f, at most f Byzantine), the safety of the guard of
+[SPEC §4](SPEC.md) rules 3a and 3b (`Wallet._bound_elsewhere`): `GuardSound` (a passing guard means every
+other transition has at most f honest holders, so none is sealed), `GuardNoLive` (every answering honest member
+that holds another transition holds one the wallet released), and `UnpledgeSound` (a released transition is
+never sealed, ever after, in the machine of the module). With ADOPT of a released binding (`SpecRot`: a
+rotation or succession handing a binding to any honest members, SPEC §5.4) the two guard theorems still hold in
+every reachable state, because they depend on the count, not on the charter. 324 obligations, all proved
+(Zenon, Z3, Isabelle backends; about 15 s). CI job `wallet-proof` (`SIGIL_WALLET_PROOF=1 formal/check.sh`).
+
+*Assumptions, stated in the module as `Faithful`* (the proof says what it needs): F1 an honest member that answers
+reports every transition it holds; F2 an honest member's evidence is never invalid; F3 an honest member's report
+lacks evidence only for a **sealed** transition (a checkpointed record, SPEC §5.7: assumption (E) of rule 3b, which
+a charter's `evidence` flag declares); F4 at most f members are silent. Byzantine members report anything with any
+evidence. The same shape as the TLAPS proofs above: the module's constants satisfy its own `ASSUME`s on a concrete
+instance (`MC_walletp.cfg`, n = 4: TLC evaluates them and checks the invariant and both theorems at every guarded
+signing; `MC_walletp_rot.cfg` with ADOPT), each guard clause has a mutant that TLC refutes (`MC_walletp_margin_mutant`
+margin f+1, `…_silent_mutant` silent members not counted, `…_released_mutant` a valid report of an unreleased
+transition set aside, `…_counted_mutant` evidence-less reports not counted), and two probes show a signing and a
+release are reachable.
+
+*What it does not prove.* That a seal never depends on the check (Lemma 1 of `SigilProofs.tla` does); expiry and
+clock skew (`SigilExpiry.tla`); that the Python code implements the guard (the TLC models of §2, the conformance
+tests of §3b and `tests/test_status_evidence.py`, `tests/test_byzantine_late_vote.py`, `tests/test_charter_evidence.py` do,
+by test, not by proof); that honest members satisfy F1 to F3 (a property of the witness code, tested: golden
+vectors, `tests/test_status_evidence.py`); the charter's `evidence` declaration being true of the members of a
+version (an operator's claim, checked only by the daemons' announced features); the liveness of the second
+transition (rule 3a step 3: TLC only); and the wallet outside the guard (pledges, abort, crash recovery: §2's
+`SigilWallet.tla`, small instances). The wallet state machine around the guard is **not** unboundedly proved.
+
 ---
 
 ## 2. What is model-checked exhaustively (TLC)
@@ -338,6 +370,7 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_wallet_abort_mutant` | `SigilWallet.tla` | **current** `abort` (needs a quorum of releases): bug W8, liveness | as `MC_wallet_live` | **violated (expected)** | — |
 | `MC_wallet_crash_mutant` | `SigilWallet.tla` | library `Wallet.pay` (no save between authorise and the first request): bug W7 | as `MC_wallet` | **violated (expected)** | — |
 | `MC_wallet_expiry_mutant`, `…_status_mutant`, `…_noproof_mutant` | `SigilWallet.tla` | unpledge without expiry / trusting one member's STATUS / abort without a death proof | as `MC_wallet` | **violated (expected)** | — |
+| `MC_wallet_guard_silent_mutant` | `SigilWallet.tla` | **item "f reports plus one silent member"**: the silent members are not counted (`SilentFree`); with a stale record of a sealed transition (2 honest voters, one reporting, one silent) the wallet signs over a sealed one (`GuardSound`): the block is inherent, a silent member may be the honest holder | as `MC_wallet_guard` | **violated (expected)** | — |
 | `MC_wallet_witness`, `…_witness2` | `SigilWallet.tla` | non-vacuity: a payment completes after an abort / after an expired pledge is dropped | as `MC_wallet` | **violated (expected)** | — |
 | `MC_wallet_guard` | `SigilWallet.tla` | **rule 3a** (`Wallet._bound_elsewhere` with the release record), library saves (a crash loses the pledge), no swaps: `GuardSound` (no signing after an answering honest member showed a transition that holds a seal), `GuardNoLive` (nor one the wallet has not released), `OneComplete`; the adversary picks up to *f* silent members and which Byzantine members answer | n=4 q=3 (1 Byz), 3 tids, gens 0..1, TTL 2, time 0..5 + FOREVER | hold | 113,482 |
 | `MC_wallet_guard_cli` | `SigilWallet.tla` | as above with the CLI's save points, plus `NoSelfEquiv`, `UnpledgeSound`, `AbortSound` | as `MC_wallet_guard` | hold | 1,141 |
@@ -1164,8 +1197,12 @@ SQLite are used correctly given honest `fsync` semantics, not that a filesystem 
 The Python torn-WAL test emulates losing an unsynced tail. SQLite is not run on a lossy file layer;
 its durability rests on `journal_mode=WAL` with `synchronous=FULL` (or the DELETE and EXTRA fallback),
 which `sigil/durability.py` now reads back at open and refuses to start without. macOS: the code issues
-`F_FULLFSYNC` (Python `fcntl`, redb through std) and sets `PRAGMA fullfsync`, but this was tested only
-with mocked `sys.platform` and `fcntl`, never on a Mac; production witnesses are Linux only
+`F_FULLFSYNC` (Python `fcntl`, redb through std) and sets `PRAGMA fullfsync`. The Python branches are pinned with mocked `sys.platform`
+and `fcntl` (`tests/test_durability_platform.py`) and the unmocked primitives are tested by `tests/test_durability_darwin.py` and
+`rust/sigil-witness/tests/file_flush.rs`, which run in the `macos` job of `.github/workflows/test.yml` (store, durability and TLS-name
+tests of both languages on `macos-latest`). That job could not be run where this was written (Linux only), so **no result exists yet**; what
+was checked by reading: std's `File::sync_all` and `sync_data` are `fcntl(F_FULLFSYNC)` on Apple targets and redb 2.6.4 calls `File::sync_data`
+for `Durability::Immediate` (it uses `F_BARRIERFSYNC` only for `Eventual`, which the store never uses). Production witnesses are Linux only
 (docs/OPERATOR_TESTNET.md). Multi-witness behaviour is not swept.
 
 **Validator limits** (`tests/test_validator_limits.py`, `tests/test_fuzz_validate.py`): each limit in
@@ -1174,6 +1211,47 @@ adversarial shapes run on synthetic dossiers with real ids: a 960-node wide diam
 verified once per node, a chain past Python's recursion limit is walked iteratively, duplicated
 references and a 100,000-deep nested body give `InvalidDossier`. The fuzzer now also inflates
 dossiers (many inputs, outputs, votes, junk transitions, charter chains) under tight limits.
+
+## 4e. Desk advertisements, order commitments and refunds (tests, not proofs)
+
+Evidence for PAID_STAMPS section 15; none of it is a formal model.
+
+* **Signed advertisement** (`tests/test_desk_advert.py`, 17 tests): a man in the middle proxy rewrites `GET /v0/info` between the buyer and a real witness
+  server. Refused, with nothing sent to the attacker's desk and the other witness bought from as usual: a swapped desk under the
+  genuine signature, a swapped stamp key, a lengthened validity, an advertisement signed by a stranger's key, one witness's advertisement
+  shown as another's, five malformed `desk_auth` values, a witness the charter does not name, a capture replayed after `expires`,
+  a future date, an over-long validity, and a stripped signature on plain http off loopback. The unsigned cases that are taken (https, loopback,
+  `--allow-unsigned-desk`) are tested too, and a bad signature is shown not to be excused by any of them. The Rust witness signs the same bytes:
+  `tests/vectors.json` `desk_advert` (Rust `desk_advert_signatures_match_reference`) and the four-witness mixed Rust and Python flow of
+  `tests/integration/test_stamp_desk.py`, where the Python buyer verifies the Rust signature.
+* **Commitments** (`tests/test_desk_commit.py`): every variant of an attacker's purchase (own blinded values with no, the buyer's, reversed or
+  forged `commitments`) is refused before the desk binds anything, and the buyer's own purchase then succeeds.
+* **Refunds** (`tests/test_desk_refund.py`, 16 tests): a paid purchase whose witness is down is refunded in full and signs nothing afterwards; the
+  refund is idempotent, goes only to the first address and needs the bound blinded list; a delivered purchase is not refunded and still re-delivers;
+  a payment shown after the grace period is taken and refunded; bad addresses; a crash at **each** of the four `REFUND_CRASH_POINTS` (the desk restarted on
+  its files, the payer asks again) leaves the payer paid back exactly once, the desk with nothing, and the purchase unable to sign; recovery alone finishes a bound
+  refund; old refunds release their history; schema 1 databases are upgraded; the buyer (`refund-stamps`) refunds one desk of two while the other
+  delivers, repeats a lost reply with the same address, and recovers a payment two desks never saw in time.
+* **Mutants** (`tests/mutants.py`, run by `tests/test_mutants.py`): `advert1` (signature not checked), `advert2` (unsigned always taken), `advert3` (expiry
+  ignored), `commit1` (memo not checked), `refund1` (a delivered purchase refundable), `refund2` (a refunded purchase still signs), `refund3` (a second address
+  accepted); each makes its test fail.
+* **TLS host names** (`tests/tls_name_cases.json`: 57 cases and a `server_names` table of 18 hosts, run by `tests/test_tls_names.py` and
+  `rust/sigil-witness/tests/tls_names.rs`): no row carries an `expect_py` or `expect_rust` override any more.
+
+* **Chaos on this head** (`--stamps`, seeds 1 to 10, then seed 10 alone and seed 2 twice more; `--tls`, seeds 1 to 10): `--tls` 10 of 10 with no violation (the known `swap-unfinishable`
+  liveness entries only). `--stamps`: the first run of seeds 1 to 10, made while the buyer re-read every witness's `/v0/info` before each run, ended seed 10 with
+  `STAMPS-paid-order-lost`: a faulty witness endpoint made the buyer skip that witness's desk and so not resume a paid order. That was a defect of this change, fixed by reading the
+  advertisement again only when its signature is within 60 s of lapsing and otherwise judging the one held (`advert_needs_refresh`; two tests). The rerun (seeds 1 to 10) ended 9 of 10
+  clean; seed 2 had `STAMPS-paid-order-lost`, `STAMPS-buyer-charged-wrongly` and `STAMPS-desk-income-mismatch` for one desk whose requests all ended "Remote end closed connection" through the
+  final settle rounds. The fault counters show a desk killed and restarted armed with a crash point (`after_quote_insert`) that died at it after the harness's `chaos_tick` had stopped
+  restarting desks (`heal_begin` sets `stop`; nothing in `settle` or `heal_begin` restarts a desk that is dead), so the desk was dead for the whole settle. **This is a reading of the counters, not a
+  proof**: the process was not inspected before it was killed. It is a harness gap (`tests/integration/chaos/mode_stamps.py`, not edited here): `heal_begin` should restart every desk that is not running, with an empty
+  environment. It would also explain the one unexplained unfinished order recorded in PAID_STAMPS section 13 (`--tls --stamps --bonds`, seed 1). Seed 2 alone twice more: clean both times. The literal command
+  of the task, `--seeds 10 --stamps` (seed 10 only), and `--seeds 10 --tls`: clean.
+
+What this does not show: a refund from a dishonest or dead desk (impossible); that two honest desks and a buyer agree under concurrent refunds and purchases
+for one `purchase_id` beyond the per-purchase lock (the sweep is single-threaded, as the existing desk sweeps are); chaos runs with refunds (the chaos stamps mode does not call
+`refund-stamps`).
 
 ## 5. What is **not** verified (the honest gaps)
 
@@ -1187,10 +1265,15 @@ The results above concern the **witness protocol and its abstract model** under
   succession (SPEC §5.5 L1–L3: the committee gates progress, no premature
   takeover under the stated timing, recovery after death) is argued, tested
   (`tests/test_succession.py`, `bench/interop.py`) and not proved.
-* **Wallet logic** is now model-checked on small instances (one parcel,
+* **Wallet logic** is model-checked on small instances (one parcel,
   ≤ 4 transitions, generations ≤ 2, `SigilWallet.tla`) and conformance-tested
-  (§3b) — not proved for all sizes, and not composed with rotation (W9 was
-  found by a targeted test, not by a model). `select`/change computation,
+  (§3b). **Only the guard** of SPEC §4 rules 3a/3b is proved for all sizes
+  (§1d, `SigilWalletProofs.tla`, under the stated `Faithful` assumptions, also
+  across a rotation or succession); the rest of the wallet (pledges, abort,
+  crash recovery) is not, and is not composed with rotation in a model (W9 was
+  found by a targeted test, not by a model; the release record's survival
+  across a charter change is argued and proved only as a property of the count,
+  and tested in `tests/test_byzantine_late_vote.py`). `select`/change computation,
   `issue`/`mint`, stamps, the HTTP `RemoteNetwork` and multi-parcel
   bookkeeping are only covered by the existing unit tests.
 * **Swaps between two processes** (experimental, excluded from v1; `atomic_swap` warns). `swap.atomic_swap` runs both parties in one
@@ -1243,6 +1326,8 @@ formal/check.sh
 # + the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
 SIGIL_ROT_PROOF=1 formal/check.sh
 SIGIL_SUCC_PROOF=1 formal/check.sh
+# + the wallet-guard proof (SigilWalletProofs.tla, 324 obligations) and its instances (~10 min):
+SIGIL_WALLET_PROOF=1 formal/check.sh
 # just the proof:
 formal/check.sh            # (TLAPS runs only with no config args)
 SIGIL_SKIP_TLAPS=1 formal/check.sh MC_rot.cfg MC_rot_mutant.cfg   # one TLC pair

@@ -108,6 +108,18 @@ pub fn keys_in(lock: &Json) -> Vec<String> {
 
 static EMPTY_MAP: std::sync::OnceLock<Map> = std::sync::OnceLock::new();
 
+/// The `after` leaf: holds from `t` on, and always when time is ignored (`now = None`). The only
+/// place the clock enters the evaluator besides `before`, so the monotonicity of the lock
+/// language rests on these two (Kani: `time_leaves_are_monotone`).
+pub fn time_after(now: Option<i128>, t: i128) -> bool {
+    now.is_none_or(|now| now >= t)
+}
+
+/// The `before` leaf: holds until `t`, and always when time is ignored.
+pub fn time_before(now: Option<i128>, t: i128) -> bool {
+    now.is_none_or(|now| now < t)
+}
+
 /// Is `lock` satisfied for consuming `sigil` in `tid`? `now = None` treats time conditions as
 /// satisfied (holder re-check). `batch` lets equivocation proofs use batch verification.
 pub fn evaluate(
@@ -196,12 +208,14 @@ impl<'a> Ctx<'a> {
                 }
                 n >= k
             }
-            "after" => self
-                .now
-                .is_none_or(|now| now >= get("t").and_then(Json::as_int).unwrap_or(i128::MAX)),
-            "before" => self
-                .now
-                .is_none_or(|now| now < get("t").and_then(Json::as_int).unwrap_or(i128::MIN)),
+            "after" => time_after(
+                self.now,
+                get("t").and_then(Json::as_int).unwrap_or(i128::MAX),
+            ),
+            "before" => time_before(
+                self.now,
+                get("t").and_then(Json::as_int).unwrap_or(i128::MIN),
+            ),
             "hash" => {
                 let h = get("h").and_then(Json::as_str).unwrap_or("");
                 match self.preimages.get(h) {

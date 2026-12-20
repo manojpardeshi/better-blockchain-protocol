@@ -73,6 +73,33 @@ fn keys_and_signatures() {
     }
 }
 
+/// The signed stamp-desk advertisement: the witness's bytes and signature equal the reference's, and
+/// `desk_advert_payload` builds the same object.
+#[test]
+fn desk_advert_signatures_match_reference() {
+    let v = vectors();
+    for c in arr(&v, "desk_advert") {
+        let kp = KeyPair::from_py_seed(&hex::decode(s(c, "py_seed")).unwrap());
+        assert_eq!(kp.pk, s(c, "pk"));
+        let p = c.get("payload").unwrap();
+        assert_eq!(s(c, "tag"), sigil_witness::witness::DESK_ADVERT_TAG);
+        let get = |k: &str| p.get(k).unwrap();
+        let int = |k: &str| get(k).as_int().unwrap() as i64;
+        let built = sigil_witness::witness::desk_advert_payload(
+            s(p, "witness"),
+            get("constellation"),
+            get("version"),
+            get("stamps"),
+            get("desk"),
+            int("issued"),
+            int("expires"),
+        );
+        assert_eq!(built.canonical(), p.canonical());
+        assert_eq!(kp.sign(s(c, "tag"), &built), s(c, "sig"));
+        assert!(verify(&kp.pk, s(c, "tag"), p, s(c, "sig")));
+    }
+}
+
 /// Raw Ed25519 edge cases (non-canonical S, small-order and mixed-order points, bad lengths):
 /// the Rust verdict must equal the reference's (OpenSSL), for single verification and for the
 /// batch path with other valid signatures alongside. SIGIL_EDGE_REPORT=1 prints every verdict.
@@ -346,6 +373,7 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
                 "succeed" => m.succeed(&a[0], a.get(1), a.get(2)).0,
                 "settled_records" => Ok(m.settled_records()),
                 "snapshot" => Ok(m.snapshot()),
+                "status" => m.status_at(&a[0], a.get(1)).0,
                 "gossip" => m.gossip(&a[0]).0,
                 "charters" => Ok(m.registry().to_json()),
                 op => panic!("unknown standby op {op}"),
@@ -532,6 +560,15 @@ fn compaction_script_matches_reference() {
     let v = vectors();
     let n = replay_script(v.get("compaction").unwrap(), None);
     assert!(n > 50, "{n} steps");
+}
+
+/// The charter's `evidence` flag (SPEC §3.7): FREEZE takes a successor carrying `true` or none and
+/// refuses any other value of the key.
+#[test]
+fn evidence_flag_script_matches_reference() {
+    let v = vectors();
+    let n = replay_script(v.get("evidence").unwrap(), None);
+    assert!(n >= 10, "{n} steps");
 }
 
 #[test]

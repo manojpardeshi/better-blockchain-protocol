@@ -182,14 +182,16 @@ def read_pk(arg: str) -> str:
     return json.loads(text)["pk"] if text.startswith("{") else text
 
 
-def genesis(name: str, pks: list, committee: list | None = None, dead_man: int | None = None) -> tuple[str, dict]:
+def genesis(name: str, pks: list, committee: list | None = None, dead_man: int | None = None,
+            evidence: bool = False) -> tuple[str, dict]:
     """Charter version 0 of a new constellation: returns ``(cid, registry entry)``.
 
     ``committee`` (public keys) and ``dead_man`` (seconds) give it a successor
-    committee (SPEC §5.5).
+    committee (SPEC §5.5). ``evidence`` declares that every member serves STATUS evidence
+    (SPEC §3.7): only for members that all run a build that does.
     """
     succ = successor_clause(committee, dead_man) if committee else None
-    body = charter_body(name, 0, pks, None, succ)
+    body = charter_body(name, 0, pks, None, succ, None, True if evidence else None)
     return constellation_id(body), [{"body": body, "sigs": {}}]
 
 
@@ -631,6 +633,8 @@ def main(argv=None) -> None:
     g.add_argument("--out", required=True, help="registry file (merged into if it exists)")
     g.add_argument("--committee", nargs="+", help="successor committee public keys (SPEC 5.5)")
     g.add_argument("--dead-man", type=int, help="dead-man period in seconds (with --committee)")
+    g.add_argument("--evidence", action="store_true",
+                   help="declare that every member serves STATUS evidence (SPEC 3.7, 4 rule 3b); only if all do")
 
     sb = sub.add_parser("standby", help="serve a successor-committee member (SPEC 5.5)")
     sb.add_argument("--key", required=True)
@@ -726,7 +730,8 @@ def main(argv=None) -> None:
         if bool(args.committee) != (args.dead_man is not None):
             raise SystemExit("--committee and --dead-man go together")
         cid, chain = genesis(args.name, [read_pk(a) for a in args.keys],
-                             [read_pk(a) for a in args.committee] if args.committee else None, args.dead_man)
+                             [read_pk(a) for a in args.committee] if args.committee else None, args.dead_man,
+                             args.evidence)
         reg = {}
         if os.path.exists(args.out):
             with open(args.out) as f:
