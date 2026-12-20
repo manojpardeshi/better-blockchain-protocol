@@ -407,6 +407,24 @@ class CliTests(unittest.TestCase):
                     self.assertEqual(self.run_cli("alice", "recover-payment", tid, "--out", self.path("out"),
                                                   ok=False)["error"], "ValueError")
 
+    def test_a_stamp_pool_that_ran_low_is_reported_to_the_caller(self):
+        self.run_cli("alice", "init", "--home", self.X)
+        self.assertNotIn("stamp_warnings", self.run_cli("alice", "address"))
+
+        real = cli._balances
+
+        def alarm(w):
+            w._ledger.alerts["ab" * 32] = {"state": "exhausted", "left": 0, "witness": "ab" * 32,
+                                          "message": "stamp pool for witness abababababab is exhausted (0 left)"}
+            return real(w)
+        with mock.patch.object(cli, "_balances", alarm):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stderr(err):
+                code = cli.main(["--wallet", self.path("alice"), "--directory", self.directory, "balance"], out=out)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["stamp_warnings"][0]["state"], "exhausted")
+        self.assertIn("exhausted", err.getvalue())
+
     def test_failed_mint_retries_the_same_durable_transition(self):
         self.run_cli("alice", "init", "--home", self.X)
         asset = self.run_cli("alice", "issue", "GOLD", "10", "--mint-cap", "5")["asset"]

@@ -23,7 +23,6 @@ class RefundAddress(ChaosCase):
     Found while writing the ``--refunds`` chaos variant: its in-process buyers had to bypass ``refund_stamps``.
     """
 
-    @unittest.expectedFailure
     def test_a_buyer_whose_wallet_home_the_desk_does_not_trust_can_still_be_refunded(self):
         run = self.scenario(stamps=True, refunds=True, manual=True, kinds="mixed")
         m, c = run.modes[0], run.c

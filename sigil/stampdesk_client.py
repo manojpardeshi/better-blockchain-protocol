@@ -459,7 +459,8 @@ class Buyer:
             out.append(result)
             try:
                 if order.get("refund_address") is None:
-                    order["refund_address"] = w.address(self.change_home)
+                    home = self._refund_home(t, order)
+                    order["refund_address"] = w.address(home)
                     self.save()   # the key and the address are durable before the address leaves
                 tid = order["payment_tid"]
                 payment = {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": [order["ref"]]}
@@ -469,11 +470,42 @@ class Buyer:
                 self._take_refund(t, order, reply)
                 result["refunded"] = True
             except DeskRefusal as e:
+                if e.status == 400 and order.get("refund_address") is not None:
+                    # A 400 is answered before the desk binds anything (``Desk.refund`` validates the address
+                    # first), so the address recorded for this request was never bound: forget it, and a retry
+                    # (perhaps with another ``--change-home``) is not stuck with it. Any other refusal (409: the
+                    # desk bound another address) keeps the record, as the first address bound is the only one.
+                    order["refund_address"] = None
+                    self.save()
                 self._error(t.witness, str(e), status=e.status, retryable=e.retryable, retry_after=e.retry_after,
                             purchase_id=order["purchase_id"], paid=True)
             except (Unreachable, ValueError, InvalidDossier) as e:
                 self._error(t.witness, str(e), purchase_id=order["purchase_id"], paid=True, retryable=True)
         return out
+
+    def _refund_home(self, t: Target, order: dict) -> str:
+        """The constellation for this order's refund address: one the desk trusts (it refuses any other, 400) and
+        this wallet trusts (or it could not take the refund). ``change_home`` if given, else the wallet's own home
+        when acceptable, else the home the order was paid at, else the first acceptable one the desk advertises.
+        Raises ``ValueError`` before anything is sent when there is none."""
+        w = self.w
+        theirs = self.trusted.get(t.pk, set())
+        ok = lambda h: h in theirs and w.policy.trusts(h)  # noqa: E731
+        if self.change_home is not None:
+            if not ok(self.change_home):
+                raise ValueError(f"--change-home {self.change_home[:12]} is not a constellation both this desk and this "
+                                 "wallet trust; the desk would refuse the refund address, nothing was sent")
+            return self.change_home
+        if ok(w.home):
+            return w.home
+        paid_at = (order.get("quote") or {}).get("address", {}).get("home")
+        if paid_at and ok(paid_at):
+            return paid_at
+        for h in sorted(theirs):
+            if ok(h):
+                return h
+        raise ValueError("no refund address is possible: the desk trusts no constellation this wallet trusts "
+                         "(nothing was sent); trust one of its constellations or ask the operator to trust yours")
 
     def _take_refund(self, t: Target, order: dict, reply) -> None:
         w = self.w
@@ -619,9 +651,12 @@ def _open_desks(b: "Buyer", wallet, cid: str, timeout: float) -> None:
 
 
 def refund_stamps(wallet, save, cid: str, *, purchase_id: str | None = None, timeout: float = 10.0,
-                  allow_unsigned_desk: bool = False) -> dict:
-    """Ask the desks of ``cid`` to refund every paid order that was not delivered (or just ``purchase_id``)."""
-    b = Buyer(wallet, save, timeout=timeout, allow_unsigned_desk=allow_unsigned_desk)
+                  allow_unsigned_desk: bool = False, change_home: str | None = None) -> dict:
+    """Ask the desks of ``cid`` to refund every paid order that was not delivered (or just ``purchase_id``).
+
+    ``change_home`` names the constellation of the refund address (default: the wallet's home if the desk trusts
+    it, else one the desk advertises as trusted that the wallet trusts too)."""
+    b = Buyer(wallet, save, timeout=timeout, allow_unsigned_desk=allow_unsigned_desk, change_home=change_home)
     _open_desks(b, wallet, cid, timeout)
     refunds = b.refund(purchase_id)
     return {"refunds": refunds, "orders": b.orders, "errors": b.errors, "skipped": b.skipped}
