@@ -1839,7 +1839,10 @@ class ChaosRun:
         # directory (witness stores, logs) is kept, and the observer's ledger and the wallets' files are
         # written into it first.
         safety = bool(self.violations or self.uncertain)
-        if safety:
+        # A liveness or anomaly finding the run keeps (``SIGIL_CHAOS_KEEP_FAILED``) keeps the wallets' files too: the
+        # stores alone cannot show why a payee refused a payment (the dossier lives in the wallet).
+        unknown = [x for x in self.liveness if not x["kind"].startswith("known:")]
+        if safety or ((self.anomalies or unknown) and os.environ.get("SIGIL_CHAOS_KEEP_FAILED")):
             self.result["kept_dir"] = self.tmp
             self.result["evidence"] = self._write_evidence()
             print(f"SAFETY EVIDENCE KEPT: seed {self.cfg.seed}: {self.tmp}", file=sys.stderr, flush=True)
