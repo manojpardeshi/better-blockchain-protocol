@@ -214,6 +214,7 @@ class StampsMode(Mode):
             f.write("chaos-stamp-token\n")
         self.S = self.D = self.dc = None
         self.dir_all = os.path.join(self.dir, "directory.json")
+        self.armed: set = set()         # desks running with a crash point they have not reached yet
         self.desks: list = []           # indices into c.witnesses
         self.stamped: list = []         # indices of the stamped witnesses that have a desk
         self.treasury = None
@@ -389,6 +390,10 @@ class StampsMode(Mode):
         """A desk refuses to start while its witness is unreachable: try again, as a supervisor would."""
         c = self.c
         c.witnesses[i]["env"] = dict(env or {})
+        if (env or {}).get("SIGIL_DESK_CRASH_AT"):
+            self.armed.add(i)
+        else:
+            self.armed.discard(i)
         for _ in range(40):
             if self.stop.is_set() or c.alive(i):
                 return
@@ -494,11 +499,34 @@ class StampsMode(Mode):
                 b.thread.join(30)
         for i in self.desks:
             self.c.witnesses[i]["env"] = {}
+        self.revive_desks()
+
+    def revive_desks(self) -> None:
+        """After the faults, every desk runs and none is armed. A desk restarted with a crash point
+        (``SIGIL_DESK_CRASH_AT``) that has not reached it yet would reach it during the settle, when a buyer's
+        resume runs, and die; ``restart_desk`` (the timer a kill sets) gives up once ``stop`` is set, so it then
+        stayed dead and its buyers' paid orders could not finish: ``STAMPS-paid-order-lost`` with
+        ``STAMPS-buyer-charged-wrongly`` and ``STAMPS-desk-income-mismatch`` on that desk's account. So: an armed
+        desk that is running is restarted unarmed, a dead one is started."""
+        for i in self.desks:
+            if i in self.armed and self.c.alive(i):
+                self.c.kill(i)
+                self.count("desk-disarmed")
+            for _ in range(40):
+                if self.c.alive(i):
+                    break
+                self.c.witnesses[i]["env"] = {}
+                if self.c.restart(i):
+                    self.count("desk-revived")
+                    break
+                time.sleep(0.5)
+            self.armed.discard(i)
 
     def heal_end(self) -> None:
         """A user keeps stamps: every witness request costs one, and so does each re-seal a wallet's recovery makes of
         a pending payment, so a wallet that ran its pool dry cannot settle its pledges until it buys more. Top the
         workload wallets up before the settle phase; the lowest pool found is reported (``pool-min-at-heal``)."""
+        self.revive_desks()   # (a desk armed with a crash point may have died since heal_begin)
         run = self.run
         low = None
         for name, w in run.wallets.items():

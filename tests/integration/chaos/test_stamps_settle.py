@@ -8,6 +8,7 @@ passes (``StampsMode.settle_tick``). Nothing about the invariants changed: a wal
 is still reported.
 """
 
+import time
 import unittest
 
 from sigil.charter import quorum
@@ -47,3 +48,54 @@ class SettleKeepsStamps(ChaosCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeskArmedAtTheHeal(ChaosCase):
+    """A desk armed with a crash point that it reaches only during the settle stayed dead through the settle.
+
+    Lead from a ``--stamps`` seed 2 run: ``STAMPS-paid-order-lost`` + ``STAMPS-buyer-charged-wrongly`` +
+    ``STAMPS-desk-income-mismatch`` on one desk. ``Run.heal`` restarts every dead process, but a desk restarted
+    armed *before* the heal is alive then, and reaches its point when a buyer's resume runs in the settle; nothing
+    restarts it (``restart_desk`` gives up once the mode's ``stop`` is set). The heal now restarts armed desks unarmed.
+    """
+
+    def armed_running_desk(self):
+        run = self.scenario(stamps=True, manual=True, kinds="mixed")
+        m, c = run.modes[0], run.c
+        i = m.desks[0]
+        c.kill(i)
+        m.restart_desk(i, {"SIGIL_DESK_CRASH_AT": "after_paid"})
+        self.assertTrue(c.alive(i))
+        self.assertIn(i, m.armed)
+        return run, m, i
+
+    def settle_resume(self, run, m):
+        m._buy(run.wallets["alice"], 2)
+        for _ in range(3):
+            for w in run.wallets.values():
+                m._buy(w, 1, resume=True)
+
+    def test_the_heal_disarms_a_running_armed_desk_and_the_order_finishes(self):
+        run, m, i = self.armed_running_desk()
+        run.heal()
+        self.assertTrue(run.c.alive(i))
+        self.assertNotIn(i, m.armed)
+        self.assertGreaterEqual(m.stats.get("desk-disarmed", 0), 1)
+        self.settle_resume(run, m)
+        self.assertTrue(run.c.alive(i))
+        run.check()
+        self.assertEqual(run.violations, [])
+
+    def test_mutation_without_it_the_desk_dies_in_the_settle_and_the_order_is_reported_lost(self):
+        run, m, i = self.armed_running_desk()
+        m.revive_desks = lambda: None                  # the harness as it was
+        run.heal()
+        # (the heal's own stamp top-up may already have reached the crash point: either way nothing restarts it)
+        self.settle_resume(run, m)
+        deadline = time.monotonic() + 30
+        while run.c.alive(i) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        self.assertFalse(run.c.alive(i))               # it reached its crash point during the settle
+        self.settle_resume(run, m)
+        run.check()
+        self.assertIn("STAMPS-paid-order-lost", {v["kind"] for v in run.violations})
