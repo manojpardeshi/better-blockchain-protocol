@@ -1968,6 +1968,7 @@ def main(argv=None) -> int:
             over[mode] = True
     if a.evidence:
         over["evidence_charter"] = True
+        over["byz"] = 1                  # a Byzantine member in the first constellation in every run (its modes fabricate)
     if a.refunds:
         over["stamps"] = over["refunds"] = True
     seeds = _seeds(a.seeds)
