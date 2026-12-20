@@ -453,6 +453,8 @@ python -m tests.integration.chaos.run --seeds 1-5 --tls --out chaos-tls.json    
 python -m tests.integration.chaos.run --seeds 1-5 --stamps --out chaos-stamps.json                    #   stamp desks, purchases under kills
 python -m tests.integration.chaos.run --seeds 1-5 --bonds --out chaos-bonds.json                      #   bonded witnesses, auditors, an equivocator, claims
 python -m tests.integration.chaos.run --seeds 1-3 --tls --stamps --bonds --out chaos-all.json         #   all three together
+python -m tests.integration.chaos.run --seeds 1-5 --evidence --out chaos-evidence.json                    #   charters declare evidence:true, a fabricating Byzantine member
+python -m tests.integration.chaos.run --seeds 1-5 --refunds --out chaos-refunds.json                      #   --stamps plus desk refunds under kills
 python -m unittest tests.integration.chaos.test_chaos.TlsMode tests.integration.chaos.test_chaos.StampsMode tests.integration.chaos.test_chaos.BondsMode   # the modes' smoke and mutation tests
 python3 -m unittest tests.test_crash_sweep tests.test_durability_platform tests.test_validator_limits                               # crash sweep, validator limits
 SIGIL_CHAOS_RUST_MUTANTS=1 python -m unittest tests.integration.test_crash_burst                     # Rust mutants (VERIFICATION §4d)
