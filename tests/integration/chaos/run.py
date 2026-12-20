@@ -1349,7 +1349,7 @@ class ChaosRun:
                 if hasattr(wallet, "seal"):
                     observers.enter_context(self.recovery_seals.observe_wallet(wallet, self.payee_of))
             deadline = self._settle_pledges()
-        self._check_final_payments(deadline)
+            self._check_final_payments(deadline)   # observed too: a final payment that fails shows the re-seals it saw
         for m in self.modes:
             m.settle(deadline)
 
