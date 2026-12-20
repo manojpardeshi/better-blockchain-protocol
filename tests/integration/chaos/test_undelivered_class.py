@@ -57,8 +57,8 @@ class Residual:
         other = self.byz.forge(self.sigil, seal["gen"], "ab" * 32)
         return [mine, other]
 
-    def view(self):
-        fake = SimpleNamespace(wallets={"alice": self.alice, "bob": self.bob})
+    def view(self, kept=None):
+        fake = SimpleNamespace(wallets={"alice": self.alice, "bob": self.bob}, kept=kept or {})
         return ChaosRun._seal_view(fake, "alice", "bob", self.tid)
 
     def refusal(self):
@@ -98,6 +98,19 @@ class ResidualMechanism(unittest.TestCase):
         self.assertEqual(len(rows), 1, view)
         self.assertEqual((rows[0]["valid_members"], rows[0]["convicted_among"], rows[0]["short"]["quorum"]), (3, 1, 3))
         self.assertEqual(classify_undelivered(err, view), SEAL_NEEDS_CONVICTED)
+
+    def test_a_payer_that_pruned_the_payment_is_still_diagnosed_from_what_was_delivered(self):
+        """``--stamps`` seed 111: the stamp client prunes a spent payment from the wallet; the diagnosis raised
+        ``KeyError`` and the residual was reported as a plain ``payment-undelivered``."""
+        from sigil.validate import Dossier
+        sc = Residual()
+        sc.bob.note_votes(sc.conviction())
+        sc.net.clock.advance(10_000)
+        err = sc.refusal()
+        kept = {sc.tid: sc.alice.dossier.ancestry([sc.tid])}
+        sc.alice.dossier = Dossier()                     # pruned
+        self.assertTrue(any(isinstance(r, str) for r in sc.view()))              # without ``kept``: the failure
+        self.assertEqual(classify_undelivered(err, sc.view(kept)), SEAL_NEEDS_CONVICTED)
 
     def test_a_seal_whose_quorum_can_still_be_remade_is_not_the_residual(self):
         """All three honest members bound the transition: a fresh seal of three non-convicted votes exists

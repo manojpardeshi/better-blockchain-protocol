@@ -1480,14 +1480,16 @@ class ChaosRun:
         reg, conv = rw.network.registry, rw.policy.convicted
         try:
             # What ``Wallet.receive`` verifies: the union, the payee's own entries winning.
-            merged = Dossier().merge(rw.dossier).merge(pw.dossier.ancestry([tid]))
-            seals = [sl for k, sl in merged.seals.items() if k in pw.dossier.ancestry([tid]).seals]
+            # What the harness delivered (``kept``): a stamp client prunes a spent payment's history from the wallet.
+            sent = self.kept.get(tid) or pw.dossier.ancestry([tid])
+            merged = Dossier().merge(rw.dossier).merge(sent)
+            seals = [sl for k, sl in merged.seals.items() if k in sent.seals]
             ours = {k for k, sl in merged.seals.items() if sl is rw.dossier.seals.get(k)}
         except Exception as e:  # noqa: BLE001
             return [repr(e)]
         # The deep-confirmation view: what the home's current members say of every consumed input.
         try:
-            anc = pw.dossier.ancestry([tid])
+            anc = sent
             for t, tx in anc.transitions.items():
                 for r, (sg, g) in zip(tx["body"]["inputs"], tx["header"]["inputs"]):
                     home = anc.output(r)["home"]
