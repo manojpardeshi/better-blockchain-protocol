@@ -942,6 +942,80 @@ reproduced).
    own `free_port` (used by the bench scripts), `testnet/launcher.py` (excludes duplicates, product-adjacent) and the
    red-team tests that already hold their socket.
 
+**Chaos round 3: a longer soak on one head, two new variants, an audit of the last round's reclassifications.** Product
+code (`sigil/`, `rust/`) at `5d8a8c6` (the merge of `claude/sleepy-pascal-1p0p3x`) throughout; only `tests/integration/chaos/` changed
+(commits after it on `worktree-agent-af44c384a83a4901a`; the plain loops started on the harness of `5d8a8c6`, the
+later ones on the harness of this round, which differs by opt-in variants and the classifier fixes below). One machine, 4
+cores, up to three loops at once, SIGKILLs from the harness itself.
+
+| Mode | Runs | Seeds | SIGKILLs | Operations | Pledges released | Violations | `uncertain` (S6) | Anomalies | Liveness entries |
+|---|---|---|---|---|---|---|---|---|---|
+| plain | **233** | 144 distinct; seed 3 82 times (35%), seed 50 nine times (a repro, below) | 5,699 | 26,630 | 319 | 0 | 0 | 0 | `known:swap-unfinishable` 175, `known:seal-short-by-conviction` 29, and 30 `payment-undelivered`, all of seed 50 (below: a classifier fault, none is a real failure) |
+| `--stamps` | 41 | 201 to 241 | 2,030 | 2,307 | 31 | 0 | 0 | 0 | swap 44, seal-short 10 |
+| `--tls` | 40 | 201 to 240 | 1,355 | 7,006 | 34 | 0 | 0 | 0 | swap 46, seal-short 19 |
+| `--bonds` | 40 | 201 to 240 | 987 | 4,729 | 24 | 0 | 0 | 0 | swap 44, seal-short 1; `bond-unclaimed` 0 |
+| `--evidence` (new) | 30 | 301 to 330 | 803 | 4,736 | 35 | 0 | 0 | 0 | swap 36, seal-short 4 |
+| `--refunds` (new) | 30 | 401 to 430 | 1,447 | 1,976 | 26 | 0 | 0 | 0 | swap 34, seal-short 12 |
+
+The aim was 400 plain runs and the machine did **233**: this is **not** the target, and it was not padded. *What the clean
+count means for S6 (the hit of about 1 in 130 the old runs had):* if that rate were still there, 233 runs would show no hit
+with probability (1 - 1/130)^233 = **16.6%**, so the soak does **not** reject it; the 95% upper bound on the rate after 0 in 233
+is 3/233, about 1 in 78. 389 clean runs reject 1 in 130 at 95% (an earlier note said 389; the exact figure is 388). The 82
+seed-3 runs alone would stay clean 53% of the time at that rate. So: no evidence that the original S6 hit is still there, no
+proof it is gone, and its cause is still **not found**. The open items of the last round, again: (a) no S6 hit; (b) no
+`bond-unclaimed` in 40 `--bonds` runs; (c) no `final-payment-failed` in 233 plain runs (82 on seed 3), so the one seed-3 case
+stays unexplained; (d) no `STAMPS-paid-order-lost` in 41 `--stamps` and 30 `--refunds` runs (each with desk kills), so none to
+attribute to a dead desk. None of the four recurred, so none is explained by this round.
+
+*The one entry that was not `known:` (plain seed 50: 4 runs of 9, reproduced with kept wallets): a harness classifier fault,
+not a product failure.* `payment-undelivered` with "seal lacks a quorum of valid votes" in a home of five (quorum 4) with one
+Byzantine member. A payment of two inputs had two short seals: one with only 3 of the 4 needed non-convicted members bound
+(not repairable, the documented residual) and one with 4 bound (`reinforce_seals` repairs it, but into a copy, and the
+payment stays refused because of the first). `classify_undelivered` required every short seal to be unrepairable, so it called the
+mixed case a failure. It now requires at least one unrepairable short seal and the shape for all
+(`test_undelivered_class`, "unrepairable and one repairable"); the 30 stored entries all reclassify to the known class. The same
+round tightened the class: the convicted member must be one the harness runs as Byzantine (`faulty`), else an honest member that
+equivocated would be absorbed (a test, with the mutation). In the 15 runs of this round with the class, each had a Byzantine
+member and exactly one convicted member (47 entries; none without a Byzantine member).
+
+*Variants.* `--evidence`: genesis charters carry `evidence: true` (`genesis --evidence`), no wallet has `evidence_required`, and
+every run has a Byzantine member (all its modes, `fabricate` and `fabricate_bad` among them) in constellation 0. It checks the
+flag on every home and the knob on no wallet (`EVIDENCE-charter-flag-missing`, `EVIDENCE-wallet-knob-set`: a run that lost the
+flag would only show the older posture working) and records the invalid-evidence reports set aside (94 in 30 runs). Tests
+(`test_chaos.StatusEvidence`): fabricated reports freeze nothing under the charter flag alone, the same run without it freezes (so the
+pass is the charter's), and the flag and knob checks fire. 12 of an earlier 30 runs without the forced Byzantine member are kept apart
+and not counted. `--refunds`: `--stamps` plus two CLI buyers that leave paid orders (SIGKILLed when the wallet records `paid`)
+and then ask `refund-stamps`, resume, or both, killed at the refund address; desks killed on a hook before, during and
+after `desk/refund` and restarted at each refund crash point. Per paid order `STAMPS-refund-and-stamps` (a refund
+and signatures that left the desk, seen at its proxy), `STAMPS-refund-unsettled`, `STAMPS-refund-recorded-without-desk` and
+`STAMPS-order-done-desk-not-delivered`; money is the existing charged-wrongly / income checks with refunded orders left out.
+340 orders ended refunded and 3,426 delivered, 421 refunds answered, 161 refused, 96 buyers killed after the address was recorded.
+Tests (`test_refunds`): a refund after a desk crash, a resume after it, a desk killed at each of the four refund crash points,
+a replay of an older order record after delivery (the real desk refuses it; the mutant `refunddelivered` is caught as both), the mutant
+`refundnever`, and the `after_sign` case. First runs reported `STAMPS-refund-and-stamps` and `STAMPS-desk-over-issued` in every
+run: the harness counted a value the witness signed but the desk never sent (a 503 after a failed `sell_stamp`, or `after_sign`)
+as a stamp, and counted refunded orders as delivered stamps; fixed (a refund after signatures that left the desk is still
+"both"). Product finding: `refund-stamps` has no `--change-home` and uses the wallet's own home for the refund address, which a
+desk that does not trust that home refuses for good (`test_product_defects`, expected failure, nothing changed in `sigil/`).
+
+*Audit of the last round's reclassifications.* (i) `known:seal-short-by-conviction`, 147 entries in 2 `--tls` runs: the 143 are
+one ancestor's descendants, one entry per refused payment. The detector is right on shape but was **over-broad on two
+points** (fixed above: the convicted member must be Byzantine by the harness's own list; and the opposite over-strictness of the
+mixed case). **Confirmed correct otherwise**: every one of the 47 entries is in a run with a Byzantine member, with one convicted member. (ii) `S3-inflation`
+explained as double counting of an unfinalised swap: **confirmed**. `supply_view` sets aside only a holding that is consumed
+at the witnesses and kept pledged to a completed pending transition, and then counts the owed outputs; in 3 of the 30
+`--evidence` runs it set aside 2,991 units of such holdings and the supply still closed exactly (a surplus is `S3-inflation`, a
+shortfall `S3-value-not-accounted`, neither fired); `test_supply` has the negative controls (a holding credited twice, a stale input the
+ledger has not consumed). `--tls` seed 2 three more times: no S3 entry (the state did not recur). (iii) A refused final payment recorded as
+undelivered instead of `final-payment-failed`: **confirmed correct**: the wallet did pay (that is what that check asks), the
+refused delivery goes to the same list as every undelivered payment and is a failing entry unless `known:` (233 plain runs:
+none left over); the old behaviour made the wallet pay again until funds ran out, which hid the cause under "insufficient
+funds". (iv) Topping up stamps between passes, restarting desks unarmed: **confirmed not masking a defect, with one observation
+for the product**: a wallet's recovery pass sends a stamp with every re-seal request, and the stamp is gone when the request
+fails, so a wallet with many pending payments and a flaky home spends its pool fast (seeds 25 and 32); a real user buys more,
+as the harness does, but nothing in the wallet warns of or paces it. Restarting an armed desk unarmed is what a supervisor
+does after a crash; the armed crash point is a test device, not a state of the product.
+
 *Other harness findings of this soak (all in the harness, none a safety defect).* `S3-inflation` at `--tls` seed 2: a swap
 complete at the witnesses (every input sealed) that one party never finalised, while a counterparty finalised and spent its
 outputs, so one party's consumed input and the other's gain were both counted (1017 against 1000); the witnesses' ledger summed

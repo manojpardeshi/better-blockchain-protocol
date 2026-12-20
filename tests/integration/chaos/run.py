@@ -46,7 +46,7 @@ from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 
 from sigil import Wallet, locks, model, wallet_store
-from sigil.charter import Registry, charter_hash, faults, quorum
+from sigil.charter import Registry, charter_hash, faults, quorum, serves_evidence
 from sigil.proofs import verify_vote
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
 from sigil.swap import _pays, propose_swap
@@ -74,7 +74,7 @@ def rust_available() -> bool:
 SEAL_NEEDS_CONVICTED = "known:seal-short-by-conviction"
 
 
-def classify_undelivered(last_error: str | None, seals: list) -> str:
+def classify_undelivered(last_error: str | None, seals: list, faulty: set | None = None) -> str:
     """``SEAL_NEEDS_CONVICTED`` for the documented residual, else ``payment-undelivered``.
 
     The residual (VERIFICATION §4c, SPEC §3.6 and §4.2): a seal reached its quorum with the vote of a
@@ -89,12 +89,16 @@ def classify_undelivered(last_error: str | None, seals: list) -> str:
       ``valid_members - convicted_among < quorum``), so a seal short for any other reason (too few
       votes, an unknown charter, a forged vote) is never absorbed;
     * no row of another kind (a deep-confirmation row, an error string) is present;
-    * for each short seal fewer non-convicted members than the quorum are bound to the transition now
-      (``reinforce_seals`` would otherwise have been able to get a fresh seal).
+    * for at least one short seal fewer non-convicted members than the quorum are bound to the transition now
+      (``reinforce_seals`` could otherwise get a fresh seal for each: then the refusal would be a real failure);
+      other short seals may be repairable, they do not rescue a payment with one that is not;
+    * ``faulty`` (the first six hex digits of the Byzantine members' keys, when the caller knows them): every
+      convicted member that counted in a short seal is one of them. A conviction of a member the harness runs
+      honestly is not this residual but an honest member that equivocated, and stays a failing entry.
     """
     if not last_error or "seal lacks a quorum of valid votes" not in last_error:
         return "payment-undelivered"
-    short = 0
+    short = doomed = 0
     for row in seals:
         if not isinstance(row, dict) or "deep" in row:
             return "payment-undelivered"
@@ -105,11 +109,17 @@ def classify_undelivered(last_error: str | None, seals: list) -> str:
         if not (row["valid_members"] >= q and row["convicted_among"] >= 1
                 and row["valid_members"] - row["convicted_among"] < q):
             return "payment-undelivered"
-        bound = sum(1 for m in sh["now"] if m[2] == sh["tid"] and m[0] not in sh["convicted"])
-        if bound >= q:
+        if faulty is not None and not set(sh["convicted"]) <= faulty:
             return "payment-undelivered"
+        bound = sum(1 for m in sh["now"] if m[2] == sh["tid"] and m[0] not in sh["convicted"])
         short += 1
-    return SEAL_NEEDS_CONVICTED if short else "payment-undelivered"
+        # A short seal that a quorum of non-convicted members still holds is one ``reinforce_seals`` repairs; it does
+        # not save a payment with another seal that cannot be repaired (chaos plain seed 50: two inputs, one seal
+        # with 3 of 4 needed members bound and another with 4: the payment is refused all the same, because the
+        # repaired seal is kept in a copy and the dossier still fails on the first). The payment is the residual
+        # if at least one short seal cannot be repaired and every short seal is of the residual's shape.
+        doomed += bound < q
+    return SEAL_NEEDS_CONVICTED if short and doomed else "payment-undelivered"
 
 
 @dataclass
@@ -149,8 +159,11 @@ class Config:
     deep_threshold: int = 200
     chaos_rate: float = 1.0         # scales how often the chaos thread acts
     # Opt-in modes (never drawn by Config.random, so the seeds of a plain run keep their meaning):
+    evidence_charter: bool = False  # every constellation's genesis charter carries ``evidence: true`` (SPEC §3.7); the wallets
+                                    # then do NOT use the holder-side ``evidence_required`` knob (``--evidence``, ``check_evidence_charter``)
     tls: bool = False               # mode_tls.py: HTTPS everywhere, admin listeners, a rogue-CA witness
     stamps: bool = False            # mode_stamps.py: a stamped constellation, stamp desks, purchases
+    refunds: bool = False           # mode_stamps.py (needs ``stamps``): buyers that ask the desks for refunds (``--refunds``)
     bonds: bool = False             # mode_bonds.py: bonded witnesses, auditors, an equivocator, claims
     manual: bool = False            # tests only: the modes start no driver threads of their own (the test drives them)
     stamps_mutant: str | None = None   # desk_mutant.py name: every stamp desk runs this mutant (non-vacuity tests)
@@ -302,7 +315,8 @@ class ChaosRun:
             if committee:
                 for j in range(cfg.byz_standby):
                     committee[1 + j] = "byzk:" + cfg.byz_standby_modes
-            cid = c.create(names[ci], kinds, committee=committee, dead_man=cfg.dead_man if committee else None)
+            cid = c.create(names[ci], kinds, committee=committee, dead_man=cfg.dead_man if committee else None,
+                           evidence=cfg.evidence_charter)
             self.cids.append(cid)
             for i in c.indices(cid):
                 if c.witnesses[i]["kind"].startswith("byz:"):
@@ -371,7 +385,7 @@ class ChaosRun:
         w = Wallet(name, net, home, pledge_ttl=self.cfg.pledge_ttl, max_skew=self.cfg.max_skew,
                    deep_threshold=self.cfg.deep_threshold if honest else None)
         self.wallet_locks[name] = threading.Lock()
-        if getattr(self.cfg, "evidence_required", False):
+        if getattr(self.cfg, "evidence_required", False) and not getattr(self.cfg, "evidence_charter", False):
             w.evidence_required |= set(self.directory)
         if honest:
             def pledged(_wallet):
@@ -1441,7 +1455,8 @@ class ChaosRun:
         """The liveness entry of a payment that could not be delivered: the documented residual of a seal
         whose quorum counted a since-convicted member has its own class (``classify_undelivered``)."""
         last_error, seals = self.why_undelivered.get(tid), self._seal_view(payer, payee, tid)
-        return {"kind": classify_undelivered(last_error, seals), "payer": payer, "payee": payee, "tid": tid,
+        faulty = {self.c.witnesses[i]["pk"][:6] for i in self.byz_idx if self.c.witnesses[i].get("pk")}
+        return {"kind": classify_undelivered(last_error, seals, faulty), "payer": payer, "payee": payee, "tid": tid,
                 "last_error": last_error, "registry": self._registry_view(payer, payee), "seals": seals}
 
     def _registry_view(self, *names: str) -> dict:
@@ -1669,8 +1684,28 @@ class ChaosRun:
                                             extra_seals=extra_seals, extra_headers=extra_headers,
                                             uncertain=self.uncertain)
         self._check_wallets(registry)
+        self.violations += self.check_evidence_charter(registry)
         for m in self.modes:
             self.violations += m.check()
+
+    def check_evidence_charter(self, registry) -> list:
+        """``--evidence``: the variant must be what it says. Every home's current charter declares ``evidence: true``
+        (SPEC §3.7) and no wallet carries the holder-side ``evidence_required`` knob, else a green run would
+        only show the older posture working (a run whose flag was lost is vacuous, not clean). Also records, per
+        run, how many fabricated reports the wallets set aside under rule 3b (``Wallet.false_reports``)."""
+        if not self.cfg.evidence_charter:
+            return []
+        out = []
+        for cid in registry.ids():
+            if cid in self.directory and not serves_evidence(registry.chain(cid)[-1]["body"]):
+                out.append({"kind": "EVIDENCE-charter-flag-missing", "constellation": cid[:12]})
+        for name, w in list(self.wallets.items()) + [("mallory", self.mallory)]:
+            if w.evidence_required:
+                out.append({"kind": "EVIDENCE-wallet-knob-set", "wallet": name,
+                            "homes": sorted(h[:12] for h in w.evidence_required)})
+        self.ops["evidence-false-reports"] += sum(len(getattr(w, "false_reports", ()) or ())
+                                                   for w in self.wallets.values())
+        return out
 
     @staticmethod
     def supply_view(wallets: dict, assets, consumed: dict, done: set):
@@ -1809,7 +1844,10 @@ class ChaosRun:
         # directory (witness stores, logs) is kept, and the observer's ledger and the wallets' files are
         # written into it first.
         safety = bool(self.violations or self.uncertain)
-        if safety:
+        # A liveness or anomaly finding the run keeps (``SIGIL_CHAOS_KEEP_FAILED``) keeps the wallets' files too: the
+        # stores alone cannot show why a payee refused a payment (the dossier lives in the wallet).
+        unknown = [x for x in self.liveness if not x["kind"].startswith("known:")]
+        if safety or ((self.anomalies or unknown) and os.environ.get("SIGIL_CHAOS_KEEP_FAILED")):
             self.result["kept_dir"] = self.tmp
             self.result["evidence"] = self._write_evidence()
             print(f"SAFETY EVIDENCE KEPT: seed {self.cfg.seed}: {self.tmp}", file=sys.stderr, flush=True)
@@ -1833,11 +1871,11 @@ class ChaosRun:
                     "released": [asdict(r) for r in self.released],
                     "violations": self.violations, "uncertain": self.uncertain,
                     "votes": [{"seen_order": obs.vote_seen.get(k), "existed_by_order": obs.vote_window.get(k), **v}
-                              for k, v in obs.votes.items()],
+                              for k, v in list(obs.votes.items())],
                     "status_log": [{"pk": k[0], "sigil": k[1], "in": a, "out": b, "held": sorted(map(list, h))}
-                                   for k, rows in obs.status_log.items() for a, b, h in rows],
+                                   for k, rows in list(obs.status_log.items()) for a, b, h in list(rows)],
                     "requests": [{"pk": k[0], "sigil": k[1], "tid": k[2], "in": a, "out": b, "expires": e, "status": st}
-                                 for k, rows in obs.req_log.items() for a, b, e, st in rows],
+                                 for k, rows in list(obs.req_log.items()) for a, b, e, st in list(rows)],
                     "order_ns": obs.order_ns, "notes": obs.notes[-200:],
                 }
             with open(os.path.join(out, "ledger.json"), "w") as f:
@@ -1909,6 +1947,10 @@ def main(argv=None) -> int:
     ap.add_argument("--set", action="append", default=[], help="config override key=json")
     ap.add_argument("--tls", action="store_true", help="HTTPS everywhere, admin listeners, a rogue-CA witness (mode_tls.py)")
     ap.add_argument("--stamps", action="store_true", help="a stamped constellation, stamp desks, purchases (mode_stamps.py)")
+    ap.add_argument("--refunds", action="store_true",
+                    help="--stamps plus buyers that ask the desks to refund paid orders, desks killed around it (mode_stamps.py)")
+    ap.add_argument("--evidence", action="store_true",
+                    help="charters carry evidence:true and wallets do not use evidence_required (rule 3b by the charter)")
     ap.add_argument("--bonds", action="store_true", help="bonded witnesses, auditors, an equivocator, claims (mode_bonds.py)")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args(argv)
@@ -1924,6 +1966,11 @@ def main(argv=None) -> int:
     for mode in ("tls", "stamps", "bonds"):
         if getattr(a, mode):
             over[mode] = True
+    if a.evidence:
+        over["evidence_charter"] = True
+        over["byz"] = 1                  # a Byzantine member in the first constellation in every run (its modes fabricate)
+    if a.refunds:
+        over["stamps"] = over["refunds"] = True
     seeds = _seeds(a.seeds)
     t0 = time.monotonic()
     results = []

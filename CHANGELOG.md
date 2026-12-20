@@ -6,6 +6,17 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- **Chaos harness, round 3** (docs/VERIFICATION.md §4c "Chaos round 3"; harness only, no product change). Two variants: `--evidence`
+  (charters carry `evidence: true`, wallets have no `evidence_required`, a Byzantine member that fabricates STATUS reports in every
+  run, with a vacuity check) and `--refunds` (`refund-stamps` / `POST /v0/desk/refund` under desk kills at each refund crash point,
+  invariant: one payment buys stamps or a refund, never both, never neither once settled; desk mutants `refunddelivered`,
+  `refundnever`), each with self-tests (`test_chaos.StatusEvidence`, `test_refunds`). The seal-short class now needs the convicted
+  member to be a Byzantine one and no longer fails a payment with one unrepairable and one repairable short seal (plain seed 50);
+  a kept failed run keeps its wallets. On product head 5d8a8c6: 233 plain runs (not the 400 aimed at), 41 `--stamps`, 40 `--tls`, 40
+  `--bonds`, 30 `--evidence`, 30 `--refunds`: no safety violation, no S6 entry, no anomaly; the open items (S6 hit, `bond-unclaimed`,
+  seed-3 `final-payment-failed`, `STAMPS-paid-order-lost`) did not recur and are not explained. Finding for the product (expected-failure
+  test `test_product_defects`): `refund-stamps` cannot name the refund address's home and so cannot be refunded to a desk that does not
+  trust the wallet's own home.
 - **Chaos harness: open items re-examined** (docs/VERIFICATION.md §4c "Chaos open items re-examined"). New liveness class
   `known:seal-short-by-conviction` (the documented residual of a seal whose quorum counted a since-convicted member), with a
   strict detector and tests (`test_undelivered_class`); a deterministic proof of run 43's deep-confirmation refusal

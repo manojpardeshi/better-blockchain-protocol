@@ -47,6 +47,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from sigil import model
+from sigil.charter import Registry
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
 from sigil.wallet import SealFailed, request_seal
 from sigil.witness import Rejected
@@ -656,6 +657,42 @@ class StatusEvidence(ChaosCase):
         with self.assertRaisesRegex(ValueError, "already bound to another transition"):
             with run._locked("alice", "bob"):
                 self.pay(run, "alice", "bob", 1)
+
+    def test_a_charter_that_declares_evidence_does_what_the_holder_knob_did(self):
+        """``--evidence``: the genesis charters carry ``evidence: true`` and no wallet has the local
+        ``evidence_required`` knob. An evidence-less fabricating member (one the test above shows freezing a wallet
+        without the knob) is then set aside by the charter alone: every payment goes through, and the variant's own
+        check finds the flag on every home and no knob on any wallet."""
+        for modes in ("fabricate,always", "fabricate_bad,always", "fabricate,fabricate_bad,always"):
+            with self.subTest(modes=modes):
+                run = self.scenario(kinds="mixed", byz=1, byz_modes=modes, evidence_charter=True, evidence_required=False)
+                for w in run.wallets.values():
+                    self.assertEqual(w.evidence_required, set())
+                self.assertEqual(self._pay_all(run), [])
+                self.assertEqual(self.check(run), [])
+
+    def test_the_evidence_variant_is_not_vacuous(self):
+        """Without the flag in the charter the same run freezes (so the pass above is the charter's doing), and a run
+        that lost the flag, or whose wallets got the knob back, is reported rather than called clean."""
+        run = self.scenario(kinds="mixed", byz=1, byz_modes="fabricate,always", evidence_charter=False, evidence_required=False)
+        with self.assertRaisesRegex(ValueError, "already bound to another transition"):
+            with run._locked("alice", "bob"):
+                self.pay(run, "alice", "bob", 1)
+        run = self.scenario(kinds="mixed", byz=0, evidence_charter=True, evidence_required=False)
+        run.heal()
+        run.wallets["alice"].evidence_required.add(run.cids[0])
+        reg = Registry()
+        with open(run.c.registry) as f:
+            for cid, chain in json.load(f).items():
+                reg.add_chain(cid, chain)
+        self.assertEqual([v["kind"] for v in run.check_evidence_charter(reg)], ["EVIDENCE-wallet-knob-set"])
+        run.cfg.evidence_charter = True
+        flagless = Registry()
+        for cid in reg.ids():
+            chain = [dict(c, body={k: v for k, v in c["body"].items() if k != "evidence"}) for c in reg.chain(cid)]
+            flagless._chains[cid] = chain
+        kinds = [v["kind"] for v in run.check_evidence_charter(flagless)]
+        self.assertIn("EVIDENCE-charter-flag-missing", kinds)
 
     def test_invalid_evidence_never_freezes_a_coin_whatever_the_policy(self):
         run = self.scenario(kinds="mixed", byz=1, byz_modes="fabricate_bad,always", evidence_required=False)
