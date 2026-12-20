@@ -950,20 +950,23 @@ cores, up to three loops at once, SIGKILLs from the harness itself.
 
 | Mode | Runs | Seeds | SIGKILLs | Operations | Pledges released | Violations | `uncertain` (S6) | Anomalies | Liveness entries |
 |---|---|---|---|---|---|---|---|---|---|
-| plain | **233** | 144 distinct; seed 3 82 times (35%), seed 50 nine times (a repro, below) | 5,699 | 26,630 | 319 | 0 | 0 | 0 | `known:swap-unfinishable` 175, `known:seal-short-by-conviction` 29, and 30 `payment-undelivered`, all of seed 50 (below: a classifier fault, none is a real failure) |
+| plain | **410** (233 + 177, see below) | 219 distinct; seed 3 184 times (45%); seed 50 nine times (a repro, below) | 10,957 | 45,449 | 611 | 0 | 0 | 0 | swap-unfinishable 338, seal-short 41, and 30 `payment-undelivered`, all of seed 50 (below: a classifier fault, none is a real failure) |
 | `--stamps` | 41 | 201 to 241 | 2,030 | 2,307 | 31 | 0 | 0 | 0 | swap 44, seal-short 10 |
 | `--tls` | 40 | 201 to 240 | 1,355 | 7,006 | 34 | 0 | 0 | 0 | swap 46, seal-short 19 |
 | `--bonds` | 40 | 201 to 240 | 987 | 4,729 | 24 | 0 | 0 | 0 | swap 44, seal-short 1; `bond-unclaimed` 0 |
 | `--evidence` (new) | 30 | 301 to 330 | 803 | 4,736 | 35 | 0 | 0 | 0 | swap 36, seal-short 4 |
 | `--refunds` (new) | 30 | 401 to 430 | 1,447 | 1,976 | 26 | 0 | 0 | 0 | swap 34, seal-short 12 |
 
-The aim was 400 plain runs and the machine did **233**: this is **not** the target, and it was not padded. *What the clean
-count means for S6 (the hit of about 1 in 130 the old runs had):* if that rate were still there, 233 runs would show no hit
-with probability (1 - 1/130)^233 = **16.6%**, so the soak does **not** reject it; the 95% upper bound on the rate after 0 in 233
-is 3/233, about 1 in 78. 389 clean runs reject 1 in 130 at 95% (an earlier note said 389; the exact figure is 388). The 82
-seed-3 runs alone would stay clean 53% of the time at that rate. So: no evidence that the original S6 hit is still there, no
-proof it is gone, and its cause is still **not found**. The open items of the last round, again: (a) no S6 hit; (b) no
-`bond-unclaimed` in 40 `--bonds` runs; (c) no `final-payment-failed` in 233 plain runs (82 on seed 3), so the one seed-3 case
+Plain runs by harness commit (product code `5d8a8c6` for all): 71 on the harness of `5d8a8c6` (19 on seed 3, 52 on seeds 4 to 55); 162
+on the harness of this round's earlier commits (the classifier fixes of `e068040`/`33f5228` and the evidence/refund variants: 63 on seed 3, 8 repeats of
+seed 50, 91 other seeds); 177 on the harness of the merge `664c1c4` (102 on seed 3, 75 on seeds 1000 to 1074). The aim, 400 plain runs
+(about half on seed 3), is reached: **410**, 184 on seed 3. *What the clean count means for S6 (the hit of about 1 in 130 the old runs
+had):* if that rate were still there, 410 runs would show no hit with probability (1 - 1/130)^410 = **4.2%**, so the rate is rejected at
+95% (388 clean runs are the exact bound), and the 95% upper bound on the rate after 0 in 410 is 3/410, about 1 in 137. The 184 seed-3
+runs alone would stay clean 24% of the time at that rate. One caveat that stays: the original hit was on older code (before the fail-closed
+fix and the wallet changes), so this shows the rate on this code is below 1 in 130 with 95% confidence, not that the original cause
+is understood. It is **not found** (not reproduced). The open items of the last round, again: (a) no S6 hit; (b) no
+`bond-unclaimed` in 40 `--bonds` runs; (c) no `final-payment-failed` in 410 plain runs (184 on seed 3), so the one seed-3 case
 stays unexplained; (d) no `STAMPS-paid-order-lost` in 41 `--stamps` and 30 `--refunds` runs (each with desk kills), so none to
 attribute to a dead desk. None of the four recurred, so none is explained by this round.
 
@@ -1008,7 +1011,7 @@ at the witnesses and kept pledged to a completed pending transition, and then co
 shortfall `S3-value-not-accounted`, neither fired); `test_supply` has the negative controls (a holding credited twice, a stale input the
 ledger has not consumed). `--tls` seed 2 three more times: no S3 entry (the state did not recur). (iii) A refused final payment recorded as
 undelivered instead of `final-payment-failed`: **confirmed correct**: the wallet did pay (that is what that check asks), the
-refused delivery goes to the same list as every undelivered payment and is a failing entry unless `known:` (233 plain runs:
+refused delivery goes to the same list as every undelivered payment and is a failing entry unless `known:` (410 plain runs:
 none left over); the old behaviour made the wallet pay again until funds ran out, which hid the cause under "insufficient
 funds". (iv) Topping up stamps between passes, restarting desks unarmed: **confirmed not masking a defect, with one observation
 for the product**: a wallet's recovery pass sends a stamp with every re-seal request, and the stamp is gone when the request

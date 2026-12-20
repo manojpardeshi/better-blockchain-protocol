@@ -24,7 +24,7 @@ All notable changes to this project are documented in this file. The format is b
   invariant: one payment buys stamps or a refund, never both, never neither once settled; desk mutants `refunddelivered`,
   `refundnever`), each with self-tests (`test_chaos.StatusEvidence`, `test_refunds`). The seal-short class now needs the convicted
   member to be a Byzantine one and no longer fails a payment with one unrepairable and one repairable short seal (plain seed 50);
-  a kept failed run keeps its wallets. On product head 5d8a8c6: 233 plain runs (not the 400 aimed at), 41 `--stamps`, 40 `--tls`, 40
+  a kept failed run keeps its wallets. On product head 5d8a8c6: 410 plain runs (184 on seed 3; 71 on the harness of that head, 162 on this round's earlier harness commits, 177 on 664c1c4; 4.2% chance of no S6 hit at the old 1-in-130 rate), 41 `--stamps`, 40 `--tls`, 40
   `--bonds`, 30 `--evidence`, 30 `--refunds`: no safety violation, no S6 entry, no anomaly; the open items (S6 hit, `bond-unclaimed`,
   seed-3 `final-payment-failed`, `STAMPS-paid-order-lost`) did not recur and are not explained. Finding for the product (expected-failure
   test `test_product_defects`): `refund-stamps` cannot name the refund address's home and so cannot be refunded to a desk that does not
