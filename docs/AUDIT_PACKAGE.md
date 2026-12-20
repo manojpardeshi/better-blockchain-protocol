@@ -599,6 +599,19 @@ not infer that it works.
   `python3 -m unittest tests.integration.chaos.test_chaos` 50 tests OK, 1 skipped (1,116 s). Not done: runs on a
   second machine or with other CPU counts, more than 120 plain runs, a root cause for `pledge-unsettled` and
   `status-sweep-failed`.
+* **Chaos open items re-examined (VERIFICATION §4c, "Chaos open items re-examined").** On this code: 186 plain runs
+  (92 of seed 3), 64 `--stamps`, 63 `--tls`, 52 `--bonds` (72 / 27 / 27 / 16 of them on the merged integration head);
+  **0 S-class violations, 0 S6 `uncertain`, 0 anomalies in the plain runs** (322 pledge releases, 5,338 SIGKILLs). That is
+  fewer than the 300 aimed at: 0 hits in 186 rejects a rate of 1 in 62 at 95% but **not** the old 1 in 130 (it would show
+  0 hits 24% of the time); the original S6 hit is **still not reproduced and its cause not found**. Proven this round
+  (deterministic tests): the residual "seal lacks a quorum of valid votes" (a seal of exactly a quorum of votes counting a
+  later-convicted member, a member that never bound, authorisation expired) now has its own class
+  `known:seal-short-by-conviction` with a strict detector (it fires in about 3% of plain runs, so it is a real, documented
+  liveness weakness, not a rarity); run 43's deep-confirmation refusal is correct and heals only by the aborter's proof.
+  Harness defects found and fixed: a desk armed with a crash point that stayed dead through the settle (a possible, not proven,
+  cause of `STAMPS-paid-order-lost`), a stamps pool starved by recovery re-seals, `S3-inflation` counting a swap one party never
+  finalised, a refused final payment repeated until the wallet had no funds, a port race at process start. Still unexplained:
+  `bond-unclaimed` (not reproduced in 52 runs), one `final-payment-failed` at plain seed 3, the original `STAMPS-paid-order-lost`.
 * **`STAMPS-paid-order-lost`: one hit, not reproduced, root cause NOT found (open).** One `--tls --stamps --bonds`
   run (seed 1, code before the final head; the product code of the stamp desk, client and wallet is unchanged
   since) ended with a CLI buyer's paid order unfinished after the faults stopped and every order was resumed. Work
