@@ -377,8 +377,8 @@ class StampsMode(Mode):
 
     def kill_desk(self, i: int, downtime: float) -> None:
         c = self.c
-        if not c.alive(i):
-            return
+        if not c.alive(i) or self.stop.is_set():
+            return   # (a kill a proxy hook delayed past the heal must not leave a desk dead through the settle)
         c.kill(i)
         self.run.faults["desk-sigkill"] += 1
         t = threading.Timer(downtime, self.restart_desk, args=(i,))
@@ -548,6 +548,10 @@ class StampsMode(Mode):
         member after about a hundred recovery passes over several pending payments, though the wallet had been given
         ``RECOVERY_POOL`` stamps per member at the heal. Called between the passes of the settle phase."""
         run = self.run
+        for i in self.desks:   # backstop: a desk that is down while the faults are over is started again
+            if not self.c.alive(i):
+                self.revive_desks()
+                break
         for name, w in list(run.wallets.items()):
             ws = [x for x in w.network.all_witnesses(self.S) if x.stamps is not None]
             if not ws or min(len(w.stamps.get(x.pk, ())) for x in ws) >= LOW:

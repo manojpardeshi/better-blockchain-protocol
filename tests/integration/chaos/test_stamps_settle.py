@@ -99,3 +99,24 @@ class DeskArmedAtTheHeal(ChaosCase):
         self.settle_resume(run, m)
         run.check()
         self.assertIn("STAMPS-paid-order-lost", {v["kind"] for v in run.violations})
+
+
+class KillAfterTheHeal(ChaosCase):
+    """A kill a proxy hook delayed past the heal, and a desk found dead between settle passes."""
+
+    def test_a_desk_kill_that_lands_after_the_heal_does_nothing(self):
+        run = self.scenario(stamps=True, manual=True, kinds="mixed")
+        m, i = run.modes[0], run.modes[0].desks[0]
+        run.heal()
+        m.kill_desk(i, 0.1)
+        self.assertTrue(run.c.alive(i))
+
+    def test_a_desk_found_dead_between_settle_passes_is_started_again(self):
+        run = self.scenario(stamps=True, manual=True, kinds="mixed")
+        m, i = run.modes[0], run.modes[0].desks[0]
+        run.heal()
+        run.c.kill(i)
+        self.assertFalse(run.c.alive(i))
+        m.settle_tick()
+        self.assertTrue(run.c.alive(i))
+        self.assertGreaterEqual(m.stats.get("desk-revived", 0), 1)
