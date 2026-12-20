@@ -92,23 +92,53 @@ class Refunds(ChaosCase):
                 self.assertGreaterEqual(m.stats.get("refund-check-refunded-orders", 0), 1, point)
                 run.finish()
 
+    def replay_after_delivery(self, run):
+        """The signatures reach the buyer, then the buyer asks for the refund with a copy of its wallet's older record
+        of the order (still ``paid``): what a dishonest buyer, or a wallet restored from a backup, would do."""
+        import copy
+        w = run.wallets["alice"]
+        self.paid_undelivered(run, "after_deliver_commit")   # delivered at the desk, the reply lost: the order is still paid
+        old = {pid: copy.deepcopy(o) for pid, o in w.stamp_orders.items() if o.get("state") == "paid"}
+        self.assertTrue(old)
+        self.resume_all(run)                                 # the signatures arrive: the orders are done
+        self.assertTrue(all(w.stamp_orders[pid].get("state") == "done" for pid in old))
+        w.stamp_orders.update(old)
+        return self.refund(run)
+
     def test_mutation_a_desk_that_refunds_a_delivered_purchase_is_caught_as_both(self):
         run = self.run_(stamps_mutant="refunddelivered")
-        self.paid_undelivered(run, "after_deliver_commit")   # signed and committed delivered, reply lost: the order is still paid
-        self.refund(run)
-        self.resume_all(run)
+        out = self.replay_after_delivery(run)
+        self.assertTrue(any(r["refunded"] for r in out["refunds"]), out)    # (the mutant paid it back)
         kinds = {v["kind"] for v in self.check(run)}
         self.assertIn("STAMPS-refund-and-stamps", kinds)
 
     def test_control_the_real_desk_refuses_to_refund_a_delivered_purchase(self):
         run = self.run_()
-        m = run.modes[0]
-        self.paid_undelivered(run, "after_deliver_commit")
-        out = self.refund(run)
+        out = self.replay_after_delivery(run)
         self.assertFalse(any(r["refunded"] for r in out["refunds"]), out)
-        self.resume_all(run)                              # the stamps arrive instead
+        self.assertIn("was delivered", str(out["errors"]))
+        w = run.wallets["alice"]
+        for o in w.stamp_orders.values():     # the wallet is as it was before the replay
+            if o.get("state") == "paid" and o.get("purchase_id"):
+                o["state"] = "done"
+                for k in ("serials", "rs", "blinded"):
+                    o.pop(k, None)
         self.assertEqual(self.check(run), [])
-        self.assertGreaterEqual(m.stats.get("refund-check-delivered-orders", 0), 1)
+        self.assertGreaterEqual(run.modes[0].stats.get("refund-check-delivered-orders", 0), 1)
+
+    def test_signatures_made_but_never_sent_are_not_stamps_and_a_refund_after_them_is_clean(self):
+        """The desk dies after the witness signed and before it recorded or sent anything (``after_sign``): nothing
+        reached the buyer, so the refund is not "both" and the witness's signed values are not over-issue."""
+        run = self.run_()
+        m = run.modes[0]
+        i = self.paid_undelivered(run, "after_sign")
+        out = self.refund(run)
+        self.assertTrue(any(r["refunded"] for r in out["refunds"]), out)
+        self.resume_all(run)
+        self.assertEqual(self.check(run), [])
+        wj = run.c.witnesses[run.c.witnesses[i]["witness"]]["name"]
+        self.assertGreaterEqual(len(m.ledger.signed.get(wj, ())), 1)         # it did sign
+        self.assertEqual(m.ledger.answered & {r["purchase_id"] for r in out["refunds"]}, set())
 
     def test_mutation_a_desk_that_never_refunds_leaves_a_buyer_with_neither(self):
         run = self.run_(stamps_mutant="refundnever")

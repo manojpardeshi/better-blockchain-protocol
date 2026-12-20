@@ -84,6 +84,7 @@ class StampsLedger:
         self.quotes: dict = defaultdict(int)
         self.purchases_ok: dict = defaultdict(int)
         self.blinded_of: dict = {}                   # purchase_id -> blinded values (hex ints) the purchase or refund request carried
+        self.answered: set = set()                   # purchase ids the desk answered 200 (blind signatures left the desk)
         self.refund_ok: dict = defaultdict(int)      # desk proxy name -> refund requests answered 200
         self.refund_refused: dict = defaultdict(int)
 
@@ -113,6 +114,8 @@ class StampsLedger:
         elif method == "desk/purchase" and status == 200:
             with self.lock:
                 self.purchases_ok[name] += 1
+                if isinstance(req, dict) and isinstance(req.get("purchase_id"), str):
+                    self.answered.add(req["purchase_id"])
         if method in ("desk/purchase", "desk/refund") and isinstance(req, dict) and isinstance(req.get("purchase_id"), str):
             blinded = req.get("blinded")
             if isinstance(blinded, list):
@@ -717,7 +720,8 @@ class StampsMode(Mode):
             buyers[b.name] = {"orders": dict(wl.stamp_orders), "funded": b.funded, "balance": self._dc_balance(wl),
                               "wallet": wl}
             # A CLI buyer never spends a stamp: what its finished orders say it was given is what it holds.
-            given = sum(o.get("count", 0) for o in wl.stamp_orders.values() if o.get("state") == "done")
+            given = sum(o.get("count", 0) for o in wl.stamp_orders.values()
+                        if o.get("state") == "done" and not o.get("refunded"))
             have = sum(len(v) for v in wl.stamps.values())
             if given != have:
                 out.append({"kind": "STAMPS-delivered-stamps-mismatch", "buyer": b.name, "orders_done_stamps": given,
@@ -756,6 +760,7 @@ class StampsMode(Mode):
             wj = c.witnesses[d["witness"]]
             wpk = wj.get("pk")
             rows = self._rows(d)
+            rows_by = {r["purchase_id"]: r for r in rows}
             income: dict = defaultdict(int)
             held = set()
             try:
@@ -782,6 +787,10 @@ class StampsMode(Mode):
                                 "desk_income": income[key], "buyer_recorded": recorded[key]})
             used = self._starter_used(d)
             signed = len(self.ledger.signed.get(wj["name"], ()))
+            # (a refunded purchase whose signatures never left the desk may have had some made at the witness)
+            never_sent = {b for pid, bl in self.ledger.blinded_of.items() if pid not in self.ledger.answered
+                          and (rows_by.get(pid) or {}).get("state") in ("refunding", "refunded") for b in bl}
+            signed = len(self.ledger.signed.get(wj["name"], set()) - never_sent) if self.cfg.refunds else signed
             if signed > paid_count + used:
                 out.append({"kind": "STAMPS-desk-over-issued", "desk": d["name"], "witness_signed": signed,
                             "paid_for": paid_count, "starter_allowance_used": used})
@@ -824,7 +833,10 @@ class StampsMode(Mode):
                 if row["state"] in ("refunding", "refunded") or refunded:
                     blinded = lg.blinded_of.get(pid, set())
                     signed = lg.signed.get(c.witnesses[d["witness"]]["name"], set())
-                    if blinded & signed or row["state"] == "delivered":
+                    # Signatures the witness made but the desk never sent (it answered 503 after a failed or lost
+                    # ``sell_stamp``, or died before recording) reach nobody: a refund after that is not "both".
+                    # Signatures that left the desk (a 200 to the purchase, seen at its proxy) and a refund are.
+                    if pid in lg.answered or row["state"] == "delivered":
                         out.append({"kind": "STAMPS-refund-and-stamps", **head, "signed_values": len(blinded & signed)})
                     elif not (done and refunded and row["state"] == "refunded"):
                         kind = "STAMPS-refund-unsettled" if row["state"] in ("refunding", "refunded") \
