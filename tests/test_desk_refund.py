@@ -286,5 +286,89 @@ class BuyerRefunds(unittest.TestCase):
         self.assertEqual(refund_stamps(self.bob, self.save, self.w.S)["refunds"], [])
 
 
+class RefundHome(unittest.TestCase):
+    """The refund address's home (PAID_STAMPS 15.2): one the desk trusts, chosen by ``change_home`` or automatically."""
+
+    def setUp(self):
+        self.w = MultiDeskWorld(self, 1)
+        self.bob = self.w.buyer()
+        self.X = self.w.sim.create_constellation("elsewhere", 4)    # a constellation no desk trusts
+        self.bob.trust(self.X)
+        self.bob.home = self.X
+        with mock.patch.object(self.w.desks[0].witness, "sell_stamp", side_effect=Rejected("down")):
+            buy_stamps(self.bob, self.save, self.w.S, 1)
+        self.assertEqual([o["state"] for o in self.bob.stamp_orders.values()], ["paid"])
+
+    def save(self):
+        pass
+
+    def test_the_default_home_falls_back_to_one_the_desk_trusts(self):
+        r = refund_stamps(self.bob, self.save, self.w.S)
+        self.assertEqual(r["errors"], [])
+        self.assertEqual([x["refunded"] for x in r["refunds"]], [True])
+        self.assertEqual(self.bob.balance(self.w.asset), 1000)
+
+    def test_an_explicit_change_home_is_used(self):
+        r = refund_stamps(self.bob, self.save, self.w.S, change_home=self.w.H)
+        self.assertEqual(r["errors"], [])
+        order = next(iter(self.bob.stamp_orders.values()))
+        self.assertTrue(order["refunded"])
+        self.assertEqual(self.bob.balance(self.w.asset), 1000)
+
+    def test_an_untrusted_change_home_is_refused_before_anything_is_sent(self):
+        from sigil.stampdesk_client import DeskClient
+        with mock.patch.object(DeskClient, "call", side_effect=AssertionError("sent")) as call:
+            r = refund_stamps(self.bob, self.save, self.w.S, change_home=self.X)
+        refunds = [c for c in call.call_args_list if c.args and c.args[0] == "refund"]
+        self.assertEqual(refunds, [])
+        self.assertEqual(len(r["errors"]), 1)
+        self.assertIn("nothing was sent", r["errors"][0]["error"])
+        self.assertIsNone(next(iter(self.bob.stamp_orders.values())).get("refund_address"))
+        self.assertEqual(self.bob.balance(self.w.asset), 1000 - 5)
+
+    def test_no_acceptable_home_is_refused_clearly(self):
+        from sigil.stampdesk_client import Buyer
+        real = Buyer._check_desk
+
+        def none_trusted(b, witness, client):
+            info = real(b, witness, client)
+            b.trusted[witness.pk] = {"f" * 64}
+            return info
+        with mock.patch.object(Buyer, "_check_desk", none_trusted):
+            r = refund_stamps(self.bob, self.save, self.w.S)
+        self.assertEqual(len(r["errors"]), 1)
+        self.assertIn("no refund address is possible", r["errors"][0]["error"])
+        self.assertEqual(self.bob.balance(self.w.asset), 1000 - 5)
+
+    def test_a_400_forgets_the_unbound_address_so_a_retry_can_choose_again(self):
+        from sigil.stampdesk_client import DeskClient, DeskRefusal
+        real = DeskClient.call
+
+        def refuse(client, method, body):
+            if method == "refund":
+                raise DeskRefusal(400, "bad_request", "the refund address is at a constellation this desk does not trust")
+            return real(client, method, body)
+        with mock.patch.object(DeskClient, "call", refuse):
+            r = refund_stamps(self.bob, self.save, self.w.S)
+        self.assertEqual(r["errors"][0]["status"], 400)
+        order = next(iter(self.bob.stamp_orders.values()))
+        self.assertIsNone(order["refund_address"])
+        again = refund_stamps(self.bob, self.save, self.w.S, change_home=self.w.H)
+        self.assertEqual(again["errors"], [])
+        self.assertEqual(self.bob.balance(self.w.asset), 1000)
+
+    def test_a_409_keeps_the_recorded_address(self):
+        from sigil.stampdesk_client import DeskClient, DeskRefusal
+        real = DeskClient.call
+
+        def conflict(client, method, body):
+            if method == "refund":
+                raise DeskRefusal(409, "conflict", "this purchase is being refunded to another address")
+            return real(client, method, body)
+        with mock.patch.object(DeskClient, "call", conflict):
+            refund_stamps(self.bob, self.save, self.w.S)
+        self.assertIsNotNone(next(iter(self.bob.stamp_orders.values()))["refund_address"])
+
+
 if __name__ == "__main__":
     unittest.main()

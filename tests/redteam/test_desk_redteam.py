@@ -11,7 +11,7 @@ import unittest
 from collections import Counter
 from unittest import mock
 
-from sigil import model
+from sigil import Wallet, model
 from sigil.desk import Conflicted, Refused, UNPAID_RETENTION
 from sigil.stamps import verify_stamp
 from tests.desk_support import DeskWorld, blinded_batch, unblind_all
@@ -389,6 +389,59 @@ class Desk6BodyBudget(unittest.TestCase):
                 break
             time.sleep(0.1)
         self.assertEqual(srv.budget.used, 0)
+
+
+class Desk11RefundRedirect(unittest.TestCase):
+    """Property: a third party cannot redirect a refund by choosing another home for the refund address
+    (the buyer's ``refund-stamps --change-home``, PAID_STAMPS 15.2). The refund request must carry the purchase's
+    blinded list (known to the buyer only), the first address bound is the only one the refund goes to, and an
+    address at a constellation the desk does not trust is refused before anything is bound (CHECKED, HOLDS)."""
+
+    def paid(self, w):
+        from sigil.desk import Unavailable
+        from sigil.witness import Rejected
+        pid = w.new_id()
+        q = w.desk.quote(pid, 2)
+        payment = w.pay(q)
+        _s, _r, blinded = blinded_batch(w.public, 2)
+        with mock.patch.object(w.desk.witness, "sell_stamp", side_effect=Rejected("down")):
+            with self.assertRaises(Unavailable):
+                w.desk.purchase(pid, payment, hexes(blinded))
+        return pid, payment, hexes(blinded)
+
+    def test_a_thief_without_the_blinded_list_cannot_bind_an_address(self):
+        w = DeskWorld(self)
+        pid, payment, blinded = self.paid(w)
+        thief = Wallet("thief", w.sim, w.H, clock=w.clock)
+        for home in (w.H, None):
+            with self.subTest(home=home), self.assertRaises(Conflicted):
+                w.desk.refund(pid, hexes(blinded_batch(w.public, 2)[2]), thief.address(home), payment)
+        self.assertEqual(w.desk.store.get(pid)["state"], "paid")
+
+    def test_once_bound_no_other_address_or_home_gets_the_refund(self):
+        w = DeskWorld(self)
+        pid, payment, blinded = self.paid(w)
+        from sigil.desk import BadRequest
+        mine = w.alice.address(w.H)
+        w.desk.refund(pid, blinded, mine, payment)
+        thief = Wallet("thief", w.sim, w.H, clock=w.clock)
+        with self.assertRaises(Conflicted):
+            w.desk.refund(pid, blinded, thief.address(w.H), payment)
+        other = w.sim.create_constellation("untrusted-home", 4)
+        with self.assertRaises((BadRequest, Conflicted)):    # never reaches the binding
+            w.desk.refund(pid, blinded, thief.address(other), payment)
+        self.assertEqual(w.desk.store.get_refund(pid)["address"], json.dumps(mine, sort_keys=True))
+        self.assertEqual(thief.balance(w.asset), 0)
+
+    def test_an_address_at_an_untrusted_home_binds_nothing(self):
+        from sigil.desk import BadRequest
+        w = DeskWorld(self)
+        pid, payment, blinded = self.paid(w)
+        other = w.sim.create_constellation("untrusted-home", 4)
+        with self.assertRaises(BadRequest):
+            w.desk.refund(pid, blinded, w.alice.address(other), payment)
+        self.assertEqual(w.desk.store.get(pid)["state"], "paid")
+        self.assertIsNone(w.desk.store.get_refund(pid))
 
 
 if __name__ == "__main__":

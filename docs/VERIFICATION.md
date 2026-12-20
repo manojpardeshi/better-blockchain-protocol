@@ -996,7 +996,7 @@ a replay of an older order record after delivery (the real desk refuses it; the 
 run: the harness counted a value the witness signed but the desk never sent (a 503 after a failed `sell_stamp`, or `after_sign`)
 as a stamp, and counted refunded orders as delivered stamps; fixed (a refund after signatures that left the desk is still
 "both"). Product finding: `refund-stamps` has no `--change-home` and uses the wallet's own home for the refund address, which a
-desk that does not trust that home refuses for good (`test_product_defects`, expected failure, nothing changed in `sigil/`).
+desk that does not trust that home refuses for good (`test_product_defects`, expected failure at the time; fixed since: PAID_STAMPS 15.2, CHANGELOG).
 
 *Audit of the last round's reclassifications.* (i) `known:seal-short-by-conviction`, 147 entries in 2 `--tls` runs: the 143 are
 one ancestor's descendants, one entry per refused payment. The detector is right on shape but was **over-broad on two
