@@ -221,9 +221,24 @@ jobs:
           --test durability --test file_flush --test init_store --test legacy_store
           --test tls_names
 
+  # tests/integration is split into three parallel parts (tests/ci_parts.py lists the modules of each; the
+  # unit test tests/test_ci_parts.py fails if a module is in no part or in two). The whole suite took about
+  # 54 min on one runner, over the old 50 min limit. Expected times (measured per module on a 4-core box,
+  # CI is up to ~1.3x slower): chaos-core ~22 min, chaos-rest ~14 min, e2e ~18 min; timeouts are about 2x.
   integration:
+    name: integration (${{ matrix.part }})
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: chaos-core
+            timeout: 50
+          - part: chaos-rest
+            timeout: 35
+          - part: e2e
+            timeout: 40
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -245,8 +260,8 @@ jobs:
       # Also the soak (3 minutes here; SIGIL_SOAK_SECONDS=1800 for a long run) and the
       # compatibility tests: wire twins generated from docs/WIRE.md, store and wallet
       # formats, daemon operability (tests/integration/__init__.py lists the knobs).
-      - name: End-to-end, soak and compatibility integration tests
-        run: python -m unittest discover -v -s tests/integration -t .
+      - name: Integration tests (${{ matrix.part }})
+        run: python -m unittest -v $(python tests/ci_parts.py modules ${{ matrix.part }})
         env:
           SIGIL_REQUIRE_RUST: "1"
           SIGIL_SOAK_SECONDS: "180"
@@ -255,7 +270,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: integration-numbers
+          name: integration-numbers-${{ matrix.part }}
           path: |
             soak.json
             wire.json
