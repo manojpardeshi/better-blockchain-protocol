@@ -7,14 +7,19 @@
 #
 # Exit status is 1 if any harness FAILED (except the bug-1 documentation harness) or errored, or
 # if a harness expected to complete timed out or ran out of memory.
-# `parse_unicode_escape_finds_bug_1` is not in --completing: it documents bug 1 and is expected
-# to be reported as a failure when it does finish, or to time out. Logs go to kani-logs/.
+# The `slow` harnesses (votes_of_seal, whole-lock evaluation, parser) did not finish in 600-900 s
+# when last tried (docs/VERIFY_RUST.md section 2); `parse_unicode_escape_finds_bug_1` documents
+# bug 1 (fixed), so a run that finishes is now SUCCESSFUL. Logs go to kani-logs/.
 set -uo pipefail
 cd "$(dirname "$0")"
 limit=1200
 if [ "${1:-}" = "-t" ]; then limit="$2"; shift 2; fi
 completing=(quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisfies_invariant
-            spend_refines_tla_and_preserves_invariant release_refines_tla_and_preserves_invariant)
+            spend_refines_tla_and_preserves_invariant release_refines_tla_and_preserves_invariant
+            lone_top_is_lone_local votes_not_above_is_resolve_ok abstains_at_is_spec_abst
+            after_kills_composes_release_cand contested_release_unbound_gen_is_release_cand
+            seal_top_is_resolve_top_and_ok lone_survivor_binding_never_equivocates
+            time_leaves_are_monotone)
 slow=(votes_of_seal_shapes_own_none votes_of_seal_shapes_own_w votes_of_seal_shapes_own_t
       votes_of_seal_shapes_own_wt votes_of_seal_shapes_own_s votes_of_seal_shapes_own_ws
       votes_of_seal_shapes_own_ts votes_of_seal_shapes_own_wts lock_eval_monotone_in_time

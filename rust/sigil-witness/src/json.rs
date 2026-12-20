@@ -465,6 +465,12 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn err(&self, what: &str) -> ParseError {
+        // Under Kani the position is left out of the message: `format!` pulls the whole
+        // formatting machinery into the model, which CBMC cannot finish the parser proofs with
+        // (proofs/src/kani_proofs.rs). No control flow depends on the message.
+        #[cfg(kani)]
+        return ParseError(what.to_string());
+        #[cfg(not(kani))]
         ParseError(format!("{what} at byte {}", self.i))
     }
 

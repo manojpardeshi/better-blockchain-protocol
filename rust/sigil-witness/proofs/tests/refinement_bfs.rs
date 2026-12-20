@@ -8,12 +8,19 @@
 //! the step the store is reopened and the persisted records are compared field by field with
 //! the transcription (`gen`, `tid`, `vote`, `abstain`, `votes`), so hidden state is checked too.
 //!
-//! State identity is the record table with the `log` field dropped: `log` is write-only in
-//! witness.rs (`grep -n "\.log" src/witness.rs` shows only `push`), so it cannot influence any
-//! reply; `tests/restart_equivalence` in this crate checks that dropping it on restore changes
-//! no reply.
+//! State identity is the record table with the `log` field dropped, and every step restores
+//! records WITHOUT their log. The log is not write-only any more: STATUS with a generation
+//! (`status_auths`) and the lone-survivor / sealed-candidate rules of a contested RELEASE read
+//! it. So this search covers the vote/bind/release record logic from log-less records (the
+//! situation after a restart from a compacted store), not those log readers: they are covered
+//! by `tests/status_evidence.rs`, the unit tests of `witness.rs`, the pure-rule Kani harnesses
+//! (`kani_proofs.rs`) and, for STATUS evidence, by the checks `Op::Status` runs on the
+//! continuous witness (`Checker::check_status_evidence`, `tests/restart_equivalence.rs`).
 //!
 //! `SIGIL_BFS_FULL=1` uses the full alphabet (all proof shapes); the default is a reduced one.
+//! `SIGIL_BFS_NO_LATER=1` drops the one-second-later SPEND: still a fixpoint search (depth 11),
+//! but with far fewer states; this is the variant CI runs (the default reduced alphabet takes
+//! about an hour on a shared 4-core machine).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -169,16 +176,12 @@ fn expand(world: &World, st: &State, op: &Op) -> State {
     let path = tmp_path();
     let (store, _) = Store::open(&path).expect("store");
     let loaded = Loaded {
-        pk: None,
-        member: None,
-        frozen: false,
-        frozen_for: None,
-        stamps: Default::default(),
         records: st
             .records
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect::<HashMap<_, _>>(),
+        ..Default::default()
     };
     let clock = Arc::new(AtomicI64::new(NOW as i64));
     let w = open_witness(world, store.clone(), loaded, clock.clone());
@@ -286,6 +289,7 @@ fn initial_states(world: &World, with_restored: bool) -> Vec<State> {
             votes: vec![old_vote],
             abstain: true,
             candidates: vec![],
+            settled: 0,
         };
         records.insert(b.clone(), abst.to_json());
         shadow.insert(
@@ -352,7 +356,10 @@ fn bfs(world: &World, ops: &[Op], init: Vec<State>, threads: usize) -> (usize, u
 fn real_witness_refines_tla_spend_release() {
     let full = std::env::var("SIGIL_BFS_FULL").is_ok();
     let world = World::new(&default_headers());
-    let ops = alphabet(&world, full);
+    let mut ops = alphabet(&world, full);
+    if std::env::var("SIGIL_BFS_NO_LATER").is_ok() {
+        ops.retain(|o| !matches!(o, Op::Spend { later: true, .. }));
+    }
     let t = std::time::Instant::now();
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
