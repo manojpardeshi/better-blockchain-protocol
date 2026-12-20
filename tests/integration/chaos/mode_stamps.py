@@ -631,6 +631,7 @@ class StampsMode(Mode):
         # the machine was (a load-induced timeout is not a finding; re-run it alone).
         detail["settle"] = {k: self.stats.get(k) for k in ("settle-seconds", "settle-rounds", "settle-left",
                                                            "settle-cli-failed-runs")}
+        detail["desks_dead_at_check"] = self.stats.get("desks-dead-at-check", [])
         detail["loadavg"] = [round(x, 1) for x in os.getloadavg()]
         tail = ""
         try:
@@ -647,6 +648,11 @@ class StampsMode(Mode):
         for i in self.desks:   # stop the desks: their files are read, not shared
             if c.alive(i):
                 c.kill(i, signal.SIGTERM)
+            else:   # a desk that is not running now was not running when the buyers resumed: how did it end?
+                p = c.procs.get(i)
+                self.stats.setdefault("desks-dead-at-check", []).append(
+                    {"desk": c.witnesses[i]["name"], "returncode": None if p is None else p.returncode,
+                     "armed": i in self.armed, "down": i in c.down, "env": dict(c.witnesses[i].get("env") or {})})
         net = cli._network(self.dir_all)
         # -- every buyer: its orders and its DESKCOIN
         buyers: dict = {}
