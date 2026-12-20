@@ -10,6 +10,8 @@ source is never edited):
 * ``freesign``: every purchase also gets one more value signed by the witness than was paid for (an over-issuing desk);
 * ``forgetpaid``: a ``paying`` row found after a crash is put back to ``quoted`` although the desk's wallet holds the
   payment (``Desk._recover``), so the resumed purchase is refused for ever: paid, lost;
+* ``refunddelivered`` / ``refundnever`` (``--refunds``): a delivered purchase can also be refunded (stamps and money
+  both); the refund endpoint always answers "retry" (neither);
 * ``nowalletsave``: custody is never saved before a purchase is marked paid (the order of PAID_STAMPS 5, P2), so a crash
   after ``paid`` loses the payment: the desk's record says paid, its wallet does not hold the parcel.
 """
@@ -57,7 +59,29 @@ def nowalletsave() -> None:
     desk_mod.Desk.__init__ = __init__
 
 
-MUTANTS = {"nostarterquota": nostarterquota, "freesign": freesign, "forgetpaid": forgetpaid,
+def refunddelivered() -> None:
+    """A purchase the desk already delivered is put back to ``paid`` when its buyer asks for a refund (the guard of
+    PAID_STAMPS 15.2 removed): one payment buys the stamps *and* the money back."""
+    real = desk_mod.Desk.refund
+
+    def refund(self, purchase_id, blinded, address, payment=None, commitments=None):
+        row = self.store.get(purchase_id)
+        if row is not None and row["state"] == "delivered":
+            self.store.transition(purchase_id, "paid", now=int(self.clock()), frm=("delivered",))
+        return real(self, purchase_id, blinded, address, payment, commitments)
+
+    desk_mod.Desk.refund = refund
+
+
+def refundnever() -> None:
+    """The refund endpoint always says "retry": a buyer that wants its money back is left with neither stamps nor money."""
+    def refund(self, purchase_id, blinded, address, payment=None, commitments=None):
+        raise desk_mod.Unavailable("refunds are not available now")
+
+    desk_mod.Desk.refund = refund
+
+
+MUTANTS = {"refunddelivered": refunddelivered, "refundnever": refundnever, "nostarterquota": nostarterquota, "freesign": freesign, "forgetpaid": forgetpaid,
            "nowalletsave": nowalletsave}
 
 

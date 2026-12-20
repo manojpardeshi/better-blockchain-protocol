@@ -161,6 +161,15 @@ class Classifier(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(classify_undelivered(err, copy.deepcopy(seals)), plain)
 
+    def test_the_convicted_member_must_be_one_the_harness_runs_as_byzantine(self):
+        """Audit of the class: a conviction of a member the harness runs honestly is an honest member that
+        equivocated (an S2-type defect), not the documented residual."""
+        self.assertEqual(classify_undelivered(self.ERR, [self.row()], {"bbbbbb"}), SEAL_NEEDS_CONVICTED)
+        self.assertEqual(classify_undelivered(self.ERR, [self.row()], {"bbbbbb", "ffffff"}), SEAL_NEEDS_CONVICTED)
+        self.assertEqual(classify_undelivered(self.ERR, [self.row()], {"ffffff"}), "payment-undelivered")
+        self.assertEqual(classify_undelivered(self.ERR, [self.row()], set()), "payment-undelivered")
+        self.assertEqual(classify_undelivered(self.ERR, [self.row()]), SEAL_NEEDS_CONVICTED)   # (callers that do not know)
+
     def test_mutation_a_classifier_that_called_every_quorum_refusal_known_would_hide_these(self):
         """The reason for the strictness: the cases above would all vanish as ``known:`` entries."""
         loose = lambda err, seals: SEAL_NEEDS_CONVICTED if err and "lacks a quorum" in err else "payment-undelivered"  # noqa: E731

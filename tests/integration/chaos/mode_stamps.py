@@ -61,6 +61,7 @@ SETTLE_ROUNDS = 5                   # attempts the final resume makes at least, 
 RECOVERY_POOL = 64                  # stamps per witness a wallet is given once the faults stop
 FUND = 4000                         # DESKCOIN each workload wallet starts with
 CLI_COINS = (700, 700, 700)         # one coin each per CLI buyer, so purchases do not wait for each other's change
+REFUND_CRASH_POINTS = ("refund_after_bind", "refund_after_pledge", "refund_after_seal", "refund_after_finalise")   # sigil/desk.py
 CRASH_POINTS = ("after_quote_address", "after_quote_insert", "after_bind", "after_receive_save", "after_paid",
                 "after_sign", "after_deliver_commit", "starter_after_commit")
 
@@ -82,6 +83,9 @@ class StampsLedger:
         self.starter_refused: dict = defaultdict(int)
         self.quotes: dict = defaultdict(int)
         self.purchases_ok: dict = defaultdict(int)
+        self.blinded_of: dict = {}                   # purchase_id -> blinded values (hex ints) the purchase or refund request carried
+        self.refund_ok: dict = defaultdict(int)      # desk proxy name -> refund requests answered 200
+        self.refund_refused: dict = defaultdict(int)
 
     def tap(self, source: str, method: str, req, status, rep) -> None:
         name = source.removesuffix("/admin")
@@ -109,6 +113,15 @@ class StampsLedger:
         elif method == "desk/purchase" and status == 200:
             with self.lock:
                 self.purchases_ok[name] += 1
+        if method in ("desk/purchase", "desk/refund") and isinstance(req, dict) and isinstance(req.get("purchase_id"), str):
+            blinded = req.get("blinded")
+            if isinstance(blinded, list):
+                with self.lock:
+                    self.blinded_of.setdefault(req["purchase_id"], set()).update(
+                        b for b in blinded if isinstance(b, str))
+        if method == "desk/refund" and status is not None:
+            with self.lock:
+                (self.refund_ok if status == 200 else self.refund_refused)[name] += 1
 
 
 class Buyer:
@@ -123,6 +136,7 @@ class Buyer:
         self.funded = 0
         self.thread = None
         self.rng = mode.rng
+        self.refunder = False           # ``--refunds``: this buyer also asks for refunds (``refund_loop``)
         self.guard = threading.Lock()   # a run of the driver thread is started, or refused once healing began, under it
 
     def argv(self, *argv) -> list:
@@ -141,11 +155,16 @@ class Buyer:
         return self.state().get("stamp_orders") or {}
 
     def run_once(self, count: int, *, starter: bool = False, resume: bool = False, kill: str | None = None,
-                 timeout: float = 120.0, driver: bool = False) -> int | None:
-        """One ``buy-stamps``; ``kill`` is ``"random"``, ``"quoted"`` or ``"paid"`` (SIGKILL at that moment).
+                 timeout: float = 120.0, driver: bool = False, refund: bool | str = False) -> int | None:
+        """One ``buy-stamps``; ``kill`` is ``"random"``, ``"quoted"`` or ``"paid"`` (SIGKILL at that moment), or
+        ``"refund-address"`` (at the moment an order records the refund address it has not yet sent). ``refund``:
+        ``refund-stamps`` instead (of every paid, undelivered order, or of the purchase id given).
         ``driver``: a run of the buyer's own thread, which is never started once healing began (``heal_begin``)."""
         m = self.mode
-        argv = ["buy-stamps", m.S, str(count), "--change-home", m.D]
+        if refund:
+            argv = ["refund-stamps", m.S] + (["--purchase-id", refund] if isinstance(refund, str) else [])
+        else:
+            argv = ["buy-stamps", m.S, str(count), "--change-home", m.D]
         if starter:
             argv.append("--starter")
         if resume:
@@ -178,6 +197,12 @@ class Buyer:
                     self.kills += 1
                     m.count(f"buyer-killed-after-{kill}")
                     break
+            if kill == "refund-address" and any(o.get("refund_address") is not None for o in self.unfinished()):
+                time.sleep(self.rng.uniform(0, 0.05))
+                self.proc.kill()
+                self.kills += 1
+                m.count("buyer-killed-after-refund-address")
+                break
             time.sleep(0.02)
         self.proc.wait()
         rc, self.proc = self.proc.returncode, None
@@ -191,8 +216,26 @@ class Buyer:
             self.run_once(r.choice([2, 4, 8]), starter=starter, kill=kill, driver=True)
             m.stop.wait(r.uniform(0.2, 2.0))
 
+    def refund_loop(self) -> None:
+        """A buyer that leaves paid orders behind and then asks for the money back, for the stamps, or for both: the
+        desk alone must make it one of the two (PAID_STAMPS §15.2), whatever is killed in between."""
+        m, r = self.mode, self.rng
+        while not m.stop.is_set():
+            self.run_once(r.choice([2, 4]), kill=r.choice([None, "paid", "paid", "paid", "random"]), driver=True)
+            act = r.choice(["refund", "refund", "resume", "both", "both"])
+            if act in ("refund", "both"):
+                self.run_once(1, refund=True, kill=r.choice([None, None, "random", "refund-address"]), driver=True)
+            if act in ("resume", "both"):
+                self.run_once(1, resume=True, kill=r.choice([None, None, "random"]), driver=True)
+            m.stop.wait(r.uniform(0.2, 1.5))
+
     def unfinished(self) -> list:
         return [o for o in self.orders().values() if o.get("state") != "done"]
+
+    def wants_refund(self, o: dict) -> bool:
+        """The settle phase's choice for an order of a refunding buyer: one that already sent (or recorded) a refund
+        address goes on to be refunded (the desk may have bound it), half of the others are refunded too."""
+        return self.refunder and (o.get("refund_address") is not None or o["purchase_id"][0] in "01234567")
 
 
 class StampsMode(Mode):
@@ -320,8 +363,10 @@ class StampsMode(Mode):
             self.treasury.pay(w, self.dc, FUND, home=self.D)
             self.funded[name] = FUND
         pw = PASSPHRASE
-        for k in range(2):
-            b = Buyer(self, f"buyer-{k}")
+        names = [f"buyer-{k}" for k in range(2)] + ([f"refunder-{k}" for k in range(2)] if self.cfg.refunds else [])
+        for name in names:
+            b = Buyer(self, name)
+            b.refunder = name.startswith("refunder")
             subprocess.run(b.argv("init", "--home", self.D, "--name", b.name), cwd=ROOT, env=_env(), check=True,
                            capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
             w = wallet_store.load(b.dir, cli._network(self.dir_all), pw)
@@ -335,7 +380,7 @@ class StampsMode(Mode):
             self._buy(w, 4, starter=True)
             self._buy(w, TARGET)
         for b in self.buyers if not self.cfg.manual else ():
-            b.thread = threading.Thread(target=b.loop, daemon=True, name=f"stamps-{b.name}")
+            b.thread = threading.Thread(target=b.refund_loop if b.refunder else b.loop, daemon=True, name=f"stamps-{b.name}")
             b.thread.start()
 
     # --------------------------------------------------------------- buying
@@ -405,7 +450,8 @@ class StampsMode(Mode):
 
     def _arm_desk(self, i: int) -> None:
         r, run = self.rng, self.run
-        method = r.choice(["desk/quote", "desk/purchase", "desk/purchase", "desk/starter"])
+        method = r.choice(["desk/quote", "desk/purchase", "desk/purchase", "desk/starter"]
+                           + (["desk/refund", "desk/refund"] if self.cfg.refunds else []))
         phase = r.choice(["before", "during", "after", "after"])
         delay = r.choice([0.0, 0.003, 0.02, 0.1])
         downtime = r.uniform(0.2, 2.5)
@@ -466,7 +512,7 @@ class StampsMode(Mode):
             if c.alive(j) and j not in c.retired:
                 self._arm_witness_sell(j)
         elif roll < 0.52:
-            point = r.choice(CRASH_POINTS)
+            point = r.choice(CRASH_POINTS + (REFUND_CRASH_POINTS if self.cfg.refunds else ()))
             self.kill_desk(i, 0.1)
             self.run.faults[f"desk-crash-point-{point}"] += 1
             t = threading.Timer(0.3, lambda: threading.Thread(
@@ -576,8 +622,11 @@ class StampsMode(Mode):
             left = 0
             for b in self.buyers:
                 if b.unfinished():
-                    rc = b.run_once(1, resume=True, timeout=150)
-                    bad += rc != 0
+                    for o in [o for o in b.unfinished() if o.get("state") == "paid" and b.wants_refund(o)]:
+                        bad += b.run_once(1, refund=o["purchase_id"], timeout=150) != 0
+                    if b.unfinished():
+                        rc = b.run_once(1, resume=True, timeout=150)
+                        bad += rc != 0
                 left += len(b.unfinished())
             for name, w in run.wallets.items():
                 with run._locked(name):
@@ -681,7 +730,7 @@ class StampsMode(Mode):
         total_recorded: dict = defaultdict(int)
         for name, info in buyers.items():
             for pid, o in info["orders"].items():
-                paid = o.get("payment_tid") is not None and not o.get("starter")
+                paid = o.get("payment_tid") is not None and not o.get("starter") and not o.get("refunded")
                 if paid:
                     amount = PRICE * o["count"]
                     recorded[(name, o["witness"])] += amount
@@ -740,9 +789,55 @@ class StampsMode(Mode):
             if used > STARTER or granted > STARTER:
                 out.append({"kind": "STAMPS-starter-exceeded", "desk": d["name"], "allowance": STARTER,
                             "desk_says_used": used, "granted_by_proxy_count": granted})
+        if self.cfg.refunds:
+            out += self._check_refunds(buyers)
         for (witness, serial), n in self.ledger.redeemed.items():
             if n > 1:
                 out.append({"kind": "STAMPS-stamp-redeemed-twice", "witness": witness, "serial": serial[:16], "answers": n})
+        return out
+
+    def _check_refunds(self, buyers: dict) -> list:
+        """PAID_STAMPS §15.2, per paid order: one payment buys the stamps or is returned, never both, and once the
+        faults stopped and every order was resumed or refunded, never neither.
+
+        The buyer's record (``done`` with ``refunded`` set, or ``done`` as delivered), the desk's row (``refunded`` or
+        ``delivered``) and the witness's blind signatures (none for a refunded purchase's blinded values) must agree.
+        The money side (the buyer lost the price of delivered orders only, a desk's income is the delivered and paid
+        purchases only) is the existing ``STAMPS-buyer-charged-wrongly`` / ``STAMPS-desk-income-mismatch``, which
+        leave refunded orders out."""
+        c, lg = self.c, self.ledger
+        out: list = []
+        rows: dict = {}
+        for i in self.desks:
+            d = c.witnesses[i]
+            for r in self._rows(d):
+                rows[r["purchase_id"]] = (d, r)
+        tally = {"refunded": 0, "delivered": 0}
+        for name, info in buyers.items():
+            for pid, o in info["orders"].items():
+                if o.get("payment_tid") is None or o.get("starter") or pid not in rows:
+                    continue
+                d, row = rows[pid]
+                done, refunded = o.get("state") == "done", bool(o.get("refunded"))
+                head = {"buyer": name, "purchase_id": pid[:16], "desk": d["name"], "desk_state": row["state"],
+                        "order_state": o.get("state"), "order_refunded": refunded}
+                if row["state"] in ("refunding", "refunded") or refunded:
+                    blinded = lg.blinded_of.get(pid, set())
+                    signed = lg.signed.get(c.witnesses[d["witness"]]["name"], set())
+                    if blinded & signed or row["state"] == "delivered":
+                        out.append({"kind": "STAMPS-refund-and-stamps", **head, "signed_values": len(blinded & signed)})
+                    elif not (done and refunded and row["state"] == "refunded"):
+                        kind = "STAMPS-refund-unsettled" if row["state"] in ("refunding", "refunded") \
+                            else "STAMPS-refund-recorded-without-desk"
+                        out.append({"kind": kind, **head})
+                    else:
+                        tally["refunded"] += 1
+                elif done and row["state"] != "delivered":
+                    out.append({"kind": "STAMPS-order-done-desk-not-delivered", **head})
+                elif done:
+                    tally["delivered"] += 1
+        for k, v in tally.items():
+            self.count(f"refund-check-{k}-orders", v)
         return out
 
     # ----------------------------------------------------------------- end
@@ -758,5 +853,6 @@ class StampsMode(Mode):
         return {**self.stats, "quotes": sum(lg.quotes.values()), "purchases_ok": sum(lg.purchases_ok.values()),
                 "starter_granted": sum(lg.starter_ok.values()), "starter_refused": sum(lg.starter_refused.values()),
                 "stamps_signed": sum(len(v) for v in lg.signed.values()),
+                "refunds_answered": sum(lg.refund_ok.values()), "refunds_refused": sum(lg.refund_refused.values()),
                 "stamps_redeemed": len(lg.redeemed), "cli_runs": sum(b.runs for b in self.buyers),
                 "cli_kills": sum(b.kills for b in self.buyers)}
