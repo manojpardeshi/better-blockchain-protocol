@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Verification
+- **Rust witness proofs.** `tests/refinement_bfs.rs` compiles again (the model's `Record.settled` and `Loaded`'s new fields) and
+  passes: the variant without the one-second-later SPEND (150 ops) reaches the same fixpoint as before, 521 states and 78,150
+  transitions, and now runs in CI (`test.yml`, `rust` job, with `restart_equivalence`); the 171-op variant (6,067 states) is the
+  new nightly `bfs` job. No divergence was found. Its comments no longer claim that the record `log` is write-only (STATUS
+  evidence and the contested RELEASE read it). New Kani harnesses (13 of 24 complete, was 5 of 16; 11 still do not): the rules
+  behind the contested RELEASE and the lone-survivor binding are checked against the TLA+ guards on the shipped functions, which
+  were extracted unchanged from `release_inner`, `sealed_candidate` and `lone_survivor` (`after_kills`, `skip_own_votes`,
+  `abstains_at`, `votes_not_above`, `lone_top`), as are the clock leaves of locks (`time_after`, `time_before`). The
+  whole-evaluator lock, `votes_of_seal` and parser harnesses were re-tried with stubs and tighter bounds and still do not finish
+  (VERIFY_RUST §2). STATUS with a generation is checked at every step of the exhaustive search (entries never fabricated,
+  capped, only for what the record reports). Under `cfg(kani)` only, `json::Parser::err` omits the byte position from its
+  message; no other production behaviour changed.
+
 ### Changed
 - **Evidence by default through the charter; release records across charter changes; standby STATUS evidence; a proof of the wallet guard.**
   *Charter flag (additive, SPEC §3.7, §4 rule 3b, WIRE.md).* A charter body may carry `"evidence": true`: a declaration that every
