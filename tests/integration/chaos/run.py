@@ -1561,6 +1561,8 @@ class ChaosRun:
             out["recovery_seals"] = self.recovery_seals.report(w.name, tid)
         if tid in w.pending:
             out["settling"] = bool(w.pending[tid].get("settling"))
+        if getattr(w, "stamps", None):   # a stamped home: a wallet without stamps for a member cannot get its vote
+            out["stamps_left"] = {pk[:6]: len(v) for pk, v in w.stamps.items()}
         if h is not None:
             sts = []
             for rw in w.network.all_witnesses(h["parcel"]["home"]):
