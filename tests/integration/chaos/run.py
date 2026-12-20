@@ -1774,6 +1774,7 @@ class ChaosRun:
             "faults": dict(self.faults),
             "proxy": dict(stats),
             "kills": self.c.kills,
+            "moved_ports": self.c.moved_ports,
             "votes_observed": len(self.obs.votes),
             "transitions_observed": len(self.obs.headers),
             "modes": {m.name: m.summary() for m in self.modes},
