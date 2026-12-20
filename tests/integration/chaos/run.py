@@ -1403,7 +1403,12 @@ class ChaosRun:
                 try:
                     refs, outputs = w.payment_outputs(asset, 1, to.address())
                     tid = self._transact(w, refs, outputs, to)
-                    ok = self._deliver(w, to, tid, [model.ref(tid, 0)])
+                    # The wallet paid: that is what this checks. A delivery the payee refuses is its own entry
+                    # (``payment-undelivered`` or its known class, ``_check_final_payments`` below) and must not
+                    # make the wallet pay again until it has no funds left (seen: "insufficient funds" after
+                    # ``known:seal-short-by-conviction`` refusals of every final payment).
+                    self._deliver(w, to, tid, [model.ref(tid, 0)])
+                    ok = True
                 except EXPECTED as e:
                     err = repr(e)
                     errs[repr(e)[:90]] += 1

@@ -15,6 +15,7 @@ and every deviation from its exact shape stays a failing ``payment-undelivered``
 """
 
 import copy
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -22,6 +23,7 @@ from sigil import Network, Wallet, model
 from sigil.witness import Rejected
 from sigil.validate import InvalidDossier
 from tests.adversary import Equivocator
+from tests.integration.chaos.test_chaos import ChaosCase
 from tests.integration.chaos.run import SEAL_NEEDS_CONVICTED, ChaosRun, classify_undelivered
 
 
@@ -164,6 +166,25 @@ class Classifier(unittest.TestCase):
         loose = lambda err, seals: SEAL_NEEDS_CONVICTED if err and "lacks a quorum" in err else "payment-undelivered"  # noqa: E731
         self.assertEqual(loose(self.ERR, [self.row(valid_members=2)]), SEAL_NEEDS_CONVICTED)
         self.assertEqual(classify_undelivered(self.ERR, [self.row(valid_members=2)]), "payment-undelivered")
+
+
+class FinalPayment(ChaosCase):
+    def test_a_refused_delivery_of_the_final_payment_is_not_a_failed_final_payment(self):
+        run = self.scenario()
+        calls = []
+
+        def refused(payer, payee, tid, refs):
+            calls.append(tid)
+            run.undelivered.append((payer.name, payee.name, tid, refs))
+            run.why_undelivered[tid] = "InvalidDossier: seal lacks a quorum of valid votes"
+            return False
+
+        run._deliver = refused
+        run._check_final_payments(time.monotonic())
+        kinds = [x["kind"] for x in run.liveness]
+        self.assertNotIn("final-payment-failed", kinds)
+        self.assertEqual(len(set(calls)), run.ops["final-payment:ok"])   # one payment per wallet, none repeated
+        self.assertEqual(len(set(calls)), 4)
 
 
 if __name__ == "__main__":
