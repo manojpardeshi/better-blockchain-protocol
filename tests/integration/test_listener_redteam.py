@@ -17,9 +17,16 @@ from tests.integration.compat_harness import Daemon, free_port, http, make_tmpdi
 
 
 def raw(port: int, request: bytes, timeout: float = 5.0) -> tuple[int | None, bytes]:
-    """Send ``request`` verbatim; return ``(status, body)``. Status is None if the server just closed."""
+    """Send ``request`` verbatim; return ``(status, body)``. Status is None if the server just closed.
+
+    A server may refuse an oversized body and close before the client has finished sending it, so the
+    send can fail with EPIPE/ECONNRESET. That is not an error here: the reply the server already wrote is
+    still read (it is queued ahead of the close)."""
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
-        s.sendall(request)
+        try:
+            s.sendall(request)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
         s.settimeout(timeout)
         data = b""
         try:
@@ -180,7 +187,13 @@ class NoAdminListener:
         """The stamp token's one call is capped small, even when authorised."""
         big = b'{"blinded": "' + b"1" * (2 << 20) + b'"}'
         status, out = post(self.dmn.port, "/v0/sell_stamp", big, {"Authorization": f"Bearer {self.stamp_tok}"})
+        # Refused, never processed: not a 200, and no stamp was sold on the strength of it.
         self.assertIn(status, (400, 413, None), out)
+        self.assertNotIn(b'"ok"', out)
+        # The daemon is unharmed and the same token still works for a normal request.
+        self.assertTrue(http(self.dmn.url, "/v0/info")[1]["ok"]["pk"])
+        status, out = post(self.dmn.port, "/v0/sell_stamp", b"{}", {"Authorization": f"Bearer {self.stamp_tok}"})
+        self.assertNotEqual(status, 413, out)
 
 
 class PythonNoAdmin(NoAdminListener, unittest.TestCase):
