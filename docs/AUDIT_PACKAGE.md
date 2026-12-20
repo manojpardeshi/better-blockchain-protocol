@@ -444,7 +444,7 @@ Needs Java 11 or newer (CI: 21); the proofs run on Linux x86_64 only, and
 
 ```sh
 cargo build --release --locked --manifest-path rust/Cargo.toml
-SIGIL_REQUIRE_RUST=1 SIGIL_SOAK_SECONDS=180 python -m unittest discover -v -s tests/integration -t .   # CI integration job
+SIGIL_REQUIRE_RUST=1 SIGIL_SOAK_SECONDS=180 python -m unittest discover -v -s tests/integration -t .   # all of the CI integration job (its three parts split this: tests/ci_parts.py)
 SIGIL_SOAK_SECONDS=1800 python -m unittest tests.integration.test_soak                               # long soak
 python -m tests.integration.chaos.run --seeds 1-10 --minutes 60 --out chaos-stats.json               # chaos.yml's long run
 python -m tests.integration.chaos.run --seeds 1-70                                                   # a longer run

@@ -747,7 +747,8 @@ two protocol-level gaps remain (below).
 Three suites in `tests/integration/` run the daemons as separate processes
 (Rust and Python witnesses and standby members, mixed) and drive them with real
 wallets over HTTP. They are not part of the default `unittest discover`; CI's
-`integration` job runs all three (with a 180 s soak), and `chaos.yml` runs a
+`integration` job runs all three (with a 180 s soak) as three parallel parts
+(`chaos-core`, `chaos-rest`, `e2e`; the split is `tests/ci_parts.py`, and `tests/test_ci_parts.py` fails if a module is in no part or in two), and `chaos.yml` runs a
 60-minute seeded chaos run nightly.
 
 * **End-to-end** (`test_*.py`, fixtures `harness.py`): payments, the CLI,

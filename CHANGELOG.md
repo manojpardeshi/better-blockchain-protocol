@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+- **CI: the `integration` job is a matrix of three parallel parts** (`chaos-core`, `chaos-rest`, `e2e`). The suite had grown past the
+  job's 50-minute limit (about 54 minutes on one runner). Each part has its own timeout at about twice its expected time, and the
+  modules of each part are listed in `tests/ci_parts.py`; `tests/test_ci_parts.py` fails if a `tests/integration` module is in no part or
+  in two. Same build, cache, environment and soak (180 s) as before; no test changed.
+
 ### Fixed
 - **`refund-stamps` can name the refund address's home (`--change-home`) and picks one the desk trusts by itself** (PAID_STAMPS 15.2).
   Before, the refund address was at the wallet's home, and a desk that does not trust it answered a non-retryable 400, so such a
