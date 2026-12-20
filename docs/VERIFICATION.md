@@ -1205,6 +1205,17 @@ Evidence for PAID_STAMPS section 15; none of it is a formal model.
 * **TLS host names** (`tests/tls_name_cases.json`: 57 cases and a `server_names` table of 18 hosts, run by `tests/test_tls_names.py` and
   `rust/sigil-witness/tests/tls_names.rs`): no row carries an `expect_py` or `expect_rust` override any more.
 
+* **Chaos on this head** (`--stamps`, seeds 1 to 10, then seed 10 alone and seed 2 twice more; `--tls`, seeds 1 to 10): `--tls` 10 of 10 with no violation (the known `swap-unfinishable`
+  liveness entries only). `--stamps`: the first run of seeds 1 to 10, made while the buyer re-read every witness's `/v0/info` before each run, ended seed 10 with
+  `STAMPS-paid-order-lost`: a faulty witness endpoint made the buyer skip that witness's desk and so not resume a paid order. That was a defect of this change, fixed by reading the
+  advertisement again only when its signature is within 60 s of lapsing and otherwise judging the one held (`advert_needs_refresh`; two tests). The rerun (seeds 1 to 10) ended 9 of 10
+  clean; seed 2 had `STAMPS-paid-order-lost`, `STAMPS-buyer-charged-wrongly` and `STAMPS-desk-income-mismatch` for one desk whose requests all ended "Remote end closed connection" through the
+  final settle rounds. The fault counters show a desk killed and restarted armed with a crash point (`after_quote_insert`) that died at it after the harness's `chaos_tick` had stopped
+  restarting desks (`heal_begin` sets `stop`; nothing in `settle` or `heal_begin` restarts a desk that is dead), so the desk was dead for the whole settle. **This is a reading of the counters, not a
+  proof**: the process was not inspected before it was killed. It is a harness gap (`tests/integration/chaos/mode_stamps.py`, not edited here): `heal_begin` should restart every desk that is not running, with an empty
+  environment. It would also explain the one unexplained unfinished order recorded in PAID_STAMPS section 13 (`--tls --stamps --bonds`, seed 1). Seed 2 alone twice more: clean both times. The literal command
+  of the task, `--seeds 10 --stamps` (seed 10 only), and `--seeds 10 --tls`: clean.
+
 What this does not show: a refund from a dishonest or dead desk (impossible); that two honest desks and a buyer agree under concurrent refunds and purchases
 for one `purchase_id` beyond the per-purchase lock (the sweep is single-threaded, as the existing desk sweeps are); chaos runs with refunds (the chaos stamps mode does not call
 `refund-stamps`).
