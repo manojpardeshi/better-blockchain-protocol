@@ -27,6 +27,11 @@ All notable changes to this project are documented in this file. The format is b
 - Mutants `advert1` to `advert3`, `commit1`, `refund1` to `refund3` in `tests/mutants.py`.
 
 ### Fixed
+- **Test flake: `test_sell_stamp_is_not_a_door_to_a_big_body` could die with `BrokenPipeError`.** Both daemons refuse an over-cap body
+  with a 400 and close without draining it (a bounded drain would not remove the race, only move it), so a client still writing its 2 MiB
+  could get EPIPE before reading the reply. The reply is readable regardless (probed: 200/200 on both daemons), so the product is
+  unchanged; the red-team `raw` helper now tolerates a peer close during send and reads the reply, and the test also asserts the daemon
+  stays healthy and still serves the next stamp request.
 - **TLS host names agree in Python and Rust** (WIRE.md "Client verification"): the URL host must be ASCII (an IDN is written as its A-label; no
   IDNA mapping, whose tables differ between stacks), and one trailing dot is the root label and is dropped before verification (RFC 1034);
   `https://w.example.` now verifies in both stacks, a U-label host is refused by both (and by `split_member_url` and the Rust probe-URL validator).
