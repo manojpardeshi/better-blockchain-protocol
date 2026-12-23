@@ -296,7 +296,7 @@ can delay but not reorder or double-seal (SPEC §7 "network attacker"), because
 there is no ordering to attack and seals are monotone. Recovery from a stuck
 multi-party transition uses **death proofs** (SPEC §5.2), which are timeless facts.
 The **expiry + clock-skew** rule (SPEC §4 rule 3, model-checked `MC_expiry`) stops a
-delayed in-flight request from binding a coin after the owner has given up. Gossip
+delayed in-flight request from binding a coin after the owner has given up; its one exception, a **late bind on the evidence of a seal** (SPEC §5.1 step 4a: an unbound member binds an expired authorisation only when the request carries a valid seal of exactly that `(sigil, gen, tid)` from its own charter version), cannot help an adversary: the seal is a fact about votes already cast, a second transition at the generation cannot have one (Lemma 1), and a pledge the owner released had no honest holder, so a seal of it cannot exist (TLAPS `SigilWalletProofs.tla` with the `LateBind` action; TLC `SigilLate.tla` refutes evidence weaker than a quorum or taken from another transition). The exception removes a liveness trap that a faulty member inside *f* could set (seal short by its later-convicted vote, honest members that never bound, authorisation expired: the payee refused for good); what it adds to the attack surface is up to 128 signature checks per request to an unbound member with an expired authorisation, behind admission control (SPEC §5.6, 64 KiB cap). Gossip
 **withholding** is tolerated as long as one honest relay path exists; every item
 self-verifies ([WIRE.md Threats](WIRE.md)).
 

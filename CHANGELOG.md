@@ -5,6 +5,28 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed
+- **A validly sealed payment is no longer undeliverable for good when its seal needed a convicted member's vote (SPEC §5.1 step 4a, "late bind").**
+  A seal formed with exactly a quorum, one vote of it from a member later convicted of equivocation, lost its quorum for a holder that
+  discounts the convict (SPEC §3.6); the members that never bound the transition could not bind it once the owner's authorisation had
+  expired, so nothing could ever repair it (chaos class `known:seal-short-by-conviction`, 41 entries in 410 plain runs, and in every mode).
+  Now a SPEND request may carry `seal`, and a member with no binding for the sigil binds and votes for exactly the transition a valid seal of
+  its own constellation and version shows sealed at that input, whatever the authorisation's expiry; `Wallet.reinforce_seals` (run by
+  `receive`) sends the short seal as that evidence. No rotation and no cooperation of the payer are needed. Evidence is a seal of at
+  least *q* distinct members' valid votes for exactly `(sigil, gen, tid)`, at most 64 KiB, checked only when the request would otherwise be
+  refused for expiry. Safety: Lemmas 1 and 2 and the theorem do not use expiry; rule 3's pledge release still holds because a seal needs
+  *f* + 1 honest holders, which a released pledge never has (TLAPS `SigilWalletProofs.tla`, now with the `LateBind` action, 354
+  obligations; new TLC model `SigilLate.tla` with mutants and probes; `SigilExpiry.tla` and `SigilWallet.tla` extended). **Wire:** one optional
+  request key, additive in both directions (an older witness ignores it and behaves as before; an older wallet sends none); Python and
+  Rust answer identically (`vectors.json` `witness` script, 21 new steps; `tests/integration/test_late_bind_daemons.py` on a mixed home).
+  Tests: `tests/test_late_bind.py` (23, red-team included), `rust/sigil-witness/tests/late_bind.rs` (8), the proofs crate's refinement
+  alphabet (`sealed` ops, two new mutants). The chaos classifier no longer excuses the old shape: the same refusal is a failing
+  `payment-undelivered`; the one unavoidable remainder (fewer than a quorum of non-convicted members can still carry the transition, which
+  only an owner that signed another transition or a later generation at them can cause) is `known:seal-short-no-binder`, with a self-test.
+  Existing tests that asserted the stuck behaviour were replaced: `test_seal_reinforcement` (the home must have rotated;
+  `reinforce_seals` after expiry returns nothing), `test_seal_topup` (refused for good; the strict rule after expiry),
+  `test_undelivered_class` (the residual mechanism and its classifier).
+
 ### Changed
 - **CI: the `integration` job is a matrix of three parallel parts** (`chaos-core`, `chaos-rest`, `e2e`). The suite had grown past the
   job's 50-minute limit (about 54 minutes on one runner). Each part has its own timeout at about twice its expected time, and the

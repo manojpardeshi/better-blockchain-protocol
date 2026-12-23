@@ -301,8 +301,12 @@ other transition has at most f honest holders, so none is sealed), `GuardNoLive`
 that holds another transition holds one the wallet released), and `UnpledgeSound` (a released transition is
 never sealed, ever after, in the machine of the module). With ADOPT of a released binding (`SpecRot`: a
 rotation or succession handing a binding to any honest members, SPEC §5.4) the two guard theorems still hold in
-every reachable state, because they depend on the count, not on the charter. 324 obligations, all proved
-(Zenon, Z3, Isabelle backends; about 15 s). CI job `wallet-proof` (`SIGIL_WALLET_PROOF=1 formal/check.sh`).
+every reachable state, because they depend on the count, not on the charter. 354 obligations, all proved
+(Zenon, Z3, Isabelle backends; about 20 s). The machine includes the **late bind** of SPEC §5.1 step 4a (`LateBind`: an honest
+member with no holding binds an expired authorisation when a seal of it exists, `LateOK(u) == Sealed(u)`); the invariant
+`Inv` (a released transition has no honest holder) is preserved because a sealed transition has more than f honest
+holders (`FewHoldersNotSealed`), so it was never released. The two mutants `MC_walletp_late_byz_mutant` (a Byzantine vote
+is evidence) and `MC_walletp_late_any_mutant` (none) break `Inv` and TLC refutes them. CI job `wallet-proof` (`SIGIL_WALLET_PROOF=1 formal/check.sh`).
 
 *Assumptions, stated in the module as `Faithful`* (the proof says what it needs): F1 an honest member that answers
 reports every transition it holds; F2 an honest member's evidence is never invalid; F3 an honest member's report
@@ -357,8 +361,13 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_ckpt_settlerewind_mutant` | `MC_ckpt.tla` | SETTLE on a complete transition without the binding the record holds (finding 2) | as `MC_ckpt` | **violated (expected)**: `SettledHeld` | depth 5 |
 | `MC_ckpt_settleforeign_mutant` | `MC_ckpt.tla` | the record's binding, but a forged foreign seal makes a dead Tb look complete (finding 3) | kill-switch instance | **violated (expected)**: `StatusSound` | depth 4 |
 | `MC_ckpt_witness`, `MC_ckpt_witness2` | `MC_ckpt.tla` | non-vacuity: a checkpointed record reaches version 2; and v2 still seals transitions meanwhile | as `MC_ckpt` (+ Ty) | **violated (expected)** | — |
-| `MC_expiry` | `SigilExpiry.tla` | **owner-signed expiry** + the wallet unpledge rule: with drifting clocks and arbitrarily delayed requests, once the wallet drops a pledge the tid can never be sealed | n=4 q=3, skew 1, `max_skew` 2, time 0..7 | hold | 113,030 |
+| `MC_expiry` | `SigilExpiry.tla` | **owner-signed expiry** + the wallet unpledge rule: with drifting clocks and arbitrarily delayed requests, once the wallet drops a pledge the tid can never be sealed; **with the late bind of SPEC §5.1 step 4a** (`LateQ` = q votes of evidence) | n=4 q=3, skew 1, `max_skew` 2, time 0..7 | hold | 152,999 (113,030 before the late bind) |
 | `MC_expiry_mutant`, `MC_expiry_skew_mutant` | `SigilExpiry.tla` | witness ignores expiry / wallet margin `max_skew < 2·skew` | same | **violated (expected)** | — |
+| `MC_expiry_late_mutant` | `SigilExpiry.tla` | late bind on one vote (`LateQ = 1`: a Byzantine vote is evidence) | same | **violated (expected)**: the wallet drops the pledge, the Byzantine member votes, an honest witness binds | — |
+| `MC_late`, `MC_late_big`, `MC_late_fplus1` | `SigilLate.tla` (`MC_late.tla`) | **late bind** (SPEC §5.1 step 4a) with the authorisation's life explicit: every `Sigil.tla` invariant (`Safety`, `HonestNoEquivocation`, `OneSealPerGen`, `DeathProofsSound`) plus `ReleasedFree` (a transition released by expiry has no honest holder, ever) and `ReleasedNotSealed`; `_fplus1` shows f+1 votes of evidence is sound as well | n=4 q=3, 1 coin with 3 rival transitions (`MC_late`, `_fplus1`); 2 coins, a two-input transition and a next-generation one (`_big`); eager Byz | hold | 433 / 3,049 / 433 |
+| `MC_late_thin_mutant`, `MC_late_noguard_mutant`, `MC_late_anytid_mutant` | `SigilLate.tla` | evidence of one (Byzantine) vote / none / a seal of another transition | same | **violated (expected)**: `ReleasedFree` | — |
+| `MC_late_nolate` | `SigilLate.tla` | without late bind (the protocol before) a seal short for a holder that discounts the convicted member, authorisation expired, is **never repaired** (`NotRepaired`) | same, `Convicted = {z1}` | hold | 433 |
+| `MC_late_witness`, `MC_late_witness_stuck` | `SigilLate.tla` | probes: with the rule the stuck state is escapable (`NotRepaired` violated); the stuck state is reachable at all (`NotStuck` violated) | same | **violated (expected)** | — |
 | `MC_deep` | `SigilDeep.tla` | **deep confirmation** (SPEC §9): `f+1` current-charter confirmations ⇒ the binding is real, against a retired-key forgery; and the true binding is always confirmable | current n=4 f=1, threshold 2 | hold | 4 |
 | `MC_deep_mutant` | `SigilDeep.tla` | threshold `f` instead of `f+1` | same | **violated (expected)** | — |
 | `MC_wallet` | `SigilWallet.tla` | **the wallet state machine** composed with the witness protocol, with the proposed wallet fixes (§4b): (a) `NoSelfEquiv`, (b) `UnpledgeSound`/`AbortSound`, (c) `PaidIsComplete`/`HeldIsTracked`, (d) `OneComplete`, under delayed requests, seal failures, wallet crashes/restarts, a swap counter-party and a Byzantine witness | n=4 q=3 (1 Byz), 3 tids (1 swap), gens 0..1, TTL 2, time 0..5 + FOREVER | hold | 16,784 |
@@ -1494,7 +1503,7 @@ formal/check.sh
 # + the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
 SIGIL_ROT_PROOF=1 formal/check.sh
 SIGIL_SUCC_PROOF=1 formal/check.sh
-# + the wallet-guard proof (SigilWalletProofs.tla, 324 obligations) and its instances (~10 min):
+# + the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
 SIGIL_WALLET_PROOF=1 formal/check.sh
 # just the proof:
 formal/check.sh            # (TLAPS runs only with no config args)
