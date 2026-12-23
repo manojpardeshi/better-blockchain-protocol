@@ -428,6 +428,7 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
     # the expiry check and the vote's time are two clock reads.
     with obs.lock:
         seal_log = {k: list(x) for k, x in obs.seal_log.items()}
+    obs.late_binds = 0          # votes created after the expiry on the evidence of a valid seal (SPEC §5.1 step 4a)
     for v in votes:
         exp = obs.expires.get((v["sigil"], v["tid"]))
         if (exp is not None and v["witness"] in honest and v["version"] == 0
@@ -436,7 +437,8 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
                    and sl.get("constellation") == v["constellation"] and sl.get("version") == v["version"]
                    and verify_seal(sl, registry)
                    for sl in seal_log.get((v["witness"], v["sigil"], v["tid"]), ())):
-                continue         # a late bind on the evidence of a valid seal of exactly this binding (SPEC §5.1 step 4a)
+                obs.late_binds += 1     # a late bind on the evidence of a valid seal of exactly this binding (SPEC §5.1 step 4a)
+                continue
             violations.append({"kind": "S6b-bound-after-expiry", "witness": v["witness"], "sigil": v["sigil"],
                                "gen": v["gen"], "tid": v["tid"], "time": v["time"], "expires": exp})
     return violations

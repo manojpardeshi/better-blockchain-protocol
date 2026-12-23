@@ -1690,6 +1690,7 @@ class ChaosRun:
                                             released=self.released, final_status=final,
                                             extra_seals=extra_seals, extra_headers=extra_headers,
                                             uncertain=self.uncertain)
+        self.ops["late-binds"] += getattr(self.obs, "late_binds", 0)
         self._check_wallets(registry)
         self.violations += self.check_evidence_charter(registry)
         for m in self.modes:
