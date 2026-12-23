@@ -18,10 +18,20 @@
 (* witness at ANY later time (network delay), and Byzantine witnesses vote  *)
 (* and report whatever they like.                                           *)
 (*                                                                         *)
+(* LATE BIND (SPEC 5.1 step 4a).  An honest witness also binds after the   *)
+(* expiry when the request carries a valid seal of the transition: at least *)
+(* LateQ = q votes are already cast for it.  A seal has more than f voters,  *)
+(* one of them honest, and a wallet that dropped the pledge saw no honest   *)
+(* holder, so after the drop no seal can form and no late bind follows.     *)
+(* The claim below holds for LateQ > |Byz| (f + 1 would do as well) and     *)
+(* fails for LateQ <= |Byz| (MC_expiry_late_mutant.cfg).                    *)
+(*                                                                         *)
 (* Mutations (each must be caught by TLC):                                 *)
 (*   IgnoreExpiry      honest witnesses bind regardless of expiry;          *)
 (*   MAXSKEW < 2*SKEW  the wallet's margin is smaller than the real         *)
 (*                     wallet-to-witness skew (MC_expiry_skew_mutant.cfg).  *)
+(*   LateQ <= |Byz|    a Byzantine vote is evidence for a late bind         *)
+(*                     (MC_expiry_late_mutant.cfg).                         *)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
@@ -31,7 +41,9 @@ CONSTANTS
     SKEW,               \* every clock stays within SKEW of real time
     MAXSKEW,            \* the wallet's margin (Wallet.max_skew)
     MAXTIME,            \* bound on real time, for TLC
-    IgnoreExpiry        \* MUTATION: honest witnesses ignore the expiry guard
+    IgnoreExpiry,       \* MUTATION: honest witnesses ignore the expiry guard
+    LateOn,             \* FALSE: no late bind (the protocol before SPEC 5.1 step 4a)
+    LateQ               \* votes for t that a late bind needs as evidence (the rule: Quorum)
 
 ASSUME Honest \cap Byz = {}
 ASSUME Quorum \in Nat /\ Cardinality(Byz) < Quorum
@@ -46,9 +58,10 @@ VARIABLES
     wclock,     \* the wallet's clock
     voted,      \* witnesses holding a vote for the target tid t
     voteClock,  \* voteClock[w]: w's clock when it (honest) voted t
-    dropped     \* the wallet has dropped the pledge (unpledge_if_unbound returned True)
+    dropped,    \* the wallet has dropped the pledge (unpledge_if_unbound returned True)
+    lateVoted   \* honest witnesses that bound t after the expiry, on a seal (step 4a)
 
-vars == <<now, clock, wclock, voted, voteClock, dropped>>
+vars == <<now, clock, wclock, voted, voteClock, dropped, lateVoted>>
 
 Within(c) == c + SKEW >= now /\ c <= now + SKEW     \* |c - now| <= SKEW
 
@@ -62,6 +75,7 @@ TypeOK ==
     /\ voted \subseteq Witnesses
     /\ voteClock \in [Honest -> Times]
     /\ dropped \in BOOLEAN
+    /\ lateVoted \subseteq Honest
 
 Init ==
     /\ now = 0
@@ -70,6 +84,7 @@ Init ==
     /\ voted = {}
     /\ voteClock = [w \in Honest |-> 0]
     /\ dropped = FALSE
+    /\ lateVoted = {}
 
 \* Real time advances only while no clock would fall more than SKEW behind.
 Tick ==
@@ -77,17 +92,17 @@ Tick ==
     /\ \A w \in Honest : clock[w] + SKEW >= now + 1
     /\ wclock + SKEW >= now + 1
     /\ now' = now + 1
-    /\ UNCHANGED <<clock, wclock, voted, voteClock, dropped>>
+    /\ UNCHANGED <<clock, wclock, voted, voteClock, dropped, lateVoted>>
 
 \* A clock runs forward, never more than SKEW ahead of real time.
 AdvanceClock(w) ==
     /\ clock[w] + 1 <= now + SKEW
     /\ clock' = [clock EXCEPT ![w] = @ + 1]
-    /\ UNCHANGED <<now, wclock, voted, voteClock, dropped>>
+    /\ UNCHANGED <<now, wclock, voted, voteClock, dropped, lateVoted>>
 AdvanceWallet ==
     /\ wclock + 1 <= now + SKEW
     /\ wclock' = wclock + 1
-    /\ UNCHANGED <<now, clock, voted, voteClock, dropped>>
+    /\ UNCHANGED <<now, clock, voted, voteClock, dropped, lateVoted>>
 
 \* A (possibly long-delayed) copy of the owner's signed request reaches an
 \* honest witness, which newly binds and votes t only if not yet expired.
@@ -96,12 +111,23 @@ HonestVote(w) ==
     /\ IgnoreExpiry \/ clock[w] <= EXPIRES
     /\ voted' = voted \cup {w}
     /\ voteClock' = [voteClock EXCEPT ![w] = clock[w]]
+    /\ UNCHANGED <<now, clock, wclock, dropped, lateVoted>>
+
+\* SPEC 5.1 step 4a: past the expiry, a seal of t (LateQ votes already cast) lets an unbound honest member bind.
+LateVote(w) ==
+    /\ LateOn
+    /\ w \notin voted
+    /\ clock[w] > EXPIRES
+    /\ Cardinality(voted) >= LateQ
+    /\ voted' = voted \cup {w}
+    /\ voteClock' = [voteClock EXCEPT ![w] = clock[w]]
+    /\ lateVoted' = lateVoted \cup {w}
     /\ UNCHANGED <<now, clock, wclock, dropped>>
 
 ByzVote(b) ==
     /\ b \notin voted
     /\ voted' = voted \cup {b}
-    /\ UNCHANGED <<now, clock, wclock, voteClock, dropped>>
+    /\ UNCHANGED <<now, clock, wclock, voteClock, dropped, lateVoted>>
 
 \* Wallet.unpledge_if_unbound: past expires + max_skew on the WALLET's clock,
 \* and every member answered with no binding/vote for t.  Honest members
@@ -111,11 +137,11 @@ Drop ==
     /\ wclock > EXPIRES + MAXSKEW
     /\ HonestVoted = {}
     /\ dropped' = TRUE
-    /\ UNCHANGED <<now, clock, wclock, voted, voteClock>>
+    /\ UNCHANGED <<now, clock, wclock, voted, voteClock, lateVoted>>
 
 Next ==
     \/ Tick \/ AdvanceWallet
-    \/ \E w \in Honest : AdvanceClock(w) \/ HonestVote(w)
+    \/ \E w \in Honest : AdvanceClock(w) \/ HonestVote(w) \/ LateVote(w)
     \/ \E b \in Byz : ByzVote(b)
     \/ Drop
 
@@ -126,8 +152,8 @@ Spec == Init /\ [][Next]_vars
 SkewOK == (\A w \in Honest : Within(clock[w])) /\ Within(wclock)
 
 \* Mirror of the witness guard: an honest witness only ever voted t while its
-\* clock was at or before the expiry.
-NoBindAfterExpiry == \A w \in HonestVoted : voteClock[w] <= EXPIRES
+\* clock was at or before the expiry, or late on a seal (step 4a).
+NoBindAfterExpiry == \A w \in HonestVoted : voteClock[w] <= EXPIRES \/ w \in lateVoted
 
 \* The wallet claim: after the pledge is dropped, no honest witness ever binds
 \* t, hence t is never sealed (Byzantine votes alone are below quorum).

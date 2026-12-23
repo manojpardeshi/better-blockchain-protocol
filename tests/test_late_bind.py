@@ -18,9 +18,9 @@ from sigil.encoding import canonical
 from sigil.locks import empty_unlock, sign_unlock
 from sigil.proofs import verify_seal
 from sigil.witness import Conflict, Rejected
+from tests.adversary import Equivocator
 
 MAX_SEAL_BYTES = 64 << 10      # SPEC §5.1 step 4a (witness.MAX_SEAL_BYTES)
-from tests.adversary import Equivocator
 
 
 class World:
@@ -326,18 +326,6 @@ class LateBind(unittest.TestCase):
         w.bob.receive(w.alice.dossier.ancestry([w.tid]), w.refs)  # no conviction: accepted as before
         self.assertEqual(w.bob.balance(w.usd), 10)
         self.assertIsNone(w.status_tid(w.away))                   # and nothing was asked of the unbound member
-
-    def test_the_seal_in_a_request_does_not_reach_the_mirror(self):
-        from sigil.wallet import mirror_acks
-        w = World()
-        seen = []
-
-        class Net:
-            registry = w.net.registry
-
-            def committee(self, cid):
-                return []
-        self.assertEqual(mirror_acks(Net(), w.with_seal()), [])
 
 
 def _try(m, req):

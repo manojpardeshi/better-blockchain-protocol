@@ -25,6 +25,7 @@
 #     instances, with mutation tests.
 #
 # Module per config:
+#   MC_late*   -> MC_late.tla (SigilLate: late bind on a seal, SPEC 5.1 step 4a)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
 #   MC_deep*   -> SigilDeep.tla     MC_wallet* -> MC_wallet.tla (SigilWallet)
@@ -180,6 +181,7 @@ elif [[ "${SIGIL_ROT_PROOF:-0}" == "1" || "${SIGIL_SUCC_PROOF:-0}" == "1" || "${
         CONFIGS+=(MC_walletp.cfg MC_walletp_rot.cfg
                   MC_walletp_margin_mutant.cfg MC_walletp_silent_mutant.cfg
                   MC_walletp_released_mutant.cfg MC_walletp_counted_mutant.cfg
+                  MC_walletp_late_byz_mutant.cfg MC_walletp_late_any_mutant.cfg
                   MC_walletp_witness.cfg MC_walletp_witness2.cfg)
     fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
@@ -191,7 +193,10 @@ else
              MC_ckpt.cfg MC_ckpt_forget_mutant.cfg MC_ckpt_noextend_mutant.cfg MC_ckpt_nocheck_mutant.cfg
              MC_ckpt_settleany_mutant.cfg MC_ckpt_settlerewind_mutant.cfg MC_ckpt_settleforeign_mutant.cfg
              MC_ckpt_reuse.cfg MC_ckpt_witness.cfg MC_ckpt_witness2.cfg
-             MC_expiry.cfg MC_expiry_mutant.cfg MC_expiry_skew_mutant.cfg
+             MC_expiry.cfg MC_expiry_mutant.cfg MC_expiry_skew_mutant.cfg MC_expiry_late_mutant.cfg
+             MC_late.cfg MC_late_big.cfg MC_late_fplus1.cfg MC_late_nolate.cfg
+             MC_late_thin_mutant.cfg MC_late_noguard_mutant.cfg MC_late_anytid_mutant.cfg
+             MC_late_witness.cfg MC_late_witness_stuck.cfg
              MC_deep.cfg MC_deep_mutant.cfg
              MC_wallet.cfg MC_wallet_live.cfg MC_wallet_code.cfg
              MC_wallet_gen_mutant.cfg MC_wallet_pending_mutant.cfg MC_wallet_abort_mutant.cfg
@@ -218,6 +223,7 @@ module_for() {   # map a config name to its TLA module
         MC_succ*)   echo MC_succ.tla ;;
         MC_rot*)    echo MC_rot.tla ;;
         MC_expiry*) echo SigilExpiry.tla ;;
+        MC_late*)   echo MC_late.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;
         MC_walletp*) echo MC_walletp.tla ;;
         MC_wallet*) echo MC_wallet.tla ;;

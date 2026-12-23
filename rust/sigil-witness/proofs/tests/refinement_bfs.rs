@@ -67,14 +67,27 @@ fn alphabet(world: &World, full: bool) -> Vec<Op> {
                         hi,
                         lock_ok,
                         expired,
+                        sealed: false,
                         later: false,
                     });
+                    if lock_ok && expired {
+                        // SPEC §5.1 step 4a: an expired authorisation with a valid seal of this transition.
+                        ops.push(Op::Spend {
+                            si,
+                            hi,
+                            lock_ok,
+                            expired,
+                            sealed: true,
+                            later: false,
+                        });
+                    }
                     if lock_ok && !expired {
                         ops.push(Op::Spend {
                             si,
                             hi,
                             lock_ok,
                             expired,
+                            sealed: false,
                             later: true,
                         });
                     }

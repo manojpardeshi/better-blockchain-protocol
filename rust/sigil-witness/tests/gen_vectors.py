@@ -534,6 +534,32 @@ def witness_script():
         run("status", 1700000042, s1, bad_gen)
     run("status", 1700000042, [s1], 0)                 # unhashable sigil
     run("status", 1700000042, p7["salt"], 0)           # a sigil with no record
+    # SPEC 5.1 step 4a, late bind: past the expiry an unbound member binds only on the evidence of a valid
+    # seal of exactly this transition from its own charter version.
+    pl = {"home": X, "lock": locks.sig(owner.pk), "salt": "0d" * 16}
+    sl = model.sigil_of(pl)
+    rl, hl, tl = spend_req(pl, [[sl, 0]], [owner])
+    _, _, tl2 = spend_req(pl, [[sl, 0]], [owner], memo="late-other")
+    late = 1700000900
+    run("spend", late, rl)                                                                  # expired, no evidence
+    good_votes = [vote(k, X, sl, 0, tl) for k in keys[1:4]]
+    run("spend", late, dict(rl, seal=model.seal_from_votes(good_votes[:2])))                # two of three
+    run("spend", late, dict(rl, seal=model.seal_from_votes([good_votes[0]] * 3)))           # one member three times
+    run("spend", late, dict(rl, seal=model.seal_from_votes([vote(k, X, sl, 0, tl2) for k in keys[1:4]])))   # another tid
+    run("spend", late, dict(rl, seal=model.seal_from_votes([vote(k, X, sl, 1, tl) for k in keys[1:4]])))    # another generation
+    run("spend", late, dict(rl, seal=model.seal_from_votes([vote(k, Y, sl, 0, tl) for k in [kp(500 + i) for i in range(3)]])))  # another home
+    run("spend", late, dict(rl, seal=dict(model.seal_from_votes(good_votes), version=1)))   # another version
+    for junk in (7, "x", [], None, {}, dict(model.seal_from_votes(good_votes), votes=3)):
+        run("spend", late, dict(rl, seal=junk))
+    run("spend", late, dict(rl, seal=dict(model.seal_from_votes(good_votes), votes=model.seal_from_votes(good_votes)["votes"] + [{"witness": "00" * 32, "time": 0, "sig": "00" * 64}] * 600)))   # oversized
+    run("status", late, sl)                                                                 # nothing was stored
+    run("spend", late, dict(rl, seal=model.seal_from_votes(good_votes)))                    # the late bind: a vote
+    run("spend", late, dict(rl, seal=model.seal_from_votes(good_votes)))                    # again: the same vote
+    run("spend", late + 1, rl)                                                              # without the seal: the same vote
+    run("status", late, sl)
+    run("status", late, sl, 0)
+    r_other, _, _ = spend_req(pl, [[sl, 0]], [owner], memo="late-other", expires=1700000800)
+    run("spend", late, dict(r_other, seal=model.seal_from_votes(good_votes)))               # bound elsewhere: conflict
     return {"registry": {X: chainX, Y: chainY}, "cid": X, "key_py_seed": "sigil-vector-400".encode().hex(), "steps": steps}
 
 

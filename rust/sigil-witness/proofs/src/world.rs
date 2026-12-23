@@ -212,6 +212,41 @@ impl World {
         ])
     }
 
+    /// Add to `req` a valid seal of exactly its `(sigil, gen, tid)`: votes of members 1..q of C (the
+    /// harness holds their keys). A request for a sigil homed elsewhere gets one too; the witness
+    /// refuses it before it looks.
+    pub fn add_seal(&self, req: &mut Json, si: usize, hi: usize) {
+        let Some(g) = self.gen_in(si, hi) else { return };
+        let c = &self.cons[C];
+        let votes: Vec<Json> = c.keys[1..=c.q]
+            .iter()
+            .map(|k| signed_vote(k, &c.cid, 0, &self.sigils[si].sigil, g, &self.headers[hi].tid, NOW))
+            .collect();
+        let f = &votes[0];
+        let pick = |k: &str| f.get(k).cloned().unwrap_or(Json::Null);
+        let entries: Vec<Json> = votes
+            .iter()
+            .map(|v| {
+                obj([
+                    ("witness", v.get("witness").cloned().unwrap_or(Json::Null)),
+                    ("time", v.get("time").cloned().unwrap_or(Json::Null)),
+                    ("sig", v.get("sig").cloned().unwrap_or(Json::Null)),
+                ])
+            })
+            .collect();
+        let seal = obj([
+            ("constellation", pick("constellation")),
+            ("version", pick("version")),
+            ("sigil", pick("sigil")),
+            ("gen", pick("gen")),
+            ("tid", pick("tid")),
+            ("votes", Json::Arr(entries)),
+        ]);
+        if let Json::Obj(m) = req {
+            m.insert("seal".into(), seal);
+        }
+    }
+
     /// What the witness's authorisation check should conclude (oracle, from SPEC §5.1 steps
     /// 2-3): the request is for a sigil homed at C, named once in the header, with the owner's
     /// signature.

@@ -33,6 +33,12 @@ NoReport == ~(\E t \in Tids : \E S \in SUBSET Members : \E Rep \in [Members -> S
                  \E Kind \in [PairsOf(Rep) -> Kinds] :
                     Faithful(t, S, Rep, Kind) /\ Passes(S, Rep, Kind) /\ Reporters(S, Rep, Kind) # {})
 
+\* ---- mutants of the late-bind evidence LateOK (SPEC 5.1 step 4a)
+\* A Byzantine vote is evidence (fewer than a quorum would do, here: a single Byzantine vote).
+MutLateByz(u) == bvote[u] # {}
+\* No evidence at all.
+MutLateAny(u) == TRUE
+
 \* ---- mutants of the guard Passes ------------------------------------------------------------
 \* Margin f+1 instead of f.
 MutMargin(S, Rep, Kind) ==
