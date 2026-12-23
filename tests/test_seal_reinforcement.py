@@ -57,15 +57,23 @@ class SealReinforcement(unittest.TestCase):
         self.assertTrue(verify_seal(w.bob.dossier.seals[model.seal_key(w.sigil, tid)], w.net.registry,
                                     w.bob.policy.convicted))
 
-    def test_after_the_authorisation_expired_the_home_must_have_rotated(self):
+    def test_after_the_authorisation_expired_the_missing_member_binds_on_the_seal(self):
+        """Was ``test_after_the_authorisation_expired_the_home_must_have_rotated``: past the expiry the missing
+        member could not bind, so the payee had to wait for a rotation. Now the short seal is itself the evidence
+        for a late bind (SPEC §5.1 step 4a, tests/test_late_bind.py) and no rotation is needed."""
         w = World()
         tid = w.weak_payment()
         w.convict(w.bob)
-        w.net.clock.advance(10_000)            # the missing member can no longer bind: nothing to fix
-        dossier = w.alice.dossier.ancestry([tid])
-        with self.assertRaisesRegex(InvalidDossier, "seal lacks a quorum"):
-            w.bob.receive(dossier, [model.ref(tid, 0)])
-        self.assertEqual(w.bob.balance(w.usd), 0)
+        w.net.clock.advance(10_000)            # the missing member can no longer bind on the authorisation alone
+        self.assertIsNone(w.away.status(w.sigil).get("tid"))
+        w.bob.receive(w.alice.dossier.ancestry([tid]), [model.ref(tid, 0)])
+        self.assertEqual(w.bob.balance(w.usd), 10)
+        self.assertEqual(w.away.status(w.sigil).get("tid"), tid)
+
+    def test_a_rotation_still_heals_the_payment_too(self):
+        w = World()
+        tid = w.weak_payment()
+        w.convict(w.bob)
         w.rotate()                             # the members of the new version adopted the binding
         w.bob.receive(w.alice.dossier.ancestry([tid]), [model.ref(tid, 0)])
         self.assertEqual(w.bob.balance(w.usd), 10)
@@ -75,10 +83,11 @@ class SealReinforcement(unittest.TestCase):
         tid = w.weak_payment()
         w.convict(w.alice)
         w.net.clock.advance(10_000)
+        w.net.down.add(w.away.pk)              # the member that never bound it is unreachable: nothing to fix yet
         before = dict(w.alice.dossier.seals)
         self.assertEqual(w.alice.reinforce_seals([tid]), set())
         self.assertEqual(w.alice.dossier.seals, before)
-        w.rotate()
+        w.net.down.discard(w.away.pk)          # eventual delivery: it binds on the seal and votes
         key = model.seal_key(w.sigil, tid)
         self.assertEqual(w.alice.reinforce_seals([tid]), {key})
         self.assertTrue(verify_seal(w.alice.dossier.seals[key], w.net.registry, w.alice.policy.convicted))

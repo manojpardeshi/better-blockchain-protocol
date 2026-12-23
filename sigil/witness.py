@@ -48,6 +48,7 @@ CONTESTED = "!contested"
 # abstention, which is always safe, so these bound storage without touching safety.
 MAX_AUTH_BYTES = 32 << 10    # enc({home, lock, salt, unlock, header}) of a SPEND
 MAX_PROOF_BYTES = 128 << 10  # enc(proof) of a RELEASE (a death proof for 128 witnesses fits)
+MAX_SEAL_BYTES = 64 << 10    # enc(req.seal), the evidence of a late bind (SPEC §5.1 step 4a)
 MAX_GEN = 16                 # a sigil is newly bound only below this generation (so at most 16 times)
 MAX_SETTLE_BYTES = 512 << 10  # enc(settlement) of a SETTLE (SPEC §5.7)
 
@@ -399,6 +400,23 @@ class Witness:
             self.stamps.unredeem(serial)
         burn.clear()
 
+    def _sealed_for(self, req: dict, sigil: str, gen: int, tid: str) -> bool:
+        """Does ``req.seal`` show ``(sigil, gen, tid)`` sealed by a quorum of *our* charter version?
+
+        The evidence of a late bind (SPEC §5.1 step 4a): a plain valid seal (§3.6, no vote is
+        discounted: Lemma 1 counts every vote), of this constellation and this version, for exactly
+        the transition being bound. A malformed, oversized or foreign seal is no evidence."""
+        seal = req.get("seal")
+        if not isinstance(seal, dict) or _too_big(seal, MAX_SEAL_BYTES) is not False:
+            return False
+        try:
+            return (seal.get("constellation") == self.cid and _is_int(seal.get("version"))
+                    and seal["version"] == self.version and seal.get("sigil") == sigil
+                    and _is_int(seal.get("gen")) and seal["gen"] == gen and seal.get("tid") == tid
+                    and verify_seal(seal, self.registry))
+        except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+            return False
+
     def _spend(self, req: dict, burn: list) -> dict:
         sigil = req.get("sigil")
         if req.get("home") != self.cid:
@@ -433,8 +451,11 @@ class Witness:
             rec.gen = gen  # we never voted at the skipped generations: abstaining is safe
         if rec.tid is None:
             # Never *newly* bind on an expired authorisation: once it has
-            # expired, an owner can safely conclude a failed spend is dead.
-            if int(self.clock()) > auth["unlock"]["expires"]:
+            # expired, an owner can safely conclude a failed spend is dead. The one exception
+            # (SPEC §5.1 step 4a): the request carries a valid seal of this very transition, so
+            # the transition is complete at this input, no other can ever be sealed, and the
+            # owner can never have concluded it dead.
+            if int(self.clock()) > auth["unlock"]["expires"] and not self._sealed_for(req, sigil, gen, tid):
                 raise Rejected("authorisation expired")
             # Each new binding is at a higher generation than the last (a release
             # moves past it), so this bounds the bindings one sigil can collect. It
