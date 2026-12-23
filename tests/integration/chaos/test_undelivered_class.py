@@ -26,6 +26,7 @@ from sigil.witness import Rejected
 from sigil.validate import InvalidDossier
 from tests.adversary import Equivocator
 from tests.integration.chaos.test_chaos import ChaosCase
+from tests.integration.chaos.invariants import Observer, check
 from tests.integration.chaos.run import SEAL_SHORT_NO_BINDER, ChaosRun, classify_undelivered
 
 
@@ -259,6 +260,57 @@ class Classifier(unittest.TestCase):
         self.assertEqual(classify_undelivered(self.ERR, [self.row(valid_members=2)]), "payment-undelivered")
         self.assertEqual(classify_undelivered(self.ERR, [self.row(short={"now": [["aaaaaa", 0, "t1"]] * 3 + [["dddddd", 0, ""]]})]),
                          "payment-undelivered")
+
+
+class LateBindInvariant(unittest.TestCase):
+    """S6b (no honest founding member newly binds on an expired authorisation) knows the late bind of SPEC §5.1
+    step 4a: a vote after the expiry is legitimate only if a request that reached that member for that binding carried a
+    seal that the harness itself verifies as a valid seal of exactly that (sigil, gen, tid), constellation and version."""
+
+    def world(self):
+        sc = Residual()
+        sc.bob.note_votes(sc.conviction())
+        sc.net.clock.advance(10_000)
+        self.assertIsNone(sc.refusal())               # the late bind happened (the away member voted after the expiry)
+        obs = Observer()
+        for m in sc.members:
+            for v in m.status(sc.sigil)["votes"]:
+                obs.add_vote(v)
+        tx = sc.alice.dossier.transitions[sc.tid]
+        obs.expires[(sc.sigil, sc.tid)] = tx["unlocks"][sc.sigil]["expires"]
+        seal = next(x for x in sc.alice.dossier.seals.values() if x["tid"] == sc.tid)
+        return sc, obs, seal
+
+    def s6b(self, sc, obs):
+        honest = {m.pk for m in sc.members[1:]}
+        return [x for x in check(obs, sc.net.registry, honest=honest, clocked=honest, released=[], final_status={})
+                if x["kind"] == "S6b-bound-after-expiry"]
+
+    def test_a_late_vote_with_the_evidence_of_a_valid_seal_is_no_violation(self):
+        sc, obs, seal = self.world()
+        away = sc.members[3]
+        obs.seal_log[(away.pk, sc.sigil, sc.tid)].append(copy.deepcopy(seal))
+        self.assertEqual(self.s6b(sc, obs), [])
+
+    def test_the_same_vote_with_no_evidence_is_a_violation(self):
+        sc, obs, _ = self.world()
+        found = self.s6b(sc, obs)
+        self.assertEqual([x["witness"] for x in found], [sc.members[3].pk])
+
+    def test_evidence_that_is_no_seal_of_exactly_this_binding_is_a_violation(self):
+        sc, obs, seal = self.world()
+        away = sc.members[3]
+        for name, bad in {"short": dict(seal, votes=seal["votes"][:2]), "another tid": dict(seal, tid="ab" * 32),
+                          "another generation": dict(seal, gen=1), "another version": dict(seal, version=1),
+                          "another home": dict(seal, constellation="cd" * 32)}.items():
+            with self.subTest(name):
+                obs.seal_log[(away.pk, sc.sigil, sc.tid)][:] = [bad]
+                self.assertEqual([x["witness"] for x in self.s6b(sc, obs)], [away.pk])
+
+    def test_evidence_that_reached_another_member_does_not_excuse_this_one(self):
+        sc, obs, seal = self.world()
+        obs.seal_log[(sc.members[2].pk, sc.sigil, sc.tid)].append(seal)
+        self.assertEqual([x["witness"] for x in self.s6b(sc, obs)], [sc.members[3].pk])
 
 
 class FinalPayment(ChaosCase):

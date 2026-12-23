@@ -19,7 +19,10 @@ can be resolved to the inputs it consumes), and which process emitted which vote
   pledge and before it authorised the same transition again (SPEC §4 rule 3). **S6b**: no
   honest witness of version 0 ever created a vote, by
   its own clock, later than the latest ``expires`` any request for that binding carried
-  (it never newly binds on an expired authorisation, SPEC §5.1 step 4).
+  (it never newly binds on an expired authorisation, SPEC §5.1 step 4), unless a request that
+  reached that witness for that binding carried a seal that the harness itself verifies
+  as a valid seal of exactly that ``(sigil, gen, tid)`` of that constellation and version
+  (the late bind, SPEC §5.1 step 4a; ``Observer.seal_log``).
 * **S3 conservation** and **S4 fresh verification** are wallet-level and live in run.py.
 """
 
@@ -72,6 +75,7 @@ class Observer:
         self.req_log: dict[tuple, list] = defaultdict(list)      # (pk, sigil, tid) -> [(in, out, expires, http status or None)]
         self.headers: dict[str, dict] = {}          # tid -> header (from SPEND / MIRROR requests)
         self.expires: dict[tuple, int] = {}         # (sigil, tid) -> latest unlock.expires requested
+        self.seal_log: dict[tuple, list] = defaultdict(list)     # (pk, sigil, tid) -> seals SPEND requests carried (late bind)
         self.emitted: dict[str, set] = defaultdict(set)   # proxy name -> vote keys it relayed from its process
         self.pk_of: dict[str, str] = {}             # proxy name -> pk of the process behind it
         self.methods: dict[str, int] = defaultdict(int)
@@ -199,6 +203,11 @@ class Observer:
                 if isinstance(exp, int) and not isinstance(exp, bool):
                     with self.lock:
                         self.req_log[(pk, sigil, transition_id(r["header"]))].append((t_in, t_out, exp, status))
+                if isinstance(r.get("seal"), dict):
+                    with self.lock:
+                        kept = self.seal_log[(pk, sigil, transition_id(r["header"]))]
+                        if len(kept) < 8:
+                            kept.append(r["seal"])
             elif method == "status" and rep is not None and status == 200:
                 st = rep.get("ok") if isinstance(rep, dict) else None
                 if isinstance(st, dict) and isinstance(st.get("votes"), list):
@@ -417,10 +426,17 @@ def check(obs: Observer, registry, *, honest: set, clocked: set, released: list,
     # by its own clock, after the latest expiry any request for that binding carried, so it
     # never newly bound on an expired authorisation (SPEC §5.1 step 4). One second of slack:
     # the expiry check and the vote's time are two clock reads.
+    with obs.lock:
+        seal_log = {k: list(x) for k, x in obs.seal_log.items()}
     for v in votes:
         exp = obs.expires.get((v["sigil"], v["tid"]))
         if (exp is not None and v["witness"] in honest and v["version"] == 0
                 and isinstance(v["time"], int) and v["time"] > exp + 1):
+            if any(sl.get("sigil") == v["sigil"] and sl.get("gen") == v["gen"] and sl.get("tid") == v["tid"]
+                   and sl.get("constellation") == v["constellation"] and sl.get("version") == v["version"]
+                   and verify_seal(sl, registry)
+                   for sl in seal_log.get((v["witness"], v["sigil"], v["tid"]), ())):
+                continue         # a late bind on the evidence of a valid seal of exactly this binding (SPEC §5.1 step 4a)
             violations.append({"kind": "S6b-bound-after-expiry", "witness": v["witness"], "sigil": v["sigil"],
                                "gen": v["gen"], "tid": v["tid"], "time": v["time"], "expires": exp})
     return violations
