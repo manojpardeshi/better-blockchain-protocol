@@ -93,10 +93,17 @@ fn a_valid_seal_of_the_transition_lets_an_unbound_member_bind_and_vote() {
     let seal = wd.seal(&[0, 1, 2], &sigil, 0, &tid);
     let v = wd.w.spend(&with(&req, seal.clone())).0.expect("late bind");
     assert_eq!(v.get("tid").and_then(Json::as_str), Some(tid.as_str()));
-    assert_eq!(v.get("witness").and_then(Json::as_str), Some(wd.keys[3].pk.as_str()));
+    assert_eq!(
+        v.get("witness").and_then(Json::as_str),
+        Some(wd.keys[3].pk.as_str())
+    );
     let rec = wd.w.record(&sigil).unwrap();
     assert_eq!(rec.tid.as_deref(), Some(tid.as_str()));
-    assert_eq!(rec.log.len(), 1, "the binding is logged like any other (ADOPT keeps it)");
+    assert_eq!(
+        rec.log.len(),
+        1,
+        "the binding is logged like any other (ADOPT keeps it)"
+    );
     // The same vote again, with or without the seal.
     assert_eq!(wd.w.spend(&with(&req, seal)).0.unwrap(), v);
     assert_eq!(wd.w.spend(&req).0.unwrap(), v);
@@ -119,14 +126,17 @@ fn evidence_that_is_not_a_quorum_for_exactly_this_transition_binds_nothing() {
         ("one member three times", dup),
         ("another tid", wd.seal(&[0, 1, 2], &sigil, 0, &other)),
         ("another generation", wd.seal(&[0, 1, 2], &sigil, 1, &tid)),
-        ("another sigil", wd.seal(&[0, 1, 2], &"cd".repeat(32), 0, &tid)),
+        (
+            "another sigil",
+            wd.seal(&[0, 1, 2], &"cd".repeat(32), 0, &tid),
+        ),
         ("not a seal", Json::Int(7)),
         ("a string", Json::str("seal")),
         ("an empty object", obj([])),
         ("null", Json::Null),
     ];
     for (k, v) in [
-        ("constellation", Json::str(&"ef".repeat(32))),
+        ("constellation", Json::str("ef".repeat(32))),
         ("version", Json::Int(1)),
         ("version", Json::Bool(false)),
         ("gen", Json::Bool(false)),
@@ -164,8 +174,14 @@ fn a_member_bound_to_another_transition_stays_with_it() {
     assert!(wd.w.spend(&req2).0.is_ok()); // live authorisation of the second transition
     wd.late();
     let seal = wd.seal(&[0, 1, 2], &sigil, 0, &tid);
-    assert!(matches!(wd.w.spend(&with(&req, seal)).0, Err(Error::Conflict(_))));
-    assert_eq!(wd.w.record(&sigil).unwrap().tid.as_deref(), Some(tid2.as_str()));
+    assert!(matches!(
+        wd.w.spend(&with(&req, seal)).0,
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(
+        wd.w.record(&sigil).unwrap().tid.as_deref(),
+        Some(tid2.as_str())
+    );
 }
 
 #[test]
@@ -175,9 +191,9 @@ fn an_oversized_seal_is_no_evidence() {
     wd.late();
     let mut seal = wd.seal(&[0, 1, 2], &sigil, 0, &tid);
     let pad = obj([
-        ("witness", Json::str(&"00".repeat(32))),
+        ("witness", Json::str("00".repeat(32))),
         ("time", Json::Int(0)),
-        ("sig", Json::str(&"00".repeat(64))),
+        ("sig", Json::str("00".repeat(64))),
     ]);
     if let Json::Obj(m) = &mut seal {
         if let Some(Json::Arr(vs)) = m.get_mut("votes") {
@@ -196,8 +212,16 @@ fn a_bigger_home_needs_its_own_quorum() {
     let wd = world(7, 6);
     let (req, sigil, tid) = wd.req(0, "a");
     wd.late();
-    assert!(expired(&wd.w.spend(&with(&req, wd.seal(&[0, 1, 2, 3], &sigil, 0, &tid))).0));
-    assert!(wd.w.spend(&with(&req, wd.seal(&[0, 1, 2, 3, 4], &sigil, 0, &tid))).0.is_ok());
+    assert!(expired(
+        &wd.w
+            .spend(&with(&req, wd.seal(&[0, 1, 2, 3], &sigil, 0, &tid)))
+            .0
+    ));
+    assert!(wd
+        .w
+        .spend(&with(&req, wd.seal(&[0, 1, 2, 3, 4], &sigil, 0, &tid)))
+        .0
+        .is_ok());
 }
 
 #[test]

@@ -432,7 +432,12 @@ impl<'w> Checker<'w> {
 
     /// Run SPEND. `known` = (authorised, expired, sealed, gen, tid) when the harness built the request;
     /// `None` for a raw (fuzzed) request, where only what the reply implies can be checked.
-    pub fn do_spend(&mut self, sigil: &str, req: &Json, known: Option<(bool, bool, bool, i128, u32)>) {
+    pub fn do_spend(
+        &mut self,
+        sigil: &str,
+        req: &Json,
+        known: Option<(bool, bool, bool, i128, u32)>,
+    ) {
         let before = self.all_obs();
         let pre = self.obs_of(sigil);
         let pre_abs = self.alpha(&pre);
@@ -532,8 +537,7 @@ impl<'w> Checker<'w> {
         let existing = self.shadow.get(sigil).cloned();
         match known {
             Some((auth, expired, sealed, g, t)) => {
-                let (want, rec) =
-                    model_rust::spend(existing.as_ref(), auth, expired, sealed, g, t);
+                let (want, rec) = model_rust::spend(existing.as_ref(), auth, expired, sealed, g, t);
                 crate::model_eq!(
                     actual,
                     want,
@@ -552,7 +556,8 @@ impl<'w> Checker<'w> {
                             return;
                         }
                     };
-                    let (want, rec) = model_rust::spend(existing.as_ref(), true, false, false, vg, vt);
+                    let (want, rec) =
+                        model_rust::spend(existing.as_ref(), true, false, false, vg, vt);
                     crate::model_eq!(
                         actual,
                         want,

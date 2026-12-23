@@ -138,8 +138,14 @@ pub fn spend(
     gen: i128,
     tid: Tid,
 ) -> (SpendOut, Option<RustRec>) {
-    let (out, core, pushed) =
-        spend_core(existing.map(RustRec::core), authorised, expired, sealed, gen, tid);
+    let (out, core, pushed) = spend_core(
+        existing.map(RustRec::core),
+        authorised,
+        expired,
+        sealed,
+        gen,
+        tid,
+    );
     let rec = core.map(|c| {
         let mut votes = existing.map(|r| r.votes.clone()).unwrap_or_default();
         votes.extend(pushed);

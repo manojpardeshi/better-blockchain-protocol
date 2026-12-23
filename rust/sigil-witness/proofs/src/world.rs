@@ -220,7 +220,17 @@ impl World {
         let c = &self.cons[C];
         let votes: Vec<Json> = c.keys[1..=c.q]
             .iter()
-            .map(|k| signed_vote(k, &c.cid, 0, &self.sigils[si].sigil, g, &self.headers[hi].tid, NOW))
+            .map(|k| {
+                signed_vote(
+                    k,
+                    &c.cid,
+                    0,
+                    &self.sigils[si].sigil,
+                    g,
+                    &self.headers[hi].tid,
+                    NOW,
+                )
+            })
             .collect();
         let f = &votes[0];
         let pick = |k: &str| f.get(k).cloned().unwrap_or(Json::Null);

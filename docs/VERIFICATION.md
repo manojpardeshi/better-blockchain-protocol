@@ -1430,6 +1430,56 @@ What this does not show: a refund from a dishonest or dead desk (impossible); th
 for one `purchase_id` beyond the per-purchase lock (the sweep is single-threaded, as the existing desk sweeps are); chaos runs with refunds (the chaos stamps mode does not call
 `refund-stamps`).
 
+### 4f. Late bind on the evidence of a seal: the chaos residual closed (SPEC §5.1 step 4a)
+
+**The weakness.** A seal with exactly a quorum, one vote of it from a member later convicted of equivocation, loses its quorum
+for a holder that discounts the convict (SPEC §3.6, `InvalidDossier: seal lacks a quorum of valid votes`). The honest members
+that never saw the request could not bind it once the owner's authorisation had expired (§5.1 step 4), so neither the payee's
+`reinforce_seals` nor the payer's `top_up_seals` could repair it: value validly sealed was undeliverable for good (chaos class
+`known:seal-short-by-conviction`; every chaos mode; 41 entries in the 410 plain runs of "Chaos round 3").
+
+**Candidates, evaluated.** *A, late votes for a bound transition, with evidence (chosen, in the form "an unbound member binds
+on a seal of exactly this binding").* A re-vote of an *existing* binding after the expiry was always allowed; what was missing
+is a member that holds nothing. *B, count the convict's vote for this seal* (rejected): Lemma 1 would still hold (two seals
+overlap in at least *f* + 1 members, one honest, whatever is counted), so it is sound under at most *f* faulty members, but it
+gives up what the discount is for: when the bound is exceeded (a home with *f* + 1 faulty members double-seals), the proofs of
+equivocation that the double seal itself creates invalidate both seals at every holder that learns them. A rule that counts the
+convicts' votes only when "the proof does not show a vote at this generation" is no better: the proof is about another
+generation, and an undiscovered second vote is exactly the case. *C, rotate the convict out and re-seal* (rejected as the
+fix): it needs the home to rotate (a bonded home cannot, a bond names its members), the authority's quorum, and it repairs
+only after the fact; it still works where it is available, and the new members adopt the binding. *D, collect more than a
+bare quorum before treating a payment as sent* (kept, `top_up_seals`): necessary at best, not sufficient (the member may be away
+for longer than the authorisation). *E, the payer re-authorises the same transition with a later `expires`* (rule 1 allows it;
+not chosen): it works only while the payer is online and holds the keys, and the payee cannot ask it to.
+
+**What it is.** SPEC §5.1 step 4a: a SPEND request may carry `seal`; a member with no binding for the sigil binds, and votes for,
+exactly the transition that a valid seal of its own constellation and version (at least *q* distinct members, no one discounted)
+shows sealed at that input, whatever `unlock.expires` says. `Wallet.reinforce_seals` (which `receive` runs) sends the seal it
+is replacing as that evidence.
+
+**Safety argument and what backs each step.**
+
+| Step | Claim | Backed by |
+|---|---|---|
+| 1 | Lemmas 1 and 2 and the theorem do not depend on expiry: they use only "an honest witness votes at most once per `(s, g)` and leaves a binding only by a death proof". | The models `Sigil.tla`, `SigilProofs.tla` (TLAPS), `SigilRotProofs.tla`, `SigilSuccProofs.tla` let an honest witness receive any authorised spend at any time: the late bind is one of their `Spend` steps with an extra guard. Argument; `SigilLate.tla` (TLC, `MC_late`, `MC_late_big`) re-checks the `Sigil.tla` invariants with the authorisation's life explicit. |
+| 2 | A late bind adds a vote for the one transition with a seal, never for a rival. | Lemma 1. Tests: `test_late_bind` (a second transition cannot use the first's seal; fresh authorisations of a rival give it fewer than *q* votes). |
+| 3 | Rule 3's pledge release still holds: a transition released by expiry has no honest holder and is never sealed, ever after. | **TLAPS**: `SigilWalletProofs.tla`, 354 obligations, `LateBind` added to the machine, `Inv` preserved for every *n*, *f*, also with ADOPT (`SpecRot`); **TLC**: `SigilLate.tla` (`ReleasedFree`, `ReleasedNotSealed`), `SigilExpiry.tla` with drifting clocks (`WalletClaim`, 152,999 states), `SigilWallet.tla` (`MC_wallet*` still hold). |
+| 4 | The guard is tight: each clause is needed. | TLC mutants refuted: evidence of one Byzantine vote (`MC_late_thin_mutant`, `MC_expiry_late_mutant`, `MC_walletp_late_byz_mutant`), none (`MC_late_noguard_mutant`, `MC_walletp_late_any_mutant`), a seal of another transition (`MC_late_anytid_mutant`). *f* + 1 votes is sound too (`MC_late_fplus1`); *q* is the rule because it means "complete at this input". The seal's own fields (home, version, sigil, generation, tid) are tested one by one (`test_late_bind`, `late_bind.rs`, the vectors). |
+| 5 | The stuck state exists and is escapable only with the rule. | TLC probes: `MC_late_witness_stuck` (reachable), `MC_late_nolate` (never repaired without the rule), `MC_late_witness` (repaired with it); real code: `test_undelivered_class` (the construction of the chaos entries, red on the old code, green now), `test_late_bind_daemons` (mixed home, real daemons). |
+| 6 | Python and Rust agree byte for byte. | `vectors.json` `witness` script (21 late-bind steps replayed by `vectors.rs`), `late_bind.rs`, the daemons test with either implementation the member that was away. |
+| 7 | The Rust state machine still refines the TLA+ one. | Proofs crate: `model_rust::spend_core` takes `sealed`; the Kani harness `spend_refines_tla_and_preserves_invariant` has it free; the breadth-first refinement search has a sealed expired SPEND in its alphabet (`refinement_bfs`); `mutants.py`: `late-bind-no-evidence` and `late-bind-seal-ignored` killed, `expiry-ignored` still killed. |
+
+**What can still be stuck, and why.** A seal that fewer than *q* members the holder does not discount can still carry: an owner
+that signed another transition or a later generation at members that held nothing (SPEC §4 rules 1 and 2 forbid it; the
+wallet never does), so those members cannot vote for this transition; this is the one state in which a validly sealed
+payment stays undeliverable for good, and it needs a faulty owner, not only a faulty member. Members that never come back (the model assumes eventual delivery), a lock `before t` that has
+passed (the witness evaluates time locks at its own clock), and a stamped home whose payee has no stamps left. The harness names
+the first as `known:seal-short-no-binder` (`run.classify_undelivered`: refusal exactly "seal lacks a quorum", every short seal had a raw
+quorum that the conviction alone removed, every member answered STATUS, fewer than *q* non-convicted members bound to the
+transition or unbound at a generation not above it, the convicted member a Byzantine one of the run); everything else is a failing
+`payment-undelivered`. Against a home of witnesses from before this rule the request key is ignored: nothing is worse, a rotation
+still repairs it (WIRE.md "Late bind evidence").
+
 ## 5. What is **not** verified (the honest gaps)
 
 The results above concern the **witness protocol and its abstract model** under

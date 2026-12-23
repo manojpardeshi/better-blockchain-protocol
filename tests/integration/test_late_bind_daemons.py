@@ -8,9 +8,8 @@ seal is not a seal of exactly that transition), and both give the same answers.
 """
 
 import signal
-import time
 
-from sigil import model, wallet_store
+from sigil import model
 from sigil.proofs import verify_seal
 from sigil.wallet import Wallet
 from sigil.witness import Rejected
