@@ -251,9 +251,10 @@ fn release_refines_tla_and_preserves_invariant() {
 // `skip_own_votes`, `abstains_at`, `votes_not_above`, `lone_top`), which `release_inner`,
 // `sealed_candidate` and `lone_survivor` call. These harnesses check THOSE functions against the
 // TLA+ guards of formal/SigilRotProofs.tla (`ReleaseCand`/`CandGenOK`, `ResolveTop`, `ResolveOK`,
-// `LoneLocal`, `LoneSurvivor`). What stays outside the proofs: classifying the log into live and
-// dead bindings (`classify_evidence`, needs signatures and Json), `proves_dead`, `verify_seal`;
-// those are covered by the tests, the BFS (contested initial state) and the TLA+ models.
+// `LoneLocal`, `LoneSurvivor`). What the log entries mean once checked, and the choice among the
+// outcomes, are proved further down. What stays outside the proofs: the checks themselves (the
+// first pass of `classify_evidence`, `proves_dead`, `verify_seal`: signatures and Json), covered
+// by the tests and the TLA+ models.
 //
 // Bounds: generations are any i128 in [0, 2^62] (`any_gen`); lists have at most `K = 3` entries
 // (a symbolic length and symbolic elements); tids are `u8` (equality is all the rules use).
@@ -946,8 +947,9 @@ unsafe fn leak_in_place<T: ?Sized>(_p: *mut T) {}
 /// `witness::seal_names`, the field comparison of `Witness::sealed_for`, is true iff the seal
 /// has all five fields and each equals what was asked: so `spend_body` can set `sealed` (bind on
 /// an expired authorisation) only for a seal of exactly that constellation, version, sigil,
-/// generation and tid. Strings are one symbolic ASCII letter (only equality is used), the
-/// integers any i128; each field is independently absent. That `verify_seal` accepts only a
+/// generation and tid. A missing field is modelled as `null`, which like an absent one is neither
+/// a string nor an integer. Strings are one symbolic ASCII letter (only equality is used), the
+/// integers any i128; each field is independently missing. That `verify_seal` accepts only a
 /// quorum's signatures is not part of this (tests, golden vectors, fuzzing).
 #[kani::proof]
 #[kani::unwind(15)]
@@ -963,8 +965,7 @@ fn seal_names_only_the_exact_binding() {
     let claim_str = [letter(), letter(), letter()];
     let claim_int: [i128; 2] = kani::any();
     let present: [bool; 5] = kani::any();
-    // In key order (collect sorts; sorted input keeps CBMC's copies trivial). An absent field is
-    // one under another key.
+    // In key order (collect sorts; sorted input keeps CBMC's copies trivial).
     let fields = [
         ("constellation", Json::Str(claim_str[0].clone())),
         ("gen", Json::Int(claim_int[1])),

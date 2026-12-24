@@ -53,8 +53,8 @@ jobs:
         run: cargo run --release --locked --manifest-path proofs/Cargo.toml --bin gen_seeds -- fuzz/corpus
       - name: Run every fuzz target
         working-directory: rust/sigil-witness
-        # run.sh exits 1 if any target crashed, timed out or ran out of memory; the shell's
-        # pipefail carries that through `tee`.
+        # run.sh exits 1 if any target crashed, timed out or ran out of memory.
+        shell: bash  # with pipefail: the default shell has none, and `tee` would hide a failure
         run: fuzz/run.sh "$FUZZ_SECONDS" | tee fuzz-summary.txt
       - uses: actions/upload-artifact@v4
         if: always()
@@ -70,10 +70,10 @@ jobs:
   bfs:
     runs-on: ubuntu-latest
     # The default reduced alphabet of tests/refinement_bfs.rs, with the one-second-later SPEND
-    # (171 ops, 6,067 states, 1,037,457 transitions): about 38 min on a shared 4-core machine in
-    # the recorded run (docs/VERIFY_RUST.md section 3.1). `SIGIL_BFS_FULL=1` (363 ops) is longer
-    # still and is run by hand.
-    timeout-minutes: 120
+    # (192 ops, 6,067 states, 1,164,864 transitions): 61 min on a 4-core machine with a load
+    # average of 8 to 12 (docs/VERIFY_RUST.md section 3); the limit leaves room for a runner
+    # three times as slow. `SIGIL_BFS_FULL=1` (all proof shapes) is longer still and is run by hand.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -98,22 +98,17 @@ jobs:
 
   kani:
     runs-on: ubuntu-latest
-    # Measured on a loaded 4-core machine: the 13 completing harnesses take about 3 minutes once built; setup
-    # downloads the Kani bundle and its toolchain (a few minutes).
-    timeout-minutes: 45
+    # Measured on a 4-core machine: the 24 completing harnesses take about 13 minutes once built
+    # (the longest under 4); installing Kani and downloading its bundle and toolchain adds a few.
+    # The limit leaves room for a runner twice as slow.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/cache@v4
-        id: kani
-        with:
-          path: |
-            ~/.cargo/bin/cargo-kani
-            ~/.cargo/bin/kani
-            ~/.kani
-          key: kani-0.68.0-${{ runner.os }}
+      # Not cached: `cargo kani setup` also installs a nightly toolchain under ~/.rustup, which
+      # a cache of ~/.kani and the two binaries leaves behind (~/.kani/*/toolchain then dangles
+      # and every harness errors).
       - name: Install Kani 0.68.0
-        if: steps.kani.outputs.cache-hit != 'true'
         run: |
           cargo install --locked kani-verifier --version 0.68.0
           cargo kani setup
@@ -125,11 +120,12 @@ jobs:
             ~/.cargo/git/db
           key: kani-registry-${{ hashFiles('rust/sigil-witness/proofs/Cargo.lock') }}
           restore-keys: kani-registry-
-      # docs/VERIFY_RUST.md section 2. The votes_of_seal, lock-evaluation and parser harnesses
+      # docs/VERIFY_RUST.md section 2. The votes_of_seal and parser harnesses
       # do not complete in any bounded time (they are recorded there with what was measured) and
       # are not run here; kani.sh fails on a failed, errored or timed-out harness (20 min each).
       - name: Kani harnesses
         working-directory: rust/sigil-witness/proofs
+        shell: bash  # with pipefail, so a failed harness fails the step through `tee`
         run: ./kani.sh -t 1200 --completing | tee kani-summary.txt
       - uses: actions/upload-artifact@v4
         if: always()

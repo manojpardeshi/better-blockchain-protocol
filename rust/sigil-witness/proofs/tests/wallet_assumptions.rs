@@ -14,9 +14,9 @@
 //!   silent is an assumption about the deployment, not about this code;
 //! * **unbound** it reports no transition it does not hold.
 //!
-//! The pure rules behind these answers (`witness::status_reported`, `match_evidence`) are proved
-//! for any record by Kani (`src/kani_proofs.rs`), contested ones included, which this world
-//! cannot produce. Each assumption has a mutant in `mutants.py` that this test must kill.
+//! The pure rules behind these answers are checked for any record, contested ones included,
+//! which this world cannot produce: `witness::match_evidence` by Kani (`src/kani_proofs.rs`),
+//! `witness::status_reported` exhaustively (tests/status_reported_exhaustive.rs). Each assumption has a mutant in `mutants.py` that this test must kill.
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::AtomicI64;

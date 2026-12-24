@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+- **Rust verification: more of the shipped witness is proved, and the wallet proof's assumptions are checked on it** (docs/VERIFY_RUST.md §2 and §3.5; no wire or behaviour change).
+  Pure functions extracted from `witness.rs` and `locks.rs` (`seal_names`, `release_outcome`, `lone_choice`, `select_evidence`, `status_reported`,
+  `match_evidence`, `eval_tree`) let Kani prove log-entry classification, the choice among release outcomes, the late-bind field comparison and the
+  evidence STATUS attaches on the code that ships. 24 of 34 harnesses complete; the `votes_of_seal` and parser ones still do not and are replaced by
+  exhaustive tests. The `Faithful` assumptions of `SigilWalletProofs.tla` are checked on every reachable state of a small world, each with a mutant
+  that must be killed.
+
+### CI
+- The nightly Kani and fuzz steps run with `pipefail`, so a failure is no longer hidden by `tee`; the Kani toolchain is installed on every run instead of being
+  restored from a cache that left it incomplete. The `rust` job also runs clippy on the proofs crate and its bounded exhaustive tests.
+
 ### Fixed
 - **A validly sealed payment is no longer undeliverable for good when its seal needed a convicted member's vote (SPEC §5.1 step 4a, "late bind").**
   A seal formed with exactly a quorum, one vote of it from a member later convicted of equivocation, lost its quorum for a holder that
