@@ -1331,6 +1331,11 @@ class Wallet:
         our own policy, so nothing we would not accept is ever stored. One that cannot be
         strengthened now (too few members hold the binding, a member is away) stays: call
         again later.
+
+        Only the members whose votes the held seal lacks are asked, and a stamped member that holds its vote
+        already is read with STATUS, so no stamp goes on a vote that exists (PAID_STAMPS section 17). A wallet
+        with no stamp sends the request without one; a member that never bound may take it on the seal
+        (SPEC §5.1 step 4b).
         """
         dossier = self.dossier if dossier is None else dossier
         fixed: set = set()
