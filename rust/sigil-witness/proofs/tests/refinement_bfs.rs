@@ -19,8 +19,8 @@
 //!
 //! `SIGIL_BFS_FULL=1` uses the full alphabet (all proof shapes); the default is a reduced one.
 //! `SIGIL_BFS_NO_LATER=1` drops the one-second-later SPEND: still a fixpoint search (depth 11),
-//! but with far fewer states; this is the variant CI runs (the default reduced alphabet takes
-//! about an hour on a shared 4-core machine).
+//! but with far fewer states; this is the variant CI runs (the default reduced alphabet, 192 ops,
+//! takes about an hour on a shared 4-core machine and runs nightly).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};

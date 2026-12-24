@@ -323,7 +323,8 @@ release are reachable.
 clock skew (`SigilExpiry.tla`); that the Python code implements the guard (the TLC models of §2, the conformance
 tests of §3b and `tests/test_status_evidence.py`, `tests/test_byzantine_late_vote.py`, `tests/test_charter_evidence.py` do,
 by test, not by proof); that honest members satisfy F1 to F3 (a property of the witness code, tested: golden
-vectors, `tests/test_status_evidence.py`); the charter's `evidence` declaration being true of the members of a
+vectors, `tests/test_status_evidence.py`; for the Rust witness also checked on every reachable state of a small
+world, with a mutant per assumption, and the evidence matching proved by Kani: [VERIFY_RUST.md](VERIFY_RUST.md) §3.5); the charter's `evidence` declaration being true of the members of a
 version (an operator's claim, checked only by the daemons' announced features); the liveness of the second
 transition (rule 3a step 3: TLC only); and the wallet outside the guard (pledges, abort, crash recovery: §2's
 `SigilWallet.tla`, small instances). The wallet state machine around the guard is **not** unboundedly proved.

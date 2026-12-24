@@ -6,6 +6,12 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- **Rust verification: more of the shipped witness is proved, and the wallet proof's assumptions are checked on it** (docs/VERIFY_RUST.md §2 and §3.5; no wire or behaviour change).
+  Pure functions extracted from `witness.rs` and `locks.rs` (`seal_names`, `release_outcome`, `lone_choice`, `select_evidence`, `status_reported`,
+  `match_evidence`, `eval_tree`) let Kani prove log-entry classification, the choice among release outcomes, the late-bind field comparison and the
+  evidence STATUS attaches on the code that ships. 24 of 34 harnesses complete; the `votes_of_seal` and parser ones still do not and are replaced by
+  exhaustive tests. The `Faithful` assumptions of `SigilWalletProofs.tla` are checked on every reachable state of a small world, each with a mutant
+  that must be killed.
 - **Stamped homes: no stamp is spent for a vote that exists, and a payee with no stamps can repair a short seal (SPEC §5.1 step 4b,
   PAID_STAMPS 17).** Re-seals read held votes with STATUS; repair asks only the missing members; a stamped witness (Python and Rust)
   admits, without a stamp and at a bounded rate, a request that newly binds on a full-quorum seal. No wire change.
@@ -19,6 +25,10 @@ All notable changes to this project are documented in this file. The format is b
   held or sealed by that version; a member of a later version already holds what an earlier one sealed. New
   `formal/SigilLateRot.tla` with `MC_lrot*.cfg` (TLC, with mutants and reachability probes). The proof and most instances
   are part of the default `formal/check.sh` run.
+
+### CI
+- The nightly Kani and fuzz steps run with `pipefail`, so a failure is no longer hidden by `tee`; the Kani toolchain is installed on every run instead of being
+  restored from a cache that left it incomplete. The `rust` job also runs clippy on the proofs crate and its bounded exhaustive tests.
 
 ### Fixed
 - **A released pledge can no longer be revived across a succession (SPEC §5.5, MIRROR).** A standby member stored an

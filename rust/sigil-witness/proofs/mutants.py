@@ -5,8 +5,8 @@ catch real bugs in the witness?
     python3 rust/sigil-witness/proofs/mutants.py [--work DIR] [names...]
 
 For each mutant, copies rust/ to a scratch directory, applies one source edit to
-sigil-witness/src (the original tree is never touched), and runs
-tests/refinement_bfs.rs (reduced alphabet) of the copied proofs crate against it. A mutant is
+sigil-witness/src (the original tree is never touched), and runs one test of the copied proofs
+crate against it: tests/refinement_bfs.rs (reduced alphabet) unless the mutant names another. A mutant is
 "killed" when the run fails, and the first violation message is reported. Exit status 1 if
 any mutant survives.
 """
@@ -25,8 +25,8 @@ RUST = os.path.normpath(os.path.join(HERE, "..", ".."))
 MUTANTS = {
     "release-any-proof": (
         "witness.rs",
-        "if !proves_dead(&header, &tid, proof, &self.registry, self.batch_verify) {",
-        "if false && !proves_dead(&header, &tid, proof, &self.registry, self.batch_verify) {",
+        "if proves_dead(&header, &tid, proof, &registry, self.batch_verify) {",
+        "if true || proves_dead(&header, &tid, proof, &registry, self.batch_verify) {",
         "RELEASE accepts any death proof (TLA+ mutant AnyProof)",
     ),
     "proof-any-constellation": (
@@ -43,8 +43,8 @@ MUTANTS = {
     ),
     "proof-same-tid": (
         "proofs.rs",
-        "let other_tid = |v: &Json| v.get(\"tid\").and_then(Json::as_str).is_some_and(|t| t != tid);",
-        "let other_tid = |v: &Json| v.get(\"tid\").and_then(Json::as_str).is_some();",
+        "            .is_some_and(|t| t != tid)\n    };\n    match proof.get(\"kind\")",
+        "            .is_some_and(|t| t == t)\n    };\n    match proof.get(\"kind\")",
         "death proofs may consist of votes FOR the bound transition",
     ),
     "jump-while-bound": (
@@ -76,33 +76,76 @@ MUTANTS = {
     ),
     "expiry-ignored": (
         "witness.rs",
-        "            if now > expires && !late_ok {",
-        "            if false && now > expires && !late_ok {",
+        "            if needs_seal && !late_ok {",
+        "            if false && needs_seal && !late_ok {",
         "binds on an expired authorisation (SPEC 5.1)",
     ),
     "late-bind-no-evidence": (
         "witness.rs",
-        "        let late_ok = now > expires && self.sealed_for(req, &cid, version, sigil, gen, &tid);",
-        "        let late_ok = now > expires;",
+        "        let late_ok = needs_seal && self.sealed_for(req, &cid, version, sigil, gen, &tid);",
+        "        let late_ok = needs_seal;",
         "binds on an expired authorisation without a seal (SPEC 5.1 step 4a); a transcription (MODEL) mismatch: the TLA+ Spend has no expiry",
     ),
     "late-bind-seal-ignored": (
         "witness.rs",
-        "            if now > expires && !late_ok {",
-        "            if now > expires {",
+        "            if needs_seal && !late_ok {",
+        "            if needs_seal {",
         "never binds on an expired authorisation, seal or not (the old rule: the repair of a short seal is lost)",
     ),
     "release-keeps-vote": (
         "witness.rs",
-        "        rec.vote = None;\n        rec.abstain = false;",
-        "        rec.abstain = false;",
+        "            rec.vote = None;\n            rec.abstain = false;",
+        "            rec.abstain = false;",
         "RELEASE forgets to clear the stored vote",
     ),
     "home-ignored": (
         "witness.rs",
-        "        if req.get(\"home\").and_then(Json::as_str) != Some(self.cid.as_str()) {",
+        "        if req.get(\"home\").and_then(Json::as_str) != Some(cid.as_str()) {",
         "        if req.get(\"home\").and_then(Json::as_str).is_none() {",
         "votes on sigils homed at other constellations",
+    ),
+    "f1-report-omits-votes": (
+        "witness.rs",
+        '                ("votes", Json::Arr(r.votes.clone())),',
+        '                ("votes", Json::Arr(r.votes.iter().skip(1).cloned().collect())),',
+        "F1: STATUS leaves out the oldest vote of a record",
+        "wallet_assumptions",
+    ),
+    "f2-evidence-of-another": (
+        "witness.rs",
+        "wanted.iter().position(|(wg, wt)| *wg == g && *wt == t)",
+        "wanted.iter().position(|_| true)",
+        "F2: STATUS attaches the authorisation of whatever bind it reads first",
+        "wallet_assumptions",
+    ),
+    "f3-evidence-missing": (
+        "witness.rs",
+        "match_evidence(&wanted, binds, MAX_STATUS_SCAN, MAX_STATUS_AUTHS)",
+        "match_evidence(&wanted, binds, 1, MAX_STATUS_AUTHS)",
+        "F3: STATUS reads only the first bind of the log, so later bindings lack evidence",
+        "wallet_assumptions",
+    ),
+    "f4-silent-when-released": (
+        "witness.rs",
+        "        if st.member.is_none() {",
+        "        if st.member.is_none()\n            || sigil.as_str().is_some_and(|s| st.records.get(s).is_some_and(|r| r.tid.is_none()))\n        {",
+        "F4: an active member does not answer STATUS for a released sigil",
+        "wallet_assumptions",
+    ),
+    "unbound-report": (
+        "witness.rs",
+        '                ("tid", r.tid.clone().into()),',
+        '                ("tid", r.tid.clone().or_else(|| r.votes.last().and_then(|v| v.get("tid").and_then(Json::as_str).map(str::to_string))).into()),',
+        "a released record still reports the old transition, at a generation where it never bound it",
+        "wallet_assumptions",
+    ),
+    # the late-bind guard (tests/late_bind_guard.rs)
+    "late-bind-any-tid": (
+        "witness.rs",
+        '        && seal.get("tid").and_then(Json::as_str) == Some(tid)\n}',
+        "}",
+        "a seal of another transition lets an expired authorisation bind",
+        "late_bind_guard",
     ),
 }
 
@@ -111,7 +154,7 @@ EQUIVALENT = {"conflict-revotes"}
 
 
 def run(name, work, target_dir, no_model=False):
-    path, old, new, what = MUTANTS[name]
+    path, old, new, what, *test = MUTANTS[name]
     dst = os.path.join(work, name)
     if os.path.exists(dst):
         shutil.rmtree(dst)
@@ -123,7 +166,7 @@ def run(name, work, target_dir, no_model=False):
     open(f, "w").write(src.replace(old, new))
     t = time.time()
     p = subprocess.run(
-        ["cargo", "test", "--release", "--test", "refinement_bfs", "--", "--nocapture"],
+        ["cargo", "test", "--release", "--test", test[0] if test else "refinement_bfs", "--", "--nocapture"],
         cwd=os.path.join(dst, "sigil-witness", "proofs"),
         env=dict(os.environ, CARGO_TARGET_DIR=target_dir, **({"SIGIL_NO_MODEL": "1"} if no_model else {})),
         capture_output=True, text=True,
@@ -131,7 +174,8 @@ def run(name, work, target_dir, no_model=False):
     dt = time.time() - t
     out = p.stdout + p.stderr
     msg = next((l.strip() for l in out.splitlines()
-                if any(k in l for k in ("SAFETY:", "REFINEMENT:", "MODEL:", "LIVENESS:", "assertion"))), "")
+                if any(k in l for k in ("SAFETY:", "REFINEMENT:", "MODEL:", "LIVENESS:", "F1:", "F2:", "F3:", "F4:",
+                                        "UNBOUND:", "bound late on", "assertion"))), "")
     if "error[" in out:
         return name, "BUILD-ERROR", next(l for l in out.splitlines() if "error[" in l), dt
     return name, "killed" if p.returncode != 0 else "SURVIVED", msg[:220] or what, dt
