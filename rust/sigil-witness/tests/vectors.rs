@@ -97,6 +97,14 @@ fn desk_advert_signatures_match_reference() {
         assert_eq!(built.canonical(), p.canonical());
         assert_eq!(kp.sign(s(c, "tag"), &built), s(c, "sig"));
         assert!(verify(&kp.pk, s(c, "tag"), p, s(c, "sig")));
+        // The answer to a buyer's challenge: the same payload plus its nonce.
+        let fresh = c.get("fresh").unwrap();
+        assert_eq!(s(c, "fresh_tag"), sigil_witness::witness::DESK_FRESH_TAG);
+        let mut with_nonce = built.clone();
+        if let Json::Obj(m) = &mut with_nonce {
+            m.insert("nonce".into(), Json::str(s(fresh, "nonce")));
+        }
+        assert_eq!(kp.sign(s(c, "fresh_tag"), &with_nonce), s(fresh, "sig"));
     }
 }
 

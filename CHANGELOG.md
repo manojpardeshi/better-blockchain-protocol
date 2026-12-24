@@ -12,10 +12,28 @@ All notable changes to this project are documented in this file. The format is b
   evidence STATUS attaches on the code that ships. 24 of 34 harnesses complete; the `votes_of_seal` and parser ones still do not and are replaced by
   exhaustive tests. The `Faithful` assumptions of `SigilWalletProofs.tla` are checked on every reachable state of a small world, each with a mutant
   that must be killed.
+- **Stamped homes: no stamp is spent for a vote that exists, and a payee with no stamps can repair a short seal (SPEC §5.1 step 4b,
+  PAID_STAMPS 17).** Re-seals read held votes with STATUS; repair asks only the missing members; a stamped witness (Python and Rust)
+  admits, without a stamp and at a bounded rate, a request that newly binds on a full-quorum seal. No wire change.
+- **Desk advertisement challenge** (`/v0/info?nonce=`, `desk_fresh`; `--require-fresh-desk`, `--allow-stale-desk`): closes the 300 s
+  replay window for buyers that expect an answer. `desk_auth` is unchanged.
+- **Evidence against a desk that was paid and did not deliver:** `export-desk-evidence`, `verify-desk-evidence`.
+- `--allow-unsigned-desk` now warns each time it is used.
+- **Formal: the late bind is machine-checked together with rotation and succession** (docs/VERIFICATION.md §1e). New
+  `formal/SigilLateRotProofs.tla` (TLAPS, 430 obligations, all sizes): a run with expiry, the late bind and the release
+  of pledges is a run of the succession proof's machine, so its theorems hold; a pledge released in a version is never
+  held or sealed by that version; a member of a later version already holds what an earlier one sealed. New
+  `formal/SigilLateRot.tla` with `MC_lrot*.cfg` (TLC, with mutants and reachability probes). The proof and most instances
+  are part of the default `formal/check.sh` run.
 
 ### CI
 - The nightly Kani and fuzz steps run with `pipefail`, so a failure is no longer hidden by `tee`; the Kani toolchain is installed on every run instead of being
   restored from a cache that left it incomplete. The `rust` job also runs clippy on the proofs crate and its bounded exhaustive tests.
+
+### Known issues
+- **A released pledge can be revived across a succession without any faulty member.** A standby member stores an
+  *expired* authorisation sent as a MIRROR; if the home is then succeeded, the new members adopt the binding and can seal
+  a payment the wallet had concluded dead (not a double spend). Found by `MC_lrot_witness_replay.cfg`; not fixed here.
 
 ### Fixed
 - **A validly sealed payment is no longer undeliverable for good when its seal needed a convicted member's vote (SPEC §5.1 step 4a, "late bind").**

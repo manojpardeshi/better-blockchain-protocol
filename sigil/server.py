@@ -27,19 +27,21 @@ import hmac
 import http.client
 import json
 import os
+import secrets
 import socket
 import ssl
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .advert import ADVERT_TTL, check_advert, sign_advert
+from .advert import ADVERT_TTL, NONCE, check_advert, check_fresh, sign_advert, sign_fresh
 from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quorum, serves_evidence,
                       successor_clause)
 from .crypto import verify
 from .encoding import ADMIN_DEPTH, MAX_DEPTH, portable
 from .gossip import GossipStore
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
+                        STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
                         ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
 from .network import plan_checkpoint, settled_answers
 from .stamps import parse_hex
@@ -256,6 +258,8 @@ class WitnessServer:
         if rate_limit is None:
             rate_limit = 0 if is_loopback(host) else DEFAULT_RATE
         self.limiter = RateLimiter(rate_limit, rate_burst) if rate_limit > 0 else None
+        self.stampless_limiter = (RateLimiter(STAMPLESS_CLIENT_RATE, STAMPLESS_CLIENT_BURST)
+                                  if self.limiter is not None else None)
         self.proxies = TrustedProxies(trusted_proxies)  # --trusted-proxy: whose X-Forwarded-For is believed
         self._lock = threading.Lock()
         self._closing = threading.Event()
@@ -293,6 +297,20 @@ class WitnessServer:
                             {"Retry-After": str(wait)})
                 return False
 
+            def _admitted_unstamped(self, req) -> bool:
+                """A SPEND without a stamp that asks a stamped witness to verify a seal (SPEC §5.1 step 4b) is
+                also charged to its client's much smaller budget for those."""
+                if (server.stampless_limiter is None or getattr(server.witness, "stamps", None) is None
+                        or not isinstance(req, dict) or req.get("stamp") is not None or req.get("seal") is None):
+                    return True
+                wait = server.stampless_limiter.admit(client_key(server.proxies.client(
+                    self.client_address[0], self.headers.get_all(FORWARDED_HEADER, []))))
+                if not wait:
+                    return True
+                self._reply(429, {"error": "rejected", "message": "rate limited", "vote": None},
+                            {"Retry-After": str(wait)})
+                return False
+
             def handle(self):
                 if isinstance(self.connection, ssl.SSLSocket):
                     try:  # under the idle timeout set by setup()
@@ -308,7 +326,9 @@ class WitnessServer:
                 if self.server.is_admin and path != "/v0/info":
                     return self._reply(404, {"error": "bad_request", "message": "unknown path", "vote": None})
                 if path == "/v0/info":
-                    return self._reply(200, {"ok": server.info()})
+                    query = self.path.partition("?")[2].split("&")      # taken as sent: no percent-decoding
+                    nonce = next((q[6:] for q in query if q.startswith("nonce=")), None)
+                    return self._reply(200, {"ok": server.info(nonce) if nonce is not None else server.info()})
                 if path == "/v0/charters":
                     reg = server.witness.registry
                     return self._reply(200, {"ok": {cid: reg.chain(cid) for cid in reg.ids()}})
@@ -354,6 +374,8 @@ class WitnessServer:
                     # neither kind ever stores what the other could not read in a handover.
                     if not portable(body, ADMIN_DEPTH if big else MAX_DEPTH):
                         raise ValueError("invalid JSON: not portable (WIRE.md)")
+                    if method == "spend" and not self._admitted_unstamped(body.get("request")):
+                        return
                     result = server.dispatch(method, body)
                     self._reply(200, {"ok": result})
                 except Conflict as e:
@@ -405,7 +427,7 @@ class WitnessServer:
         host, port = self.admin_listener.server_address[:2]
         return f"{'https' if self.admin_listener.tls is not None else 'http'}://{host}:{port}"
 
-    def info(self) -> dict:
+    def info(self, nonce: str | None = None) -> dict:
         w = self.witness
         stamps = _pub_out(w.stamps.public) if w.stamps is not None else None
         # The advertisement is signed afresh on every call (docs/WIRE.md "Stamp desk", sigil/advert.py).
@@ -413,8 +435,11 @@ class WitnessServer:
         desk = _desk_advert(self.desk)
         auth = (sign_advert(w.kp, w.cid, w.version, stamps, desk, int(w.clock()), ADVERT_TTL)
                 if desk is not None else None)
-        return {"pk": w.pk, "constellation": w.cid, "version": w.version, "frozen": w.frozen,
-                "stamps": stamps, "features": FEATURES, "desk": self.desk, "desk_auth": auth}
+        out = {"pk": w.pk, "constellation": w.cid, "version": w.version, "frozen": w.frozen,
+               "stamps": stamps, "features": FEATURES, "desk": self.desk, "desk_auth": auth}
+        if auth is not None and nonce is not None and NONCE.fullmatch(nonce):   # a buyer's challenge
+            out["desk_fresh"] = sign_fresh(w.kp, w.cid, w.version, stamps, desk, auth, nonce)
+        return out
 
     def bonds_reply(self) -> bytes:
         """The body of ``GET /v0/bonds``: ``{"ok": <the bonds file>}``, byte for byte as the file
@@ -555,7 +580,7 @@ class StandbyServer(WitnessServer):
         self.probe_every = probe_every
         self._stopping = threading.Event()
 
-    def info(self) -> dict:
+    def info(self, nonce: str | None = None) -> dict:    # no desk, so nothing to sign for a nonce
         return dict(self.standby.info(), frozen=False, stamps=None, features=FEATURES)
 
     def probe(self, urls: list) -> int:
@@ -831,12 +856,33 @@ class RemoteWitness:
         self.desk_auth = auth if self.desk is not None and auth is not None else None
         self.info_cid, self.info_version = info.get("constellation"), info.get("version")
 
+    def challenge_desk(self) -> str | None:
+        """Ask ``/v0/info`` for the advertisement with a fresh nonce (``sigil.advert``). ``None``: the reply
+        answers it and is now held. ``"unanswered"``: the reply (now held) carries no answer (an older witness, or
+        somebody removed it). Anything else says what is wrong with the answer, and the reply is discarded."""
+        nonce = secrets.token_hex(32)
+        info = self._info(f"info?nonce={nonce}")
+        if info.get("pk") != self.pk:
+            raise Unreachable(f"{self.url}: the witness key changed")
+        fresh = info.get("desk_fresh")
+        if fresh is not None:
+            desk, pub = _desk_advert(info.get("desk")), _stamp_key(info.get("stamps"))
+            why = check_fresh(self.pk, info.get("constellation"), info.get("version"),
+                              _pub_out(pub) if pub is not None else None, desk, info.get("desk_auth"), fresh, nonce)
+            if why is not None:
+                return why
+        self._take_info(info)
+        return "unanswered" if fresh is None else None
+
     def refresh_desk(self) -> None:
         """Ask ``/v0/info`` afresh for the desk advertisement and its signature (a client kept for a
         long time would otherwise show a signature past its expiry). The witness key must not change."""
         info = self._info()
         if info.get("pk") != self.pk:
             raise Unreachable(f"{self.url}: the witness key changed")
+        self._take_info(info)
+
+    def _take_info(self, info: dict) -> None:
         stamps = info.get("stamps")
         if stamps is not None:
             key = _stamp_key(stamps)
@@ -853,6 +899,14 @@ class RemoteWitness:
         if self.desk is None or a is None:
             return False
         return not (isinstance(a, dict) and _is_int(a.get("expires")) and a["expires"] - now > margin)
+
+    def advert_record(self) -> dict | None:
+        """The signed advertisement held, as one object (kept with a stamp order as evidence), or None."""
+        if self.desk is None or not isinstance(self.desk_auth, dict):
+            return None
+        return {"witness": self.pk, "constellation": self.info_cid, "version": self.info_version,
+                "stamps": _pub_out(self.stamps.public) if self.stamps is not None else None,
+                "desk": self.desk, **self.desk_auth}
 
     def desk_problem(self, now: int) -> str | None:
         """Why the advertisement this client holds cannot be trusted, or ``None``. See
@@ -879,8 +933,8 @@ class RemoteWitness:
     def _malformed(self, what: str) -> "Unreachable":
         return Unreachable(f"{self.url}: malformed {what} reply")
 
-    def _info(self) -> dict:
-        info = self._get("info")
+    def _info(self, path: str = "info") -> dict:
+        info = self._get(path)
         if not _info_shaped(info):
             raise self._malformed("info")
         return info

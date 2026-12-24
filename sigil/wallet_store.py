@@ -300,6 +300,7 @@ def save(wallet: Wallet, wallet_dir: str) -> None:
         "evidence_required": sorted(wallet.evidence_required),
         "stamps": {pk: list(v) for pk, v in wallet.stamps.items() if v},
         "stamp_orders": wallet.stamp_orders,
+        "desk_fresh_seen": sorted(wallet.desk_fresh_seen),
         # What keys.json must hold (public keys only), and whether it was encrypted: a keys.json that
         # was swapped for a plaintext or a stale one is refused at load instead of trusted (WAL-5).
         "key_ids": sorted(wallet.keys),
@@ -438,6 +439,8 @@ def _restore(wallet_dir: str, network, state: dict, passphrase: str | None = Non
     if not isinstance(orders, dict):
         raise ValueError("invalid stamp_orders in wallet state")
     w.stamp_orders = orders
+    seen = state.get("desk_fresh_seen", [])   # a wallet saved before desk challenges has none
+    w.desk_fresh_seen = {k for k in seen if isinstance(k, str)} if isinstance(seen, list) else set()
     w._confirmed = {tuple(c) for c in state["confirmed"]}
     w.proofs = dict(state.get("proofs", {}))
     w.max_exposure = {h: dict(a) for h, a in state.get("max_exposure", {}).items()}

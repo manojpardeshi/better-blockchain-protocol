@@ -98,9 +98,12 @@ class Buyer:
     """
 
     def __init__(self, wallet, save, *, max_price: int | None = None, change_home: str | None = None,
-                 exact: bool = False, timeout: float = 10.0, allow_unsigned_desk: bool = False):
+                 exact: bool = False, timeout: float = 10.0, allow_unsigned_desk: bool = False,
+                 require_fresh_desk: bool = False, allow_stale_desk: bool = False):
         self.w, self.save = wallet, save
         self.allow_unsigned_desk = allow_unsigned_desk
+        self.require_fresh_desk, self.allow_stale_desk = require_fresh_desk, allow_stale_desk
+        self.stale: dict[str, str] = {}     # witness pk -> why nothing new is paid to its desk in this run
         self.max_price, self.change_home, self.exact, self.timeout = max_price, change_home, exact, timeout
         self.trusted: dict[str, set] = {}   # witness pk -> constellations its desk trusts
         self.spent: dict[str, int] = {}
@@ -138,6 +141,34 @@ class Buyer:
                 return None
             return ("the desk advertisement is unsigned and arrived over plain http from a non-loopback address, "
                     "where anyone on the path could have written it; use https or --allow-unsigned-desk")
+        return why
+
+    def stale_problem(self, witness) -> str | None:
+        """Challenge the witness with a nonce (``sigil.advert``): why its advertisement cannot be taken as
+        current, so nothing new may be paid on it, or ``None``.
+
+        An answer that does not verify is never excused. No answer (an older witness, a stripped or a replayed
+        reply, an unreachable endpoint) matters only for a witness that has answered before, unless the operator
+        allows it (``allow_stale_desk``), or for every witness with ``require_fresh_desk``."""
+        challenge = getattr(witness, "challenge_desk", None)
+        if challenge is None:
+            return None   # an in-process witness object: no network between us
+        must = self.require_fresh_desk or (witness.pk in self.w.desk_fresh_seen and not self.allow_stale_desk)
+        unconfirmed = ("cannot confirm the desk advertisement is current: {}; nothing new was paid "
+                       "(--allow-stale-desk accepts the witness's 300 s signature alone)")
+        if witness.desk_auth is None:
+            return unconfirmed.format("it is unsigned") if must else None
+        try:
+            why = challenge()
+        except Unreachable as e:
+            return unconfirmed.format(e) if must else None
+        if why is None:
+            if witness.pk not in self.w.desk_fresh_seen:
+                self.w.desk_fresh_seen.add(witness.pk)
+                self.save()
+            return None
+        if why == "unanswered":
+            return unconfirmed.format("the witness did not sign our nonce") if must else None
         return why
 
     def _check_desk(self, witness, client: DeskClient) -> dict:
@@ -235,6 +266,9 @@ class Buyer:
         if q["address"].get("home") is None or not self.w.policy.trusts(q["address"]["home"]):
             raise ValueError("the quote's payment address is at a constellation this wallet does not trust")
         order["quote"], order["state"] = q, "quoted"
+        record = getattr(witness, "advert_record", None)
+        if record is not None:     # evidence of who was paid and on what terms (``sigil.desk_evidence``)
+            order["advert"] = record()
         self.save()
 
     def _vet(self, t: Target, order) -> bool:
@@ -540,6 +574,9 @@ class Buyer:
         """The free allowance: independent per desk, nothing is paid."""
         got: dict[str, int] = {}
         for pk, t in self.targets.items():
+            if pk in self.stale:
+                self._error(t.witness, self.stale[pk], paid=False)
+                continue
             served = 0
             for order in [o for o in list(self.w.stamp_orders.values())
                           if o.get("witness") == pk and o.get("state") != "done" and "serials" in o and o["starter"]]:
@@ -586,10 +623,19 @@ class Buyer:
             self._drop(o)
             self._error(t.witness, "quote expired, or too close to expiring, to pay safely; nothing was paid", paid=False)
         live = [x for x in live if x not in stale]
+        # Nothing new goes to a desk whose advertisement could not be confirmed current; paid orders still finish.
+        for pk, why in self.stale.items():
+            if pk in self.targets:
+                self._error(self.targets[pk].witness, why, paid=False)
+                for x in [x for x in live if x[0].pk == pk and x[1]["payment_tid"] is None]:
+                    self._drop(x[1])
+                    live.remove(x)
         # 2. Plan what is still missing: unfinished orders count toward ``count``, delivered or not.
         orders = list(live)
         if not resume_only:
             for pk, t in self.targets.items():
+                if pk in self.stale:
+                    continue
                 have = sum(o["count"] for _t, o in live if _t.pk == pk)
                 if top_up:
                     have += len(w.stamps.get(pk, ()))
@@ -624,7 +670,7 @@ class Buyer:
         return served
 
 
-def _open_desks(b: "Buyer", wallet, cid: str, timeout: float) -> None:
+def _open_desks(b: "Buyer", wallet, cid: str, timeout: float, *, challenge: bool = False) -> None:
     """Fill ``b.targets`` with every stamp-selling witness of ``cid`` whose desk advertisement is believed and
     whose desk describes itself consistently; the others go to ``b.errors`` / ``b.skipped``."""
     for witness in wallet.network.all_witnesses(cid):
@@ -634,6 +680,10 @@ def _open_desks(b: "Buyer", wallet, cid: str, timeout: float) -> None:
                 refresh()   # the signature on an advertisement is short-lived: read it afresh when it is about to lapse
             except Unreachable:
                 pass   # the advertisement held is judged as it stands (``advert_problem``): expired is an error, valid is used
+        if challenge and witness.stamps is not None and witness.desk is not None:
+            why = b.stale_problem(witness)
+            if why is not None:
+                b.stale[witness.pk] = why
         if witness.stamps is None:
             continue
         if witness.desk is None:
@@ -664,15 +714,17 @@ def refund_stamps(wallet, save, cid: str, *, purchase_id: str | None = None, tim
 
 def buy_stamps(wallet, save, cid: str, count: int, *, max_price: int | None = None, starter: bool = False,
                exact: bool = False, change_home: str | None = None, resume_only: bool = False,
-               timeout: float = 10.0, top_up: bool = False, allow_unsigned_desk: bool = False) -> dict:
+               timeout: float = 10.0, top_up: bool = False, allow_unsigned_desk: bool = False,
+               require_fresh_desk: bool = False, allow_stale_desk: bool = False) -> dict:
     """Buy ``count`` stamps from each stamp-selling witness of ``cid`` through its desk.
 
     All desks are paid with ONE payment transition per asset (one output per desk and batch); ``top_up``
     makes ``count`` the number to hold per witness rather than the number to buy.
     """
     b = Buyer(wallet, save, max_price=max_price, change_home=change_home, exact=exact, timeout=timeout,
-              allow_unsigned_desk=allow_unsigned_desk)
-    _open_desks(b, wallet, cid, timeout)
+              allow_unsigned_desk=allow_unsigned_desk, require_fresh_desk=require_fresh_desk,
+              allow_stale_desk=allow_stale_desk)
+    _open_desks(b, wallet, cid, timeout, challenge=not resume_only)
     got = b.starter(count) if starter else b.run(count, resume_only=resume_only, top_up=top_up)
     return {"stamps": {pk: len(v) for pk, v in wallet.stamps.items() if v}, "bought": got, "spent": b.spent,
             "payments": b.payments, "orders": b.orders, "errors": b.errors, "skipped": b.skipped}
