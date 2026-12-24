@@ -1592,8 +1592,8 @@ builds that state on a real cluster; with the old `break` it fails with `bond al
 single `bond-unclaimed` was this state cannot be known (its run was not kept).
 
 **The second window (`tests/integration/chaos/gaveup.py`).** After its normal time each settle step gets one more, patient window
-(client timeout 10 s, a budget that grows with the load up to four times, at least ten passes or attempts; for claims a budget of
-`liveness_bound` and five more warps). Still wrong after it: the same class as before, a failure, now with the passes made and the
+(client timeout 10 s, `settle_extra` = 60 s times the load factor of up to four, at least ten passes or attempts; for claims five more
+warps). Still wrong after it: the same class as before, a failure, now with the passes made and the
 load. Done in it: `harness:settle-gave-up` with the class it would have been, counted in the summary and printed. It is excused from the
 exit status only when the load average per CPU was at least 1.5; on an idle machine it fails the run, so a product that has become
 slow is not hidden. Safety invariants are untouched. What it cannot tell apart: a product slowness that only shows under load from a

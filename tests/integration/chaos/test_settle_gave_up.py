@@ -41,7 +41,7 @@ class FakeWallet:
 
 def bare_run(*wallets, bound: float = 0.0) -> ChaosRun:
     run = ChaosRun.__new__(ChaosRun)
-    run.cfg = Config(seed=1, liveness_bound=bound)
+    run.cfg = Config(seed=1, liveness_bound=bound, settle_extra=bound)
     run.wallets = {w.name: w for w in wallets}
     run.liveness, run.undelivered, run.swaps, run.modes, run.notes = [], [], [], [], []
     run.log_fn, run.started, run.ops = None, time.monotonic(), Counter()

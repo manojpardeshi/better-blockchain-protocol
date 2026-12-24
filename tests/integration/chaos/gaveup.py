@@ -7,7 +7,7 @@ wallet's client timeout is 1.5 s (the faults' value), a pass over the wallets ca
 pass that never ran settles nothing.
 
 So each settle step gets a second, patient window after its normal one (``ChaosRun.extra_time``: longer client
-timeouts, a budget that grows with the load, a minimum number of passes):
+timeouts, ``Config.settle_extra`` seconds times the load factor, a minimum number of passes):
 
 * still wrong after it: the original class, unchanged, a failure;
 * done in it: ``harness:settle-gave-up``, one entry per item with the class it would have been (``would_be``), how

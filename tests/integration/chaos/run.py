@@ -163,6 +163,7 @@ class Config:
     max_skew: int = 3
     client_timeout: float = 1.5
     liveness_bound: float = 150.0
+    settle_extra: float = 60.0      # base budget of a settle step's second window (gaveup.py), times the load factor
     deep_threshold: int = 200
     chaos_rate: float = 1.0         # scales how often the chaos thread acts
     # Opt-in modes (never drawn by Config.random, so the seeds of a plain run keep their meaning):
@@ -1387,7 +1388,7 @@ class ChaosRun:
                 net.timeout = max(net.timeout, gaveup.PATIENT_TIMEOUT)
                 for cache in ("_clients", "_standbys"):
                     getattr(net, cache, {}).clear()
-        return self.cfg.liveness_bound * gaveup.load_factor()
+        return self.cfg.settle_extra * gaveup.load_factor()
 
     def gave_up(self, would_be: str, began: float, **detail) -> None:
         """The harness's own time ran out, the second window finished the job."""
