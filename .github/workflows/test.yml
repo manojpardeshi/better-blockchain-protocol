@@ -173,7 +173,7 @@ jobs:
       - name: Regression tests for bugs found by verification
         run: cargo test --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test bugs
       # The bounded exhaustive refinement check of the real witness against the TLA+ model, run to
-      # a fixpoint without the one-second-later SPEND (521 states, 78,150 transitions: about 4 min
+      # a fixpoint without the one-second-later SPEND (171 ops with the late bind, 521 states, 89,091 transitions: about 4 min
       # on 4 free cores, 8.5 min on a loaded machine). The full reduced alphabet runs nightly
       # (nightly-verify.yml, job bfs); docs/VERIFY_RUST.md section 3.1.
       - name: Refinement check (exhaustive search, bounded alphabet) and restart equivalence
