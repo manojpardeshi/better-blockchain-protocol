@@ -25,6 +25,7 @@ from .encoding import canonical
 from .locks import evaluate
 from .model import heartbeat_payload, sigil_of, transition_id, vote_payload
 from .proofs import acked_by, parse_settlement, proves_dead, unverifiable_death, verify_seal, verify_settlement, verify_vote
+from .ratelimit import RateLimiter
 from .stamps import StampMint
 from .store import WitnessStore, charter_entries, restore_charters
 
@@ -58,6 +59,8 @@ MAX_UNVERIFIED_RELEASES = 4  # per tid, releases a standby member keeps that it 
 MAX_GEN_VALUE = 1 << 62      # no authorisation names a generation at or above this (SPEC §5.1 step 3)
 MAX_STATUS_AUTHS = 4         # authorisations one STATUS reply carries as evidence (SPEC §5.3)
 MAX_STATUS_SCAN = 64         # bind entries of a record's log one STATUS reads to find them
+# Seals a stamped witness verifies for requests without a stamp (SPEC §5.1 step 4b), all clients together.
+STAMPLESS_RATE, STAMPLESS_BURST = 4.0, 32
 
 
 def _encoding(x):
@@ -286,6 +289,7 @@ class Witness:
         self.registry = registry
         self.clock = clock
         self.stamps = stamp_mint
+        self.stampless = RateLimiter(STAMPLESS_RATE, STAMPLESS_BURST)
         self.cid: str | None = None
         self.version: int | None = None
         self.frozen = False
@@ -383,13 +387,19 @@ class Witness:
         # still burns it. The burn becomes durable together with the vote it paid for when there is
         # one (a crash leaves both or neither: a stamp is never burned without its vote), and alone
         # otherwise; either way before this call returns or raises.
+        # The one request taken without a stamp (SPEC §5.1 step 4b): it carries none and would newly bind on
+        # the evidence of a full-quorum seal, which ``_spend`` then verifies.
         burn: list = []
+        stampless = False
         if self.stamps is not None:
-            if not self.stamps.redeem(req.get("stamp")):
+            if self.stamps.redeem(req.get("stamp")):
+                burn.append(("stamp", req["stamp"]["serial"], True))
+            elif req.get("stamp") is None and self._stampless_candidate(req):
+                stampless = True
+            else:
                 raise Rejected("missing or spent stamp")
-            burn.append(("stamp", req["stamp"]["serial"], True))
         try:
-            out = self._spend(req, burn)
+            out = self._spend(req, burn, stampless)
         except Rejected:
             self._burn(burn)  # a refused request still pays for the attention it took
             raise
@@ -420,7 +430,41 @@ class Witness:
         The evidence of a late bind (SPEC §5.1 step 4a), see ``seals_binding``."""
         return seals_binding(req.get("seal"), self.registry, self.cid, self.version, sigil, gen, tid)
 
-    def _spend(self, req: dict, burn: list) -> dict:
+    def _stampless_candidate(self, req: dict) -> bool:
+        """May this unstamped request have its seal verified (SPEC §5.1 step 4b)? Cheapest checks first, and
+        no signature is verified here: the seal must be shaped like a quorum of distinct members of our version
+        sealing exactly the request's transition, the sigil must be unbound here, and only then is one token
+        taken from the budget all such requests share."""
+        seal, sigil = req.get("seal"), req.get("sigil")
+        if not (isinstance(seal, dict) and isinstance(sigil, str) and req.get("home") == self.cid):
+            return False
+        charter = self.registry.charter(self.cid, self.version)
+        votes, gen = seal.get("votes"), seal.get("gen")
+        if charter is None or not isinstance(votes, list) or not _is_int(gen):
+            return False
+        members = set(charter["witnesses"])
+        if not quorum(len(members)) <= len(votes) <= len(members):
+            return False
+        names = [v.get("witness") if isinstance(v, dict) else None for v in votes]
+        if not all(isinstance(n, str) and n in members for n in names) or len(set(names)) != len(names):
+            return False
+        if not (seal.get("constellation") == self.cid and _is_int(seal.get("version"))
+                and seal["version"] == self.version and seal.get("sigil") == sigil):
+            return False
+        old = self.records.get(sigil)
+        if old is not None and (old.settled or old.tid is not None or gen < old.gen):
+            return False   # no new binding to make: what we hold is free to read (STATUS)
+        auth = {k: req.get(k) for k in ("home", "lock", "salt", "unlock", "header")}
+        if _too_big(auth, MAX_AUTH_BYTES) is not False:
+            return False
+        try:
+            if transition_id(auth["header"]) != seal.get("tid"):
+                return False
+        except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+            return False
+        return self.stampless.admit("") == 0
+
+    def _spend(self, req: dict, burn: list, stampless: bool = False) -> dict:
         sigil = req.get("sigil")
         if req.get("home") != self.cid:
             raise Rejected("sigil does not live here")
@@ -458,8 +502,10 @@ class Witness:
             # (SPEC §5.1 step 4a): the request carries a valid seal of this very transition, so
             # the transition is complete at this input, no other can ever be sealed, and the
             # owner can never have concluded it dead.
-            if int(self.clock()) > auth["unlock"]["expires"] and not self._sealed_for(req, sigil, gen, tid):
-                raise Rejected("authorisation expired")
+            # Without a stamp (step 4b) the seal is required whether or not the authorisation expired.
+            expired = int(self.clock()) > auth["unlock"]["expires"]
+            if (expired or stampless) and not self._sealed_for(req, sigil, gen, tid):
+                raise Rejected("missing or spent stamp" if stampless else "authorisation expired")
             # Each new binding is at a higher generation than the last (a release
             # moves past it), so this bounds the bindings one sigil can collect. It
             # reads our own counter, not the log: ADOPT evidence from a Byzantine

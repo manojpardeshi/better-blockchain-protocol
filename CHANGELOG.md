@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- **Stamped homes: no stamp is spent for a vote that exists, and a payee with no stamps can repair a short seal (SPEC §5.1 step 4b,
+  PAID_STAMPS 17).** Re-seals read held votes with STATUS; repair asks only the missing members; a stamped witness (Python and Rust)
+  admits, without a stamp and at a bounded rate, a request that newly binds on a full-quorum seal. No wire change.
+- **Desk advertisement challenge** (`/v0/info?nonce=`, `desk_fresh`; `--require-fresh-desk`, `--allow-stale-desk`): closes the 300 s
+  replay window for buyers that expect an answer. `desk_auth` is unchanged.
+- **Evidence against a desk that was paid and did not deliver:** `export-desk-evidence`, `verify-desk-evidence`.
+- `--allow-unsigned-desk` now warns each time it is used.
 - **Formal: the late bind is machine-checked together with rotation and succession** (docs/VERIFICATION.md §1e). New
   `formal/SigilLateRotProofs.tla` (TLAPS, 468 obligations, all sizes): a run with expiry, the late bind and the release
   of pledges is a run of the succession proof's machine, so its theorems hold; a pledge released in a version is never

@@ -116,11 +116,14 @@ class Honest(AdvertCase):
         self.assertEqual(out["errors"], [])
         self.assertEqual([len(self.bob.stamps[x.pk]) for x in self.w.witnesses], [2, 2])
 
-    def test_a_valid_advertisement_is_not_read_again_so_a_paid_order_does_not_depend_on_the_witness_endpoint(self):
+    def test_finishing_a_paid_order_does_not_depend_on_the_witness_endpoint(self):
         clients = self.w.remote_witnesses()
+        with mock.patch.object(Buyer, "_deliver_all"):            # paid, then the run stops before delivery
+            self.buy(clients)
         with mock.patch.object(RemoteWitness, "_info", side_effect=AssertionError("must not ask /v0/info again")):
-            out = self.buy(clients)
+            out = self.buy(clients, resume_only=True)
         self.assertEqual(out["errors"], [])
+        self.assertEqual([len(self.bob.stamps[x.pk]) for x in self.w.witnesses], [2, 2])
 
     def test_an_advertisement_about_to_lapse_is_read_again_and_a_failure_to_do_so_falls_back_to_what_is_held(self):
         from sigil.server import Unreachable
@@ -214,6 +217,19 @@ class Forged(AdvertCase):
             b = Buyer(self.bob, lambda: None)
             self.assertIn("not a member", b.advert_problem(self.w.remote_witnesses()[0]))
 
+    def test_the_flag_that_accepts_unsigned_adverts_warns_loudly_and_is_off_by_default(self):
+        import argparse
+        import contextlib
+        import io
+        from sigil import cli
+        args = cli.parser().parse_args(["--wallet", "w", "buy-stamps", "cid", "1"])
+        self.assertFalse(args.allow_unsigned_desk)
+        for flag, warned in ((False, False), (True, True)):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(cli._unsigned_desk(argparse.Namespace(allow_unsigned_desk=flag)), flag)
+            self.assertEqual("WARNING" in err.getvalue() and "network path" in err.getvalue(), warned)
+
 
 class Replay(AdvertCase):
     def test_a_captured_advert_is_refused_once_it_has_expired(self):
@@ -276,6 +292,100 @@ class Downgrade(AdvertCase):
         m = self.mitm(0, lambda info: dict(info, desk=self.attacker_desk()))
         c = RemoteWitness(m.url)
         self.assertIsNotNone(Buyer(self.bob, lambda: None, allow_unsigned_desk=True).advert_problem(c))
+
+class Challenge(AdvertCase):
+    """``/v0/info?nonce=``: the witness signs the buyer's nonce with its advertisement (``desk_fresh``), so a
+    captured reply is no answer. A buyer remembers which witnesses answer."""
+
+    NONCE = "ab" * 32
+
+    def test_the_nonce_is_signed_with_the_advertisement_and_only_when_asked(self):
+        c = RemoteWitness(self.w.wsrv[0].url)
+        plain = c._get("info")
+        self.assertNotIn("desk_fresh", plain)
+        info = c._get(f"info?nonce={self.NONCE}")
+        fresh = info["desk_fresh"]
+        self.assertEqual((set(fresh), fresh["nonce"]), ({"nonce", "sig"}, self.NONCE))
+        self.assertEqual(set(info["desk_auth"]), {"issued", "expires", "sig"})     # as old buyers require
+        args = [info[k] for k in ("pk", "constellation", "version", "stamps", "desk")]
+        self.assertIsNone(advert.check_fresh(*args, info["desk_auth"], fresh, self.NONCE))
+        self.assertIsNotNone(advert.check_fresh(*args, info["desk_auth"], fresh, "cd" * 32))
+        self.assertIsNotNone(advert.check_fresh(*args, info["desk_auth"], dict(fresh, nonce="cd" * 32), "cd" * 32))
+        for bad in ("xy" * 32, "ab" * 31, "AB" * 32, ""):
+            self.assertNotIn("desk_fresh", c._get(f"info?nonce={bad}"), bad)
+
+    def replaying(self, strip: bool = False):
+        """A proxy that records one reply and then, when ``state["on"]``, replays it whatever is asked, as it was
+        or (``strip``) without the answer it carried."""
+        state = {"on": False, "kept": None}
+
+        def edit(info):
+            if not state["on"]:
+                state["kept"] = info
+                return info
+            reply = dict(state["kept"])
+            if strip:
+                reply.pop("desk_fresh", None)
+            return reply
+        return self.mitm(0, edit), state
+
+    def test_a_new_purchase_learns_that_the_witness_answers(self):
+        out = self.buy(self.w.remote_witnesses())
+        self.assertEqual(out["errors"], [])
+        self.assertEqual(self.bob.desk_fresh_seen, {x.pk for x in self.w.witnesses})
+
+    def captured(self, strip):
+        m, state = self.replaying(strip)
+        self.assertEqual(self.buy([RemoteWitness(m.url)] + self.w.remote_witnesses()[1:])["errors"], [])
+        state["on"] = True
+        c = RemoteWitness(m.url)                      # replayed, still within its 300 s
+        self.calls.clear()
+        return c
+
+    def test_a_replay_inside_the_window_is_refused_and_the_old_answer_never_excused(self):
+        c = self.captured(strip=False)
+        out = self.buy([c] + self.w.remote_witnesses()[1:], allow_stale_desk=True)
+        self.assertIn("replayed", self.assert_untouched(out, 0))
+        self.assertNotIn("quote", [meth for u, meth in self.calls if u == c.desk["url"]])
+
+    def test_a_replay_without_its_answer_is_refused_by_a_buyer_that_has_seen_the_witness_answer(self):
+        c = self.captured(strip=True)
+        out = self.buy([c] + self.w.remote_witnesses()[1:])
+        self.assertIn("current", self.assert_untouched(out, 0))
+        self.assertNotIn("quote", [meth for u, meth in self.calls if u == c.desk["url"]])
+        # ... unless the operator says so (a witness rolled back to an older build)
+        out = self.buy([c] + self.w.remote_witnesses()[1:], allow_stale_desk=True)
+        self.assertEqual(out["errors"], [])
+
+    def test_require_fresh_refuses_a_replay_and_an_old_witness_the_first_time(self):
+        def strip(info):
+            info = dict(info)
+            info.pop("desk_fresh", None)
+            return info
+        c = RemoteWitness(self.mitm(0, strip).url)
+        out = self.buy([c] + self.w.remote_witnesses()[1:], require_fresh_desk=True)
+        self.assertIn("current", self.assert_untouched(out, 0))
+        # by default an old witness (no answer) is bought from as before, and is not remembered
+        out = self.buy([c] + self.w.remote_witnesses()[1:])
+        self.assertEqual(out["errors"], [])
+        self.assertNotIn(self.w.witnesses[0].pk, self.bob.desk_fresh_seen)
+
+    def test_a_wrong_answer_is_never_excused(self):
+        def forge(info):
+            if "desk_fresh" not in info:
+                return info
+            return dict(info, desk_fresh=dict(info["desk_fresh"], sig="00" * 64))
+        c = RemoteWitness(self.mitm(0, forge).url)
+        out = self.buy([c] + self.w.remote_witnesses()[1:], allow_stale_desk=True)
+        self.assertIn("signature", self.assert_untouched(out, 0))
+
+    def test_what_the_wallet_learned_survives_a_save(self):
+        import tempfile
+        from sigil import wallet_store
+        self.bob.desk_fresh_seen.add("aa" * 32)
+        with tempfile.TemporaryDirectory() as d:
+            wallet_store.save(self.bob, d + "/w")
+            self.assertEqual(wallet_store.load(d + "/w", self.w.sim).desk_fresh_seen, {"aa" * 32})
 
 
 if __name__ == "__main__":

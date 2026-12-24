@@ -1102,12 +1102,14 @@ domain `desk-advert`, over `{witness, constellation, version, stamps, desk, issu
 on the rule above, because the only unsigned adverts it ever takes are ones no network attacker can have written
 (https, loopback) or ones the operator accepted by flag. A buyer using `--allow-unsigned-desk` is as exposed as before.
 
-**What a replay can still do.** An attacker who captured an advertisement can show it for at most 300 s (the window).
-During it the buyer sees a desk that *was* the witness's own desk; if the operator rotated the desk key in the last five
-minutes because the old one was stolen, a buyer in that window can still be sent to the old desk. The quote is
-still signed by that old desk key, so the buyer learns nothing new, but it can lose that payment. A nonce in the
-request would close it (a query parameter both daemons would have to bind); not done, for the cost of changing every
-`/v0/info` client for a five-minute window.
+**What a replay can still do, and the challenge.** An attacker who captured an advertisement can show it for at most
+300 s. It matters only if the desk changed in that time (a stolen desk key rotated), and then a payment can go to the old
+desk. `GET /v0/info?nonce=N` now has the witness sign the buyer's nonce with the advertisement (`desk_fresh`, WIRE.md);
+a buyer about to pay sends one. It could not be made mandatory: an older witness does not answer, and an attacker who
+strips the answer looks exactly like one. So the wallet remembers which witnesses have answered and refuses silence from
+them (`--allow-stale-desk` overrides after a rollback), and `--require-fresh-desk` refuses silence from anyone. **Residual:**
+a buyer's first purchase from a witness, without that flag and over plain http, can still be served a replay inside the
+window. Shortening the 300 s was rejected: it is also the clock difference a buyer tolerates.
 
 **What it does not do.** The witness's own key signs, so a dishonest operator can advertise a dishonest desk (T5: in
 scope trust). The quote does not bind the blinded values: an on-path attacker on plain http *between buyer and desk*
@@ -1176,6 +1178,17 @@ this price for this address, section 4.2) and the sealed payment to that address
 attest it), which together prove *that the desk was paid*. That is evidence for an operator, a reputation system or a
 court, not something the protocol can act on.
 
+**Attribution (built).** `sigil.cli export-desk-evidence` writes that evidence as one file a third party can check
+(`verify-desk-evidence`, `sigil/desk_evidence.py`, format in WIRE.md): signed quote, sealed payment, the blinded values the
+payment's memo commits to, and the witness's signed advertisement (kept with each order from its quote on). A signed
+receipt before payment was considered and not added: the quote is already the desk's signature on count, price, address and
+deadline, given before anything is paid, and the values owed are fixed by the payer's memo, which the desk has no say in.
+What the file proves is an obligation, never its breach. The desk answers it by publishing blind signatures on the listed
+values, which anyone can check and only the payer can use; an operator or a market that demands them and gets none has
+what it needs to stop trusting the desk. Limits: an order already delivered or refunded is not exported (the wallet drops
+the quote); a payment from a buyer before the memo has `commits_to_blinded: false`; the quote does not sign `pay_grace`, so
+a payment sealed after `expires` is reported as such and left to the reader.
+
 ### 15.4 What a dishonest desk can still do
 
 * Take the payment and never answer, refuse the refund, or answer the refund with an error forever: the money is gone. Nothing
@@ -1209,7 +1222,15 @@ same payer bought from them (section 6).
 
 **Downgrade.** A payment with no such memo (a buyer from before this change) is accepted as it always was, so it stays
 front-runnable on plain http. A desk cannot require the memo without refusing those buyers; there is no `--require` switch
-yet. A buyer of this version always sets it. Over https the desk and buyer channel is authentic and the attack needs
+yet. A buyer of this version always sets it.
+
+**What is safe by default for buyers.** The reference buyer requires a signed advertisement unless it arrived over https or
+from loopback; `--allow-unsigned-desk` removes that and prints a warning each time. What no default of a new buyer can
+change: a buyer from before signed adverts believes any advertisement on plain http (upgrade it, or use https), and a
+buyer from before the memo is front-runnable as above. **Residual for every buyer:** the desk's own URL may be plain
+`http://` (the desk needs `--insecure-http` to listen that way off loopback). Then someone on the path can read the
+purchase and, on a refund request, put their own address in place of the payer's (nothing signs it, and the first address
+bound wins), or take a starter allowance by swapping the blinded values. Serve desks over https. Over https the desk and buyer channel is authentic and the attack needs
 the wire. Tests: `tests/test_desk_commit.py` (every variant of the attacker's request is refused, the buyer's goes
 through; mutant `commit1`).
 
@@ -1236,3 +1257,26 @@ sign. Three changes (`Wallet`, `_StampLedger`; no wire change, no change in what
   JSON result. An alert goes away when the pool is refilled (`buy-stamps`). Memory only.
 
 Tests: `tests/test_recovery_stamps.py`, `tests/test_cli.py` (`test_a_stamp_pool_that_ran_low_is_reported_to_the_caller`).
+
+## 17. Not paying twice for a vote, and repairing without stamps
+
+Re-sealing and repair used to send a paid SPEND to every member, those that had voted included. The wallet now asks a
+stamped member STATUS before paying for a transition it has sent before, asks a short seal's repair only of the members
+whose votes the seal lacks, and sends nothing to a member that does not answer STATUS (`request_seal`, `top_up_seals`).
+The alternative, a witness that answers a held binding without a stamp, was not taken: STATUS already publishes the vote,
+so it would add a second free path for nothing.
+
+A payee with no stamps could not repair a short seal at all, the late bind being a SPEND. A stamped witness now admits that
+one request unstamped (SPEC §5.1 step 4b): a full-quorum seal shows the home was paid for the transition. **Abuse.**
+
+| Attempt | Cost to the attacker | Cost to the witness | Bound |
+|---|---|---|---|
+| no seal, short, padded, foreign, another transition | a request | structural checks, no signature | the daemon's rate limit |
+| right shape, forged signatures | a request | authorisation (≤ 64 signatures) + ≤ *n* seal signatures | 0.5/s per client (burst 8), 4/s in all (burst 32) |
+| replaying a real seal (anyone with the dossier and unlocks) | a dossier | one binding and one disk write | once per member; only the sealed transition |
+| replaying it at a bound member | a request | structure and a lookup | never served |
+| exhausting the shared budget | about 8 addresses, continuously | — | delays stampless repairs only; a stamp still works |
+
+The stamps were not bought automatically by the wallet instead: that spends a user's money unasked, and fails for exactly
+the payee who has none yet (no coin where the desk is paid, desk down).
+
