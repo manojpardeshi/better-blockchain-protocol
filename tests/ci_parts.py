@@ -62,6 +62,7 @@ PARTS = {
         "tests.integration.test_soak",
         "tests.integration.test_stamp_desk",
         "tests.integration.test_stamp_key_restart",
+        "tests.integration.test_stamp_pacing",
         "tests.integration.test_store_compat",
         "tests.integration.test_store_init",
         "tests.integration.test_succession",

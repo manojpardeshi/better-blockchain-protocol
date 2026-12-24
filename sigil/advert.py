@@ -16,14 +16,24 @@ domain ``desk-advert``, over ``{witness, constellation, version, stamps, desk, i
   an advert only while ``issued - SKEW <= now < expires`` and ``expires - issued <= MAX_TTL``, so a captured
   advert is useful to an attacker for at most ``ADVERT_TTL`` seconds.
 
+**Challenge.** A buyer may ask ``GET /v0/info?nonce=<64 hex>``; the reply then also carries
+``desk_fresh = {nonce, sig}``, the witness's signature (domain ``desk-advert-fresh``) over the very same object
+plus ``nonce``. A captured reply cannot answer a nonce it has not seen, which closes the replay window for a
+buyer that knows the witness answers (it remembers that) or insists (``--require-fresh-desk``). ``desk_auth``
+is unchanged, so older buyers, who check its keys exactly, are unaffected.
+
 The Rust witness signs the same bytes (``witness.rs``, ``info``); ``tests/vectors.json`` pins them.
 """
+
+import re
 
 from .crypto import KeyPair, verify
 
 ADVERT_TAG = "desk-advert"
 ADVERT_TTL = 300        # seconds a witness's signature on its advertisement is good for
 MAX_TTL = 3600          # the longest validity a buyer accepts, whatever the witness signed
+FRESH_TAG = "desk-advert-fresh"
+NONCE = re.compile(r"[0-9a-f]{64}")
 SKEW = 120              # how far in the future an ``issued`` may be (clock difference)
 
 
@@ -38,6 +48,26 @@ def sign_advert(kp: KeyPair, constellation, version, stamps, desk: dict, now: in
     issued, expires = int(now), int(now) + ttl
     sig = kp.sign(ADVERT_TAG, advert_payload(kp.pk, constellation, version, stamps, desk, issued, expires))
     return {"issued": issued, "expires": expires, "sig": sig}
+
+
+def sign_fresh(kp: KeyPair, constellation, version, stamps, desk: dict, auth: dict, nonce: str) -> dict:
+    """The ``desk_fresh`` object: ``auth``'s payload and the buyer's ``nonce``, signed."""
+    payload = advert_payload(kp.pk, constellation, version, stamps, desk, auth["issued"], auth["expires"])
+    return {"nonce": nonce, "sig": kp.sign(FRESH_TAG, dict(payload, nonce=nonce))}
+
+
+def check_fresh(witness_pk: str, constellation, version, stamps, desk: dict, auth, fresh, nonce: str) -> str | None:
+    """Why ``fresh`` does not show that this advertisement was signed for ``nonce``, or ``None``. ``auth`` must
+    already pass ``check_advert``."""
+    if not (isinstance(auth, dict) and _is_int(auth.get("issued")) and _is_int(auth.get("expires"))
+            and isinstance(fresh, dict) and set(fresh) == {"nonce", "sig"} and isinstance(fresh["sig"], str)):
+        return "malformed desk_fresh"
+    if fresh["nonce"] != nonce:
+        return "the desk advertisement answers another nonce (a replayed reply)"
+    payload = advert_payload(witness_pk, constellation, version, stamps, desk, auth["issued"], auth["expires"])
+    if not verify(witness_pk, FRESH_TAG, dict(payload, nonce=nonce), fresh["sig"]):
+        return "the answer to the nonce has a signature that does not verify under the witness key"
+    return None
 
 
 def _is_int(x) -> bool:

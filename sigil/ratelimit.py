@@ -30,6 +30,8 @@ from collections import OrderedDict
 
 DEFAULT_RATE = 20.0          # requests per second per client
 DEFAULT_BURST = 100          # tokens a client may save up
+STAMPLESS_CLIENT_RATE = 0.5  # unstamped seal requests (SPEC §5.1 step 4b) per second per client, a stamped witness
+STAMPLESS_CLIENT_BURST = 8
 MAX_CLIENTS = 65_536         # buckets kept; the least recently seen is forgotten first
 MAX_CONNECTIONS = 256        # open connections in all
 MAX_CLIENT_CONNECTIONS = 16  # open connections per client (with a rate limit)

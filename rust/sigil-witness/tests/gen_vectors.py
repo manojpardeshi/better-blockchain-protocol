@@ -1669,7 +1669,7 @@ def ratelimit_cases():
 
 def desk_advert_cases() -> list:
     """The signed desk advertisement (``sigil.advert``): the Rust witness signs the same bytes."""
-    from sigil.advert import ADVERT_TAG, advert_payload
+    from sigil.advert import ADVERT_TAG, FRESH_TAG, advert_payload, sign_fresh
     out = []
     for i in range(3):
         k = kp(100 + i)
@@ -1678,7 +1678,8 @@ def desk_advert_cases() -> list:
         stamps = {"n": format(0xabcdef + i, "x"), "e": "10001"} if i != 1 else None
         payload = advert_payload(k.pk, "c" * 64, i, stamps, desk, 1700000000 + i, 1700000300 + i)
         out.append({"py_seed": f"sigil-vector-{100 + i}".encode().hex(), "pk": k.pk, "tag": ADVERT_TAG,
-                    "payload": payload, "sig": k.sign(ADVERT_TAG, payload)})
+                    "payload": payload, "sig": k.sign(ADVERT_TAG, payload), "fresh_tag": FRESH_TAG,
+                    "fresh": sign_fresh(k, "c" * 64, i, stamps, desk, payload, format(i + 1, "064x"))})
     return out
 
 

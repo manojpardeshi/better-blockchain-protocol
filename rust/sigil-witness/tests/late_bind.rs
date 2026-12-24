@@ -8,6 +8,8 @@ use std::sync::Arc;
 use sigil_witness::charter::Registry;
 use sigil_witness::crypto::KeyPair;
 use sigil_witness::json::{obj, Json};
+use sigil_witness::ratelimit::RateLimiter;
+use sigil_witness::stamps::StampKey;
 use sigil_witness::store::Store;
 use sigil_witness::testkit::{genesis, seal_from_votes, spend_request, vote};
 use sigil_witness::witness::{Error, Witness, MAX_SEAL_BYTES};
@@ -231,4 +233,86 @@ fn a_late_request_that_is_not_late_never_looks_at_the_seal() {
     let (req, sigil, _) = wd.req(0, "a");
     assert!(wd.w.spend(&with(&req, Json::Int(7))).0.is_ok());
     assert!(wd.w.record(&sigil).is_some());
+}
+
+// ---- SPEC §5.1 step 4b: the one request a stamped witness takes without a stamp
+
+fn stamped_world(limit: RateLimiter) -> World {
+    let mut t = world(4, 3);
+    t.w =
+        t.w.with_stamps(StampKey::generate(512))
+            .with_stampless_limit(limit);
+    t
+}
+
+fn unstamped(r: &Result<Json, Error>) -> bool {
+    matches!(r, Err(Error::Rejected(m)) if m == "missing or spent stamp")
+}
+
+#[test]
+fn a_full_quorum_seal_binds_without_a_stamp_live_or_expired() {
+    for now in [0, 5000] {
+        let t = stamped_world(RateLimiter::new(1.0, 4).unwrap());
+        t.now.store(now, Ordering::SeqCst);
+        let (r, s, tid) = t.req(0, "a");
+        assert!(unstamped(&t.w.spend(&r).0), "no seal, no free spend");
+        let good = with(&r, t.seal(&[0, 1, 2], &s, 0, &tid));
+        assert!(t.w.spend(&good).0.is_ok());
+        // Bound: no new work to do, so no free pass (the vote is public in STATUS).
+        assert!(unstamped(&t.w.spend(&good).0));
+    }
+}
+
+#[test]
+fn short_padded_foreign_and_badly_stamped_requests_are_refused() {
+    let t = stamped_world(RateLimiter::new(1.0, 4).unwrap());
+    let (r, s, tid) = t.req(0, "a");
+    for bad in [
+        t.seal(&[0, 1], &s, 0, &tid),
+        t.seal(&[0, 1, 1], &s, 0, &tid),
+        t.seal(&[0, 1, 2, 0, 1], &s, 0, &tid),
+        t.seal(&[0, 1, 2], &s, 1, &tid),
+        t.seal(&[0, 1, 2], &s, 0, &"ab".repeat(32)),
+        Json::str("seal"),
+    ] {
+        assert!(unstamped(&t.w.spend(&with(&r, bad)).0));
+    }
+    let mut stamped = with(&r, t.seal(&[0, 1, 2], &s, 0, &tid));
+    if let Json::Obj(m) = &mut stamped {
+        m.insert(
+            "stamp".into(),
+            obj([("serial", "00".into()), ("sig", "1".into())]),
+        );
+    }
+    assert!(unstamped(&t.w.spend(&stamped).0));
+}
+
+#[test]
+fn forged_seals_draw_on_a_bounded_budget_that_cheap_junk_does_not_touch() {
+    let t = stamped_world(RateLimiter::new(0.001, 2).unwrap());
+    let (r, s, tid) = t.req(0, "a");
+    for _ in 0..20 {
+        // short: refused on structure, no token taken
+        assert!(unstamped(
+            &t.w.spend(&with(&r, t.seal(&[0, 1], &s, 0, &tid))).0
+        ));
+    }
+    let mut forged = t.seal(&[0, 1, 2], &s, 0, &tid);
+    if let Some(Json::Int(_)) = forged.get("gen") {
+        if let Json::Obj(m) = &mut forged {
+            if let Some(Json::Arr(votes)) = m.get_mut("votes") {
+                for v in votes {
+                    if let Json::Obj(v) = v {
+                        v.insert("sig".into(), Json::str("00".repeat(64)));
+                    }
+                }
+            }
+        }
+    }
+    for _ in 0..2 {
+        assert!(unstamped(&t.w.spend(&with(&r, forged.clone())).0));
+    }
+    // The budget is spent: even the good one waits, and binds nothing.
+    let good = with(&r, t.seal(&[0, 1, 2], &s, 0, &tid));
+    assert!(unstamped(&t.w.spend(&good).0));
 }

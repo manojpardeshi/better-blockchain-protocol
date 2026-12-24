@@ -29,7 +29,7 @@ import textwrap
 from sigil import witness as witness_mod
 from sigil import witnessd
 
-EXPIRY_CHECK = 'if int(self.clock()) > auth["unlock"]["expires"] and not self._sealed_for(req, sigil, gen, tid):'
+EXPIRY_CHECK = 'expired = int(self.clock()) > auth["unlock"]["expires"]'
 
 
 def mutate_spend_source(old: str, new: str) -> None:
@@ -52,7 +52,7 @@ def nopersist() -> None:
 
 
 def noexpiry() -> None:
-    mutate_spend_source(EXPIRY_CHECK, "if False:")
+    mutate_spend_source(EXPIRY_CHECK, "expired = False")
 
 
 def lateanyseal() -> None:

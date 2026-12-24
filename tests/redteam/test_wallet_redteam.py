@@ -144,7 +144,13 @@ class Wal4ReadOnlyCommands(WalletCase):
                 with self.subTest(who=who, cmd=argv[0]):
                     self.run_cli(who, *argv, passphrase=False)
                     self.assertEqual(self.snapshot(who), before)
-        read_only = {"balance", "assets", "pending", "export-dossier"}
+            missing = os.path.join(self.path(who), "..", "missing.json")
+            for argv in (["export-desk-evidence", "--out", missing],          # nothing to export: refused
+                         ["verify-desk-evidence", "--registry", missing, missing]):
+                with self.subTest(who=who, cmd=argv[0]):
+                    self.run_cli(who, *argv, ok=False, passphrase=False)
+                    self.assertEqual(self.snapshot(who), before)
+        read_only = {"balance", "assets", "pending", "export-dossier", "export-desk-evidence", "verify-desk-evidence"}
         self.assertEqual({a for a in cli.parser()._subparsers._group_actions[0].choices} - cli.STATE_CHANGING - {"init", "restore"},
                          read_only, "a new command must be listed as state-changing or covered here")
 

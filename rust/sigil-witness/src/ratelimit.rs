@@ -21,6 +21,9 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_RATE: f64 = 20.0;
 /// Tokens a client may save up.
 pub const DEFAULT_BURST: u32 = 100;
+/// Unstamped seal requests (SPEC §5.1 step 4b) per second per client at a stamped witness.
+pub const STAMPLESS_CLIENT_RATE: f64 = 0.5;
+pub const STAMPLESS_CLIENT_BURST: u32 = 8;
 /// Buckets kept; the least recently seen is forgotten first.
 pub const MAX_CLIENTS: usize = 65_536;
 /// Open connections in all.
