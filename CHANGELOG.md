@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+- **Formal: the late bind is machine-checked together with rotation and succession** (docs/VERIFICATION.md §1e). New
+  `formal/SigilLateRotProofs.tla` (TLAPS, 430 obligations, all sizes): a run with expiry, the late bind and the release
+  of pledges is a run of the succession proof's machine, so its theorems hold; a pledge released in a version is never
+  held or sealed by that version; a member of a later version already holds what an earlier one sealed. New
+  `formal/SigilLateRot.tla` with `MC_lrot*.cfg` (TLC, with mutants and reachability probes). The proof and most instances
+  are part of the default `formal/check.sh` run.
+
+### Known issues
+- **A released pledge can be revived across a succession without any faulty member.** A standby member stores an
+  *expired* authorisation sent as a MIRROR; if the home is then succeeded, the new members adopt the binding and can seal
+  a payment the wallet had concluded dead (not a double spend). Found by `MC_lrot_witness_replay.cfg`; not fixed here.
+
 ### Fixed
 - **A validly sealed payment is no longer undeliverable for good when its seal needed a convicted member's vote (SPEC §5.1 step 4a, "late bind").**
   A seal formed with exactly a quorum, one vote of it from a member later convicted of equivocation, lost its quorum for a holder that

@@ -330,6 +330,49 @@ transition (rule 3a step 3: TLC only); and the wallet outside the guard (pledges
 
 ---
 
+### 1e. The late bind under rotation and succession (`formal/SigilLateRotProofs.tla`, `formal/SigilLateRot.tla`)
+
+The late bind of [SPEC §5.1 step 4a](SPEC.md) together with charter versions, ADOPT, successor committees and standby
+members. Both modules take the succession machine of §1c as it is (a version without a committee is plain rotation) and
+add the authorisation's life: transitions expire, a **new** binding needs a live one or a seal of the member's **own**
+version for exactly `(sigil, gen, tid)` (`LateSpend`), and the wallet releases an expired pledge that no honest member of
+the current version holds (`Unpledge`, SPEC §4 rule 3).
+
+**Proved, unbounded** (TLAPS, 430 obligations; any number of versions, members, committees, sigils, transitions and
+generations; run by default by `formal/check.sh`; it builds on the theorems of `SigilSuccProofs.tla`, whose own
+obligations are checked by the `succession-proof` job):
+
+* `LateRefines`: every run with expiry, the late bind and release is a run of §1c's `Spec`. So `Inv`, `Safety`, one seal
+  per generation across versions, death-proof soundness and honest non-equivocation hold with the late bind.
+* `LateReleaseHeld` and `LateReleaseNotSealed`: after a pledge is released in version *v*, no honest member of *v* has
+  voted for the transition in *v* or earlier, or holds it while still in *v*; *v* never seals it, whatever rotates later.
+* `SealInherited`: a member of a version later than a sealing one is never free to bind that `(sigil, gen)`: ADOPT gave it
+  the binding. So the condition "of the member's own version" is not what safety rests on against **older** seals: there
+  is no unbound later member for an older seal to persuade.
+
+**Checked by TLC** (`MC_lrot*.cfg`, one coin, two rival transitions, n = 4, q = 3, two versions): all of the above plus
+`ReleasedVoteRevived` (after a release, an honest vote for the transition exists only in a later version whose ADOPT
+evidence held its binding: the late bind alone never brings it back), which is **not** proved unboundedly. Widening the
+evidence to older versions' seals changes nothing (`MC_lrot_older`, the same 19,390 states); widening it to **newer**
+versions' seals breaks `ReleasedFreeThere` (a member left in the old version binds a transition it released);
+ignoring that the record moved past the generation breaks `HonestNoEquiv`; evidence of *f* votes, of none, or of another
+transition breaks `ReleasedFreeThere`.
+
+**What is false, and was found here.** "A released transition is never sealed" does **not** hold across versions, with or
+without the late bind. SPEC §4 rule 3a says so for a faulty member's forged ADOPT evidence. TLC shows it needs **no faulty
+member** where there is a successor committee (`MC_lrot_witness_replay`, late bind off): the owner signs *T*, it reaches
+no member; *T* expires and the wallet releases it (no member and no standby member holds it); someone who has the expired
+authorisation sends it as a MIRROR, which verifies it with `now = null` (SPEC §5.5) and stores it; the home is succeeded;
+the new members ADOPT the binding and seal *T*. The reference `Standby` and `Witness` do the same. No sigil is consumed
+twice (the theorem is untouched), and a wallet that asks before signing a rival sees the new members' reports, but a
+payment the owner was told had failed can still complete if the coin was not spent again first. SPEC §4 rule 3b step 7
+("a replay after a release binds nobody honest") does not account for MIRROR. This is open.
+
+*What it does not cover.* Clocks and skew (`SigilExpiry.tla`, single version), signing a released transition again, more
+than one coin or generation per instance, checkpoint compaction together with the late bind, and the code itself (tests).
+
+---
+
 ## 2. What is model-checked exhaustively (TLC)
 
 Each model is checked on a small instance; `*mutant*` / `*witness*` configs
@@ -367,6 +410,14 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_late`, `MC_late_big`, `MC_late_fplus1` | `SigilLate.tla` (`MC_late.tla`) | **late bind** (SPEC §5.1 step 4a) with the authorisation's life explicit: every `Sigil.tla` invariant (`Safety`, `HonestNoEquivocation`, `OneSealPerGen`, `DeathProofsSound`) plus `ReleasedFree` (a transition released by expiry has no honest holder, ever) and `ReleasedNotSealed`; `_fplus1` shows f+1 votes of evidence is sound as well | n=4 q=3, 1 coin with 3 rival transitions (`MC_late`, `_fplus1`); 2 coins, a two-input transition and a next-generation one (`_big`); eager Byz | hold | 433 / 3,049 / 433 |
 | `MC_late_thin_mutant`, `MC_late_noguard_mutant`, `MC_late_anytid_mutant` | `SigilLate.tla` | evidence of one (Byzantine) vote / none / a seal of another transition | same | **violated (expected)**: `ReleasedFree` | — |
 | `MC_late_nolate` | `SigilLate.tla` | without late bind (the protocol before) a seal short for a holder that discounts the convicted member, authorisation expired, is **never repaired** (`NotRepaired`) | same, `Convicted = {z1}` | hold | 433 |
+| `MC_lrot` | `SigilLateRot.tla` | **late bind with rotation** (§1e): `Inv`, the theorems, `ReleasedFreeThere`, `ReleasedNotSealedUpTo`, `ReleasedVoteRevived`, `SealInherited` | v0 = v1 = {h1,h2,h3,z} (a new version of the same keys), Ta/Tb at (s,0) | hold | 19,390 |
+| `MC_lrot_older` | `SigilLateRot.tla` | evidence widened to the member's own **or an older** version (not a mutant) | as `MC_lrot` | hold | 19,390 |
+| `MC_lrot_succ` | `SigilLateRot.tla` | late bind with a **succession** (mirror before vote, fence, ADOPT from mirrors) | v0 = {h1,h2,h3,z} names committee {k1}; k1 alone is v1 | hold | 21,944 |
+| `MC_lrot_forge` *(opt-in)* | `SigilLateRot.tla` | as `MC_lrot` plus a Byzantine signer's forged bind entry in ADOPT evidence (revival) | as `MC_lrot` | hold (without `Inv`) | 93,208 |
+| `MC_lrot_promote` *(opt-in)* | `SigilLateRot.tla` | late bind at a **promoted standby member** | v1 = {h1,h2,k1,z}, k1 stood by for v0 | hold (without `Inv`; about 11 min) | 578,908 |
+| `MC_lrot_{thin,noguard,anytid,newer,stale}_mutant` | `SigilLateRot.tla` | evidence of *f* votes / none / another transition / a **newer** version's seal / record moved past *g* | as above | **violated (expected)** | — |
+| `MC_lrot_witness_{late,rotation,standby,release,revived}` | `SigilLateRot.tla` | probes: a late bind happens; after a rotation; at a promoted standby; a release then a new version; a released transition revived, sealed and late bound (`_revived` opt-in) | as above | **violated (expected: reachable)** | — |
+| `MC_lrot_witness_replay` | `SigilLateRot.tla` | probe, late bind **off**: a released transition is sealed by a successor after a MIRROR of the expired authorisation (§1e) | as `MC_lrot_succ` | **violated** (an open finding) | — |
 | `MC_late_witness`, `MC_late_witness_stuck` | `SigilLate.tla` | probes: with the rule the stuck state is escapable (`NotRepaired` violated); the stuck state is reachable at all (`NotStuck` violated) | same | **violated (expected)** | — |
 | `MC_deep` | `SigilDeep.tla` | **deep confirmation** (SPEC §9): `f+1` current-charter confirmations ⇒ the binding is real, against a retired-key forgery; and the true binding is always confirmable | current n=4 f=1, threshold 2 | hold | 4 |
 | `MC_deep_mutant` | `SigilDeep.tla` | threshold `f` instead of `f+1` | same | **violated (expected)** | — |
@@ -1461,9 +1512,9 @@ is replacing as that evidence.
 
 | Step | Claim | Backed by |
 |---|---|---|
-| 1 | Lemmas 1 and 2 and the theorem do not depend on expiry: they use only "an honest witness votes at most once per `(s, g)` and leaves a binding only by a death proof". | The models `Sigil.tla`, `SigilProofs.tla` (TLAPS), `SigilRotProofs.tla`, `SigilSuccProofs.tla` let an honest witness receive any authorised spend at any time: the late bind is one of their `Spend` steps with an extra guard. Argument; `SigilLate.tla` (TLC, `MC_late`, `MC_late_big`) re-checks the `Sigil.tla` invariants with the authorisation's life explicit. |
+| 1 | Lemmas 1 and 2 and the theorem do not depend on expiry: they use only "an honest witness votes at most once per `(s, g)` and leaves a binding only by a death proof". | The models `Sigil.tla`, `SigilProofs.tla` (TLAPS), `SigilRotProofs.tla`, `SigilSuccProofs.tla` let an honest witness receive any authorised spend at any time: the late bind is one of their `Spend` steps with an extra guard. **TLAPS** for rotation and succession (`LateRefines`, §1e); `SigilLate.tla` (TLC, `MC_late`, `MC_late_big`) re-checks the `Sigil.tla` invariants with the authorisation's life explicit. |
 | 2 | A late bind adds a vote for the one transition with a seal, never for a rival. | Lemma 1. Tests: `test_late_bind` (a second transition cannot use the first's seal; fresh authorisations of a rival give it fewer than *q* votes). |
-| 3 | Rule 3's pledge release still holds: a transition released by expiry has no honest holder and is never sealed, ever after. | **TLAPS**: `SigilWalletProofs.tla`, 354 obligations, `LateBind` added to the machine, `Inv` preserved for every *n*, *f*, also with ADOPT (`SpecRot`); **TLC**: `SigilLate.tla` (`ReleasedFree`, `ReleasedNotSealed`), `SigilExpiry.tla` with drifting clocks (`WalletClaim`, 152,999 states), `SigilWallet.tla` (`MC_wallet*` still hold). |
+| 3 | Rule 3's pledge release still holds: within the version it was decided in, a transition released by expiry has no honest holder and is never sealed; the late bind alone brings it back in no version. (A later version's ADOPT can revive it, §1e.) | **TLAPS**: `SigilWalletProofs.tla`, 354 obligations, `LateBind` added to the machine, `Inv` preserved for every *n*, *f* (one version; with ADOPT, `SpecRot`, only the two guard theorems); `SigilLateRotProofs.tla` (§1e) across versions; **TLC**: `SigilLateRot.tla` (`ReleasedVoteRevived`), `SigilLate.tla` (`ReleasedFree`, `ReleasedNotSealed`), `SigilExpiry.tla` with drifting clocks (`WalletClaim`, 152,999 states), `SigilWallet.tla` (`MC_wallet*` still hold). |
 | 4 | The guard is tight: each clause is needed. | TLC mutants refuted: evidence of one Byzantine vote (`MC_late_thin_mutant`, `MC_expiry_late_mutant`, `MC_walletp_late_byz_mutant`), none (`MC_late_noguard_mutant`, `MC_walletp_late_any_mutant`), a seal of another transition (`MC_late_anytid_mutant`). *f* + 1 votes is sound too (`MC_late_fplus1`); *q* is the rule because it means "complete at this input". The seal's own fields (home, version, sigil, generation, tid) are tested one by one (`test_late_bind`, `late_bind.rs`, the vectors). |
 | 5 | The stuck state exists and is escapable only with the rule. | TLC probes: `MC_late_witness_stuck` (reachable), `MC_late_nolate` (never repaired without the rule), `MC_late_witness` (repaired with it); real code: `test_undelivered_class` (the construction of the chaos entries, red on the old code, green now), `test_late_bind_daemons` (mixed home, real daemons). |
 | 6 | Python and Rust agree byte for byte. | `vectors.json` `witness` script (21 late-bind steps replayed by `vectors.rs`), `late_bind.rs`, the daemons test with either implementation the member that was away. |
@@ -1525,6 +1576,8 @@ The results above concern the **witness protocol and its abstract model** under
   succession (SPEC §5.5 L1–L3: the committee gates progress, no premature
   takeover under the stated timing, recovery after death) is argued, tested
   (`tests/test_succession.py`, `bench/interop.py`) and not proved.
+* **A released pledge across a succession** can be revived by a replay of its expired authorisation to a standby member
+  (§1e, `MC_lrot_witness_replay`): open.
 * **Wallet logic** is model-checked on small instances (one parcel,
   ≤ 4 transitions, generations ≤ 2, `SigilWallet.tla`) and conformance-tested
   (§3b). **Only the guard** of SPEC §4 rules 3a/3b is proved for all sizes
@@ -1586,6 +1639,9 @@ formal/check.sh
 # + the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
 SIGIL_ROT_PROOF=1 formal/check.sh
 SIGIL_SUCC_PROOF=1 formal/check.sh
+# the late bind with rotation and succession (SigilLateRotProofs.tla and MC_lrot*) is part of the default run;
+# its three slow instances are opt-in:
+SIGIL_TLC_EXTRA="MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg" formal/check.sh
 # + the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
 SIGIL_WALLET_PROOF=1 formal/check.sh
 # just the proof:

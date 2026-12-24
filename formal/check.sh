@@ -5,6 +5,7 @@
 #   formal/check.sh MC.cfg ...      run only the given TLC configs (no TLAPS)
 #   SIGIL_SKIP_TLAPS=1 formal/check.sh      skip the TLAPS proof
 #   SIGIL_TLC_EXTRA="MC_proofs.cfg" formal/check.sh   add slow opt-in configs
+#     (late bind: MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg)
 #   SIGIL_ROT_PROOF=1 formal/check.sh       + the rotation proof and its TLC instances
 #   SIGIL_SUCC_PROOF=1 formal/check.sh      + the succession proof and its TLC instances
 #   SIGIL_WALLET_PROOF=1 formal/check.sh    + the wallet-guard proof and its TLC instances
@@ -19,6 +20,9 @@
 #     succession (dead-man takeover, SPEC 5.5). SigilWalletProofs.tla
 #     (SIGIL_WALLET_PROOF=1) proves, for arbitrary n and f, the wallet guard of
 #     SPEC 4 rules 3a/3b (GuardSound, GuardNoLive, UnpledgeSound).
+#     SigilLateRotProofs.tla (run by default, about a minute) proves the late
+#     bind of SPEC 5.1 step 4a under rotation and succession on top of
+#     SigilSuccProofs.tla, whose own obligations only SIGIL_SUCC_PROOF=1 checks.
 #   * TLC exhaustively checks the bounded models (the original witness model,
 #     the proof's own non-vacuity instance, charter rotation, owner-signed
 #     expiry, deep confirmation and the wallet state machine) on small
@@ -26,6 +30,7 @@
 #
 # Module per config:
 #   MC_late*   -> MC_late.tla (SigilLate: late bind on a seal, SPEC 5.1 step 4a)
+#   MC_lrot*   -> SigilLateRot.tla (the late bind with rotation and succession)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
 #   MC_deep*   -> SigilDeep.tla     MC_wallet* -> MC_wallet.tla (SigilWallet)
@@ -129,6 +134,7 @@ prove() {   # machine-check one TLAPS proof module
 if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
     if [[ "$(uname -s)-$(uname -m)" == "Linux-x86_64" ]] && ensure_tlapm; then
         prove SigilProofs.tla
+        prove SigilLateRotProofs.tla
         if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
             prove SigilRotProofs.tla
         fi
@@ -197,6 +203,11 @@ else
              MC_late.cfg MC_late_big.cfg MC_late_fplus1.cfg MC_late_nolate.cfg
              MC_late_thin_mutant.cfg MC_late_noguard_mutant.cfg MC_late_anytid_mutant.cfg
              MC_late_witness.cfg MC_late_witness_stuck.cfg
+             MC_lrot.cfg MC_lrot_older.cfg MC_lrot_succ.cfg
+             MC_lrot_thin_mutant.cfg MC_lrot_noguard_mutant.cfg MC_lrot_anytid_mutant.cfg
+             MC_lrot_newer_mutant.cfg MC_lrot_stale_mutant.cfg
+             MC_lrot_witness_late.cfg MC_lrot_witness_rotation.cfg MC_lrot_witness_standby.cfg
+             MC_lrot_witness_release.cfg MC_lrot_witness_replay.cfg
              MC_deep.cfg MC_deep_mutant.cfg
              MC_wallet.cfg MC_wallet_live.cfg MC_wallet_code.cfg
              MC_wallet_gen_mutant.cfg MC_wallet_pending_mutant.cfg MC_wallet_abort_mutant.cfg
@@ -224,6 +235,7 @@ module_for() {   # map a config name to its TLA module
         MC_rot*)    echo MC_rot.tla ;;
         MC_expiry*) echo SigilExpiry.tla ;;
         MC_late*)   echo MC_late.tla ;;
+        MC_lrot*)   echo SigilLateRot.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;
         MC_walletp*) echo MC_walletp.tla ;;
         MC_wallet*) echo MC_wallet.tla ;;
@@ -235,9 +247,9 @@ for cfg in "${CONFIGS[@]}"; do
     name="$(basename "$cfg" .cfg)"
     case "$cfg" in /*) cfgpath="$cfg" ;; *) cfgpath="$HERE/$cfg" ;; esac
     module="$(module_for "$name")"
-    # MC_proofs*, MC_rotp*, MC_ckpt* and MC_succ* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
+    # MC_proofs*, MC_rotp*, MC_ckpt*, MC_succ* and MC_lrot* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
     libarg=()
-    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* || "$name" == MC_walletp* ]]; then
+    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* || "$name" == MC_walletp* || "$name" == MC_lrot* ]]; then
         if [[ -d "$STDLIB" ]] || ensure_tlapm; then
             libarg=("-DTLA-Library=$STDLIB")
         else
