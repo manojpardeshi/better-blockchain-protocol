@@ -793,7 +793,7 @@ class BondsMode(Mode):
             p.faults.partition = None
 
     def _claim_until(self, end: float, warp_limit: int) -> int:
-        tries = 0
+        tries, spent = 0, set()
         while time.monotonic() < end and not self.receipts:
             tries += 1
             for i in self.auditors:
@@ -806,7 +806,12 @@ class BondsMode(Mode):
                 if not self._warp(warp_limit):
                     time.sleep(2.0)
             elif what == "spent":
-                break
+                # Spent to this claimer's eyes. The claim that spent it may be another claimer's, sealed and not
+                # finalised (killed in between): only that wallet can finish it, so every claimer gets its turn.
+                spent.add(tries % len(self.claimers))
+                if len(spent) == len(self.claimers):
+                    break
+                time.sleep(1.0)
             elif what not in ("claimed", "recovered"):
                 time.sleep(1.0)
         return tries

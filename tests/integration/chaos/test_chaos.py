@@ -1541,6 +1541,38 @@ class BondsMode(ChaosCase):
         self.assertGreater(m.stats["forged-claims-sent"], 8)
         self.assertEqual(m.unbond_ok, [])
 
+    def test_a_claim_sealed_by_a_killed_claimer_is_recovered_at_the_settle(self):
+        """The state of the soak's ``bond-unclaimed``: the bond home bound the claim and the claimer died before
+        finalising it. The settle phase asks another claimer first, which only sees the bond spent; it must go on
+        to the one that holds the claim."""
+        run = self.bonds_run()
+        m = run.modes[0]
+        self.assertTrue(m.drive_equivocation())
+        holder, answered, procs = m.claimers[2], [], []
+
+        def hook(proxy, method, body):
+            if method != "spend" or not procs:
+                return None
+            answered.append(proxy.name)
+            if len(set(answered)) < len(run.c.indices(m.Y)):
+                return None
+            return ("after", 0.0, lambda: procs[0].poll() is None and procs[0].kill())
+
+        for i in run.c.indices(m.Y):
+            run.c.proxies[i].kill_hook = hook
+        holder_run = holder.run
+        holder.run = lambda *a, **k: holder_run(*a, **{**k, "on_proc": procs.append}
+                                                if a[0] == "claim-bond" else k)
+        what = m._claim_once(holder, kill=None)
+        holder.run = holder_run
+        for i in run.c.indices(m.Y):
+            run.c.proxies[i].kill_hook = None
+        self.assertEqual((m.receipts, len(set(answered))), ({}, len(run.c.indices(m.Y))), (what, m.last_failure))
+        self.assertEqual(m._claim_once(m.claimers[1], kill=None), "spent")
+        m.settle(time.monotonic())
+        self.assertEqual(len(m.receipts), 1, (m.stats, m.last_failure))
+        self.assertEqual(self.check(run), [])
+
     def test_mutant_auditor_that_signs_a_second_claim_is_caught(self):
         run = self.bonds_run(bonds_mutant="secondclaim")
         m = run.modes[0]

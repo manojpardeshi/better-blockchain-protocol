@@ -173,6 +173,38 @@ class Bonds(unittest.TestCase):
         self.assertEqual((run.liveness, mode.receipts), ([], {}))
 
 
+class SpentBondSettle(unittest.TestCase):
+    """``--bonds`` seed 29 of the soak: ``bond-unclaimed`` with a claimer that held the sealed claim as pending.
+    The settle loop asked another claimer first, was told "bond already spent" and stopped."""
+
+    def settle(self, holder: int | None):
+        run = bare_run()
+        mode = BondsMode.__new__(BondsMode)
+        mode.run, mode.stats, mode.receipts, mode.auditors, mode.claimers = run, {}, {}, [], ["cl-0", "cl-1", "cl-2"]
+        asked = []
+
+        def claim_once(cl, **kw):
+            asked.append(cl)
+            if holder is not None and cl == mode.claimers[holder]:
+                mode.receipts["t"] = {}
+                return "recovered"
+            return "spent"
+
+        mode._claim_once = claim_once
+        with patch("tests.integration.chaos.mode_bonds.time.sleep", lambda s: None):
+            mode._claim_until(time.monotonic() + 30, 0)
+        return mode, asked
+
+    def test_the_claimer_that_holds_the_claim_is_reached(self):
+        for holder in (0, 1, 2):
+            with self.subTest(holder=holder):
+                self.assertIn("t", self.settle(holder)[0].receipts)
+
+    def test_it_stops_once_every_claimer_has_seen_the_bond_spent(self):
+        mode, asked = self.settle(None)
+        self.assertEqual((sorted(asked), mode.receipts), (["cl-0", "cl-1", "cl-2"], {}))
+
+
 @patch.object(gaveup, "MIN_EXTRA_PASSES", 2)
 class FinalPayment(unittest.TestCase):
     """``_check_final_payments`` with a wallet whose seals fail a fixed number of times."""
