@@ -57,11 +57,12 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::body::{to_bytes, Body};
-use axum::extract::{ConnectInfo, Path, Request, State};
+use axum::extract::{ConnectInfo, Path, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::Extension;
 use axum::Router;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub use tokio_rustls::TlsAcceptor;
@@ -69,6 +70,7 @@ pub use tokio_rustls::TlsAcceptor;
 use crate::json::{obj, parse, parse_with_depth, Json, MAX_DEPTH};
 use crate::ratelimit::{
     client_key, ConnectionLimiter, RateLimiter, TrustedProxies, IDLE_TIMEOUT, MAX_CONNECTIONS,
+    STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
 };
 use crate::succession::Standby;
 use crate::witness::{Error, Outcome, Witness};
@@ -136,7 +138,14 @@ struct App {
     stamp_token: Option<Arc<str>>,
     /// The signed bonds document served at `GET /v0/bonds`, re-read on every request.
     bonds: Option<Arc<str>>,
+    /// Each client's budget for unstamped seal requests at a stamped witness (SPEC §5.1 step 4b);
+    /// present exactly when there is a rate limit.
+    stampless: Option<Arc<RateLimiter>>,
 }
+
+/// The client a request was counted against by [`admit`].
+#[derive(Clone)]
+struct ClientKey(String);
 
 /// The largest bonds document served (docs/design/BONDS.md 3.2).
 pub const MAX_BONDS_FILE: usize = 4 << 20;
@@ -228,6 +237,12 @@ pub fn router_with_bonds(
             admin_token: admin_token.map(Arc::from),
             stamp_token: stamp_token.map(Arc::from),
             bonds: bonds.map(Arc::from),
+            stampless: limiter.as_ref().map(|_| {
+                Arc::new(
+                    RateLimiter::new(STAMPLESS_CLIENT_RATE, STAMPLESS_CLIENT_BURST)
+                        .expect("valid limit"),
+                )
+            }),
         });
     limited(r, limiter, &ADMIN_METHODS)
 }
@@ -320,6 +335,8 @@ async fn admit(
         .unwrap_or_default();
     let wait = limiter.admit(&key);
     if wait == 0 {
+        let mut req = req;
+        req.extensions_mut().insert(ClientKey(key));
         return next.run(req).await;
     }
     let _ = tokio::time::timeout(IDLE_TIMEOUT, to_bytes(req.into_body(), MAX_BODY)).await;
@@ -334,8 +351,12 @@ async fn admit(
     r
 }
 
-async fn info(State(app): State<App>) -> Response {
-    reply(StatusCode::OK, &obj([("ok", app.w.info())]))
+async fn info(State(app): State<App>, RawQuery(query): RawQuery) -> Response {
+    // A buyer's challenge, taken as sent (no percent-decoding), as by the reference.
+    let nonce = query
+        .as_deref()
+        .and_then(|q| q.split('&').find_map(|p| p.strip_prefix("nonce=")));
+    reply(StatusCode::OK, &obj([("ok", app.w.info_for(nonce))]))
 }
 
 async fn charters(State(app): State<App>) -> Response {
@@ -463,9 +484,28 @@ async fn read_body(
     Ok(body)
 }
 
+/// A SPEND without a stamp that asks a stamped witness to verify a seal (SPEC §5.1 step 4b) is
+/// also charged to its client's much smaller budget for those: 0 if admitted (or not one), else
+/// the seconds to wait.
+fn unstamped_wait(app: &App, req: &Json, client: Option<&Extension<ClientKey>>) -> u64 {
+    let absent = |k| matches!(req.get(k), None | Some(Json::Null));
+    match (&app.stampless, client) {
+        (Some(l), Some(c))
+            if app.w.stamp_key().is_some()
+                && req.as_obj().is_some()
+                && absent("stamp")
+                && !absent("seal") =>
+        {
+            l.admit(&c.0 .0)
+        }
+        _ => 0,
+    }
+}
+
 async fn call(
     State(app): State<App>,
     Path(method): Path<String>,
+    client: Option<Extension<ClientKey>>,
     headers: HeaderMap,
     body: Body,
 ) -> Response {
@@ -485,10 +525,23 @@ async fn call(
     let w = app.w.clone();
     let outcome: Result<Outcome, Response> = match method.as_str() {
         "spend" => match field(&body, "request") {
-            Ok(req) => {
-                let req = req.clone();
-                blocking(move || w.spend(&req)).await
-            }
+            Ok(req) => match unstamped_wait(&app, req, client.as_ref()) {
+                0 => {
+                    let req = req.clone();
+                    blocking(move || w.spend(&req)).await
+                }
+                wait => {
+                    let mut r = error(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "rejected",
+                        "rate limited",
+                        None,
+                    );
+                    r.headers_mut()
+                        .insert(header::RETRY_AFTER, HeaderValue::from(wait));
+                    Err(r)
+                }
+            },
             Err(r) => Err(r),
         },
         "release" => match (field(&body, "sigil"), field(&body, "proof")) {

@@ -370,6 +370,15 @@ def cmd_evidence(args):
 
 
 # --- buy-stamps (stamp desks: docs/design/PAID_STAMPS.md) --------------------------------------
+def _unsigned_desk(args) -> bool:
+    """``--allow-unsigned-desk``, said out loud every time it is used."""
+    if args.allow_unsigned_desk:
+        print("WARNING: --allow-unsigned-desk: a desk advertisement nobody signed is being accepted. Over plain http, "
+              "anyone on the network path can point this wallet at their own desk and keep what it pays. "
+              "Use https, or a witness that signs its advertisement.", file=sys.stderr)
+    return args.allow_unsigned_desk
+
+
 def cmd_buy_stamps(args):
     """Pay every stamp-selling witness's desk with one payment (``sigil/stampdesk_client.py`` has the logic)."""
     from .stampdesk_client import buy_stamps
@@ -379,7 +388,8 @@ def cmd_buy_stamps(args):
     save = lambda: wallet_store.save(w, args.wallet)  # noqa: E731
     return buy_stamps(w, save, args.cid, args.count, max_price=args.max_price, starter=args.starter,
                       exact=args.exact, change_home=args.change_home, resume_only=args.resume,
-                      top_up=args.top_up, allow_unsigned_desk=args.allow_unsigned_desk)
+                      top_up=args.top_up, allow_unsigned_desk=_unsigned_desk(args),
+                      require_fresh_desk=args.require_fresh_desk, allow_stale_desk=args.allow_stale_desk)
 
 
 def cmd_refund_stamps(args):
@@ -387,8 +397,38 @@ def cmd_refund_stamps(args):
     from .stampdesk_client import refund_stamps
     w = _load(args)
     save = lambda: wallet_store.save(w, args.wallet)  # noqa: E731
-    return refund_stamps(w, save, args.cid, purchase_id=args.purchase_id, allow_unsigned_desk=args.allow_unsigned_desk,
+    return refund_stamps(w, save, args.cid, purchase_id=args.purchase_id, allow_unsigned_desk=_unsigned_desk(args),
                          change_home=args.change_home)
+def cmd_export_desk_evidence(args):
+    """Write the evidence that desks were paid for orders still undelivered (``sigil/desk_evidence.py``)."""
+    from .desk_evidence import export
+    w = _load(args, local=True, keys=False)
+    bundles = export(w, args.purchase_id)
+    if not bundles:
+        raise CliError("no paid, undelivered stamp order to export")
+    with open(args.out, "x", encoding="utf-8") as f:
+        json.dump({"evidence": bundles}, f)
+    return {"out": args.out, "purchase_ids": [b["purchase_id"] for b in bundles]}
+
+
+def cmd_verify_desk_evidence(args):
+    """Check an evidence file against a charter registry you agree to (``{cid: chain}``); needs no wallet."""
+    from .desk_evidence import verify
+    from .encoding import load_unique_json
+    from .validate import DEFAULT_LIMITS
+    DEFAULT_LIMITS.check_size_of(os.path.getsize(args.file))
+    with open(args.registry, "rb") as f:
+        chains = load_unique_json(f.read())
+    with open(args.file, "rb") as f:
+        bundles = load_unique_json(f.read())
+    answers = {}
+    if args.signatures:
+        with open(args.signatures, "rb") as f:
+            answers = load_unique_json(f.read())
+    if not (isinstance(bundles, dict) and isinstance(bundles.get("evidence"), list) and isinstance(answers, dict)):
+        raise CliError("expected an export-desk-evidence file (and signatures as {purchase_id: [hex, ...]})")
+    return {"evidence": [verify(chains, b, signatures=answers.get(b.get("purchase_id")) if isinstance(b, dict) else None)
+                         for b in bundles["evidence"]]}
 # --- end buy-stamps -----------------------------------------------------------------------------
 
 
@@ -962,6 +1002,13 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--allow-unsigned-desk", action="store_true",
                    help="accept a desk advertisement the witness did not sign even over plain http from a non-loopback "
                         "address (a witness from before signed adverts; anyone on the path can then swap the desk)")
+    g = s.add_mutually_exclusive_group()
+    g.add_argument("--require-fresh-desk", action="store_true",
+                   help="pay only on an advertisement the witness signs for a fresh nonce of ours (refuses a witness "
+                        "from before the challenge)")
+    g.add_argument("--allow-stale-desk", action="store_true",
+                   help="accept the 300 s signature alone from a witness that has answered a nonce before (it was "
+                        "rolled back to an older build); a replay within 300 s is then possible")
     s.add_argument("--top-up", action="store_true",
                    help="COUNT is the number of stamps to hold per witness: buy only what is missing (e.g. after a desk was down)")
     s = sub.add_parser("refund-stamps", help="have the desks of CID return the payment of orders paid but not delivered")
@@ -970,6 +1017,15 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--change-home", help="constellation of the refund address (must be trusted by the desk and this wallet; "
                    "default: the wallet's home if the desk trusts it, else one the desk trusts)")
     s.add_argument("--allow-unsigned-desk", action="store_true", help="as for buy-stamps")
+    s = sub.add_parser("export-desk-evidence", help="write proof that desks were paid for stamp orders not delivered")
+    s.set_defaults(fn=cmd_export_desk_evidence)
+    s.add_argument("--out", required=True)
+    s.add_argument("--purchase-id", help="only this order")
+    s = sub.add_parser("verify-desk-evidence", help="check such a file against charter chains you agree to")
+    s.set_defaults(fn=cmd_verify_desk_evidence)
+    s.add_argument("file")
+    s.add_argument("--registry", required=True, help="agreed charter registry JSON, {cid: chain}")
+    s.add_argument("--signatures", help="the desk's answer, {purchase_id: [blind signatures]}")
     s = sub.add_parser("encrypt-keys", help="encrypt a plaintext keys.json"); s.set_defaults(fn=cmd_encrypt_keys)
     s = sub.add_parser("change-passphrase", help="re-encrypt keys.json under a new passphrase")
     s.set_defaults(fn=cmd_change_passphrase)
@@ -1027,7 +1083,8 @@ def main(argv=None, out=None) -> int:
     p = parser()
     args = p.parse_args(argv)
     if args.directory is None and args.cmd not in ("balance", "assets", "pending", "recover-payment",
-                                                   "encrypt-keys", "change-passphrase", "backup", "restore"):
+                                                   "encrypt-keys", "change-passphrase", "backup", "restore",
+                                                   "export-desk-evidence", "verify-desk-evidence"):
         p.error("--directory is required for this command")
     try:
         if args.cmd in STATE_CHANGING and wallet_store.exists(args.wallet):

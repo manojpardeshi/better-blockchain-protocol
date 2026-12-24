@@ -34,6 +34,18 @@ class StampDeskTests(DeskCase):
             w.desk = tampered
             self.assertIn("signature", w.desk_problem(int(time.time())))
 
+    def test_every_witness_answers_a_buyers_challenge_rust_and_python_alike(self):
+        """``/v0/info?nonce=``: the reply signs the nonce; without one, or with a bad one, it is as before."""
+        import secrets
+        self.build()
+        for i in self.sidx:
+            w = RemoteWitness(self.c.url(i))
+            self.assertIsNone(w.challenge_desk(), f"witness {i} did not answer")
+            nonce = secrets.token_hex(32)
+            self.assertEqual(w._get(f"info?x=1&nonce={nonce}")["desk_fresh"]["nonce"], nonce, self.c.url(i))
+            for query in ("", "?nonce=", "?nonce=" + "AB" * 32, "?nonce=" + "a" * 63, "?other=1"):
+                self.assertNotIn("desk_fresh", w._get("info" + query), (self.c.url(i), query))
+
     def test_cli_buys_from_desks_and_pays_in_the_stamped_constellation(self):
         self.build()
         self.cli("bob", "init", "--home", self.S, "--name", "bob")
