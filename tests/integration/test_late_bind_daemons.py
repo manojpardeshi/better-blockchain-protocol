@@ -80,6 +80,14 @@ class LateBindDaemons(IntegrationCase):
         self.assertEqual(member.status(sigil)["tid"], tid)
         # The same request again returns the same vote; another transition at that generation is a conflict.
         self.assertEqual(member.spend(dict(req, seal=seal))["witness"], c.expected_pk(xi[away]))
+        # The late bind is durable like any other (the same write, before the vote leaves): a SIGKILL right after
+        # it loses neither the binding nor the vote, and the restarted member gives the same vote again.
+        vote = member.spend(dict(req, seal=seal))
+        c.restart(xi[away], signal.SIGKILL)
+        again = self.net(directory).witnesses(X)[away]
+        self.assertEqual(again.status(sigil)["tid"], tid)
+        self.assertIn(vote["sig"], {v["sig"] for v in again.status(sigil)["votes"]})
+        self.assertEqual(again.spend(dict(req, seal=seal)), vote)
         # Alice's own wallet and the home agree.
         self.check_invariants({"alice": alice, "bob": bob}, headers=[header])
 

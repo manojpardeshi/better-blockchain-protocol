@@ -761,6 +761,42 @@ class NonVacuity(ChaosCase):
             pass  # the late binding makes the wallet refuse the second payment (or it fails)
         self.assertIn("S6b-bound-after-expiry", kinds_of(self.check(run)))
 
+    def junk_seal_after_expiry(self, run):
+        """Alice authorises a payment nobody sees; after the expiry the request reaches every member of her home with a
+        ``seal`` that is no seal (no votes)."""
+        payer, payee = run.wallets["alice"], run.wallets["bob"]
+        asset = next(x for x in run.assets if payer.balance(x) >= 5)
+        refs, outputs = payer.payment_outputs(asset, 5, payee.address())
+        header, body, tid = payer.prepare(refs, outputs)
+        unlocks = payer.authorise(header, body)
+        time.sleep(run.cfg.pledge_ttl + 2)
+        sigil, gen = header["inputs"][0]
+        p = payer.dossier.output(body["inputs"][0])
+        req = {"sigil": sigil, "header": header, "home": p["home"], "lock": p["lock"], "salt": p["salt"],
+               "unlock": unlocks[sigil]}
+        junk = {"constellation": p["home"], "version": 0, "sigil": sigil, "gen": gen, "tid": tid, "votes": []}
+        bound = 0
+        for w in payer.network.witnesses(p["home"]):
+            try:
+                w.spend(dict(req, seal=junk))
+                bound += 1
+            except Exception:  # noqa: BLE001 - a refusal is the right answer
+                pass
+        return bound
+
+    def test_mutant_late_bind_on_a_seal_that_is_none_is_caught(self):
+        """A witness that takes any ``seal`` key as the evidence of a late bind (``mutant.py lateanyseal``) binds an
+        expired authorisation on nothing: S6b, now that the late bind exists, only excuses a vote whose request
+        carried a seal the harness itself verifies. The honest witness refuses every one of these requests."""
+        run = self.scenario(kinds="python", mutant="lateanyseal")
+        self.assertGreater(self.junk_seal_after_expiry(run), 0)
+        self.assertIn("S6b-bound-after-expiry", kinds_of(self.check(run)))
+
+    def test_honest_witnesses_refuse_a_seal_that_is_none_after_the_expiry(self):
+        run = self.scenario(kinds="python")
+        self.assertEqual(self.junk_seal_after_expiry(run), 0)
+        self.assertNotIn("S6b-bound-after-expiry", kinds_of(self.check(run)))
+
     @unittest.skipUnless(os.environ.get("SIGIL_CHAOS_RUST_MUTANTS") == "1",
                          "builds mutated Rust witnesses (minutes): set SIGIL_CHAOS_RUST_MUTANTS=1")
     def test_rust_mutants_are_caught(self):
