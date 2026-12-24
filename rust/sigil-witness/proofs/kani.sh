@@ -7,8 +7,8 @@
 #
 # Exit status is 1 if any harness FAILED (except the bug-1 documentation harness) or errored, or
 # if a harness expected to complete timed out or ran out of memory.
-# The `slow` harnesses (votes_of_seal, whole-lock evaluation, parser) did not finish in 600-900 s
-# when last tried (docs/VERIFY_RUST.md section 2); `parse_unicode_escape_finds_bug_1` documents
+# The `slow` harnesses (votes_of_seal, parser) did not finish in 400-1200 s when last tried
+# (docs/VERIFY_RUST.md section 2; exhaustive tests stand in for them); `parse_unicode_escape_finds_bug_1` documents
 # bug 1 (fixed), so a run that finishes is now SUCCESSFUL. Logs go to kani-logs/.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -19,10 +19,15 @@ completing=(quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisf
             lone_top_is_lone_local votes_not_above_is_resolve_ok abstains_at_is_spec_abst
             after_kills_composes_release_cand contested_release_unbound_gen_is_release_cand
             seal_top_is_resolve_top_and_ok lone_survivor_binding_never_equivocates
-            time_leaves_are_monotone)
+            time_leaves_are_monotone lock_eval_monotone_in_time_all lock_eval_monotone_in_time_any
+            select_evidence_is_retention_rule_1 select_evidence_is_retention_rule_2
+            select_evidence_is_retention_rule_3 select_evidence_is_retention_rule_4
+            lone_choice_is_lone_local release_outcome_chooses seal_names_only_the_exact_binding
+            status_evidence_is_of_what_it_names_1
+            status_evidence_is_of_what_it_names_2)
 slow=(votes_of_seal_shapes_own_none votes_of_seal_shapes_own_w votes_of_seal_shapes_own_t
       votes_of_seal_shapes_own_wt votes_of_seal_shapes_own_s votes_of_seal_shapes_own_ws
-      votes_of_seal_shapes_own_ts votes_of_seal_shapes_own_wts lock_eval_monotone_in_time
+      votes_of_seal_shapes_own_ts votes_of_seal_shapes_own_wts
       parse_no_panic_4 parse_unicode_escape_finds_bug_1)
 case "${1:-}" in
     --completing) set -- "${completing[@]}" ;;

@@ -51,8 +51,8 @@ fn json(l: &L, absent: &str, present: &str) -> Json {
 
 fn spec_eval(l: &L, now: Option<i128>) -> bool {
     match l {
-        L::After(t) => now.map_or(true, |n| n >= *t),
-        L::Before(t) => now.map_or(true, |n| n < *t),
+        L::After(t) => now.is_none_or(|n| n >= *t),
+        L::Before(t) => now.is_none_or(|n| n < *t),
         L::Never | L::SigAbsent => false,
         L::SigPresent => true,
         L::All(of) => of.iter().all(|x| spec_eval(x, now)),

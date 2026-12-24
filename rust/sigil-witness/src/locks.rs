@@ -120,6 +120,35 @@ pub fn time_before(now: Option<i128>, t: i128) -> bool {
     now.is_none_or(|now| now < t)
 }
 
+/// One node of a lock as [`eval_tree`] sees it. Only `after`, `before`, `all` and `any` are
+/// left to it; every other leaf (`sig`, `multi`, `hash`, `equivocation`, `never`) is a `Fact`,
+/// decided by the reader, which is never given the clock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Node<C> {
+    Fact(bool),
+    After(i128),
+    Before(i128),
+    All(C),
+    Any(C),
+}
+
+/// The combinators and time leaves of the lock language: the only code through which the clock
+/// reaches a verdict (Kani: `lock_eval_monotone_in_time`). `read` is called on a node only when
+/// it is visited; `all` and `any` stop at the first child that decides.
+pub fn eval_tree<N: Copy, C: IntoIterator<Item = N>>(
+    node: N,
+    now: Option<i128>,
+    read: &impl Fn(N) -> Node<C>,
+) -> bool {
+    match read(node) {
+        Node::Fact(b) => b,
+        Node::After(t) => time_after(now, t),
+        Node::Before(t) => time_before(now, t),
+        Node::All(of) => of.into_iter().all(|x| eval_tree(x, now, read)),
+        Node::Any(of) => of.into_iter().any(|x| eval_tree(x, now, read)),
+    }
+}
+
 /// Is `lock` satisfied for consuming `sigil` in `tid`? `now = None` treats time conditions as
 /// satisfied (holder re-check). `batch` lets equivocation proofs use batch verification.
 pub fn evaluate(
@@ -154,12 +183,11 @@ pub fn evaluate(
         sigs,
         preimages,
         equivocations,
-        now,
         batch,
         cache: RefCell::new(HashMap::new()),
         equiv: RefCell::new(HashMap::new()),
     };
-    ctx.ev(lock)
+    eval_tree(lock, now, &|node| ctx.read(node))
 }
 
 struct Ctx<'a> {
@@ -167,7 +195,6 @@ struct Ctx<'a> {
     sigs: &'a Map,
     preimages: &'a Map,
     equivocations: &'a [Json],
-    now: Option<i128>,
     batch: bool,
     cache: RefCell<HashMap<&'a str, bool>>,
     // Per witness key: does some proof convict it? Without this every `equivocation` node
@@ -191,10 +218,10 @@ impl<'a> Ctx<'a> {
         ok
     }
 
-    fn ev(&self, node: &'a Json) -> bool {
+    fn read(&self, node: &'a Json) -> Node<&'a [Json]> {
         let get = |k: &str| node.get(k);
         match get("op").and_then(Json::as_str).unwrap_or("never") {
-            "sig" => self.has_sig(get("pk").and_then(Json::as_str).unwrap_or("")),
+            "sig" => Node::Fact(self.has_sig(get("pk").and_then(Json::as_str).unwrap_or(""))),
             "multi" => {
                 let k = get("k").and_then(Json::as_int).unwrap_or(i128::MAX);
                 let mut n = 0i128;
@@ -202,32 +229,26 @@ impl<'a> Ctx<'a> {
                     if self.has_sig(pk.as_str().unwrap_or("")) {
                         n += 1;
                         if n >= k {
-                            return true;
+                            return Node::Fact(true);
                         }
                     }
                 }
-                n >= k
+                Node::Fact(n >= k)
             }
-            "after" => time_after(
-                self.now,
-                get("t").and_then(Json::as_int).unwrap_or(i128::MAX),
-            ),
-            "before" => time_before(
-                self.now,
-                get("t").and_then(Json::as_int).unwrap_or(i128::MIN),
-            ),
+            "after" => Node::After(get("t").and_then(Json::as_int).unwrap_or(i128::MAX)),
+            "before" => Node::Before(get("t").and_then(Json::as_int).unwrap_or(i128::MIN)),
             "hash" => {
                 let h = get("h").and_then(Json::as_str).unwrap_or("");
-                match self.preimages.get(h) {
+                Node::Fact(match self.preimages.get(h) {
                     Some(Json::Str(pre)) => hash_preimage(pre).is_some_and(|x| x == h),
                     _ => false,
-                }
+                })
             }
             "equivocation" => {
                 let w = get("witness");
                 let key = w.and_then(Json::as_str); // well_formed: always a string
                 if let Some(r) = key.and_then(|k| self.equiv.borrow().get(k).copied()) {
-                    return r;
+                    return Node::Fact(r);
                 }
                 let r = self.equivocations.iter().any(|p| {
                     matches!(p.get("a"), Some(Json::Obj(_)))
@@ -239,15 +260,16 @@ impl<'a> Ctx<'a> {
                 if let Some(k) = key {
                     self.equiv.borrow_mut().insert(k.to_string(), r);
                 }
-                r
+                Node::Fact(r)
             }
+            // Without an array of children, `all` and `any` are both false.
             "all" => get("of")
                 .and_then(Json::as_arr)
-                .is_some_and(|of| of.iter().all(|x| self.ev(x))),
+                .map_or(Node::Fact(false), |of| Node::All(of.as_slice())),
             "any" => get("of")
                 .and_then(Json::as_arr)
-                .is_some_and(|of| of.iter().any(|x| self.ev(x))),
-            _ => false, // "never"
+                .map_or(Node::Fact(false), |of| Node::Any(of.as_slice())),
+            _ => Node::Fact(false), // "never"
         }
     }
 }

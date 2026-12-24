@@ -239,59 +239,105 @@ pub(crate) fn bind_key(sigil: &str, entry: &Json) -> Option<(i128, String)> {
 /// [`MAX_STATUS_AUTHS`] entries, found among the first [`MAX_STATUS_SCAN`] `bind` entries of the
 /// log. A transition whose authorisation is not there (a checkpointed record) has no entry.
 pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
-    let mut wanted: Vec<(i128, String)> = Vec::new();
-    let mut want = |g: i128, t: &str| {
-        if !wanted.iter().any(|(wg, wt)| *wg == g && wt == t) {
-            wanted.push((g, t.to_string()));
+    let contested = rec.tid.as_deref() == Some(CONTESTED);
+    let wanted = status_reported(
+        gen,
+        rec.candidates
+            .iter()
+            .filter(|_| contested)
+            .map(|(g, t, _)| (*g, t.as_str())),
+        rec.tid
+            .as_deref()
+            .filter(|_| !contested)
+            .map(|t| (rec.gen, t)),
+        rec.votes.iter().map(|v| {
+            (
+                v.get("gen").and_then(Json::as_int),
+                v.get("tid").and_then(Json::as_str),
+            )
+        }),
+    );
+    let binds = rec
+        .log
+        .iter()
+        .filter(|e| e.get("kind").and_then(Json::as_str) == Some("bind"))
+        .map(|e| bind_key(sigil, e).zip(e.get("auth")));
+    match_evidence(&wanted, binds, MAX_STATUS_SCAN, MAX_STATUS_AUTHS)
+        .into_iter()
+        .map(|(i, a)| {
+            let (g, t) = wanted[i];
+            obj([
+                ("gen", Json::Int(g)),
+                ("tid", Json::str(t)),
+                ("auth", a.clone()),
+            ])
+        })
+        .collect()
+}
+
+/// The transitions a STATUS for generation `gen` owes evidence for, in order, each once: every
+/// candidate of a contested record (`candidates`, whatever its generation), or the binding
+/// `(its generation, tid)` of another record if it is at `gen`, then every vote cast at `gen`.
+/// Nothing else (SPEC §5.3).
+pub fn status_reported<T: Copy + PartialEq>(
+    gen: i128,
+    candidates: impl IntoIterator<Item = (i128, T)>,
+    binding: Option<(i128, T)>,
+    votes: impl IntoIterator<Item = (Option<i128>, Option<T>)>,
+) -> Vec<(i128, T)> {
+    let mut wanted: Vec<(i128, T)> = Vec::new();
+    let mut want = |g: i128, t: T| {
+        if !wanted.contains(&(g, t)) {
+            wanted.push((g, t));
         }
     };
-    if rec.tid.as_deref() == Some(CONTESTED) {
-        for (g, t, _) in &rec.candidates {
-            want(*g, t);
-        }
-    } else if let Some(t) = &rec.tid {
-        if rec.gen == gen {
+    for (g, t) in candidates {
+        want(g, t);
+    }
+    if let Some((g, t)) = binding {
+        if g == gen {
             want(gen, t);
         }
     }
-    for v in &rec.votes {
-        if v.get("gen").and_then(Json::as_int) == Some(gen) {
-            if let Some(t) = v.get("tid").and_then(Json::as_str) {
+    for (vg, vt) in votes {
+        if vg == Some(gen) {
+            if let Some(t) = vt {
                 want(gen, t);
             }
         }
     }
-    let mut found: Vec<Option<&Json>> = vec![None; wanted.len()];
+    wanted
+}
+
+/// The evidence for `wanted` found in a record's `bind` entries (`None`: one that binds nothing
+/// readable): for each wanted transition the first entry of exactly it among the first
+/// `max_scan`, at most `max` of them, as `(index in wanted, evidence)` in `wanted`'s order.
+pub fn match_evidence<T: PartialEq + ?Sized, K: std::borrow::Borrow<T>, A: Clone>(
+    wanted: &[(i128, &T)],
+    binds: impl IntoIterator<Item = Option<((i128, K), A)>>,
+    max_scan: usize,
+    max: usize,
+) -> Vec<(usize, A)> {
+    let mut found: Vec<Option<A>> = vec![None; wanted.len()];
+    let mut binds = binds.into_iter();
     let mut scanned = 0;
-    for e in &rec.log {
-        if scanned >= MAX_STATUS_SCAN || found.iter().all(Option::is_some) {
-            break;
-        }
-        if e.get("kind").and_then(Json::as_str) != Some("bind") {
-            continue;
-        }
+    while scanned < max_scan && !found.iter().all(Option::is_some) {
+        let Some(bind) = binds.next() else { break };
         scanned += 1;
-        if let Some((g, t)) = bind_key(sigil, e) {
+        if let Some(((g, t), a)) = bind {
+            let t: &T = t.borrow();
             if let Some(i) = wanted.iter().position(|(wg, wt)| *wg == g && *wt == t) {
                 if found[i].is_none() {
-                    found[i] = e.get("auth");
+                    found[i] = Some(a);
                 }
             }
         }
     }
-    wanted
-        .iter()
-        .zip(found)
-        .filter_map(|((g, t), a)| {
-            a.map(|a| {
-                obj([
-                    ("gen", Json::Int(*g)),
-                    ("tid", Json::str(t)),
-                    ("auth", a.clone()),
-                ])
-            })
-        })
-        .take(MAX_STATUS_AUTHS)
+    found
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, a)| a.map(|a| (i, a)))
+        .take(max)
         .collect()
 }
 
@@ -826,11 +872,7 @@ impl Witness {
         if seal.canonical().len() > MAX_SEAL_BYTES {
             return false;
         }
-        seal.get("constellation").and_then(Json::as_str) == Some(cid)
-            && seal.get("version").and_then(Json::as_int) == Some(version)
-            && seal.get("sigil").and_then(Json::as_str) == Some(sigil)
-            && seal.get("gen").and_then(Json::as_int) == Some(gen)
-            && seal.get("tid").and_then(Json::as_str) == Some(tid)
+        seal_names(seal, cid, version, sigil, gen, tid)
             && verify_seal(seal, &self.registry(), &HashSet::new(), self.batch_verify)
     }
 
@@ -929,43 +971,54 @@ impl Witness {
             rec.candidates.retain(|c| !killed.contains(c));
             // We never vote while contested, so the generation can rise as each candidate
             // dies; once none is left we sit past all of them, unbound.
-            rec.gen = after_kills(rec.gen, killed.iter().map(|(g, _, _)| *g));
-            if let Some((g, t, h)) = sealed {
-                // The one candidate left is sealed at its generation (by any version of our
-                // home), so no other tid can ever be sealed there (SPEC §8 Lemma 1): bind to
-                // it. Voting it again creates no second seal.
-                rec.log.push(obj([
-                    ("kind", "seal".into()),
-                    ("gen", Json::Int(g)),
-                    ("tid", Json::str(&t)),
-                    ("seal", proof.get("seal").cloned().unwrap_or(Json::Null)),
-                ]));
-                rec.abstain = abstains_at(
-                    g,
-                    t.as_str(),
-                    rec.votes.iter().map(|v| {
-                        (
-                            v.get("gen").and_then(Json::as_int),
-                            v.get("tid").and_then(Json::as_str),
-                        )
-                    }),
-                );
-                rec.gen = g;
-                rec.tid = Some(t);
-                rec.header = Some(h);
-                rec.candidates.clear();
-            } else if let Some((g, t, h)) = lone_survivor(
-                &rec,
-                home.as_deref(),
-                &registry,
-                self.batch_verify,
-                &self.pk,
-                sigil,
-            ) {
+            let outcome = release_outcome(
+                rec.gen,
+                killed.iter().map(|(g, _, _)| *g),
+                sealed,
                 // The proofs left one live binding, the top of the evidence: what ADOPT would
                 // have made of the same evidence together with these releases (SPEC §5.4), so
                 // bind to it. Otherwise a record contested by a release that was never mirrored
                 // could never be voted on again, though nothing is left to contest.
+                || {
+                    lone_survivor(
+                        &rec,
+                        home.as_deref(),
+                        &registry,
+                        self.batch_verify,
+                        &self.pk,
+                        sigil,
+                    )
+                },
+                rec.candidates.is_empty(),
+                rec.votes
+                    .iter()
+                    .filter_map(|v| v.get("gen").and_then(Json::as_int)),
+            );
+            let bind = match outcome {
+                Release::Sealed((g, t, h)) => {
+                    // The one candidate left is sealed at its generation (by any version of our
+                    // home), so no other tid can ever be sealed there (SPEC §8 Lemma 1): bind
+                    // to it. Voting it again creates no second seal.
+                    rec.log.push(obj([
+                        ("kind", "seal".into()),
+                        ("gen", Json::Int(g)),
+                        ("tid", Json::str(&t)),
+                        ("seal", proof.get("seal").cloned().unwrap_or(Json::Null)),
+                    ]));
+                    Some((g, t, h))
+                }
+                Release::Lone(c) => Some(c),
+                Release::Unbound(g) => {
+                    rec.tid = None;
+                    rec.gen = g;
+                    None
+                }
+                Release::Contested(g) => {
+                    rec.gen = g;
+                    None
+                }
+            };
+            if let Some((g, t, h)) = bind {
                 rec.abstain = abstains_at(
                     g,
                     t.as_str(),
@@ -980,15 +1033,6 @@ impl Witness {
                 rec.tid = Some(t);
                 rec.header = Some(h);
                 rec.candidates.clear();
-            } else if rec.candidates.is_empty() {
-                rec.tid = None;
-                // A re-used key skips every generation it voted at (abstention).
-                rec.gen = skip_own_votes(
-                    rec.gen,
-                    rec.votes
-                        .iter()
-                        .filter_map(|v| v.get("gen").and_then(Json::as_int)),
-                );
             }
         } else {
             let (g, t, h) = killed.into_iter().next().expect("one");
@@ -1799,6 +1843,81 @@ pub fn lone_top<'a, T: PartialEq + ?Sized + 'a>(
         .all(|(g2, t2)| (g2 == g && t2 == t) || g2 < g || (sealed_here && g2 <= g))
 }
 
+/// Does `seal` claim exactly `(cid, version, sigil, gen, tid)`? The field comparison of
+/// [`Witness::sealed_for`] (late bind, SPEC §5.1 step 4a); the signatures are `verify_seal`'s.
+pub fn seal_names(
+    seal: &Json,
+    cid: &str,
+    version: i128,
+    sigil: &str,
+    gen: i128,
+    tid: &str,
+) -> bool {
+    seal.get("constellation").and_then(Json::as_str) == Some(cid)
+        && seal.get("version").and_then(Json::as_int) == Some(version)
+        && seal.get("sigil").and_then(Json::as_str) == Some(sigil)
+        && seal.get("gen").and_then(Json::as_int) == Some(gen)
+        && seal.get("tid").and_then(Json::as_str) == Some(tid)
+}
+
+/// What a RELEASE that killed candidates of a CONTESTED record does with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Release<C> {
+    /// Bind to the candidate the proof's seal shows sealed (TLA+ `ResolveContested`).
+    Sealed(C),
+    /// Bind to the lone survivor of the evidence (TLA+ `LoneSurvivor`).
+    Lone(C),
+    /// No candidate is left: unbound at this generation (TLA+ the last `ReleaseCand`).
+    Unbound(i128),
+    /// Still contested, at this generation.
+    Contested(i128),
+}
+
+/// The choice among the outcomes of a contested RELEASE, extracted from `release_inner`: the
+/// seal wins, then the lone survivor (only looked for without a seal), then "nothing left".
+/// `gen` is the record's generation before the kills, `killed` the generations of the candidates
+/// the proof killed, `none_left` whether no candidate remains, `own_vote_gens` the generations
+/// the key voted at.
+pub fn release_outcome<C>(
+    gen: i128,
+    killed: impl IntoIterator<Item = i128>,
+    sealed: Option<C>,
+    lone: impl FnOnce() -> Option<C>,
+    none_left: bool,
+    own_vote_gens: impl IntoIterator<Item = i128>,
+) -> Release<C> {
+    let gen = after_kills(gen, killed);
+    if let Some(c) = sealed {
+        Release::Sealed(c)
+    } else if let Some(c) = lone() {
+        Release::Lone(c)
+    } else if none_left {
+        // A re-used key skips every generation it voted at (abstention).
+        Release::Unbound(skip_own_votes(gen, own_vote_gens))
+    } else {
+        Release::Contested(gen)
+    }
+}
+
+/// The decision of `lone_survivor` on classified evidence (TLA+ `LoneLocal`): the index in
+/// `binds` of the binding to take, if exactly one logged binding is alive (its tid not `dead`),
+/// it is the record's candidate, every other one is below it ([`lone_top`]) and the key's own
+/// votes are not above it ([`votes_not_above`]). `binds` holds each `(gen, tid)` once.
+pub fn lone_choice<'a, T: PartialEq + ?Sized + 'a>(
+    binds: impl Iterator<Item = (i128, &'a T)> + Clone,
+    dead: impl Fn(&T) -> bool,
+    sealed: impl Fn(i128, &T) -> bool,
+    candidate: (i128, &T),
+    own_vote_gens: impl IntoIterator<Item = Option<i128>>,
+) -> Option<usize> {
+    let mut alive = binds.clone().enumerate().filter(|(_, (_, t))| !dead(t));
+    let (i, (g, t)) = alive.next()?;
+    if alive.next().is_some() || g != candidate.0 || t != candidate.1 {
+        return None;
+    }
+    (lone_top(g, t, sealed(g, t), binds) && votes_not_above(g, own_vote_gens)).then_some(i)
+}
+
 /// The one live binding of a contested record, if ADOPT would have inherited it (witness.py
 /// `_lone_survivor`): exactly one binding of the record's own evidence is alive, every other one
 /// (dead or alive) is at a lower generation (at most as high if a verified seal settles its
@@ -1824,33 +1943,17 @@ fn lone_survivor(
         Some(pk),
         &HashSet::new(),
     );
-    let alive: Vec<&((i128, String), Json)> = ev
-        .binds
-        .items
-        .iter()
-        .filter(|((_, t), _)| !ev.dead.contains(t))
-        .collect();
-    if alive.len() != 1
-        || alive[0].0 .0 != rec.candidates[0].0
-        || alive[0].0 .1 != rec.candidates[0].1
-    {
-        return None;
-    }
-    let ((g, t), h) = alive[0];
-    let sealed_here = ev.sealed.contains(&(*g, t.clone()));
-    let top = lone_top(
-        *g,
-        t,
-        sealed_here,
-        ev.binds.items.iter().map(|((g2, t2), _)| (*g2, t2)),
-    );
-    let own_ok = votes_not_above(
-        *g,
+    let i = lone_choice(
+        ev.binds.items.iter().map(|((g, t), _)| (*g, t.as_str())),
+        |t| ev.dead.contains(t),
+        |g, t| ev.sealed.contains(&(g, t.to_string())),
+        (rec.candidates[0].0, rec.candidates[0].1.as_str()),
         rec.votes
             .iter()
             .map(|v| v.get("gen").and_then(Json::as_int)),
-    );
-    (top && own_ok).then(|| (*g, t.clone(), h.clone()))
+    )?;
+    let ((g, t), h) = &ev.binds.items[i];
+    Some((*g, t.clone(), h.clone()))
 }
 
 fn release_entry(gen: i128, tid: &str, header: Json, proof: &Json) -> Json {
@@ -1902,19 +2005,18 @@ pub(crate) fn classify_evidence(
     members: &HashSet<String>,
 ) -> Evidence {
     let sigil_j = Json::str(sigil);
-    let mut binds: OrderedMap<(i128, String), Json> = OrderedMap::new();
-    let mut dead: HashSet<String> = HashSet::new();
-    let mut sealed: HashSet<(i128, String)> = HashSet::new();
+    let mut index = Index::default();
+    let mut headers: Vec<Json> = Vec::new(); // of the verified binds, in order
     let mut votes = Vec::new();
-    let mut keep = vec![false; log.len()];
-    let mut is_vote = vec![false; log.len()];
-    let mut releases: Vec<(usize, String)> = Vec::new();
-    let mut unknown: Vec<(usize, String)> = Vec::new();
-    let mut seals: Vec<(usize, (i128, String))> = Vec::new();
-    for (i, e) in log.iter().enumerate() {
+    let mut findings: Vec<Finding<String>> = Vec::with_capacity(log.len());
+    for e in log.iter() {
+        let mut found = Finding::Junk;
         match e.get("kind").and_then(Json::as_str) {
             Some("vote") => {
-                let Some(v) = e.get("vote") else { continue };
+                let Some(v) = e.get("vote") else {
+                    findings.push(found);
+                    continue;
+                };
                 let is = |k: &str, want: &str| v.get(k).and_then(Json::as_str) == Some(want);
                 // A vote counts only if signed by a member of the version it names (or, for
                 // ADOPT, by our own key): anyone can mint keys and sign votes with them.
@@ -1937,7 +2039,10 @@ pub(crate) fn classify_evidence(
                     && verify_vote(v)
                 {
                     votes.push(v.clone());
-                    is_vote[i] = true;
+                    let signer = v.get("witness").and_then(Json::as_str).unwrap_or("");
+                    found = Finding::Vote {
+                        member: members.contains(signer),
+                    };
                 }
             }
             Some("bind") => {
@@ -1947,12 +2052,15 @@ pub(crate) fn classify_evidence(
                     .unwrap_or(Json::Obj(Default::default()));
                 // A non-object unlock (`Err`) is never bound by an honest witness.
                 if let Ok(Some(b)) = authorises(&sigil_j, &auth, None, batch) {
-                    binds.insert(b, auth.get("header").cloned().unwrap_or(Json::Null));
-                    keep[i] = true;
+                    headers.push(auth.get("header").cloned().unwrap_or(Json::Null));
+                    found = Finding::Bind(b.0, b.1);
                 }
             }
             Some("seal") => {
-                let Some(sl) = e.get("seal") else { continue };
+                let Some(sl) = e.get("seal") else {
+                    findings.push(found);
+                    continue;
+                };
                 if sl.get("sigil").and_then(Json::as_str) == Some(sigil)
                     && sl.get("constellation").and_then(Json::as_str) == Some(cid)
                     && verify_seal(sl, registry, &HashSet::new(), batch)
@@ -1961,8 +2069,7 @@ pub(crate) fn classify_evidence(
                         sl.get("gen").and_then(Json::as_int),
                         sl.get("tid").and_then(Json::as_str),
                     ) {
-                        sealed.insert((g, t.to_string()));
-                        seals.push((i, (g, t.to_string())));
+                        found = Finding::Seal(g, t.to_string());
                     }
                 }
             }
@@ -1970,71 +2077,175 @@ pub(crate) fn classify_evidence(
                 let null = Json::Null;
                 let h = e.get("header").unwrap_or(&null);
                 let Some(t) = e.get("tid").and_then(Json::as_str) else {
+                    findings.push(found);
                     continue;
                 };
                 let proof = e.get("proof").unwrap_or(&null);
                 if transition_id(h) == t && proves_dead(h, t, proof, registry, batch) {
-                    dead.insert(t.to_string());
-                    releases.push((i, t.to_string()));
+                    found = Finding::Release(t.to_string());
                 } else if voter.is_none()
                     && transition_id(h) == t
                     && unverifiable_death(h, t, proof, registry)
                     && proof.canonical().len() <= MAX_PROOF_BYTES
                 {
-                    unknown.push((i, t.to_string()));
+                    found = Finding::Unverifiable(t.to_string());
                 }
             }
             _ => {}
         }
+        findings.push(found);
     }
-    let bound: HashSet<&String> = binds.items.iter().map(|((_, t), _)| t).collect();
-    for (i, t) in &releases {
-        if bound.contains(t) {
-            keep[*i] = true;
+    let selected = select_evidence(
+        &findings,
+        voter.is_some(),
+        MAX_UNVERIFIED_RELEASES,
+        &mut index,
+    );
+    let mut binds: OrderedMap<(i128, String), Json> = OrderedMap::new();
+    let mut headers = headers.into_iter();
+    for f in &findings {
+        if let Finding::Bind(g, t) = f {
+            binds.insert((*g, t.clone()), headers.next().expect("one per bind"));
         }
     }
-    for (i, b) in &seals {
-        if binds.keys.contains_key(b) {
-            keep[*i] = true;
-        }
-    }
-    let mut extra = vec![false; log.len()];
-    let mut count: HashMap<&String, usize> = HashMap::new();
-    for (i, t) in &unknown {
-        let n = count.entry(t).or_insert(0);
-        if bound.contains(t) && !dead.contains(t) && *n < MAX_UNVERIFIED_RELEASES {
-            *n += 1;
-            extra[*i] = true;
-        }
-    }
-    let bound_sigil = !binds.items.is_empty();
     let mut out_log = Vec::new();
     let mut kept = Vec::new();
-    for (i, e) in log.into_iter().enumerate() {
-        if keep[i] {
+    for (e, s) in log.into_iter().zip(selected) {
+        if s.log {
             out_log.push(e.clone());
-            kept.push(e);
-        } else if is_vote[i] {
-            let signer = e
-                .get("vote")
-                .and_then(|v| v.get("witness"))
-                .and_then(Json::as_str)
-                .unwrap_or("");
-            if voter.is_some() || bound_sigil || members.contains(signer) {
-                kept.push(e);
-            }
-        } else if extra[i] {
+        }
+        if s.kept {
             kept.push(e);
         }
     }
     Evidence {
         binds,
-        dead,
-        sealed,
+        dead: index.dead,
+        sealed: index.sealed,
         votes,
         log: out_log,
         kept,
     }
+}
+
+/// What the checks of [`classify_evidence`] established about one log entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finding<T> {
+    /// Failed its checks, or no evidence at all.
+    Junk,
+    /// A valid vote of this constellation on the sigil by an accepted signer; `member`: the
+    /// signer belongs to the version handed over.
+    Vote { member: bool },
+    /// A bind whose authorisation passed, of `(gen, tid)`.
+    Bind(i128, T),
+    /// A verified seal of `(gen, tid)` for the sigil and constellation.
+    Seal(i128, T),
+    /// A release whose death proof verified.
+    Release(T),
+    /// A release this member cannot check (STANDBY only, [`unverifiable_death`]).
+    Unverifiable(T),
+}
+
+/// Where an entry goes: `log` is `Evidence::log`, `kept` is `Evidence::kept` (a superset).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Selected {
+    pub log: bool,
+    pub kept: bool,
+}
+
+/// The sets [`select_evidence`] builds and asks. A trait so that the Kani harness can give it
+/// small array sets (`HashSet` is out of its reach); [`Index`] is the shipped one.
+pub trait EvidenceIndex<T> {
+    fn bind(&mut self, gen: i128, tid: &T);
+    fn release(&mut self, tid: &T);
+    fn seal(&mut self, gen: i128, tid: &T);
+    /// Some binding at all was logged.
+    fn any_bound(&self) -> bool;
+    /// `tid` was bound at some generation.
+    fn bound(&self, tid: &T) -> bool;
+    fn bound_at(&self, gen: i128, tid: &T) -> bool;
+    fn dead(&self, tid: &T) -> bool;
+    /// Count one more unverifiable release of `tid` if fewer than `max` were counted.
+    fn take_unverified(&mut self, tid: &T, max: usize) -> bool;
+}
+
+#[derive(Default)]
+struct Index {
+    bound_at: HashSet<(i128, String)>,
+    bound: HashSet<String>,
+    dead: HashSet<String>,
+    sealed: HashSet<(i128, String)>,
+    unverified: HashMap<String, usize>,
+}
+
+impl EvidenceIndex<String> for Index {
+    fn bind(&mut self, gen: i128, tid: &String) {
+        self.bound_at.insert((gen, tid.clone()));
+        self.bound.insert(tid.clone());
+    }
+    fn release(&mut self, tid: &String) {
+        self.dead.insert(tid.clone());
+    }
+    fn seal(&mut self, gen: i128, tid: &String) {
+        self.sealed.insert((gen, tid.clone()));
+    }
+    fn any_bound(&self) -> bool {
+        !self.bound.is_empty()
+    }
+    fn bound(&self, tid: &String) -> bool {
+        self.bound.contains(tid)
+    }
+    fn bound_at(&self, gen: i128, tid: &String) -> bool {
+        self.bound_at.contains(&(gen, tid.clone()))
+    }
+    fn dead(&self, tid: &String) -> bool {
+        self.dead.contains(tid)
+    }
+    fn take_unverified(&mut self, tid: &String, max: usize) -> bool {
+        let n = self.unverified.entry(tid.clone()).or_insert(0);
+        let take = *n < max;
+        *n += usize::from(take);
+        take
+    }
+}
+
+/// The second pass of [`classify_evidence`]: which entries it keeps. Binds always; releases and
+/// seals only of what some bind in the same evidence names (anywhere in the log); votes (never in
+/// `log`) for ADOPT (`voter`), for a sigil with a kept binding, or by a member; unverifiable
+/// releases (never in `log`) only of a bound tid with no verified release, the first `max` each.
+pub fn select_evidence<T, I: EvidenceIndex<T>>(
+    findings: &[Finding<T>],
+    voter: bool,
+    max: usize,
+    index: &mut I,
+) -> Vec<Selected> {
+    for f in findings {
+        match f {
+            Finding::Bind(g, t) => index.bind(*g, t),
+            Finding::Release(t) => index.release(t),
+            Finding::Seal(g, t) => index.seal(*g, t),
+            _ => {}
+        }
+    }
+    let mut out = Vec::with_capacity(findings.len());
+    for f in findings {
+        let log = match f {
+            Finding::Bind(..) => true,
+            Finding::Release(t) => index.bound(t),
+            Finding::Seal(g, t) => index.bound_at(*g, t),
+            _ => false,
+        };
+        let kept = log
+            || match f {
+                Finding::Vote { member } => voter || index.any_bound() || *member,
+                Finding::Unverifiable(t) => {
+                    index.bound(t) && !index.dead(t) && index.take_unverified(t, max)
+                }
+                _ => false,
+            };
+        out.push(Selected { log, kept });
+    }
+    out
 }
 
 /// `(v["gen"], v["tid"])` of one of our votes.

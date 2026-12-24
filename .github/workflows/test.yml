@@ -157,6 +157,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: actions/cache@v4
         with:
           path: |
@@ -170,6 +172,8 @@ jobs:
       - run: pip install cryptography
       - run: cargo build --release --locked --manifest-path rust/Cargo.toml
       - run: cargo test --release --locked --manifest-path rust/Cargo.toml
+      - name: clippy (proofs crate; it is outside the rust/ workspace the lint job covers)
+        run: cargo clippy --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --all-targets -- -D warnings
       - name: Regression tests for bugs found by verification
         run: cargo test --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test bugs
       # The bounded exhaustive refinement check of the real witness against the TLA+ model, run to
@@ -180,6 +184,14 @@ jobs:
         run: |
           SIGIL_BFS_NO_LATER=1 cargo test --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test refinement_bfs
           cargo test --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml --test restart_equivalence
+      # The assumptions of the wallet's TLAPS proof on the real witness, the late-bind guard, and
+      # the exhaustive checks that stand in for the Kani harnesses that do not finish
+      # (docs/VERIFY_RUST.md section 2).
+      - name: Wallet-proof assumptions and bounded exhaustive checks
+        run: >-
+          cargo test --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml
+          --test wallet_assumptions --test late_bind_guard --test votes_of_seal_exhaustive
+          --test locks_exhaustive --test parser_exhaustive --test status_reported_exhaustive
       - name: Golden vectors still match the Python reference
         run: PYTHONPATH=. python rust/sigil-witness/tests/gen_vectors.py | cmp - rust/sigil-witness/tests/vectors.json
       - name: Interop (Python wallet against Rust witness processes)

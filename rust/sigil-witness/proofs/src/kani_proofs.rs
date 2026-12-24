@@ -12,6 +12,7 @@
 
 use sigil_witness::charter::{faults, quorum};
 use sigil_witness::json::{Json, Map};
+use sigil_witness::locks::{eval_tree, Node};
 
 use crate::model_rust::{self, Core, RustRec, SpendOut, CONTESTED, GEN_LIMIT};
 use crate::tla::{self, Tid};
@@ -542,92 +543,84 @@ vos_harnesses! {
 
 // ----------------------------------------------------- lock evaluation monotonicity (real)
 
-fn time_leaf() -> Json {
-    let mut m = Map::new();
-    match kani::any::<u8>() % 4 {
-        0 => {
-            m.insert("op".into(), Json::str("after"));
-            m.insert("t".into(), Json::Int(kani::any::<i64>() as i128));
-        }
-        1 => {
-            m.insert("op".into(), Json::str("before"));
-            m.insert("t".into(), Json::Int(kani::any::<i64>() as i128));
-        }
-        2 => {
-            m.insert("op".into(), Json::str("never"));
-        }
-        _ => {
-            // A signature that is absent from the unlock: false, no cryptography reached.
-            m.insert("op".into(), Json::str("sig"));
-            m.insert("pk".into(), Json::str("p"));
-        }
-    }
-    Json::Obj(m)
-}
+// The claim `Witness::spend` relies on to evaluate a lock once ("the lock language is
+// monotone"): a lock that holds at some clock also holds with time conditions ignored. It is
+// proved on the REAL `locks::eval_tree`, the recursion `locks::evaluate` runs, as the step of a
+// structural induction: one `all` or `any` over children whose verdicts (at the clock, and with
+// it ignored) are any monotone pair is itself monotone. The base case is every other node
+// (`time_leaves_are_monotone`, and a `Fact`, which the clock cannot touch). `evaluate` reads each
+// JSON node into a `Node` with a reader that is not given the clock (`Ctx` does not hold it), so
+// that reading is the same at every clock. The induction itself, and the reading, are not
+// machine-checked here; whole locks through `evaluate` are checked exhaustively to depth 2 by
+// tests/locks_exhaustive.rs. (Formulations over JSON locks, and over symbolic `Node` trees of
+// depth > 1, did not finish: CBMC cannot fold the recursion's indices through a merged enum.)
 
-fn combinator(children: Vec<Json>) -> Json {
-    let mut m = Map::new();
-    m.insert(
-        "op".into(),
-        Json::str(if kani::any() { "all" } else { "any" }),
-    );
-    m.insert("of".into(), Json::Arr(children));
-    Json::Obj(m)
-}
-
-/// Stub for `crypto::signing_message` (canonical encoding and hashing of the unlock message,
-/// which dominates CBMC's cost). Sound here because `lock_eval_monotone_in_time` gives the unlock
-/// no signatures, preimages or equivocations, so the message is never verified against anything:
-/// the only consumer of its value is `Ctx::has_sig`, which looks `sigs` up first and finds none.
-fn stub_signing_message(_tag: &str, _obj: &Json) -> Vec<u8> {
-    Vec::new()
-}
-
-/// The claim `Witness::spend` relies on to evaluate a lock once ("the lock language is
-/// monotone"): for the REAL `locks::evaluate`, a lock that holds at some clock also holds with
-/// time conditions ignored. Bounded: locks of depth <= 2 with <= 2 children per combinator over
-/// after/before/never/sig leaves, any i64 times and clock.
-///
-/// DOES NOT COMPLETE (docs/VERIFY_RUST.md section 2): the earlier attempts ran past 600 s; with
-/// `signing_message` stubbed, the shape fixed and the lock leaked it still had no verdict after
-/// 700 s for a single leaf (CBMC unrolls `Json`'s recursive drop glue, the `HashMap`s and
-/// `RefCell`s of `Ctx` and `well_formed`), and one run of the all-shapes version below was killed
-/// for memory. `time_leaves_are_monotone` proves the part that mentions the clock, on the real
-/// code; the exhaustive check of section 3.2 covers whole locks.
-#[kani::proof]
-#[kani::unwind(8)]
-#[kani::stub(sigil_witness::crypto::signing_message, stub_signing_message)]
-fn lock_eval_monotone_in_time() {
-    let lock = if kani::any() {
-        time_leaf()
-    } else {
-        let a = if kani::any() {
-            time_leaf()
-        } else {
-            combinator(vec![time_leaf(), time_leaf()])
-        };
-        let b = time_leaf();
-        if kani::any() {
-            combinator(vec![a])
-        } else {
-            combinator(vec![a, b])
+/// One combinator over `N` leaves of the given kinds (0 `Fact`, 1 `After`, 2 `Before`), their
+/// verdicts, times and the clock symbolic. The kinds are concrete (the harness enumerates them):
+/// behind a symbolic `Node` discriminant CBMC cannot see that a leaf never recurses.
+fn check_combinator<const N: usize>(all: bool, kinds: [u8; N]) {
+    let facts: [bool; N] = kani::any();
+    let times: [i128; N] = kani::any();
+    const INDEX: [usize; 2] = [1, 2];
+    let read = |i: usize| {
+        if i == 0 {
+            let of = INDEX[..N].iter().copied();
+            return if all { Node::All(of) } else { Node::Any(of) };
+        }
+        match kinds[i - 1] {
+            0 => Node::Fact(facts[i - 1]),
+            1 => Node::After(times[i - 1]),
+            _ => Node::Before(times[i - 1]),
         }
     };
-    let mut u = Map::new();
-    u.insert("expires".into(), Json::Int(0));
-    let unlock = Json::Obj(u);
-    let now = kani::any::<i64>() as i128;
-    let at_now = sigil_witness::locks::evaluate(&lock, &unlock, "s", "t", Some(now), false);
-    let untimed = sigil_witness::locks::evaluate(&lock, &unlock, "s", "t", None, false);
+    let now: i128 = kani::any();
+    let at_now = eval_tree(0, Some(now), &read);
+    let untimed = eval_tree(0, None, &read);
     assert!(!at_now || untimed);
+    // And the combinator is what it says, over the children's verdicts at each clock.
+    for (clock, got) in [(Some(now), at_now), (None, untimed)] {
+        let mut want = all;
+        for i in 0..N {
+            let v = match kinds[i] {
+                0 => facts[i],
+                1 => clock.is_none_or(|c| c >= times[i]),
+                _ => clock.is_none_or(|c| c < times[i]),
+            };
+            want = if all { want && v } else { want || v };
+        }
+        assert_eq!(got, want);
+    }
+}
+
+/// Every combinator of 0, 1 or 2 leaves (the bound of the lock harness this replaces; a longer
+/// list is the same fold), every kind of each.
+fn check_combinators(all: bool) {
+    check_combinator(all, []);
+    for a in 0..3 {
+        check_combinator(all, [a]);
+        for b in 0..3 {
+            check_combinator(all, [a, b]);
+        }
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn lock_eval_monotone_in_time_all() {
+    check_combinators(true);
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn lock_eval_monotone_in_time_any() {
+    check_combinators(false);
 }
 
 /// The two clock-dependent leaves of the REAL evaluator (`locks::time_after`, `time_before`,
 /// the only code through which `now` reaches a verdict): whatever holds at a clock holds with the
 /// clock ignored, for every i128 time and clock, and with no clock both always hold. Together
-/// with `lock_eval_monotone_*` (whole evaluator, small shapes) and the structural argument that
-/// `all`/`any` are monotone in their children and every other leaf ignores `now`, this is the
-/// monotonicity claim. The structural step is an informal argument, not a proof.
+/// with `lock_eval_monotone_in_time_{all,any}` (the combinators over them) this is the monotonicity
+/// claim.
 #[kani::proof]
 fn time_leaves_are_monotone() {
     let (now, t): (i128, i128) = (kani::any(), kani::any());
@@ -703,4 +696,368 @@ fn parse_unicode_escape_finds_bug_1() {
     input[..3].copy_from_slice(b"\"\\u");
     input[3..3 + len].copy_from_slice(&tail[..len]);
     let _ = sigil_witness::json::parse(&input[..3 + len]);
+}
+
+// ------------------------------------------- log-entry classification and release choice (real)
+//
+// `witness.rs` splits `classify_evidence` into a first pass that runs the checks of every entry
+// (Json and signatures, not proved) and records a `Finding` per entry, and `select_evidence`,
+// which decides what the findings mean. `release_inner` takes the choice among the outcomes of a
+// contested RELEASE from `release_outcome`, and `lone_survivor` its decision from `lone_choice`.
+// These harnesses check those three shipped functions.
+
+use sigil_witness::witness::{
+    lone_choice, release_outcome, select_evidence, EvidenceIndex, Finding, Release,
+};
+
+/// Entries of the classified log. `E` covers every pairwise clause (an entry and the bind, the
+/// release it depends on, plus one more competitor for the unverifiable-release cap); the rule
+/// for an entry depends on the others only through "some bind/release of this tid exists" and the
+/// count of earlier unverifiable releases of it, so longer logs add no new case (an informal
+/// argument, as for `K`).
+const E: usize = 4;
+const TIDS: u8 = 3;
+
+/// `EvidenceIndex` over arrays, in place of the shipped `HashSet`s.
+#[derive(Default)]
+struct ArrayIndex {
+    bound_at: [(i128, u8); E],
+    binds: usize,
+    dead: [bool; TIDS as usize],
+    unverified: [usize; TIDS as usize],
+}
+
+impl EvidenceIndex<u8> for ArrayIndex {
+    fn bind(&mut self, gen: i128, tid: &u8) {
+        self.bound_at[self.binds] = (gen, *tid);
+        self.binds += 1;
+    }
+    fn release(&mut self, tid: &u8) {
+        self.dead[*tid as usize] = true;
+    }
+    fn seal(&mut self, _gen: i128, _tid: &u8) {}
+    fn any_bound(&self) -> bool {
+        self.binds > 0
+    }
+    fn bound(&self, tid: &u8) -> bool {
+        (0..self.binds).any(|i| self.bound_at[i].1 == *tid)
+    }
+    fn bound_at(&self, gen: i128, tid: &u8) -> bool {
+        (0..self.binds).any(|i| self.bound_at[i] == (gen, *tid))
+    }
+    fn dead(&self, tid: &u8) -> bool {
+        self.dead[*tid as usize]
+    }
+    fn take_unverified(&mut self, tid: &u8, max: usize) -> bool {
+        let n = &mut self.unverified[*tid as usize];
+        let take = *n < max;
+        *n += usize::from(take);
+        take
+    }
+}
+
+fn any_finding() -> Finding<u8> {
+    let t: u8 = kani::any();
+    kani::assume(t < TIDS);
+    match kani::any::<u8>() % 6 {
+        0 => Finding::Junk,
+        1 => Finding::Vote {
+            member: kani::any(),
+        },
+        2 => Finding::Bind(any_gen(), t),
+        3 => Finding::Seal(any_gen(), t),
+        4 => Finding::Release(t),
+        _ => Finding::Unverifiable(t),
+    }
+}
+
+/// `select_evidence` is the retention rule of SPEC §5.4 as `classify_evidence` documents it,
+/// entry by entry, whatever the order of the log: binds are kept; a release only of a tid some
+/// bind names; a seal only of a `(gen, tid)` some bind names; votes only in `kept` (ADOPT, a
+/// bound sigil, or a member); an unverifiable release only in `kept`, only of a bound tid with no
+/// verified release, and only the first `max` of each tid. Nothing else is kept.
+///
+/// One harness per log length `N` (0..=`E`): together they cover every log of up to `E` entries,
+/// every entry symbolic (a symbolic length made CBMC run out of memory).
+fn check_select_evidence<const N: usize>() {
+    let mut log = [const { Finding::<u8>::Junk }; N];
+    for f in log.iter_mut() {
+        *f = any_finding();
+    }
+    let voter: bool = kani::any();
+    let max: usize = kani::any();
+    kani::assume(max <= N); // a larger cap caps nothing in N entries, as max = N
+    let out = select_evidence(&log, voter, max, &mut ArrayIndex::default());
+    assert_eq!(out.len(), N);
+    let bound = |t: u8| {
+        log.iter()
+            .any(|f| matches!(f, Finding::Bind(_, x) if *x == t))
+    };
+    for (i, f) in log.iter().enumerate() {
+        let (in_log, only_kept) = match *f {
+            Finding::Junk => (false, false),
+            Finding::Bind(..) => (true, false),
+            Finding::Release(t) => (bound(t), false),
+            Finding::Seal(g, t) => (
+                log.iter()
+                    .any(|f| matches!(f, Finding::Bind(bg, x) if *bg == g && *x == t)),
+                false,
+            ),
+            Finding::Vote { member } => (
+                false,
+                voter || member || log.iter().any(|f| matches!(f, Finding::Bind(..))),
+            ),
+            Finding::Unverifiable(t) => {
+                let dead = log.contains(&Finding::Release(t));
+                let earlier = log[..i].iter().filter(|f| *f == &Finding::Unverifiable(t));
+                (false, bound(t) && !dead && earlier.count() < max)
+            }
+        };
+        assert_eq!(out[i].log, in_log);
+        assert_eq!(out[i].kept, in_log || only_kept);
+    }
+    kani::cover!(out[0].log, "something kept in the log");
+    kani::cover!(out[0].kept && !out[0].log, "something kept outside it");
+}
+
+macro_rules! select_evidence_harnesses {
+    ($($name:ident: $n:literal;)*) => {
+        $(
+            #[kani::proof]
+            #[kani::unwind(6)]
+            fn $name() {
+                check_select_evidence::<$n>();
+            }
+        )*
+    };
+}
+
+select_evidence_harnesses! {
+    select_evidence_is_retention_rule_1: 1;
+    select_evidence_is_retention_rule_2: 2;
+    select_evidence_is_retention_rule_3: 3;
+    select_evidence_is_retention_rule_4: 4;
+}
+
+/// `lone_choice` is exactly TLA+ `LoneLocal` over the classified evidence: it takes binding `i`
+/// iff `i` is the only bind whose tid is not dead, it is the record's candidate, every other bind
+/// is below it (or at its generation when a seal settles that), and no own vote is above it.
+#[kani::proof]
+#[kani::unwind(5)]
+fn lone_choice_is_lone_local() {
+    let mut binds = [(0i128, 0u8); K];
+    for b in binds.iter_mut() {
+        *b = (any_gen(), kani::any());
+        kani::assume(b.1 < TIDS);
+    }
+    let n = any_len();
+    // `binds` holds each (gen, tid) once (it is a map).
+    for i in 0..n {
+        for j in 0..i {
+            kani::assume(binds[i] != binds[j]);
+        }
+    }
+    let dead: [bool; TIDS as usize] = kani::any();
+    let sealed: bool = kani::any(); // a seal of (candidate gen, candidate tid)
+    let candidate: (i128, u8) = (any_gen(), kani::any());
+    let mut own = [None::<i128>; K];
+    for x in own.iter_mut() {
+        if kani::any() {
+            *x = Some(any_gen());
+        }
+    }
+    let m = any_len();
+    let got = lone_choice(
+        binds[..n].iter().map(|(g, t)| (*g, t)),
+        |t: &u8| dead[*t as usize],
+        |g, t: &u8| sealed && (g, *t) == candidate,
+        (candidate.0, &candidate.1),
+        own[..m].iter().copied(),
+    );
+    let binds = &binds[..n];
+    let ok = |i: usize| {
+        let (g, t) = binds[i];
+        !dead[t as usize]
+            && (0..n).all(|j| j == i || dead[binds[j].1 as usize])
+            && (g, t) == candidate
+            && binds
+                .iter()
+                .all(|&(g2, t2)| (g2, t2) == (g, t) || g2 < g || (sealed && g2 == g))
+            && own[..m].iter().all(|v| matches!(v, Some(vg) if *vg <= g))
+    };
+    match got {
+        Some(i) => assert!(i < n && ok(i)),
+        None => assert!((0..n).all(|i| !ok(i))),
+    }
+    kani::cover!(
+        got.is_some() && n > 1,
+        "a lone survivor among dead bindings"
+    );
+}
+
+/// The choice `release_inner` makes for a contested record: the seal's candidate if there is one
+/// (TLA+ `ResolveContested`; the lone survivor is then not even looked for), else the lone
+/// survivor (`LoneSurvivor`), else unbound past every killed candidate and own vote if nothing is
+/// left (the last `ReleaseCand`), else still contested past the killed ones (`ReleaseCand`).
+#[kani::proof]
+#[kani::unwind(5)]
+fn release_outcome_chooses() {
+    let gen = any_gen();
+    let (killed, n) = any_gens();
+    let (own, m) = any_gens();
+    let sealed: Option<u8> = kani::any();
+    let lone: Option<u8> = kani::any();
+    let none_left: bool = kani::any();
+    let mut asked = false;
+    let got = release_outcome(
+        gen,
+        killed[..n].iter().copied(),
+        sealed,
+        || {
+            asked = true;
+            lone
+        },
+        none_left,
+        own[..m].iter().copied(),
+    );
+    assert_eq!(asked, sealed.is_none());
+    let after = after_kills(gen, killed[..n].iter().copied());
+    match (sealed, lone) {
+        (Some(c), _) => assert_eq!(got, Release::Sealed(c)),
+        (None, Some(c)) => assert_eq!(got, Release::Lone(c)),
+        (None, None) if none_left => {
+            let Release::Unbound(g) = got else {
+                panic!("nothing left, yet not unbound")
+            };
+            assert!(g >= after && own[..m].iter().all(|&o| o < g));
+            assert_eq!(g, skip_own_votes(after, own[..m].iter().copied()));
+        }
+        (None, None) => assert_eq!(got, Release::Contested(after)),
+    }
+}
+
+// ------------------------------------------------------------- late bind (SPEC §5.1 step 4a, real)
+
+/// Drop stub: skip destructors (memory is leaked). No type here has a `Drop` with any effect but
+/// freeing memory, so no property that does not speak about memory can change; CBMC otherwise
+/// unrolls `Json`'s recursive drop glue exponentially.
+unsafe fn leak_in_place<T: ?Sized>(_p: *mut T) {}
+
+/// `witness::seal_names`, the field comparison of `Witness::sealed_for`, is true iff the seal
+/// has all five fields and each equals what was asked: so `spend_body` can set `sealed` (bind on
+/// an expired authorisation) only for a seal of exactly that constellation, version, sigil,
+/// generation and tid. Strings are one symbolic ASCII letter (only equality is used), the
+/// integers any i128; each field is independently absent. That `verify_seal` accepts only a
+/// quorum's signatures is not part of this (tests, golden vectors, fuzzing).
+#[kani::proof]
+#[kani::unwind(15)]
+#[kani::stub(std::ptr::drop_in_place, leak_in_place)]
+fn seal_names_only_the_exact_binding() {
+    let letter = || {
+        let c: u8 = kani::any();
+        kani::assume(c >= b'a' && c <= b'z');
+        String::from(c as char)
+    };
+    let (cid, sigil, tid) = (letter(), letter(), letter());
+    let (version, gen): (i128, i128) = (kani::any(), kani::any());
+    let claim_str = [letter(), letter(), letter()];
+    let claim_int: [i128; 2] = kani::any();
+    let present: [bool; 5] = kani::any();
+    // In key order (collect sorts; sorted input keeps CBMC's copies trivial). An absent field is
+    // one under another key.
+    let fields = [
+        ("constellation", Json::Str(claim_str[0].clone())),
+        ("gen", Json::Int(claim_int[1])),
+        ("sigil", Json::Str(claim_str[1].clone())),
+        ("tid", Json::Str(claim_str[2].clone())),
+        ("version", Json::Int(claim_int[0])),
+    ];
+    let mut i = 0;
+    let seal = Json::Obj(
+        fields
+            .into_iter()
+            .map(|(k, v)| {
+                let v = if present[i] { v } else { Json::Null };
+                i += 1;
+                (k.to_string(), v)
+            })
+            .collect(),
+    );
+    let got = sigil_witness::witness::seal_names(&seal, &cid, version, &sigil, gen, &tid);
+    let want = present == [true; 5]
+        && claim_str[0] == cid
+        && claim_int[0] == version
+        && claim_str[1] == sigil
+        && claim_int[1] == gen
+        && claim_str[2] == tid;
+    assert_eq!(got, want);
+    kani::cover!(got, "a matching seal");
+    kani::cover!(
+        !got && present == [true; 5],
+        "a complete seal of something else"
+    );
+}
+
+fn any_small_tid() -> u8 {
+    let t: u8 = kani::any();
+    kani::assume(t < TIDS);
+    t
+}
+
+// ------------------------------------- STATUS: what a member reports and with what evidence (real)
+//
+// The assumptions of `formal/SigilWalletProofs.tla` about honest members (`Faithful`) rest on
+// what STATUS answers. `status_auths` selects the transitions with `witness::status_reported` and
+// their evidence with `witness::match_evidence`. These harnesses check the evidence matching for
+// any record content up to the bounds. The selection (`status_reported`) ran CBMC out of memory
+// in every formulation tried (a `Vec` of symbolic length), so it is checked exhaustively
+// instead (tests/status_reported_exhaustive.rs); tests/wallet_assumptions.rs checks the whole
+// reply of the real witness on every reachable state of the bounded world.
+
+use sigil_witness::witness::match_evidence;
+
+/// `match_evidence` gives each entry of `wanted` the evidence of the first bind of exactly it
+/// (F2: never another transition's), and gives one to every wanted transition with a bind among
+/// the first `max_scan` (F3: evidence is lacking only if the log has none there), up to `max`.
+/// Bounds: `W` = 1 or 2 wanted (distinct; none wanted is nothing to say), 3 binds (an unreadable
+/// one does nothing but take a place in the scan, so these include shorter logs), `max_scan` and
+/// `max` any.
+fn check_status_evidence_matching<const W: usize>() {
+    let keys: [(i128, u8); W] = std::array::from_fn(|_| (any_gen(), any_small_tid()));
+    kani::assume(W < 2 || keys[0] != keys[W - 1]); // `status_reported` lists each once
+    let wanted: [(i128, &u8); W] = std::array::from_fn(|i| (keys[i].0, &keys[i].1));
+    // The evidence of bind `i` is `i`.
+    let binds: [Option<((i128, u8), usize)>; 3] =
+        std::array::from_fn(|i| kani::any::<bool>().then(|| ((any_gen(), any_small_tid()), i)));
+    let max_scan: usize = kani::any();
+    let max: usize = kani::any();
+    let got = match_evidence::<u8, u8, usize>(&wanted, binds.iter().copied(), max_scan, max);
+    let first = |i: usize| {
+        binds[..3.min(max_scan)]
+            .iter()
+            .position(|b| matches!(b, Some((k, _)) if *k == keys[i]))
+    };
+    let mut expected = 0;
+    for i in 0..W {
+        if let Some(b) = first(i) {
+            if expected < max {
+                assert!(got.len() > expected && got[expected] == (i, b));
+                expected += 1;
+            }
+        }
+    }
+    assert_eq!(got.len(), expected);
+    kani::cover!(got.len() == W, "evidence for every wanted transition");
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn status_evidence_is_of_what_it_names_1() {
+    check_status_evidence_matching::<1>();
+}
+
+#[kani::proof]
+#[kani::unwind(5)]
+fn status_evidence_is_of_what_it_names_2() {
+    check_status_evidence_matching::<2>();
 }
