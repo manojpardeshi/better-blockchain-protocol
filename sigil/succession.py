@@ -12,8 +12,11 @@ standby members' mirror logs, so they inherit every binding behind every vote
 the old version ever cast, even if that version was only partitioned and comes
 back.
 
-Safety needs no clock: the dead-man period only decides when an honest standby
-member is willing to sign without the version's cooperation.
+Safety against a second seal needs no clock: the dead-man period only decides when
+an honest standby member is willing to sign without the version's cooperation. One
+clock check is there for the owner: a standby member stores a new binding only while
+its authorisation is live, or on a seal of it (``mirror_bind``), so a payment the
+owner released as failed does not come back.
 
 With a ``store`` every state change is durable before the member answers, and a
 restarted member reloads it. A restart also starts a new observation window, so a
@@ -39,7 +42,7 @@ from .model import ack_payload, transition_id
 from .proofs import proves_dead, verify_heartbeat
 from .store import WitnessStore, charter_entries, restore_charters
 from .witness import (MAX_AUTH_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
-                      Rejected, _bind_key, _encoding, _too_big, authorises, classify_evidence)
+                      Rejected, _bind_key, _encoding, _too_big, authorises, classify_evidence, seals_binding)
 
 # Distinct transitions a member mirrors per (sigil, generation). An honest owner binds
 # one transition per generation, and re-pledges another only after the first expired
@@ -259,8 +262,15 @@ class Standby:
         """MIRROR: store an owner-authorised binding and answer a signed mirror ack.
 
         ``req`` is a SPEND request (``sigil, header, home, lock, salt, unlock``)
-        plus the ``version`` it is for. The ack attests that the binding is in our
-        mirror log, durably, before it leaves.
+        plus the ``version`` it is for, and optionally ``seal``. The ack attests that
+        the binding is in our mirror log, durably, before it leaves.
+
+        A binding we do not hold yet is stored only while its authorisation is live by
+        our clock, or on a seal of exactly this binding by the version we stand by for
+        (the evidence of SPEC §5.1 step 4a). Without this, anyone holding an expired
+        authorisation that no one had seen could push it to us after its owner released
+        the pledge (SPEC §4 rule 3), and a successor would adopt it and seal it. A
+        binding we hold is acknowledged again whatever the time.
         """
         self._active()
         if not isinstance(req, dict):
@@ -282,6 +292,11 @@ class Standby:
                 raise Rejected("generation limit reached for this sigil")
             if self._tids.get((sigil, gen), 0) >= MAX_MIRROR_TIDS:
                 raise Rejected("too many transitions mirrored at this generation")
+            # The clock is read in the same critical section that stores (as every call is,
+            # server.py), so a STATUS answered before never misses a binding stored after.
+            if (int(self.clock()) > auth["unlock"]["expires"]
+                    and not seals_binding(req.get("seal"), self.registry, self.cid, self.version, sigil, gen, tid)):
+                raise Rejected("authorisation expired")
             log = self.mirror.get(sigil, []) + [{"kind": "bind", "gen": gen, "auth": auth}]
             self._persist(("mirror", f"{self.version}|{sigil}", log))  # durable before the ack leaves
             self.mirror[sigil] = log

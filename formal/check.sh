@@ -207,7 +207,9 @@ else
              MC_lrot_thin_mutant.cfg MC_lrot_noguard_mutant.cfg MC_lrot_anytid_mutant.cfg
              MC_lrot_newer_mutant.cfg MC_lrot_stale_mutant.cfg
              MC_lrot_witness_late.cfg MC_lrot_witness_rotation.cfg MC_lrot_witness_standby.cfg
-             MC_lrot_witness_release.cfg MC_lrot_witness_replay.cfg
+             MC_lrot_witness_release.cfg
+             MC_lrot_replay.cfg MC_lrot_mirror_mutant.cfg MC_lrot_mirror_thin_mutant.cfg
+             MC_lrot_witness_expired.cfg MC_lrot_witness_mirror.cfg
              MC_deep.cfg MC_deep_mutant.cfg
              MC_wallet.cfg MC_wallet_live.cfg MC_wallet_code.cfg
              MC_wallet_gen_mutant.cfg MC_wallet_pending_mutant.cfg MC_wallet_abort_mutant.cfg

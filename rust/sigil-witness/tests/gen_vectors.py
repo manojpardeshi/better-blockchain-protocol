@@ -1453,6 +1453,37 @@ def succession_script():
     step("w0", "gossip", {"charters": {X: chain0 + [{"body": nxt, "sigs": {k.pk: sign_charter(k, nxt) for k in ws}}]}})
     step("w0", "gossip", {"charters": {X: chain1}})
     step("w0", "charters")
+
+    # ---- MIRROR and expiry (SPEC 5.5): a new binding only while live, or on a seal of exactly it
+    def dated(h, sigil, p, expires):
+        u = locks.empty_unlock(expires)
+        u["sigs"][owner.pk] = locks.sign_unlock(owner, sigil, model.transition_id(h), expires)
+        return {"sigil": sigil, "header": h, "home": X, "lock": p["lock"], "salt": p["salt"], "unlock": u,
+                "version": 1}
+
+    def seal_by(keys, h, sigil, gen=0, version=1, **kw):
+        out = []
+        for k in keys:
+            v = {"constellation": X, "version": version, "witness": k.pk, "sigil": sigil, "gen": gen,
+                 "tid": model.transition_id(h), "time": 5} | kw
+            v["sig"] = k.sign("vote", model.vote_payload(v))
+            out.append(v)
+        return model.seal_from_votes(out)
+
+    pE, sE = mk("h1")
+    E1, E2 = hdr([(sE, 0)], "h1"), hdr([(sE, 0)], "h2")
+    step("c0", "mirror", dated(E1, sE, pE, t[0] + 1))              # its last second
+    old = dated(E2, sE, pE, t[0] - 100)
+    step("c0", "mirror", old)
+    good = seal_by(new[:3], E2, sE)
+    for bad in (7, {}, seal_by(new[:2], E2, sE), seal_by(new[:1] * 3, E2, sE), seal_by(ws[:3], E2, sE),
+                seal_by(new[:3], E1, sE), seal_by(new[:3], E2, sE, gen=1), seal_by(new[:3], E2, sE, version=0),
+                dict(good, constellation="x"), dict(good, version=True), dict(good, pad="x" * (64 << 10))):
+        step("c0", "mirror", dict(old, seal=bad))
+    step("c0", "status", sE)
+    step("c0", "mirror", dict(old, seal=good))
+    step("c0", "mirror", old)                                       # stored: acked again, however late
+    step("c0", "status", sE, 0)
     return sc.done(registries={"v0": {X: chain0}, "v1": {X: chain1}}, cid=X)
 
 

@@ -9,8 +9,11 @@
 //! member signs the next charter and *fences*: it never stores anything for that version again.
 //! The new version's members ADOPT from the signing standby members' mirror logs, so they
 //! inherit every binding behind every vote the old version ever cast, even if that version was
-//! only partitioned and comes back. Safety needs no clock: the dead-man period only decides when
-//! an honest standby member is willing to sign without the version's cooperation.
+//! only partitioned and comes back. Safety against a second seal needs no clock: the dead-man
+//! period only decides when an honest standby member is willing to sign without the version's
+//! cooperation. One clock check is there for the owner: a new binding is stored only while its
+//! authorisation is live, or on a seal of it ([`Standby::mirror_bind`]), so a payment the owner
+//! released as failed does not come back.
 //!
 //! Every state change is submitted to the store before the call returns, and the caller waits
 //! for it to be durable before it answers (as for the witness). A restart starts a new
@@ -34,12 +37,12 @@ use crate::crypto::{verify, KeyPair};
 use crate::gossip::{check_message, CowRegistry, GossipStore};
 use crate::json::{obj, Json};
 use crate::model::{ack_payload, transition_id};
-use crate::proofs::{proves_dead, verify_heartbeat};
+use crate::proofs::{proves_dead, verify_heartbeat, verify_seal};
 use crate::store::{charter_entries, charter_entry, restore_charters, Entry, Loaded, Store};
 use crate::witness::checkpoint_for;
 use crate::witness::{
     authorises, bind_key, classify_evidence, Clock, Error, Outcome, MAX_AUTH_BYTES, MAX_GEN,
-    MAX_PROOF_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
+    MAX_PROOF_BYTES, MAX_SEAL_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
 };
 
 /// Distinct transitions a member mirrors per (sigil, generation) (`succession.MAX_MIRROR_TIDS`).
@@ -449,9 +452,40 @@ impl Standby {
         Ok(m)
     }
 
+    /// Does `req.seal` show `(sigil, gen, tid)` sealed by a quorum of `(cid, version)`
+    /// (`sigil.witness.seals_binding`)? The evidence of SPEC §5.1 step 4a: a plain valid seal (no
+    /// vote is discounted), of this constellation and version, for exactly this binding.
+    fn seals_binding(
+        &self,
+        req: &Json,
+        cid: &str,
+        version: i128,
+        sigil: &str,
+        gen: i128,
+        tid: &str,
+    ) -> bool {
+        let Some(seal) = req.get("seal").filter(|s| matches!(s, Json::Obj(_))) else {
+            return false;
+        };
+        seal.canonical().len() <= MAX_SEAL_BYTES
+            && seal.get("constellation").and_then(Json::as_str) == Some(cid)
+            && seal.get("version").and_then(Json::as_int) == Some(version)
+            && seal.get("sigil").and_then(Json::as_str) == Some(sigil)
+            && seal.get("gen").and_then(Json::as_int) == Some(gen)
+            && seal.get("tid").and_then(Json::as_str) == Some(tid)
+            && verify_seal(seal, &self.registry(), &HashSet::new(), self.batch_verify)
+    }
+
     /// MIRROR: store an owner-authorised binding and answer a signed mirror ack. `req` is a SPEND
-    /// request (`sigil, header, home, lock, salt, unlock`) plus the `version` it is for. The ack
-    /// attests that the binding is in our mirror log, durably, before it leaves.
+    /// request (`sigil, header, home, lock, salt, unlock`) plus the `version` it is for, and
+    /// optionally `seal`. The ack attests that the binding is in our mirror log, durably, before
+    /// it leaves.
+    ///
+    /// A binding we do not hold yet is stored only while its authorisation is live by our clock,
+    /// or on a seal of exactly this binding by the version we stand by for: otherwise anyone
+    /// holding an expired authorisation nobody had seen could push it to us after its owner
+    /// released the pledge (SPEC §4 rule 3), and a successor would adopt and seal it. A binding
+    /// we hold is acknowledged again whatever the time.
     pub fn mirror_bind(&self, req: &Json) -> Outcome {
         let r = self.mirror_inner(req);
         (r, self.store.last_submitted())
@@ -482,6 +516,15 @@ impl Standby {
             .as_str()
             .expect("authorised sigil is a string")
             .to_string();
+        let expires = auth
+            .get("unlock")
+            .and_then(|u| u.get("expires"))
+            .and_then(Json::as_int)
+            .expect("authorised unlock has an integer expiry");
+        // The seal's signatures are checked outside the lock too, and only for an authorisation
+        // that has expired or expires within this second (a later clock then refuses: retry).
+        let sealed =
+            (self.clock)() >= expires && self.seals_binding(req, &cid, version, &sigil, gen, &tid);
         let mut st = self.state.lock().expect("state lock");
         if Self::active(&st)? != (cid.clone(), version) {
             return rejected("not standing by for this constellation version"); // moved on since we looked
@@ -493,6 +536,11 @@ impl Standby {
             }
             if st.tids.get(&(sigil.clone(), gen)).copied().unwrap_or(0) >= MAX_MIRROR_TIDS {
                 return rejected("too many transitions mirrored at this generation");
+            }
+            // The clock is read under the lock that stores, so a STATUS answered before never
+            // misses a binding stored after.
+            if (self.clock)() > expires && !sealed {
+                return rejected("authorisation expired");
             }
             let mut log = st.mirror.get(&sigil).cloned().unwrap_or_default();
             log.push(obj([

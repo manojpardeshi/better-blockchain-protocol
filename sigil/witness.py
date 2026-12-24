@@ -125,6 +125,21 @@ def authorises(sigil: str, auth: dict) -> tuple[int, str] | None:
         return None
 
 
+def seals_binding(seal, registry, cid: str, version: int, sigil: str, gen: int, tid: str) -> bool:
+    """Is ``seal`` the evidence that lets an expired authorisation still be bound (SPEC §5.1 step 4a; a
+    standby member's MIRROR asks the same, §5.5)? A plain valid seal (§3.6, no vote is discounted: Lemma 1
+    counts every vote), of this constellation and this version, for exactly this binding. A malformed,
+    oversized or foreign seal is no evidence."""
+    if not isinstance(seal, dict) or _too_big(seal, MAX_SEAL_BYTES) is not False:
+        return False
+    try:
+        return (seal.get("constellation") == cid and _is_int(seal.get("version")) and seal["version"] == version
+                and seal.get("sigil") == sigil and _is_int(seal.get("gen")) and seal["gen"] == gen
+                and seal.get("tid") == tid and verify_seal(seal, registry))
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return False
+
+
 def _bind_key(sigil: str, entry) -> tuple | None:
     """The ``(gen, tid)`` a ``bind`` log entry binds, read from its own authorisation (never from
     the entry's ``gen`` key, which ADOPT keeps as it received it), or None. Entries in a log were
@@ -402,20 +417,8 @@ class Witness:
 
     def _sealed_for(self, req: dict, sigil: str, gen: int, tid: str) -> bool:
         """Does ``req.seal`` show ``(sigil, gen, tid)`` sealed by a quorum of *our* charter version?
-
-        The evidence of a late bind (SPEC §5.1 step 4a): a plain valid seal (§3.6, no vote is
-        discounted: Lemma 1 counts every vote), of this constellation and this version, for exactly
-        the transition being bound. A malformed, oversized or foreign seal is no evidence."""
-        seal = req.get("seal")
-        if not isinstance(seal, dict) or _too_big(seal, MAX_SEAL_BYTES) is not False:
-            return False
-        try:
-            return (seal.get("constellation") == self.cid and _is_int(seal.get("version"))
-                    and seal["version"] == self.version and seal.get("sigil") == sigil
-                    and _is_int(seal.get("gen")) and seal["gen"] == gen and seal.get("tid") == tid
-                    and verify_seal(seal, self.registry))
-        except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
-            return False
+        The evidence of a late bind (SPEC §5.1 step 4a), see ``seals_binding``."""
+        return seals_binding(req.get("seal"), self.registry, self.cid, self.version, sigil, gen, tid)
 
     def _spend(self, req: dict, burn: list) -> dict:
         sigil = req.get("sigil")

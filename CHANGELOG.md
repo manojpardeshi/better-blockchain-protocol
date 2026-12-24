@@ -7,18 +7,23 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 - **Formal: the late bind is machine-checked together with rotation and succession** (docs/VERIFICATION.md §1e). New
-  `formal/SigilLateRotProofs.tla` (TLAPS, 430 obligations, all sizes): a run with expiry, the late bind and the release
+  `formal/SigilLateRotProofs.tla` (TLAPS, 468 obligations, all sizes): a run with expiry, the late bind and the release
   of pledges is a run of the succession proof's machine, so its theorems hold; a pledge released in a version is never
   held or sealed by that version; a member of a later version already holds what an earlier one sealed. New
   `formal/SigilLateRot.tla` with `MC_lrot*.cfg` (TLC, with mutants and reachability probes). The proof and most instances
   are part of the default `formal/check.sh` run.
 
-### Known issues
-- **A released pledge can be revived across a succession without any faulty member.** A standby member stores an
-  *expired* authorisation sent as a MIRROR; if the home is then succeeded, the new members adopt the binding and can seal
-  a payment the wallet had concluded dead (not a double spend). Found by `MC_lrot_witness_replay.cfg`; not fixed here.
-
 ### Fixed
+- **A released pledge can no longer be revived across a succession (SPEC §5.5, MIRROR).** A standby member stored an
+  *expired* authorisation that nobody had seen; if the home was then succeeded, the new members adopted it and could seal
+  a payment the wallet had released as failed, with no faulty member (no double spend). Python and Rust both did this.
+  Now MIRROR stores a binding it does not hold only while its authorisation is live by the member's clock, or on a seal
+  of exactly that binding by its own version (the evidence of the late bind; the wallet passes `seal` on to MIRROR).
+  Bindings already mirrored are acknowledged as before; STANDBY, SUCCEED and ADOPT are unchanged. **Wire:** one optional
+  MIRROR request key, additive; see WIRE.md "MIRROR expiry: mixed builds" (the protection needs upgraded standby
+  members). Formal: `MC_lrot_replay` holds, the old rule is the mutant `MC_lrot_mirror_mutant`, and
+  `SigilLateRotProofs.tla` (now 468 obligations) proves `LateReleaseNoReplay`. SPEC §5.1 step 4a point 3 now says what
+  is proved where.
 - **A validly sealed payment is no longer undeliverable for good when its seal needed a convicted member's vote (SPEC §5.1 step 4a, "late bind").**
   A seal formed with exactly a quorum, one vote of it from a member later convicted of equivocation, lost its quorum for a holder that
   discounts the convict (SPEC §3.6); the members that never bound the transition could not bind it once the owner's authorisation had
