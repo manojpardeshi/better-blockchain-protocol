@@ -301,8 +301,12 @@ other transition has at most f honest holders, so none is sealed), `GuardNoLive`
 that holds another transition holds one the wallet released), and `UnpledgeSound` (a released transition is
 never sealed, ever after, in the machine of the module). With ADOPT of a released binding (`SpecRot`: a
 rotation or succession handing a binding to any honest members, SPEC §5.4) the two guard theorems still hold in
-every reachable state, because they depend on the count, not on the charter. 324 obligations, all proved
-(Zenon, Z3, Isabelle backends; about 15 s). CI job `wallet-proof` (`SIGIL_WALLET_PROOF=1 formal/check.sh`).
+every reachable state, because they depend on the count, not on the charter. 354 obligations, all proved
+(Zenon, Z3, Isabelle backends; about 20 s). The machine includes the **late bind** of SPEC §5.1 step 4a (`LateBind`: an honest
+member with no holding binds an expired authorisation when a seal of it exists, `LateOK(u) == Sealed(u)`); the invariant
+`Inv` (a released transition has no honest holder) is preserved because a sealed transition has more than f honest
+holders (`FewHoldersNotSealed`), so it was never released. The two mutants `MC_walletp_late_byz_mutant` (a Byzantine vote
+is evidence) and `MC_walletp_late_any_mutant` (none) break `Inv` and TLC refutes them. CI job `wallet-proof` (`SIGIL_WALLET_PROOF=1 formal/check.sh`).
 
 *Assumptions, stated in the module as `Faithful`* (the proof says what it needs): F1 an honest member that answers
 reports every transition it holds; F2 an honest member's evidence is never invalid; F3 an honest member's report
@@ -357,8 +361,13 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_ckpt_settlerewind_mutant` | `MC_ckpt.tla` | SETTLE on a complete transition without the binding the record holds (finding 2) | as `MC_ckpt` | **violated (expected)**: `SettledHeld` | depth 5 |
 | `MC_ckpt_settleforeign_mutant` | `MC_ckpt.tla` | the record's binding, but a forged foreign seal makes a dead Tb look complete (finding 3) | kill-switch instance | **violated (expected)**: `StatusSound` | depth 4 |
 | `MC_ckpt_witness`, `MC_ckpt_witness2` | `MC_ckpt.tla` | non-vacuity: a checkpointed record reaches version 2; and v2 still seals transitions meanwhile | as `MC_ckpt` (+ Ty) | **violated (expected)** | — |
-| `MC_expiry` | `SigilExpiry.tla` | **owner-signed expiry** + the wallet unpledge rule: with drifting clocks and arbitrarily delayed requests, once the wallet drops a pledge the tid can never be sealed | n=4 q=3, skew 1, `max_skew` 2, time 0..7 | hold | 113,030 |
+| `MC_expiry` | `SigilExpiry.tla` | **owner-signed expiry** + the wallet unpledge rule: with drifting clocks and arbitrarily delayed requests, once the wallet drops a pledge the tid can never be sealed; **with the late bind of SPEC §5.1 step 4a** (`LateQ` = q votes of evidence) | n=4 q=3, skew 1, `max_skew` 2, time 0..7 | hold | 152,999 (113,030 before the late bind) |
 | `MC_expiry_mutant`, `MC_expiry_skew_mutant` | `SigilExpiry.tla` | witness ignores expiry / wallet margin `max_skew < 2·skew` | same | **violated (expected)** | — |
+| `MC_expiry_late_mutant` | `SigilExpiry.tla` | late bind on one vote (`LateQ = 1`: a Byzantine vote is evidence) | same | **violated (expected)**: the wallet drops the pledge, the Byzantine member votes, an honest witness binds | — |
+| `MC_late`, `MC_late_big`, `MC_late_fplus1` | `SigilLate.tla` (`MC_late.tla`) | **late bind** (SPEC §5.1 step 4a) with the authorisation's life explicit: every `Sigil.tla` invariant (`Safety`, `HonestNoEquivocation`, `OneSealPerGen`, `DeathProofsSound`) plus `ReleasedFree` (a transition released by expiry has no honest holder, ever) and `ReleasedNotSealed`; `_fplus1` shows f+1 votes of evidence is sound as well | n=4 q=3, 1 coin with 3 rival transitions (`MC_late`, `_fplus1`); 2 coins, a two-input transition and a next-generation one (`_big`); eager Byz | hold | 433 / 3,049 / 433 |
+| `MC_late_thin_mutant`, `MC_late_noguard_mutant`, `MC_late_anytid_mutant` | `SigilLate.tla` | evidence of one (Byzantine) vote / none / a seal of another transition | same | **violated (expected)**: `ReleasedFree` | — |
+| `MC_late_nolate` | `SigilLate.tla` | without late bind (the protocol before) a seal short for a holder that discounts the convicted member, authorisation expired, is **never repaired** (`NotRepaired`) | same, `Convicted = {z1}` | hold | 433 |
+| `MC_late_witness`, `MC_late_witness_stuck` | `SigilLate.tla` | probes: with the rule the stuck state is escapable (`NotRepaired` violated); the stuck state is reachable at all (`NotStuck` violated) | same | **violated (expected)** | — |
 | `MC_deep` | `SigilDeep.tla` | **deep confirmation** (SPEC §9): `f+1` current-charter confirmations ⇒ the binding is real, against a retired-key forgery; and the true binding is always confirmable | current n=4 f=1, threshold 2 | hold | 4 |
 | `MC_deep_mutant` | `SigilDeep.tla` | threshold `f` instead of `f+1` | same | **violated (expected)** | — |
 | `MC_wallet` | `SigilWallet.tla` | **the wallet state machine** composed with the witness protocol, with the proposed wallet fixes (§4b): (a) `NoSelfEquiv`, (b) `UnpledgeSound`/`AbortSound`, (c) `PaidIsComplete`/`HeldIsTracked`, (d) `OneComplete`, under delayed requests, seal failures, wallet crashes/restarts, a swap counter-party and a Byzantine witness | n=4 q=3 (1 Byz), 3 tids (1 swap), gens 0..1, TTL 2, time 0..5 + FOREVER | hold | 16,784 |
@@ -1421,6 +1430,89 @@ What this does not show: a refund from a dishonest or dead desk (impossible); th
 for one `purchase_id` beyond the per-purchase lock (the sweep is single-threaded, as the existing desk sweeps are); chaos runs with refunds (the chaos stamps mode does not call
 `refund-stamps`).
 
+### 4f. Late bind on the evidence of a seal: the chaos residual closed (SPEC §5.1 step 4a)
+
+**The weakness.** A seal with exactly a quorum, one vote of it from a member later convicted of equivocation, loses its quorum
+for a holder that discounts the convict (SPEC §3.6, `InvalidDossier: seal lacks a quorum of valid votes`). The honest members
+that never saw the request could not bind it once the owner's authorisation had expired (§5.1 step 4), so neither the payee's
+`reinforce_seals` nor the payer's `top_up_seals` could repair it: value validly sealed was undeliverable for good (chaos class
+`known:seal-short-by-conviction`; every chaos mode; 41 entries in the 410 plain runs of "Chaos round 3").
+
+**Candidates, evaluated.** *A, late votes for a bound transition, with evidence (chosen, in the form "an unbound member binds
+on a seal of exactly this binding").* A re-vote of an *existing* binding after the expiry was always allowed; what was missing
+is a member that holds nothing. *B, count the convict's vote for this seal* (rejected): Lemma 1 would still hold (two seals
+overlap in at least *f* + 1 members, one honest, whatever is counted), so it is sound under at most *f* faulty members, but it
+gives up what the discount is for: when the bound is exceeded (a home with *f* + 1 faulty members double-seals), the proofs of
+equivocation that the double seal itself creates invalidate both seals at every holder that learns them. A rule that counts the
+convicts' votes only when "the proof does not show a vote at this generation" is no better: the proof is about another
+generation, and an undiscovered second vote is exactly the case. *C, rotate the convict out and re-seal* (rejected as the
+fix): it needs the home to rotate (a bonded home cannot, a bond names its members), the authority's quorum, and it repairs
+only after the fact; it still works where it is available, and the new members adopt the binding. *D, collect more than a
+bare quorum before treating a payment as sent* (kept, `top_up_seals`): necessary at best, not sufficient (the member may be away
+for longer than the authorisation). *E, the payer re-authorises the same transition with a later `expires`* (rule 1 allows it;
+not chosen): it works only while the payer is online and holds the keys, and the payee cannot ask it to.
+
+**What it is.** SPEC §5.1 step 4a: a SPEND request may carry `seal`; a member with no binding for the sigil binds, and votes for,
+exactly the transition that a valid seal of its own constellation and version (at least *q* distinct members, no one discounted)
+shows sealed at that input, whatever `unlock.expires` says. `Wallet.reinforce_seals` (which `receive` runs) sends the seal it
+is replacing as that evidence.
+
+**Safety argument and what backs each step.**
+
+| Step | Claim | Backed by |
+|---|---|---|
+| 1 | Lemmas 1 and 2 and the theorem do not depend on expiry: they use only "an honest witness votes at most once per `(s, g)` and leaves a binding only by a death proof". | The models `Sigil.tla`, `SigilProofs.tla` (TLAPS), `SigilRotProofs.tla`, `SigilSuccProofs.tla` let an honest witness receive any authorised spend at any time: the late bind is one of their `Spend` steps with an extra guard. Argument; `SigilLate.tla` (TLC, `MC_late`, `MC_late_big`) re-checks the `Sigil.tla` invariants with the authorisation's life explicit. |
+| 2 | A late bind adds a vote for the one transition with a seal, never for a rival. | Lemma 1. Tests: `test_late_bind` (a second transition cannot use the first's seal; fresh authorisations of a rival give it fewer than *q* votes). |
+| 3 | Rule 3's pledge release still holds: a transition released by expiry has no honest holder and is never sealed, ever after. | **TLAPS**: `SigilWalletProofs.tla`, 354 obligations, `LateBind` added to the machine, `Inv` preserved for every *n*, *f*, also with ADOPT (`SpecRot`); **TLC**: `SigilLate.tla` (`ReleasedFree`, `ReleasedNotSealed`), `SigilExpiry.tla` with drifting clocks (`WalletClaim`, 152,999 states), `SigilWallet.tla` (`MC_wallet*` still hold). |
+| 4 | The guard is tight: each clause is needed. | TLC mutants refuted: evidence of one Byzantine vote (`MC_late_thin_mutant`, `MC_expiry_late_mutant`, `MC_walletp_late_byz_mutant`), none (`MC_late_noguard_mutant`, `MC_walletp_late_any_mutant`), a seal of another transition (`MC_late_anytid_mutant`). *f* + 1 votes is sound too (`MC_late_fplus1`); *q* is the rule because it means "complete at this input". The seal's own fields (home, version, sigil, generation, tid) are tested one by one (`test_late_bind`, `late_bind.rs`, the vectors). |
+| 5 | The stuck state exists and is escapable only with the rule. | TLC probes: `MC_late_witness_stuck` (reachable), `MC_late_nolate` (never repaired without the rule), `MC_late_witness` (repaired with it); real code: `test_undelivered_class` (the construction of the chaos entries, red on the old code, green now), `test_late_bind_daemons` (mixed home, real daemons). |
+| 6 | Python and Rust agree byte for byte. | `vectors.json` `witness` script (21 late-bind steps replayed by `vectors.rs`), `late_bind.rs`, the daemons test with either implementation the member that was away. |
+| 7 | The Rust state machine still refines the TLA+ one. | Proofs crate: `model_rust::spend_core` takes `sealed`; the Kani harness `spend_refines_tla_and_preserves_invariant` has it free; the breadth-first refinement search has a sealed expired SPEND in its alphabet (`refinement_bfs`); `mutants.py`: `late-bind-no-evidence` and `late-bind-seal-ignored` killed, `expiry-ignored` still killed. |
+
+**What can still be stuck, and why.** A seal that fewer than *q* members the holder does not discount can still carry: an owner
+that signed another transition or a later generation at members that held nothing (SPEC §4 rules 1 and 2 forbid it; the
+wallet never does), so those members cannot vote for this transition; this is the one state in which a validly sealed
+payment stays undeliverable for good, and it needs a faulty owner, not only a faulty member. Members that never come back (the model assumes eventual delivery), a lock `before t` that has
+passed (the witness evaluates time locks at its own clock), and a stamped home whose payee has no stamps left. The harness names
+the first as `known:seal-short-no-binder` (`run.classify_undelivered`: refusal exactly "seal lacks a quorum", every short seal had a raw
+quorum that the conviction alone removed, every member answered STATUS, fewer than *q* non-convicted members bound to the
+transition or unbound at a generation not above it, the convicted member a Byzantine one of the run); everything else is a failing
+`payment-undelivered`. Against a home of witnesses from before this rule the request key is ignored: nothing is worse, a rotation
+still repairs it (WIRE.md "Late bind evidence").
+
+**Chaos, before and after** (product head: this change; one 4-core machine; `SIGIL_CHAOS_KEEP_FAILED=1`; before = the documented counts
+of "Chaos round 3"). The old class `known:seal-short-by-conviction` fired in 5 of 186 plain runs (13 entries), 4 `--stamps` runs and
+2 `--tls` runs (147 entries) of the earlier soak, and 41 entries over its 410 plain runs.
+
+| Mode | Runs | `known:seal-short-*` or `payment-undelivered` | Late binds (harness-verified seal) | Other |
+|---|---|---|---|---|
+| plain, sweep 1 (seeds 21, 50, 86, 1 to 20, 22 to 30, 31 to 42, and seed 3 twenty times) | 63 | **0** | not counted yet (harness not taught) | 7 `S6b-bound-after-expiry` in 3 runs (seeds 50, 9, 41), see below; 65 `known:swap-unfinishable` |
+| `--tls`, sweep 1 (seeds 1 to 20) | 20 | **0** | n/a | 2 `S6b` in 1 run (seed 8); 20 `known:swap-unfinishable` |
+| `--stamps`, sweep 1 (seeds 1 to 20) | 20 | **0** | n/a | 4 `S6b` in 2 runs (seeds 8, 16); 3 `STAMPS-paid-order-lost` and 2 `STAMPS-desk-income-mismatch` in seed 10, see below; 24 `known:swap-unfinishable` |
+| `--bonds`, sweep 1 (seeds 1 to 20) | 20 | **0** | 0 | none; 16 `known:swap-unfinishable` |
+| plain, sweep 2 (new harness; seeds 21, 50, 86, 9, 41, seed 3 ten times, 1 to 17 except 3 and 9) | 30 | **0** | **6 in 3 runs** (seeds 50, 8, 10) | 8 `pledge-unsettled` (seed 11, see below); 45 `known:swap-unfinishable` |
+| plain, sweep 3 (new harness, idle machine; seeds 21, 50, 86, 100 to 108, seed 3 nine times, 109 to 111) | 24 | **0** | **1** (seed 108) | 28 `known:swap-unfinishable` |
+| reruns of the sweep 1 hits with the new harness: plain 50, 9, 41; `--tls` 8; `--stamps` 10, 8, 16; plain 11 three times | 10 | **0** | 2 (plain 50) | none |
+
+*The `S6b` entries are the harness, not the product.* S6b (`invariants.py`: no honest founding member votes after the latest `expires`
+any request for that binding carried) is the harness's reading of SPEC §5.1 step 4 and did not know step 4a. Every late bind is a
+vote after the expiry, so the sweep 1 runs flagged each run in which a stuck payment was repaired (3 of its 63 plain runs). S6b now excuses a vote only if a request that reached
+that member for that binding carried a seal that the harness itself verifies (`verify_seal`, against the final charter chains) as a seal of exactly
+that `(sigil, gen, tid)`, constellation and version (`Observer.seal_log`, four self-tests in `test_undelivered_class.LateBindInvariant`);
+the counter `late-binds` is in each run's `ops`. The mutants `noexpiry` (Python and Rust, with the guard patched in) and the new
+`lateanyseal` (any `seal` key is taken as evidence) are still caught by S6b (`NonVacuity`). The sweep 1 runs were not
+replayable (a rerun of a seed is another schedule): their seeds, rerun with the new harness, were clean, and sweeps 2 and 3 (54 runs) and the reruns saw 9 late binds in 5 runs, every one backed by a valid seal.
+*`STAMPS-paid-order-lost`, `STAMPS-desk-income-mismatch` (stamps seed 10): not the product.* The entry's own detail reads `loadavg: [8.9, 17.6, 22.1]`,
+`settle-seconds: 210`, `settle-left: 4`: the harness gave up on a desk-side settle while a proof run and a test suite shared the machine; seeds 10, 8 and
+16 rerun on an idle machine were clean. *`pledge-unsettled` (plain sweep 2 seed 11, 337 s):* the run overlapped a TLC sweep and a `cargo test`; the wallet had
+re-authorised on every recovery pass (`now_minus_expiry: -1`) while the home's committee changed hands (dead-man period 4 s under load); three idle reruns of seed 11
+(95 s, 84 s, 226 s) were clean of it. Neither reproduces, neither involves a seal. Not examined further.
+
+Counts: the old class, 0 in 123 plain and 60 mode runs after, against about one run in 37 (13 entries in 5 of 186) before. What this shows: that
+the repair runs and succeeds in the schedules the harness makes (9 late binds in 5 of the 60 plain runs with the new harness), and that no stuck payment of that shape appeared. What it does
+not show: that the rate fell to zero (0 in 123 only bounds the rate below 2.4% at 95%); the old class showed in 2.7% of plain runs, so 123 runs would
+have shown it with probability about 97%.
+
 ## 5. What is **not** verified (the honest gaps)
 
 The results above concern the **witness protocol and its abstract model** under
@@ -1494,7 +1586,7 @@ formal/check.sh
 # + the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
 SIGIL_ROT_PROOF=1 formal/check.sh
 SIGIL_SUCC_PROOF=1 formal/check.sh
-# + the wallet-guard proof (SigilWalletProofs.tla, 324 obligations) and its instances (~10 min):
+# + the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
 SIGIL_WALLET_PROOF=1 formal/check.sh
 # just the proof:
 formal/check.sh            # (TLAPS runs only with no config args)

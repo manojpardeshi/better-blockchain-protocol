@@ -328,16 +328,19 @@ what it does and what an operator can do when it cannot.
 - **"seal lacks a quorum of valid votes"** for a payment whose seal looked fine to the payer. The
   seal counted the vote of a witness that the payee knows to be an equivocator (an equivocation
   proof, `gossip`), and the seal had no spare vote. `receive` asks the home's *current* members to
-  vote again for the binding they hold and uses the fresh seal; it needs the home's members
-  reachable and at least a quorum of them to hold the binding. It cannot be done when the seal's
-  version never rotated and the members that missed the vote are past the authorisation's expiry
-  (they cannot bind any more): the home has to rotate to a new version first (`rotate`, members
-  adopt the binding), then the payee retries `receive`. A payer or payee that does not know the
-  proof is not affected. The payer lowers the odds: it keeps a seal that lacks a member's vote and
-  asks that member again at its next payment and in `release_expired_pledges` while the
-  authorisation lives (`Wallet.top_up_seals`), so a member that was only restarting still adds its
-  vote. A home that cannot rotate (a bonded one: a bond names its members) and a member away for
-  longer than the authorisation (default 600 s) leave the payment refused.
+  vote again for the binding they hold, **with the short seal as evidence** (SPEC §5.1 step 4a), and
+  uses the fresh seal. A member that never bound the transition binds it on that evidence even
+  though the authorisation expired, so no rotation and no cooperation of the payer are needed; it
+  needs the home's members reachable and at least a quorum of members the payee does not discount
+  able to vote (every honest member that never voted another transition at that generation can).
+  Members running a build from before this rule ignore the evidence, so against a home of such
+  members only the old remedy works: a rotation (`rotate`, members adopt the binding), then the
+  payee retries `receive`. A payee that still gets the refusal with every member reachable should
+  report it: it means a member holds another transition (or a later generation) for the coin, which
+  only a payer that signed two transitions can cause. A payer or payee that does not know the proof
+  is not affected. The payer lowers the odds: it keeps a seal that lacks a member's vote and asks
+  that member again at its next payment and in `release_expired_pledges` while the authorisation
+  lives (`Wallet.top_up_seals`).
 - **"deep confirmation failed"** after a dead-man takeover of the payer's home. If a coin's release
   never reached the standby committee, the successor holds the record contested. Only the payer
   has the death proof; its wallet keeps it after spending and shows it again before handing a

@@ -8,6 +8,8 @@ The real ``sigil.witnessd`` runs with one method of the real ``Witness`` patched
 * ``nopersist``: records are never written to the store (votes and bindings live only in
   memory), so a SIGKILL makes the witness forget what it voted. SPEC §5 durability.
 * ``noexpiry``: SPEND newly binds a sigil on an expired authorisation. SPEC §5.1 step 4.
+* ``lateanyseal``: the late bind (SPEC §5.1 step 4a) accepts any ``seal`` key as evidence, a valid seal or not
+  (S6b must catch it: the harness verifies the seal of every request itself).
 * ``nostampmemory``: a redeemed stamp is forgotten at once, so the same stamp pays for any number of requests
   (paid-stamp mode, ``mode_stamps.py``).
 * ``noafter``: lock time conditions (``after(T)``) are not enforced when voting, so a witness bond can be taken back
@@ -27,7 +29,7 @@ import textwrap
 from sigil import witness as witness_mod
 from sigil import witnessd
 
-EXPIRY_CHECK = 'if int(self.clock()) > auth["unlock"]["expires"]:'
+EXPIRY_CHECK = 'if int(self.clock()) > auth["unlock"]["expires"] and not self._sealed_for(req, sigil, gen, tid):'
 
 
 def mutate_spend_source(old: str, new: str) -> None:
@@ -51,6 +53,11 @@ def nopersist() -> None:
 
 def noexpiry() -> None:
     mutate_spend_source(EXPIRY_CHECK, "if False:")
+
+
+def lateanyseal() -> None:
+    """The late bind (SPEC §5.1 step 4a) takes any ``seal`` key as evidence, valid or not."""
+    witness_mod.Witness._sealed_for = lambda self, req, sigil, gen, tid: isinstance(req.get("seal"), dict)
 
 
 def trace() -> None:
@@ -93,7 +100,8 @@ def noafter() -> None:
     witness_mod.evaluate = lambda lock, unlock, sigil, tid, now: real(lock, unlock, sigil, tid, None)
 
 
-MUTANTS = {"noafter": noafter, "nopersist": nopersist, "noexpiry": noexpiry, "trace": trace, "nostampmemory": nostampmemory}
+MUTANTS = {"noafter": noafter, "nopersist": nopersist, "noexpiry": noexpiry, "lateanyseal": lateanyseal, "trace": trace,
+           "nostampmemory": nostampmemory}
 
 
 def main(argv: list) -> None:

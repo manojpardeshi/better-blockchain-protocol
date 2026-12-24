@@ -71,17 +71,21 @@ def rust_available() -> bool:
     return os.path.exists(RUST_BIN) and os.access(RUST_BIN, os.X_OK)
 
 
-SEAL_NEEDS_CONVICTED = "known:seal-short-by-conviction"
+SEAL_SHORT_NO_BINDER = "known:seal-short-no-binder"
 
 
 def classify_undelivered(last_error: str | None, seals: list, faulty: set | None = None) -> str:
-    """``SEAL_NEEDS_CONVICTED`` for the documented residual, else ``payment-undelivered``.
+    """``SEAL_SHORT_NO_BINDER`` for the one unavoidable remainder of a short seal, else ``payment-undelivered``.
 
-    The residual (VERIFICATION §4c, SPEC §3.6 and §4.2): a seal reached its quorum with the vote of a
-    member the payee has since convicted, and cannot be replaced, because too few of the home's
-    non-convicted members can still vote for the binding (an honest member never bound it, and its
-    authorisation is past expiry; a bonded home cannot be rotated away). Every part must hold, from
-    ``_seal_view`` rows, else the entry stays a plain, failing ``payment-undelivered``:
+    A seal that reached its quorum with the vote of a member the payee has since convicted used to be the
+    residual ``known:seal-short-by-conviction`` (VERIFICATION §4c): the members that never bound the transition
+    could not do so once the authorisation expired. Since SPEC §5.1 step 4a they bind on the evidence of the short
+    seal itself, ``Wallet.reinforce_seals`` asks them, and the same refusal is a **failure**: it means that the
+    repair did not run or did not work. What stays unavoidable is a seal that fewer than a quorum of non-convicted
+    members can still carry: too many of them are bound to another transition at that generation or past it, which
+    only an owner that authorised another transition (SPEC §4 rules 1 and 2) can cause, and no member can vote for
+    the transition any more. The class applies only when every part holds, from ``_seal_view`` rows, else the entry
+    stays a plain, failing ``payment-undelivered``:
 
     * the payee's refusal is exactly ``seal lacks a quorum of valid votes``;
     * there is at least one seal short for the payee, and each short seal had a raw quorum
@@ -89,9 +93,12 @@ def classify_undelivered(last_error: str | None, seals: list, faulty: set | None
       ``valid_members - convicted_among < quorum``), so a seal short for any other reason (too few
       votes, an unknown charter, a forged vote) is never absorbed;
     * no row of another kind (a deep-confirmation row, an error string) is present;
-    * for at least one short seal fewer non-convicted members than the quorum are bound to the transition now
-      (``reinforce_seals`` could otherwise get a fresh seal for each: then the refusal would be a real failure);
-      other short seals may be repairable, they do not rescue a payment with one that is not;
+    * every member of the home answered STATUS for each short seal (``silent == 0``): a member that did not answer
+      might be able to vote, and a failed diagnosis is no excuse;
+    * for at least one short seal fewer non-convicted members than the quorum can still carry the transition
+      (``carry`` counts those bound to it and those unbound at a generation not above its own: ``reinforce_seals``
+      could otherwise get a fresh seal for each, and the refusal would be a real failure); other short seals may be
+      repairable, they do not rescue a payment with one that is not;
     * ``faulty`` (the first six hex digits of the Byzantine members' keys, when the caller knows them): every
       convicted member that counted in a short seal is one of them. A conviction of a member the harness runs
       honestly is not this residual but an honest member that equivocated, and stays a failing entry.
@@ -111,15 +118,15 @@ def classify_undelivered(last_error: str | None, seals: list, faulty: set | None
             return "payment-undelivered"
         if faulty is not None and not set(sh["convicted"]) <= faulty:
             return "payment-undelivered"
-        bound = sum(1 for m in sh["now"] if m[2] == sh["tid"] and m[0] not in sh["convicted"])
+        if sh.get("silent") != 0:
+            return "payment-undelivered"
+        carry = sum(1 for m in sh["now"] if m[0] not in sh["convicted"]
+                    and ((m[2] == sh["tid"] and m[1] == sh["gen"]) or (not m[2] and m[1] <= sh["gen"])))
         short += 1
-        # A short seal that a quorum of non-convicted members still holds is one ``reinforce_seals`` repairs; it does
-        # not save a payment with another seal that cannot be repaired (chaos plain seed 50: two inputs, one seal
-        # with 3 of 4 needed members bound and another with 4: the payment is refused all the same, because the
-        # repaired seal is kept in a copy and the dossier still fails on the first). The payment is the residual
-        # if at least one short seal cannot be repaired and every short seal is of the residual's shape.
-        doomed += bound < q
-    return SEAL_NEEDS_CONVICTED if short and doomed else "payment-undelivered"
+        # A short seal that a quorum of non-convicted members can still carry is one ``reinforce_seals`` repairs; it
+        # does not save a payment with another seal that cannot be repaired (the dossier still fails on that one).
+        doomed += carry < q
+    return SEAL_SHORT_NO_BINDER if short and doomed else "payment-undelivered"
 
 
 @dataclass
@@ -1420,7 +1427,7 @@ class ChaosRun:
                     # The wallet paid: that is what this checks. A delivery the payee refuses is its own entry
                     # (``payment-undelivered`` or its known class, ``_check_final_payments`` below) and must not
                     # make the wallet pay again until it has no funds left (seen: "insufficient funds" after
-                    # ``known:seal-short-by-conviction`` refusals of every final payment).
+                    # refusals of every final payment).
                     self._deliver(w, to, tid, [model.ref(tid, 0)])
                     ok = True
                 except EXPECTED as e:
@@ -1539,15 +1546,15 @@ class ChaosRun:
                    "members": len(members), "known_charter": ch is not None}
             if ch is not None and len(good - set(conv)) < quorum(len(members)):
                 # Short of a quorum for the payee: what the home's current members hold of it.
-                nows = []
+                nows, silent = [], 0
                 for w in rw.network.all_witnesses(seal["constellation"]):
                     try:  # one read per member: a Byzantine one may answer differently the second time
                         st = w.status(seal["sigil"])
                         nows.append([w.pk[:6], st.get("gen"), (st.get("tid") or "")[:8]])
                     except Exception:  # noqa: BLE001 - diagnosis only
-                        continue
+                        silent += 1
                 row["short"] = {"sigil": seal["sigil"][:8], "gen": seal["gen"], "tid": seal["tid"][:8],
-                                "now": nows, "quorum": quorum(len(members)),
+                                "now": nows, "silent": silent, "quorum": quorum(len(members)),
                                 "convicted": sorted(pk[:6] for pk in good & set(conv))}
             out.append(row)
         return out
@@ -1683,6 +1690,7 @@ class ChaosRun:
                                             released=self.released, final_status=final,
                                             extra_seals=extra_seals, extra_headers=extra_headers,
                                             uncertain=self.uncertain)
+        self.ops["late-binds"] += getattr(self.obs, "late_binds", 0)
         self._check_wallets(registry)
         self.violations += self.check_evidence_charter(registry)
         for m in self.modes:

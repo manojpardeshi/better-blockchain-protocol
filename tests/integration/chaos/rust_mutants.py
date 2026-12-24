@@ -30,7 +30,7 @@ MUTATIONS = {
                  "let _ = seq; // MUTANT: answer before the commit"),
                 ("src/store.rs", "    txn.commit()?;\n    crate::failpoint!(\"commit:after_commit\");\n    Ok(())",
                  "    std::thread::sleep(std::time::Duration::from_millis(15));\n    txn.commit()?;\n    Ok(())")],
-    "noexpiry": ("src/witness.rs", "if now > expires {", "if false && now > expires {"),
+    "noexpiry": ("src/witness.rs", "if now > expires && !late_ok {", "if false && now > expires && !late_ok {"),
 }
 
 

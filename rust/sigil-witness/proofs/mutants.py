@@ -76,9 +76,21 @@ MUTANTS = {
     ),
     "expiry-ignored": (
         "witness.rs",
-        "            if now > expires {",
-        "            if false && now > expires {",
+        "            if now > expires && !late_ok {",
+        "            if false && now > expires && !late_ok {",
         "binds on an expired authorisation (SPEC 5.1)",
+    ),
+    "late-bind-no-evidence": (
+        "witness.rs",
+        "        let late_ok = now > expires && self.sealed_for(req, &cid, version, sigil, gen, &tid);",
+        "        let late_ok = now > expires;",
+        "binds on an expired authorisation without a seal (SPEC 5.1 step 4a); a transcription (MODEL) mismatch: the TLA+ Spend has no expiry",
+    ),
+    "late-bind-seal-ignored": (
+        "witness.rs",
+        "            if now > expires && !late_ok {",
+        "            if now > expires {",
+        "never binds on an expired authorisation, seal or not (the old rule: the repair of a short seal is lost)",
     ),
     "release-keeps-vote": (
         "witness.rs",

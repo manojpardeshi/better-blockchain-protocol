@@ -203,13 +203,14 @@ Tick == now # FOREVER /\ now' = (IF now < MAXT THEN now + 1 ELSE FOREVER)
 \* ---------------------------------------------------------------- witnesses
 \* SPEC 5.1 step 4 for an honest witness, on any authorisation the wallet
 \* ever signed for t (delivered at any time).  A NEW binding (including a
-\* generation jump) needs now <= expires; re-voting an existing one does not.
+\* generation jump) needs now <= expires, or (SPEC 5.1 step 4a, late bind) a seal of t among the request's
+\* evidence: q members voted for exactly this (g, t).  Re-voting an existing binding needs neither.
 Spend(w, t) ==
     LET g == hg[t] IN
     /\ g # -1 /\ exp[<<g, t>>] # -1
     /\ \/ g > gen[w] /\ bound[w] = NoTid
        \/ g = gen[w] /\ bound[w] \in {NoTid, t}
-    /\ bound[w] = NoTid => now <= exp[<<g, t>>]
+    /\ bound[w] = NoTid => (now <= exp[<<g, t>>] \/ Sealed(g, t))
     /\ gen' = [gen EXCEPT ![w] = g]
     /\ bound' = [bound EXCEPT ![w] = t]
     /\ votes' = votes \cup {<<w, g, t>>}

@@ -42,6 +42,8 @@ pub const CONTESTED: &str = "!contested";
 pub const MAX_AUTH_BYTES: usize = 32 << 10;
 /// `enc(proof)` of a RELEASE (`witness.MAX_PROOF_BYTES`).
 pub const MAX_PROOF_BYTES: usize = 128 << 10;
+/// `enc(req.seal)`, the evidence of a late bind (`witness.MAX_SEAL_BYTES`, SPEC §5.1 step 4a).
+pub const MAX_SEAL_BYTES: usize = 64 << 10;
 /// A sigil is newly bound only below this generation, so at most this many times
 /// (`witness.MAX_GEN`).
 pub const MAX_GEN: i128 = 16;
@@ -716,6 +718,10 @@ impl Witness {
             })
         });
 
+        // SPEC §5.1 step 4a: a valid seal of this very transition lets an unbound member bind on an
+        // expired authorisation. Checked here, outside the lock, and only when it could matter.
+        let late_ok = now > expires && self.sealed_for(req, &cid, version, sigil, gen, &tid);
+
         // The vote is fully determined by (membership, sigil, gen, tid, now), so sign it before
         // taking the lock; it is only used (and only ever leaves) if the record logic says so.
         let fresh = self.vote(&cid, version, sigil, gen, &tid, now);
@@ -757,8 +763,9 @@ impl Witness {
             rec.gen = gen; // we never voted at the skipped generations: abstaining is safe
         }
         if rec.tid.is_none() {
-            // Never *newly* bind on an expired authorisation.
-            if now > expires {
+            // Never *newly* bind on an expired authorisation (unless a seal of this very
+            // transition shows it complete, SPEC §5.1 step 4a).
+            if now > expires && !late_ok {
                 return rejected("authorisation expired");
             }
             // Each new binding is at a higher generation than the last, so this bounds the
@@ -799,6 +806,32 @@ impl Witness {
         self.persist(sigil, &rec, stamp.take()); // durable before the vote leaves (the caller waits)
         st.records.insert(sigil.to_string(), rec);
         Ok(vote)
+    }
+
+    /// Does `req.seal` show `(sigil, gen, tid)` sealed by a quorum of our own charter version
+    /// (`Witness._sealed_for`)? A plain valid seal (no vote is discounted), of this
+    /// constellation and version, for exactly this transition; anything else is no evidence.
+    fn sealed_for(
+        &self,
+        req: &Json,
+        cid: &str,
+        version: i128,
+        sigil: &str,
+        gen: i128,
+        tid: &str,
+    ) -> bool {
+        let Some(seal) = req.get("seal").filter(|s| matches!(s, Json::Obj(_))) else {
+            return false;
+        };
+        if seal.canonical().len() > MAX_SEAL_BYTES {
+            return false;
+        }
+        seal.get("constellation").and_then(Json::as_str) == Some(cid)
+            && seal.get("version").and_then(Json::as_int) == Some(version)
+            && seal.get("sigil").and_then(Json::as_str) == Some(sigil)
+            && seal.get("gen").and_then(Json::as_int) == Some(gen)
+            && seal.get("tid").and_then(Json::as_str) == Some(tid)
+            && verify_seal(seal, &self.registry(), &HashSet::new(), self.batch_verify)
     }
 
     /// RELEASE (SPEC §5.2): abandon the binding if `proof` shows it can never be sealed. A

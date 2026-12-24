@@ -97,7 +97,8 @@ fuzz_target!(|ops: Vec<FOp>| {
                 hi: *hi as usize % nh,
                 lock_ok: *lock_ok,
                 expired: *expired,
-                later: *later,
+                sealed: *expired && *later,
+                later: *later && !*expired,
             }),
             FOp::Release { si, spec } => c.step(&Op::Release {
                 si: *si as usize % ns,

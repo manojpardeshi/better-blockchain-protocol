@@ -49,6 +49,9 @@ pub enum Op {
         hi: usize,
         lock_ok: bool,
         expired: bool,
+        /// The request carries a valid seal of exactly this transition (SPEC §5.1 step 4a); only
+        /// meaningful when `expired`.
+        sealed: bool,
         later: bool,
     },
     Release {
@@ -397,11 +400,12 @@ impl<'w> Checker<'w> {
                 hi,
                 lock_ok,
                 expired,
+                sealed,
                 later,
             } => {
                 self.clock
                     .store(NOW as i64 + later as i64, Ordering::SeqCst);
-                self.spend(si, hi, lock_ok, expired)
+                self.spend(si, hi, lock_ok, expired, sealed)
             }
             Op::Release { si, spec } => self.release(si, &spec),
             Op::Status { si } => {
@@ -413,19 +417,27 @@ impl<'w> Checker<'w> {
         }
     }
 
-    fn spend(&mut self, si: usize, hi: usize, lock_ok: bool, expired: bool) {
+    fn spend(&mut self, si: usize, hi: usize, lock_ok: bool, expired: bool, sealed: bool) {
         let world = self.world;
         let sigil = world.sigils[si].sigil.clone();
-        let req = world.spend_request(si, hi, lock_ok, expired);
+        let mut req = world.spend_request(si, hi, lock_ok, expired);
+        if sealed {
+            world.add_seal(&mut req, si, hi);
+        }
         let auth = world.authorised(si, hi, lock_ok);
         let g = world.gen_in(si, hi).unwrap_or(-1);
         let t = hi as u32;
-        self.do_spend(&sigil, &req, Some((auth, expired, g, t)));
+        self.do_spend(&sigil, &req, Some((auth, expired, sealed, g, t)));
     }
 
-    /// Run SPEND. `known` = (authorised, expired, gen, tid) when the harness built the request;
+    /// Run SPEND. `known` = (authorised, expired, sealed, gen, tid) when the harness built the request;
     /// `None` for a raw (fuzzed) request, where only what the reply implies can be checked.
-    pub fn do_spend(&mut self, sigil: &str, req: &Json, known: Option<(bool, bool, i128, u32)>) {
+    pub fn do_spend(
+        &mut self,
+        sigil: &str,
+        req: &Json,
+        known: Option<(bool, bool, bool, i128, u32)>,
+    ) {
         let before = self.all_obs();
         let pre = self.obs_of(sigil);
         let pre_abs = self.alpha(&pre);
@@ -524,8 +536,8 @@ impl<'w> Checker<'w> {
         // Transcription.
         let existing = self.shadow.get(sigil).cloned();
         match known {
-            Some((auth, expired, g, t)) => {
-                let (want, rec) = model_rust::spend(existing.as_ref(), auth, expired, g, t);
+            Some((auth, expired, sealed, g, t)) => {
+                let (want, rec) = model_rust::spend(existing.as_ref(), auth, expired, sealed, g, t);
                 crate::model_eq!(
                     actual,
                     want,
@@ -544,7 +556,8 @@ impl<'w> Checker<'w> {
                             return;
                         }
                     };
-                    let (want, rec) = model_rust::spend(existing.as_ref(), true, false, vg, vt);
+                    let (want, rec) =
+                        model_rust::spend(existing.as_ref(), true, false, false, vg, vt);
                     crate::model_eq!(
                         actual,
                         want,

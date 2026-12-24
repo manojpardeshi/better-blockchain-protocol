@@ -1198,10 +1198,11 @@ class Wallet:
 
         A seal is valid with a quorum, but a quorum that needed a member's vote later convicted
         of equivocation (SPEC §3.6) is no seal for a holder that knows the proof, and a member that
-        missed the vote cannot bind once the authorisation expired (SPEC §5.1): on a home that
-        never rotates the payment is then refused for ever (chaos ``--bonds`` seed 1). A member
-        that was only restarting is back within the authorisation's life, so the missing votes
-        are collected here, member by member, never replacing a vote already in the seal.
+        missed the vote cannot bind on the authorisation once it expired (SPEC §5.1). A member that
+        was only restarting is back within the authorisation's life, so the missing votes are
+        collected here, member by member, never replacing a vote already in the seal. This only
+        narrows the window: after the expiry a holder repairs a short seal with the seal itself as
+        evidence of a late bind (SPEC §5.1 step 4a, ``reinforce_seals``).
         Returns the number of votes added. Best effort, bounded, memory only.
         """
         added, now = 0, int(self.clock())
@@ -1266,8 +1267,9 @@ class Wallet:
         never recovers by itself: the payment is refused for good. The remedy is a fresh seal:
         the members of the home's current version vote again for the binding they hold, a
         member of a successor version too (it adopted the binding, SPEC §5.4) and after the
-        authorisation's expiry (SPEC §4.2). Anyone holding the dossier can ask: the spend
-        request is the payer's own, from the dossier's unlocks. Only a seal that has its
+        authorisation's expiry (SPEC §4.2); a member that never bound the transition binds it
+        now, on the evidence of the short seal itself (SPEC §5.1 step 4a). Anyone holding the
+        dossier can ask: the spend request is the payer's own, from the dossier's unlocks. Only a seal that has its
         quorum when no witness is excluded is retried (a forged seal costs nobody a request),
         at most ``REINFORCE_MAX`` of them, and a fresh seal is kept only if it verifies under
         our own policy, so nothing we would not accept is ever stored. One that cannot be
@@ -1287,8 +1289,11 @@ class Wallet:
                     return fixed
                 try:
                     p = dossier.output(r)
+                    # ``seal`` is the evidence of a late bind (SPEC §5.1 step 4a): a member that never
+                    # bound the transition may bind it after the authorisation expired, because a
+                    # quorum already did (it is the very seal that lost its quorum with the conviction).
                     req = {"sigil": s, "header": tx["header"], "home": p["home"], "lock": p["lock"],
-                           "salt": p["salt"], "unlock": tx["unlocks"][s]}
+                           "salt": p["salt"], "unlock": tx["unlocks"][s], "seal": seal}
                     fresh = request_seal(self.network, req, self._stamp_for, convicted, self._ledger)
                 except SealFailed as e:
                     self.note_votes(e.votes + e.conflicts)

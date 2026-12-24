@@ -246,6 +246,19 @@ Bind(w, u) ==
     /\ hold' = [hold EXCEPT ![u] = @ \cup {w}]
     /\ UNCHANGED <<bvote, live, signed, released>>
 
+\* SPEC 5.1 step 4a, the evidence of a late bind: a seal of u (q members voted for it).  LateOK is its own
+\* operator so that the mutants (MC_walletp_late_*_mutant.cfg) can weaken it.
+LateOK(u) == Sealed(u)
+
+\* SPEC 5.1 step 4a: an honest member that holds nothing at this generation binds an EXPIRED authorisation
+\* of u when the request carries a seal of u.  (Not live: a live one binds by Bind.)
+LateBind(w, u) ==
+    /\ w \in Honest /\ u \in Tids /\ u \notin live
+    /\ \A v \in Tids : v # u => w \notin hold[v]
+    /\ LateOK(u)
+    /\ hold' = [hold EXCEPT ![u] = @ \cup {w}]
+    /\ UNCHANGED <<bvote, live, signed, released>>
+
 ByzVote(b, u) ==
     /\ b \in Byz /\ u \in Tids
     /\ bvote' = [bvote EXCEPT ![u] = @ \cup {b}]
@@ -281,7 +294,7 @@ Inherit(S, u) ==
     /\ UNCHANGED <<bvote, live, signed, released>>
 
 Next ==
-    \/ \E w \in Honest, u \in Tids : Bind(w, u)
+    \/ \E w \in Honest, u \in Tids : Bind(w, u) \/ LateBind(w, u)
     \/ \E b \in Byz, u \in Tids : ByzVote(b, u)
     \/ \E u \in Tids : Expire(u) \/ Release(u)
     \/ \E t \in Tids : GuardedSign(t)
@@ -313,6 +326,24 @@ LEMMA NextInv == Inv /\ [Next]_vars => Inv'
         <3>3. hold'[v] = hold[v] BY <3>2 DEF Bind, Inv, TypeOK
         <3>. QED BY <3>1, <3>3 DEF Inv
     <2>. QED BY <2>1, <2>2, <2>3 DEF Inv
+<1>2b. CASE \E w \in Honest, u \in Tids : LateBind(w, u)
+    <2> SUFFICES ASSUME NEW w \in Honest, NEW u \in Tids, LateBind(w, u) PROVE Inv' BY <1>2b
+    <2>1. TypeOK' BY DEF Inv, TypeOK, LateBind
+    <2>2. released' \cap live' = {} BY DEF Inv, LateBind
+    \* The seal in the evidence has more than f honest holders, so u was never released (a released one has none).
+    <2>3. u \notin released
+        <3> SUFFICES ASSUME u \in released PROVE FALSE OBVIOUS
+        <3>1. hold[u] = {} BY DEF Inv
+        <3>2. Cardinality(hold[u]) = 0 BY <3>1, FS_EmptySet
+        <3>3. ~Sealed(u) BY <3>2, FewHoldersNotSealed, FQ DEF Inv
+        <3>. QED BY <3>3 DEF LateBind, LateOK
+    <2>4. \A v \in released' : hold'[v] = {}
+        <3> SUFFICES ASSUME NEW v \in released' PROVE hold'[v] = {} OBVIOUS
+        <3>1. v \in released BY DEF LateBind
+        <3>2. v # u BY <3>1, <2>3
+        <3>3. hold'[v] = hold[v] BY <3>2 DEF LateBind, Inv, TypeOK
+        <3>. QED BY <3>1, <3>3 DEF Inv
+    <2>. QED BY <2>1, <2>2, <2>4 DEF Inv
 <1>3. CASE \E b \in Byz, u \in Tids : ByzVote(b, u)
     <2> SUFFICES ASSUME NEW b \in Byz, NEW u \in Tids, ByzVote(b, u) PROVE Inv' BY <1>3
     <2>1. TypeOK' BY DEF Inv, TypeOK, ByzVote
@@ -332,7 +363,7 @@ LEMMA NextInv == Inv /\ [Next]_vars => Inv'
     <2>3. released' \cap live' = {} BY <2>1 DEF Inv, Sign
     <2>4. \A v \in released' : hold'[v] = {} BY <2>1 DEF Inv, Sign
     <2>. QED BY <2>2, <2>3, <2>4 DEF Inv
-<1>. QED BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF Next
+<1>. QED BY <1>1, <1>2, <1>2b, <1>3, <1>4, <1>5, <1>6 DEF Next
 
 THEOREM SpecInv == Spec => []Inv
 <1>1. Init => Inv BY InitInv
@@ -357,7 +388,7 @@ LEMMA NextRotTypeOK == TypeOK /\ [NextRot]_vars => TypeOK'
 <1> SUFFICES ASSUME TypeOK, [NextRot]_vars PROVE TypeOK' OBVIOUS
 <1>1. CASE UNCHANGED vars BY <1>1 DEF TypeOK, vars
 <1>2. CASE Next
-    <2>1. CASE \E w \in Honest, u \in Tids : Bind(w, u) BY <2>1 DEF TypeOK, Bind
+    <2>1. CASE \E w \in Honest, u \in Tids : Bind(w, u) \/ LateBind(w, u) BY <2>1 DEF TypeOK, Bind, LateBind
     <2>2. CASE \E b \in Byz, u \in Tids : ByzVote(b, u) BY <2>2 DEF TypeOK, ByzVote
     <2>3. CASE \E u \in Tids : Expire(u) BY <2>3 DEF TypeOK, Expire
     <2>4. CASE \E u \in Tids : Release(u) BY <2>4 DEF TypeOK, Release

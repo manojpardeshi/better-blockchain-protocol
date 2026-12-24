@@ -173,6 +173,7 @@ fn spend_refines_tla_and_preserves_invariant() {
     kani::assume(inv(&pre, &hist));
     let authorised: bool = kani::any();
     let expired: bool = kani::any();
+    let sealed: bool = kani::any();
     let g: i128 = kani::any();
     kani::assume(g >= 0 && g < GEN_LIMIT);
     let t: Tid = kani::any();
@@ -181,6 +182,7 @@ fn spend_refines_tla_and_preserves_invariant() {
         if exists { Some(pre) } else { None },
         authorised,
         expired,
+        sealed,
         g,
         t,
     );
@@ -445,7 +447,8 @@ fn lone_survivor_binding_never_equivocates() {
         m > 0 && !abstain,
         "earlier votes, none for another tid at g"
     );
-    let (out, _, pushed) = model_rust::spend_core(Some(post), true, kani::any(), g2, t2);
+    let (out, _, pushed) =
+        model_rust::spend_core(Some(post), true, kani::any(), kani::any(), g2, t2);
     kani::cover!(pushed.is_some(), "a later SPEND signs a fresh vote");
     kani::cover!(
         matches!(out, SpendOut::Vote(_)),

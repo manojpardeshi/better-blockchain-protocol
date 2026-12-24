@@ -3,12 +3,13 @@
 
 A constellation of four tolerates one Byzantine member (quorum 3). A payer seals while one honest
 member restarts: the seal is the Byzantine member's vote and two honest ones, exactly a quorum.
-The authorisation then expires, so the member can never bind the sigil (SPEC §5.1), and a holder
-learns that the Byzantine member equivocated (SPEC §3.8): without its vote the seal has two of
-three, for ever, and on a home that never rotates (a bonded one) every payment descending from it
-was refused by that holder. The payer now asks the members that missed a seal to vote while the
-authorisation is live (``Wallet.top_up_seals``), so the seal holds every honest vote. The strict
-rule (a quorum of members not convicted) is unchanged: a seal that stays short stays refused.
+The authorisation then expires, so the member could not bind the sigil on it any more (SPEC §5.1), and a
+holder learns that the Byzantine member equivocated (SPEC §3.8): without its vote the seal has two of
+three. That once left the payment refused for good on a home that never rotates (a bonded one). The payer
+asks the members that missed a seal to vote while the authorisation is live (``Wallet.top_up_seals``), so the
+seal holds every honest vote, and since SPEC §5.1 step 4a any holder can ask the member after the expiry too, with
+the short seal as evidence (tests/test_late_bind.py). The strict rule (a quorum of members not convicted)
+is unchanged: a seal stays refused while too few members can vote for it.
 """
 
 import unittest
@@ -46,15 +47,16 @@ class World:
 
 
 class SealTopUp(unittest.TestCase):
-    def test_the_observed_stall_the_payee_refuses_a_seal_one_vote_short_for_good(self):
+    def test_the_observed_stall_is_healed_by_the_short_seal_itself(self):
+        """Was ``..._refuses_a_seal_one_vote_short_for_good``: the payee refused this payment for ever. The member
+        that restarted can bind it on the evidence of the seal (SPEC §5.1 step 4a), authorisation or not."""
         w = World()
         tid = w.pay()
         self.assertEqual(len(w.seal(tid)["votes"]), 3)             # the Byzantine vote counted
         w.convict(w.bob)
-        w.net.clock.advance(10_000)                               # the member can no longer bind
-        with self.assertRaisesRegex(InvalidDossier, "seal lacks a quorum"):
-            w.bob.receive(w.alice.dossier.ancestry([tid]), [model.ref(tid, 0)])
-        self.assertEqual(w.bob.balance(w.usd), 0)
+        w.net.clock.advance(10_000)                               # past the authorisation's expiry
+        w.bob.receive(w.alice.dossier.ancestry([tid]), [model.ref(tid, 0)])
+        self.assertEqual(w.bob.balance(w.usd), 10)
 
     def test_top_up_while_the_authorisation_is_live_gives_every_honest_vote(self):
         w = World()
@@ -76,15 +78,21 @@ class SealTopUp(unittest.TestCase):
         w.alice.transact(refs, outs)
         self.assertEqual(len(w.seal(tid)["votes"]), 4)
 
-    def test_after_the_expiry_nothing_is_asked_and_the_strict_rule_stands(self):
+    def test_after_the_expiry_the_payer_asks_nothing_and_the_strict_rule_stands_until_the_member_answers(self):
+        """The payer's top-up stays inside the authorisation's life; the strict rule (a quorum of members not
+        convicted) is unchanged: while the member that never bound is away, the seal stays short and refused."""
         w = World()
         tid = w.pay()
         w.net.clock.advance(10_000)
         self.assertEqual(w.alice.top_up_seals(), 0)
         self.assertEqual(len(w.seal(tid)["votes"]), 3)
         w.convict(w.bob)
+        w.net.down.add(w.away.pk)
         with self.assertRaisesRegex(InvalidDossier, "seal lacks a quorum"):
             w.bob.receive(w.alice.dossier.ancestry([tid]), [model.ref(tid, 0)])
+        w.net.down.discard(w.away.pk)
+        w.bob.receive(w.alice.dossier.ancestry([tid]), [model.ref(tid, 0)])
+        self.assertEqual(w.bob.balance(w.usd), 10)
 
     def test_a_member_still_away_adds_nothing_and_keeps_the_seal_valid(self):
         w = World()
