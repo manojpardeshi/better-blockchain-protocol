@@ -11,7 +11,7 @@ use sigil_witness::json::{obj, parse, Json};
 use sigil_witness::ratelimit::RateLimiter;
 use sigil_witness::store::{Loaded, Store};
 use sigil_witness::succession::Standby;
-use sigil_witness::testkit::{spend_request, vote};
+use sigil_witness::testkit::{seal_from_votes, spend_request, vote};
 use sigil_witness::witness::{Clock, Error, Witness};
 
 const DEAD: i128 = 100;
@@ -495,6 +495,104 @@ fn standby_handover_keeps_only_what_adopt_keeps() {
         ok(k.mirror_bind(&with_version(&ra, 0)), &k.store).get("tid"),
         Some(&Json::str(&ta)),
         "the binding is mirrored"
+    );
+}
+
+/// MIRROR stores a NEW binding only while its authorisation is live, or on a seal of exactly that
+/// binding by this constellation and version (SPEC §5.5, the evidence of §5.1 step 4a): the twin of
+/// `tests/test_standby_expiry.py`.
+#[test]
+fn mirror_takes_a_new_binding_only_while_live_or_sealed() {
+    let dir = TempDir::new("expiry");
+    let w = world("hydra");
+    let now = Arc::new(AtomicI64::new(5_000));
+    let p = dir.path("k0.redb");
+    let k = open_standby(&p, "hydrak0", &w, &now);
+    let (old, sa, ta) = spend_request(&w.owner, &w.cid, "aa", 0, 1_000, "a");
+    let old = with_version(&old, 0);
+    let expired: Result<Json, Error> = Err(Error::Rejected("authorisation expired".into()));
+    let seal = |by: &[usize], sigil: &str, gen: i128, tid: &str| {
+        let votes: Vec<Json> = by
+            .iter()
+            .map(|i| vote(&key(&format!("hydraw{i}")), &w.cid, sigil, gen, tid, 5))
+            .collect();
+        seal_from_votes(&votes)
+    };
+    let with = |seal: Json| {
+        let mut r = old.clone();
+        if let Json::Obj(m) = &mut r {
+            m.insert("seal".into(), seal);
+        }
+        r
+    };
+    let set = |seal: &Json, k: &str, v: Json| {
+        let mut s = seal.clone();
+        if let Json::Obj(m) = &mut s {
+            m.insert(k.into(), v);
+        }
+        s
+    };
+    assert_eq!(k.mirror_bind(&old).0, expired);
+    let good = seal(&[0, 1, 2], &sa, 0, &ta);
+    let mut bad = vec![
+        ("short", seal(&[0, 1], &sa, 0, &ta)),
+        ("one voter three times", seal(&[0, 0, 0], &sa, 0, &ta)),
+        (
+            "another transition",
+            seal(&[0, 1, 2], &sa, 0, &"ab".repeat(32)),
+        ),
+        ("another generation", seal(&[0, 1, 2], &sa, 1, &ta)),
+        ("another sigil", seal(&[0, 1, 2], &"cd".repeat(32), 0, &ta)),
+        (
+            "another home",
+            set(&good, "constellation", Json::str("ee".repeat(32))),
+        ),
+        ("another version", set(&good, "version", Json::Int(1))),
+        (
+            "forged: claims a transition nobody voted",
+            set(
+                &seal(&[0, 1, 2], &sa, 0, &"ab".repeat(32)),
+                "tid",
+                Json::str(&ta),
+            ),
+        ),
+        (
+            "oversized",
+            set(&good, "pad", Json::str("x".repeat(70_000))),
+        ),
+        ("not an object", Json::Int(7)),
+    ];
+    let strangers: Vec<Json> = (0..3)
+        .map(|i| vote(&key(&format!("stranger{i}")), &w.cid, &sa, 0, &ta, 5))
+        .collect();
+    bad.push(("votes of strangers", seal_from_votes(&strangers)));
+    for (what, s) in bad {
+        assert_eq!(k.mirror_bind(&with(s)).0, expired, "{what}");
+    }
+    assert_eq!(k.snapshot().get(&sa), None, "a refusal stores nothing");
+
+    // A live authorisation up to its last second, and a sealed expired one.
+    let (live, sb, _) = spend_request(&w.owner, &w.cid, "bb", 0, 5_000, "b");
+    let ack_live = ok(k.mirror_bind(&with_version(&live, 0)), &k.store);
+    let ack_sealed = ok(k.mirror_bind(&with(good)), &k.store);
+    k.store.close();
+    drop(k);
+
+    // Durable like any mirror: after a restart, and long after both expired, the same acks.
+    now.store(1_000_000, Ordering::SeqCst);
+    let k = open_standby(&p, "hydrak0", &w, &now);
+    assert_eq!(
+        ok(k.mirror_bind(&with_version(&live, 0)), &k.store),
+        ack_live
+    );
+    assert_eq!(ok(k.mirror_bind(&old), &k.store), ack_sealed);
+    assert_eq!(
+        k.snapshot().get(&sb).and_then(Json::as_arr).map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(
+        k.snapshot().get(&sa).and_then(Json::as_arr).map(Vec::len),
+        Some(1)
     );
 }
 

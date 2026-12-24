@@ -42,6 +42,10 @@ def mirror_acks(network: Network, req: dict) -> list:
         return []
     mreq = {k: req[k] for k in ("sigil", "header", "home", "lock", "salt", "unlock")}
     mreq["version"] = body["version"]
+    if "seal" in req:
+        # The evidence of a late bind (SPEC §5.1 step 4a): a standby member that does not hold the
+        # binding yet needs it too, once the authorisation has expired (SPEC §5.5).
+        mreq["seal"] = req["seal"]
     acks = []
     for m in network.committee(req["home"]):
         try:

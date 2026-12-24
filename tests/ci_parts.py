@@ -56,6 +56,7 @@ PARTS = {
         "tests.integration.test_persistence",
         "tests.integration.test_port_hold",
         "tests.integration.test_recovery",
+        "tests.integration.test_released_replay_daemons",
         "tests.integration.test_rotation",
         "tests.integration.test_rust_stamp_cost_probe",
         "tests.integration.test_soak",

@@ -9,8 +9,10 @@
 (* its own job).  Added, as in SigilLateRot.tla (its TLC instances):       *)
 (* authorisations expire (live), a NEW binding needs a live one (SpendL)   *)
 (* or a seal of the member's OWN version for exactly (sigil, gen, tid)     *)
-(* (LateSpend), and the wallet releases an expired pledge that no honest   *)
-(* member of the current version v holds (Unpledge, SPEC 4 rule 3).        *)
+(* (LateSpend); a standby member stores a binding it does not hold only     *)
+(* while it is live, or on a seal of its own version for it (MirrorL, SPEC *)
+(* 5.5); and the wallet releases an expired pledge that no honest member   *)
+(* of the current version v holds (Unpledge, SPEC 4 rule 3).               *)
 (*                                                                         *)
 (* PROVED:                                                                 *)
 (*   LateRefines      every run is a run of SigilSuccProofs' Spec, so Inv, *)
@@ -22,16 +24,24 @@
 (*                    transition in v or an earlier version, or holds it   *)
 (*                    while it is still in v.                              *)
 (*   LateReleaseNotSealed  and version v itself never seals it.            *)
+(*   LateReleaseNoReplay   and no MIRROR step ever stores it at an honest  *)
+(*                    standby member of v's committee: what a successor of *)
+(*                    v adopts from them cannot be fed by a replay of the  *)
+(*                    expired authorisation.                               *)
 (*   SealInherited    a member of a version later than a sealing one is    *)
 (*                    never free to bind that (sigil, gen): it got the     *)
 (*                    binding by ADOPT, so a seal of an OLDER version has  *)
 (*                    no unbound member to persuade.                       *)
-(* NOT claimed, because it is FALSE: that a released transition is never   *)
-(* sealed by a LATER version.  ADOPT can revive it (from a Byzantine       *)
-(* signer's evidence, or from a standby member that mirrored the expired   *)
-(* authorisation: MC_lrot_witness_replay.cfg).  SPEC 4 rule 3a counts the  *)
-(* holders for that reason.  That the late bind alone never revives it is  *)
-(* checked by TLC (ReleasedVoteRevived in SigilLateRot.tla), not proved.   *)
+(* NOT proved: that a released transition is never sealed by a LATER       *)
+(* version.  It is FALSE with a faulty member (ADOPT revives it from a     *)
+(* Byzantine signer's evidence; SPEC 4 rule 3a counts the holders for that *)
+(* reason).  Without one, TLC checks it on its instances                   *)
+(* (ReleasedNeverSealed in SigilLateRot.tla, MC_lrot*.cfg; false with the  *)
+(* MIRROR rule dropped, MC_lrot_mirror_mutant.cfg); it is not proved here, *)
+(* because this machine lets a standby member that enters late take other  *)
+(* evidence than the members adopted, which no operator does (_install).   *)
+(* That the late bind alone never revives a released transition is checked *)
+(* by TLC too (ReleasedVoteRevived), not proved.                           *)
 (***************************************************************************)
 EXTENDS SigilSuccProofs
 
@@ -55,6 +65,12 @@ LateSpend(w, s, t) ==
     /\ Spend(w, s, t)
     /\ UNCHANGED <<live, released>>
 
+\* 5.5 MIRROR: a binding held is acknowledged again; a new one needs a live authorisation or a
+\* seal of the standby member's version (the evidence of 5.1 step 4a).
+MirrorL(m, v, s, b) ==
+    /\ b \in mir[v][m][s] \/ b[2] \in live \/ SealedIn(v, s, b[1], b[2])
+    /\ MirrorAck(m, v, s, b)
+
 Expire(t) ==
     /\ t \in live
     /\ live' = live \ {t}
@@ -74,7 +90,7 @@ Unpledge(t, s, v) ==
     /\ released' = released \cup {<<t, s, v>>}
     /\ UNCHANGED <<vars, live>>
 
-\* Every step of SigilSuccProofs' Next other than Spend, unchanged.
+\* Every step of SigilSuccProofs' Next other than Spend and MirrorAck, unchanged.
 Other ==
     /\ \/ \E w \in Honest, s \in Sigils : Release(w, s)
        \/ \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
@@ -87,7 +103,7 @@ Other ==
        \/ \E w \in Honest, v \in Vers, T \in SUBSET Witnesses,
              XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
                AdoptS(w, v, T, XB, XD, XS, NG)
-       \/ \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorAck(m, v, s, b)
+       \/ \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL(m, v, s, b)
        \/ \E m \in Honest, v \in Vers : Fence(m, v)
        \/ \E m \in Honest, XB \in ForgeBinds : Standby0(m, XB)
        \/ \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds : StandbyR(m, v, F, XB)
@@ -112,7 +128,7 @@ LEMMA NextRefines == LNext => [Next]_vars
 <1>1. CASE \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
     <2>1. \E w \in Honest, s \in Sigils, t \in Tids : Spend(w, s, t) BY <1>1 DEF SpendL, LateSpend
     <2>. QED BY <2>1 DEF Next, HonestNext
-<1>2. CASE Other BY <1>2 DEF Other, Next, HonestNext
+<1>2. CASE Other BY <1>2 DEF Other, MirrorL, Next, HonestNext
 <1>3. CASE \E t \in Tids : Expire(t) BY <1>3 DEF Expire
 <1>4. CASE \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v) BY <1>4 DEF Unpledge
 <1>. QED BY <1>1, <1>2, <1>3, <1>4 DEF LNext
@@ -354,13 +370,13 @@ LEMMA RIStep ==
                 BY <3>5, <3>1, <1>0 DEF AdoptCore, TypeOK
             <4>. QED BY <4>1, <3>2, <3>3 DEF HV
         <3>. QED BY <3>4, <3>5
-    <2>8. CASE \/ \E m \in Honest, u \in Vers, x \in Sigils, b \in Nat \X Tids : MirrorAck(m, u, x, b)
+    <2>8. CASE \/ \E m \in Honest, u \in Vers, x \in Sigils, b \in Nat \X Tids : MirrorL(m, u, x, b)
                \/ \E m \in Honest, u \in Vers : Fence(m, u)
                \/ \E m \in Honest, XB \in ForgeBinds : Standby0(m, XB)
                \/ \E m \in Honest, u \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds : StandbyR(m, u, F, XB)
                \/ \E m \in Honest, u \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds : StandbyS(m, u, T, XB)
         <3>1. UNCHANGED <<votes, act, kv, gen, bnd, cand>>
-            BY <2>8 DEF MirrorAck, Fence, Standby0, StandbyR, StandbyS, StandbyCore
+            BY <2>8 DEF MirrorL, MirrorAck, Fence, Standby0, StandbyR, StandbyS, StandbyCore
         <3>. QED BY <3>1, <2>1, Frame DEF HV
     <2>9. CASE \E b \in Byz, u \in Vers, x \in Sigils, gg \in Nat, y \in Tids : ByzVote(b, u, x, gg, y)
         <3>1. PICK b \in Byz, u \in Vers, x \in Sigils, gg \in Nat, y \in Tids : ByzVote(b, u, x, gg, y)
@@ -411,6 +427,43 @@ THEOREM LateReleaseNotSealed == LSpec => []ReleasedNotSealedThere
     <2>5. v <= v BY <2>1, VersType
     <2>. QED BY <2>1, <2>4, <2>5 DEF RelOK
 <1>. QED BY <1>1, LateSpecRI, PTL
+
+-----------------------------------------------------------------------------
+(* The replay path: a MIRROR of a released transition, at the committee of  *)
+(* the version that released it, never stores anything.                    *)
+NoReplayStep ==
+    \A r \in released, m \in Honest :
+        MirrorL(m, r[3], r[2], <<GenOf(r[1], r[2]), r[1]>>) => mir' = mir
+
+LEMMA NoReplay == Inv /\ RI => NoReplayStep
+<1> SUFFICES ASSUME Inv, RI, NEW r \in released, NEW m \in Honest,
+                    MirrorL(m, r[3], r[2], <<GenOf(r[1], r[2]), r[1]>>)
+             PROVE  mir' = mir
+    BY DEF NoReplayStep
+<1> DEFINE t == r[1]
+           s == r[2]
+           v == r[3]
+           g == GenOf(t, s)
+           b == <<g, t>>
+<1>1. t \in Tids /\ s \in Sigils /\ v \in Vers /\ t \notin live /\ RelOK(t, s, v) BY DEF RI
+<1>2. ~SealedIn(v, s, g, t)
+    <2> SUFFICES ASSUME SealedIn(v, s, g, t) PROVE FALSE OBVIOUS
+    <2>1. \E x \in Voters(v, s, g, t) : x \in Honest
+        BY <1>1, QuorumHasHonest DEF SealedIn, SealedInV, Voters, VotersV
+    <2>2. PICK x \in Voters(v, s, g, t) : x \in Honest BY <2>1
+    <2>3. x \in Members[v] \cap Honest /\ HV(v, x, s, g, t) BY <2>2 DEF Voters, VotersV, HV
+    <2>4. v <= v BY <1>1, VersType
+    <2>. QED BY <1>1, <2>3, <2>4 DEF RelOK
+<1>3. b[1] = g /\ b[2] = t OBVIOUS
+<1>4. b \in mir[v][m][s] BY <1>1, <1>2, <1>3 DEF MirrorL
+<1>5. mir' = [mir EXCEPT ![v][m][s] = @ \cup {b}] BY DEF MirrorL, MirrorAck
+<1>6. mir \in [Vers -> [Honest -> [Sigils -> SUBSET (Nat \X Tids)]]] BY DEF Inv, TypeOK
+<1>7. mir[v][m][s] \cup {b} = mir[v][m][s] BY <1>4
+<1>. QED BY <1>1, <1>5, <1>6, <1>7
+
+THEOREM LateReleaseNoReplay == LSpec => [][NoReplayStep]_lvars
+<1>1. Inv /\ RI => [NoReplayStep]_lvars BY NoReplay
+<1>. QED BY <1>1, LateSpecInv, LateSpecRI, PTL
 
 -----------------------------------------------------------------------------
 (* PART 3: a later version's member already holds what an earlier one sealed. *)
