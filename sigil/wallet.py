@@ -53,7 +53,21 @@ def mirror_acks(network: Network, req: dict) -> list:
     return acks
 
 
-def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozenset(), ledger=None) -> dict:
+def _stored_vote(status, witness: str, req: dict, tid: str, gen: int, version) -> dict | None:
+    """The vote for exactly ``(sigil, gen, tid)`` of charter ``version`` that a STATUS reply holds, signed by
+    ``witness`` itself, or None."""
+    try:
+        for v in status["votes"]:
+            if (v["witness"] == witness and v["sigil"] == req["sigil"] and v["tid"] == tid and v["gen"] == gen
+                    and v["constellation"] == req["home"] and v["version"] == version and verify_vote(v)):
+                return v
+    except (KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozenset(), ledger=None, *,
+                 again: bool = False, held: dict | None = None) -> dict:
     """Ask every witness of the sigil's home to vote; assemble a seal.
 
     ``convicted`` are witnesses the caller no longer counts (SPEC §3.6): a seal that only
@@ -65,6 +79,11 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
     ``ledger`` (a wallet's ``_StampLedger``) is told what became of each stamp: it may skip a member known to
     be unreachable (no stamp is spent on it), take a stamp back that provably never left, and records a low or
     empty pool (PAID_STAMPS section 16).
+
+    A stamp buys a member's attention once, so it is not spent for a vote that already exists (PAID_STAMPS
+    section 17). ``held`` is a seal of this request we hold: its voters are not asked. With ``again`` (this
+    transition has been sent before) a member that requires stamps is first asked STATUS, which is free: a vote
+    it already holds is taken from there, and one that does not answer STATUS is left out, stamp and all.
     """
     tid = model.transition_id(req["header"])
     gen = next(g for s, g in req["header"]["inputs"] if s == req["sigil"])
@@ -73,9 +92,29 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
         req = dict(req, mirror=acks)
     by_version: dict[int, list] = defaultdict(list)
     conflicts = []
+    latest = (network.registry.latest(req["home"]) or {}).get("version")
+    have = set()
+    if held is not None and held.get("version") == latest:
+        for v in model.votes_of_seal(held):
+            if (v["witness"] not in have and v["sigil"] == req["sigil"] and v["tid"] == tid and v["gen"] == gen
+                    and v["constellation"] == req["home"] and verify_vote(v)):
+                have.add(v["witness"])
+                by_version[latest].append(v)
+    newer = False    # an answer from another version than the held seal's: a rotation we had not heard of
     for w in network.witnesses(req["home"]):
-        if ledger is not None and ledger.skip(w):
+        if w.pk in have or (ledger is not None and ledger.skip(w)):
             continue
+        if again and getattr(w, "stamps", None) is not None:
+            try:
+                st = w.status(req["sigil"])
+            except Rejected as e:
+                if ledger is not None:
+                    ledger.outcome(w, None, e)
+                continue
+            v = _stored_vote(st, w.pk, req, tid, gen, latest)
+            if v is not None:
+                by_version[latest].append(v)
+                continue
         r = dict(req)
         stamp = stamp_for(w) if stamp_for else None
         if stamp is not None:
@@ -96,12 +135,15 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
             ledger.outcome(w, stamp, None)
         if (verify_vote(v) and v["sigil"] == req["sigil"] and v["tid"] == tid
                 and v["gen"] == gen and v["constellation"] == req["home"]):
+            newer = newer or v["version"] != latest
             by_version[v["version"]].append(v)
     for version in sorted(by_version, reverse=True):
         votes = by_version[version]
         seal = model.seal_from_votes(votes)
         if verify_seal(seal, network.registry, convicted):
             return seal
+    if have and newer:
+        return request_seal(network, req, stamp_for, convicted, ledger, again=True)
     raise SealFailed(req["sigil"], [v for vs in by_version.values() for v in vs], conflicts)
 
 
@@ -333,6 +375,9 @@ class Wallet:
         # purchase_id -> order of a stamp purchase from a desk (sigil/stampdesk_client.py): the
         # serials and blinding factors without which a paid-for signature cannot be unblinded.
         self.stamp_orders: dict[str, dict] = {}
+        # Witness keys that have answered a desk advertisement challenge (``sigil.advert``): for these an
+        # unanswered one is a replay or a stripped reply, and nothing new is paid on it.
+        self.desk_fresh_seen: set[str] = set()
         # Equivocation (docs/design/BONDS.md 5.1): the votes we have seen, bounded and oldest
         # first out, and the first proof we found against each witness.
         self._votes: OrderedDict[tuple, dict] = OrderedDict()
@@ -821,7 +866,7 @@ class Wallet:
             # The other parties' unlocks of a multi-party transition (cosign) re-seal their
             # inputs: a witness already bound to this tid votes again on them even once expired.
             unlocks = {**p.get("others", {}), **self.authorise(header, body, p.get("extra"))}
-            self.seal(header, body, unlocks)
+            self.seal(header, body, unlocks, again=True)
         except (SealFailed, ValueError):
             return  # still in limbo (or refused for now); a later call tries again
         self.finalise(header, body, unlocks)
@@ -834,7 +879,7 @@ class Wallet:
             return
         unlocks = {**p.get("others", {}), **p.get("mine", {})}
         try:
-            self.seal(p["header"], p["body"], unlocks)
+            self.seal(p["header"], p["body"], unlocks, again=True)
         except (SealFailed, ValueError):
             return
         self.finalise(p["header"], p["body"], unlocks)
@@ -1149,8 +1194,9 @@ class Wallet:
         silent = set(charter["witnesses"]) - answered
         return len(set_aside) + len(silent) > faults(len(charter["witnesses"]))
 
-    def seal(self, header: dict, body: dict, unlocks: dict, only=None) -> list:
-        """Seal the inputs of a transition (all of them, or the sigils in ``only``)."""
+    def seal(self, header: dict, body: dict, unlocks: dict, only=None, *, again: bool = False) -> list:
+        """Seal the inputs of a transition (all of them, or the sigils in ``only``). ``again``: it has been sent
+        before, so members that require stamps are asked for the votes they already hold (``request_seal``)."""
         seals, failed = [], None
         # Only a multi-party transition goes on past a failed input (see below); a transition of
         # ours alone stops at once, binding nothing more to a tid that may never complete.
@@ -1164,7 +1210,8 @@ class Wallet:
             req = {"sigil": s, "header": header, "home": p["home"], "lock": p["lock"],
                    "salt": p["salt"], "unlock": unlocks.get(s, locks.empty_unlock())}
             try:
-                seals.append(request_seal(self.network, req, self._stamp_for, self.policy.convicted, self._ledger))
+                seals.append(request_seal(self.network, req, self._stamp_for, self.policy.convicted, self._ledger,
+                                          again=again))
                 self.note_seals(seals[-1:])
                 self._note_thin(seals[-1], req)
             except SealFailed as e:
@@ -1228,16 +1275,25 @@ class Wallet:
             for w in self.network.witnesses(req["home"]):
                 if w.pk in have or self._ledger.skip(w):
                     continue
-                r = dict(req)
-                stamp = self._stamp_for(w)
-                if stamp is not None:
-                    r["stamp"] = stamp
-                try:
-                    v = w.spend(r)
-                except Rejected as e:
-                    self._ledger.outcome(w, stamp, e)
-                    continue
-                self._ledger.outcome(w, stamp, None)
+                v = None
+                if getattr(w, "stamps", None) is not None:
+                    # It may have voted and the answer been lost: STATUS costs no stamp (PAID_STAMPS 17).
+                    try:
+                        v = _stored_vote(w.status(seal["sigil"]), w.pk, req, seal["tid"], seal["gen"], seal["version"])
+                    except Rejected as e:
+                        self._ledger.outcome(w, None, e)
+                        continue
+                if v is None:
+                    r = dict(req)
+                    stamp = self._stamp_for(w)
+                    if stamp is not None:
+                        r["stamp"] = stamp
+                    try:
+                        v = w.spend(r)
+                    except Rejected as e:
+                        self._ledger.outcome(w, stamp, e)
+                        continue
+                    self._ledger.outcome(w, stamp, None)
                 if (verify_vote(v) and v["sigil"] == seal["sigil"] and v["tid"] == seal["tid"]
                         and v["gen"] == seal["gen"] and v["constellation"] == seal["constellation"]
                         and v["version"] == seal["version"]):
@@ -1294,7 +1350,9 @@ class Wallet:
                     # quorum already did (it is the very seal that lost its quorum with the conviction).
                     req = {"sigil": s, "header": tx["header"], "home": p["home"], "lock": p["lock"],
                            "salt": p["salt"], "unlock": tx["unlocks"][s], "seal": seal}
-                    fresh = request_seal(self.network, req, self._stamp_for, convicted, self._ledger)
+                    # The votes it holds stand: only the other members are asked (PAID_STAMPS 17).
+                    fresh = request_seal(self.network, req, self._stamp_for, convicted, self._ledger,
+                                         again=True, held=seal)
                 except SealFailed as e:
                     self.note_votes(e.votes + e.conflicts)
                     continue
