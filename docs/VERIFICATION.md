@@ -1491,26 +1491,27 @@ of "Chaos round 3"). The old class `known:seal-short-by-conviction` fired in 5 o
 | `--stamps`, sweep 1 (seeds 1 to 20) | 20 | **0** | n/a | 4 `S6b` in 2 runs (seeds 8, 16); 3 `STAMPS-paid-order-lost` and 2 `STAMPS-desk-income-mismatch` in seed 10, see below; 24 `known:swap-unfinishable` |
 | `--bonds`, sweep 1 (seeds 1 to 20) | 20 | **0** | 0 | none; 16 `known:swap-unfinishable` |
 | plain, sweep 2 (new harness; seeds 21, 50, 86, 9, 41, seed 3 ten times, 1 to 17 except 3 and 9) | 30 | **0** | **6 in 3 runs** (seeds 50, 8, 10) | 8 `pledge-unsettled` (seed 11, see below); 45 `known:swap-unfinishable` |
+| plain, sweep 3 (new harness, idle machine; seeds 21, 50, 86, 100 to 108, seed 3 nine times, 109 to 111) | 24 | **0** | **1** (seed 108) | 28 `known:swap-unfinishable` |
 | reruns of the sweep 1 hits with the new harness: plain 50, 9, 41; `--tls` 8; `--stamps` 10, 8, 16; plain 11 three times | 10 | **0** | 2 (plain 50) | none |
 
 *The `S6b` entries are the harness, not the product.* S6b (`invariants.py`: no honest founding member votes after the latest `expires`
 any request for that binding carried) is the harness's reading of SPEC §5.1 step 4 and did not know step 4a. Every late bind is a
-vote after the expiry, so the sweep 1 runs flagged each run in which a stuck payment was repaired. S6b now excuses a vote only if a request that reached
+vote after the expiry, so the sweep 1 runs flagged each run in which a stuck payment was repaired (3 of its 63 plain runs). S6b now excuses a vote only if a request that reached
 that member for that binding carried a seal that the harness itself verifies (`verify_seal`, against the final charter chains) as a seal of exactly
 that `(sigil, gen, tid)`, constellation and version (`Observer.seal_log`, four self-tests in `test_undelivered_class.LateBindInvariant`);
 the counter `late-binds` is in each run's `ops`. The mutants `noexpiry` (Python and Rust, with the guard patched in) and the new
 `lateanyseal` (any `seal` key is taken as evidence) are still caught by S6b (`NonVacuity`). The sweep 1 runs were not
-replayable (a rerun of a seed is another schedule): their seeds, rerun with the new harness, were clean, and sweep 2 (30 runs) saw 6 late binds, every one backed by a valid seal.
+replayable (a rerun of a seed is another schedule): their seeds, rerun with the new harness, were clean, and sweeps 2 and 3 (54 runs) and the reruns saw 9 late binds in 5 runs, every one backed by a valid seal.
 *`STAMPS-paid-order-lost`, `STAMPS-desk-income-mismatch` (stamps seed 10): not the product.* The entry's own detail reads `loadavg: [8.9, 17.6, 22.1]`,
 `settle-seconds: 210`, `settle-left: 4`: the harness gave up on a desk-side settle while a proof run and a test suite shared the machine; seeds 10, 8 and
 16 rerun on an idle machine were clean. *`pledge-unsettled` (plain sweep 2 seed 11, 337 s):* the run overlapped a TLC sweep and a `cargo test`; the wallet had
 re-authorised on every recovery pass (`now_minus_expiry: -1`) while the home's committee changed hands (dead-man period 4 s under load); three idle reruns of seed 11
 (95 s, 84 s, 226 s) were clean of it. Neither reproduces, neither involves a seal. Not examined further.
 
-Counts: the old class, 0 in 93 plain and 60 mode runs after, against about one run in 37 (13 entries in 5 of 186) before. What this shows: that
-the repair runs and succeeds in the schedules the harness makes (8 late binds in sweep 2 and the reruns), and that no stuck payment of that shape appeared. What it does
-not show: that the rate fell to zero (0 in 93 only bounds the rate below 3.2% at 95%); the old class showed in 2.7% of plain runs, so 93 runs would
-have shown it with probability about 92%.
+Counts: the old class, 0 in 123 plain and 60 mode runs after, against about one run in 37 (13 entries in 5 of 186) before. What this shows: that
+the repair runs and succeeds in the schedules the harness makes (9 late binds in 5 of the 60 plain runs with the new harness), and that no stuck payment of that shape appeared. What it does
+not show: that the rate fell to zero (0 in 123 only bounds the rate below 2.4% at 95%); the old class showed in 2.7% of plain runs, so 123 runs would
+have shown it with probability about 97%.
 
 ## 5. What is **not** verified (the honest gaps)
 

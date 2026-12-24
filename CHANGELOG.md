@@ -23,10 +23,10 @@ All notable changes to this project are documented in this file. The format is b
   alphabet (`sealed` ops, two new mutants). The chaos classifier no longer excuses the old shape: the same refusal is a failing
   `payment-undelivered`; the one unavoidable remainder (fewer than a quorum of non-convicted members can still carry the transition, which
   only an owner that signed another transition or a later generation at them can cause) is `known:seal-short-no-binder`, with a self-test.
-  Chaos with the rule (docs/VERIFICATION.md §4f): 0 `payment-undelivered` or `known:seal-short-*` entries in 93 plain, 20 `--tls`, 20 `--stamps`
+  Chaos with the rule (docs/VERIFICATION.md §4f): 0 `payment-undelivered` or `known:seal-short-*` entries in 123 plain, 20 `--tls`, 20 `--stamps`
   and 20 `--bonds` runs (the old class: 13 entries in 5 of 186 plain runs, 41 over 410); the harness's S6b invariant
-  (no vote after the expiry) now excuses exactly a late bind backed by a seal the harness verifies itself, 8 such late binds seen in the
-  reruns, and its mutants (`noexpiry`, new `lateanyseal`) are still caught. Two load-induced harness entries
+  (no vote after the expiry) now excuses exactly a late bind backed by a seal the harness verifies itself, 9 such late binds seen in the
+  runs with the updated harness, and its mutants (`noexpiry`, new `lateanyseal`) are still caught. Two load-induced harness entries
   (`STAMPS-paid-order-lost` under load average 22, `pledge-unsettled`) did not reproduce on an idle machine.
   Existing tests that asserted the stuck behaviour were replaced: `test_seal_reinforcement` (the home must have rotated;
   `reinforce_seals` after expiry returns nothing), `test_seal_topup` (refused for good; the strict rule after expiry),
