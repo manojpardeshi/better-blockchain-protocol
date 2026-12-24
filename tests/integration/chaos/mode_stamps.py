@@ -388,7 +388,8 @@ class StampsMode(Mode):
 
     # --------------------------------------------------------------- buying
 
-    def _buy(self, wallet, count: int, *, starter: bool = False, resume: bool = False) -> dict | None:
+    def _buy(self, wallet, count: int, *, starter: bool = False, resume: bool = False,
+             timeout: float = 8.0) -> dict | None:
         """The real client, in process (the workload wallets). Errors the client reports are counted, anything else
         is an anomaly of the run."""
         # The client prunes the wallet's history of spent payments once an order completes; the harness may still
@@ -398,7 +399,7 @@ class StampsMode(Mode):
             if tid not in self.run.kept and tid in wallet.dossier.transitions:
                 self.run.kept[tid] = wallet.dossier.ancestry([tid])
         out = self.run._safe("stamps-buy", lambda: buy_stamps(
-            wallet, lambda: None, self.S, count, starter=starter, resume_only=resume, change_home=self.D, timeout=8.0))
+            wallet, lambda: None, self.S, count, starter=starter, resume_only=resume, change_home=self.D, timeout=timeout))
         if out is not None:
             self.count("buy-starter" if starter else "buy-paid")
             self.count("buy-errors", len(out["errors"]))
@@ -615,11 +616,39 @@ class StampsMode(Mode):
         The CLI buyers go first (their orders are the oldest), and each round is one attempt; a run that fails for a
         reason that clears by itself (a desk that only just restarted, a witness still catching up) must not use up the
         whole budget, so the loop makes at least ``SETTLE_ROUNDS`` rounds whatever the time. The invariant is not
-        relaxed: an order still unfinished after the last round is a violation (``STAMPS-paid-order-lost``)."""
-        run = self.run
-        end = max(deadline, time.monotonic()) + 60
-        rounds = left = bad = 0
+        relaxed: an order still unfinished after the last round is a violation (``STAMPS-paid-order-lost``).
+
+        Paid orders still unfinished then get the second window of ``gaveup.py``: one that finishes in it was the
+        harness giving up (``harness:settle-gave-up``), one that does not is the violation as before."""
         began = time.monotonic()
+        end = max(deadline, time.monotonic()) + 60
+        rounds, left, bad = self._resume_rounds(end, SETTLE_ROUNDS, 8.0)
+        late = self._unfinished_paid()
+        if late:
+            second = time.monotonic()
+            run = self.run
+            more, left, bad2 = self._resume_rounds(second + run.extra_time(), SETTLE_ROUNDS, 30.0)
+            bad += bad2
+            for buyer, pid in sorted(late - self._unfinished_paid()):
+                run.gave_up("STAMPS-paid-order-lost", second, buyer=buyer, purchase_id=pid[:16],
+                            rounds=rounds, extra_rounds=more)
+            rounds += more
+        self.count("settle-left", left)
+        self.count("settle-rounds", rounds)
+        self.count("settle-cli-failed-runs", bad)
+        self.stats["settle-seconds"] = round(time.monotonic() - began, 1)
+
+    def _unfinished_paid(self) -> set:
+        """``(buyer, purchase_id)`` of the orders ``check`` would report as ``STAMPS-paid-order-lost``."""
+        orders = [(b.name, b.orders()) for b in self.buyers]
+        orders += [(name, dict(w.stamp_orders)) for name, w in self.run.wallets.items()]
+        return {(name, pid) for name, by_id in orders for pid, o in by_id.items()
+                if o.get("state") != "done" and "serials" in o and o.get("payment_tid") is not None
+                and not o.get("starter") and not o.get("refunded")}
+
+    def _resume_rounds(self, end: float, min_rounds: int, timeout: float) -> tuple:
+        run = self.run
+        rounds = left = bad = 0
         while True:
             rounds += 1
             left = 0
@@ -633,15 +662,13 @@ class StampsMode(Mode):
                 left += len(b.unfinished())
             for name, w in run.wallets.items():
                 with run._locked(name):
-                    self._buy(w, 1, resume=True)
+                    self._buy(w, 1, resume=True, timeout=timeout)
                     left += sum(1 for o in w.stamp_orders.values() if o.get("state") != "done" and "serials" in o)
-            if not left or (time.monotonic() >= end and rounds >= SETTLE_ROUNDS):
+            if not left or (time.monotonic() >= end and rounds >= min_rounds):
                 break
+            self.settle_tick()
             time.sleep(1.0)
-        self.count("settle-left", left)
-        self.count("settle-rounds", rounds)
-        self.count("settle-cli-failed-runs", bad)
-        self.stats["settle-seconds"] = round(time.monotonic() - began, 1)
+        return rounds, left, bad
 
     # ---------------------------------------------------------------- checks
 

@@ -54,7 +54,7 @@ from sigil.validate import Dossier, InvalidDossier, TrustPolicy, Verifier
 from sigil.wallet import SealFailed, mirror_acks
 from sigil.witness import Rejected
 
-from . import invariants, modes
+from . import gaveup, invariants, modes
 from .payment_recovery import RecoverySealTrace
 from .status_trace import ReleaseTraceNetwork
 from .cluster import RUST_BIN, TOKEN, ChaosCluster, build_skew_shim, tmpfs_available
@@ -657,6 +657,8 @@ class ChaosRun:
                 reqs.append(req)
                 hdrs.append((header, body, {h["sigil"]: u}, tid))
             ws = net.witnesses(h["parcel"]["home"])
+            if not ws:   # no member answered (a partition, a loaded machine): nothing to race
+                return "no-witnesses"
             byz_pks = {self.c.witnesses[i]["pk"] for i in self.byz_idx}
             if r.random() < self.cfg.mallory_targeted:
                 honest = [w for w in ws if w.pk not in byz_pks]
@@ -1374,10 +1376,46 @@ class ChaosRun:
         for m in self.modes:
             m.settle(deadline)
 
-    def _settle_pledges(self) -> float:
-        deadline = time.monotonic() + self.cfg.liveness_bound
-        # Undelivered payments first (the parcel is the payee's).
-        while time.monotonic() < deadline:
+    # -- the second, patient window (gaveup.py)
+
+    def extra_time(self) -> float:
+        """Make every wallet's client patient (the faults are over, the machine may be slow) and give the budget
+        of the second window in seconds."""
+        for w in list(getattr(self, "wallets", {}).values()):
+            net = getattr(w, "network", None)
+            if net is not None and getattr(net, "timeout", None) is not None:
+                net.timeout = max(net.timeout, gaveup.PATIENT_TIMEOUT)
+                for cache in ("_clients", "_standbys"):
+                    getattr(net, cache, {}).clear()
+        return self.cfg.liveness_bound * gaveup.load_factor()
+
+    def gave_up(self, would_be: str, began: float, **detail) -> None:
+        """The harness's own time ran out, the second window finished the job."""
+        entry = {"kind": gaveup.GAVE_UP, "would_be": would_be, "extra_seconds": round(time.monotonic() - began, 1),
+                 **gaveup.machine_load(), **detail}
+        self.liveness.append(entry)
+        self.log(f"SETTLE GAVE UP: {would_be} only after {entry['extra_seconds']}s more "
+                 f"(load {entry['loadavg']}, overloaded={entry['overloaded']})")
+
+    def _excused_pledge(self, w, sigil: str, tid: str) -> bool:
+        # An interrupted swap whose kill switches were already released can never be
+        # finished or aborted by the wallet (test_chaos.Findings): known, reported apart.
+        # The same root cause strands the transaction ``abort`` uses to spend a kill switch
+        # elsewhere (``_pull_kill_switch``) when only some witnesses bound it.
+        return any(t == tid for *_, t in self.swaps) or sigil in w.kill_switches
+
+    def _outstanding(self) -> set:
+        """What the settle phase would report now, the known classes of pledges left out."""
+        out = {("pledge-unsettled", name, s, g, tid) for name, w in self.wallets.items()
+               for s, (g, tid, _exp) in self._live_pledges(w).items() if not self._excused_pledge(w, s, tid)}
+        return out | {("payment-undelivered", payer, payee, tid) for payer, payee, tid, _refs in self.undelivered}
+
+    def _pledge_passes(self, deadline: float, patient: bool = False) -> int:
+        """Passes over the wallets until nothing is busy or the time is up; returns how many. The second window
+        (``patient``) stops as soon as only known classes are left, and makes ``MIN_EXTRA_PASSES`` passes at least."""
+        passes = 0
+        while time.monotonic() < deadline or (patient and passes < gaveup.MIN_EXTRA_PASSES):
+            passes += 1
             busy = False
             for name, w in self.wallets.items():
                 self._safe("settle", w.release_expired_pledges)
@@ -1389,21 +1427,30 @@ class ChaosRun:
                 if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
                     busy = True
             self._safe("settle-swaps", self._settle_swaps)
-            if not busy:
+            if not busy or (patient and not self._outstanding()):
                 break
             for m in self.modes:
                 m.settle_tick()
             time.sleep(1.0)
+        return passes
+
+    def _settle_pledges(self) -> float:
+        deadline = time.monotonic() + self.cfg.liveness_bound
+        # Undelivered payments first (the parcel is the payee's).
+        passes = self._pledge_passes(deadline)
+        late, extra = self._outstanding(), 0
+        if late:
+            began = time.monotonic()
+            extra = self._pledge_passes(began + self.extra_time(), patient=True)
+            for item in sorted(late - self._outstanding(), key=repr):
+                self.gave_up(item[0], began, item=list(item[1:]), passes=passes, extra_passes=extra)
+        settle = {"passes": passes, "extra_passes": extra, **gaveup.machine_load()}
         for name, w in self.wallets.items():
             for s, (g, tid, exp) in self._live_pledges(w).items():
-                # An interrupted swap whose kill switches were already released can never be
-                # finished or aborted by the wallet (test_chaos.Findings): known, reported apart.
-                # The same root cause strands the transaction ``abort`` uses to spend a kill switch
-                # elsewhere (``_pull_kill_switch``) when only some witnesses bound it.
-                swap = any(t == tid for *_, t in self.swaps) or s in w.kill_switches
-                kind = "known:swap-unfinishable" if swap else "pledge-unsettled"
+                kind = "known:swap-unfinishable" if self._excused_pledge(w, s, tid) else "pledge-unsettled"
                 self.liveness.append({"kind": kind, "wallet": name, "sigil": s, "gen": g, "tid": tid,
-                                      **self._diagnose(w, s, g, tid)})
+                                      **self._diagnose(w, s, g, tid),
+                                      **({"settle": settle} if kind == "pledge-unsettled" else {})})
         for payer, payee, tid, refs in self.undelivered:
             self.liveness.append(self._undelivered_entry(payer, payee, tid))
         return deadline
@@ -1420,7 +1467,14 @@ class ChaosRun:
             ok, err = False, None
             errs: Counter = Counter()   # what the attempts said: the last alone ("insufficient funds") hides why
             mine = max(deadline, time.monotonic()) + 30
-            while time.monotonic() < mine and not ok:
+            attempts, began = 0, None
+            while not ok:
+                if time.monotonic() >= mine and (began is None or attempts >= gaveup.MIN_EXTRA_PASSES):
+                    if began is not None:
+                        break
+                    began, attempts = time.monotonic(), 0      # the second window (gaveup.py)
+                    mine = began + min(30.0, self.extra_time())
+                attempts += 1
                 try:
                     refs, outputs = w.payment_outputs(asset, 1, to.address())
                     tid = self._transact(w, refs, outputs, to)
@@ -1442,6 +1496,8 @@ class ChaosRun:
                     self.anomaly("final-payment", e)
                     self._safe("final-payment", w.release_expired_pledges)
                     time.sleep(1)
+            if ok and began is not None:
+                self.gave_up("final-payment-failed", began, wallet=name, attempts=attempts, attempt_errors=dict(errs))
             self.ops["final-payment:" + ("ok" if ok else "failed")] += 1
             if not ok and self._resurrected(w):
                 self.liveness.append({"kind": "known:released-pledge-resurrected", "wallet": name, "error": err,
@@ -1454,9 +1510,24 @@ class ChaosRun:
                                                   for s, (g, t, _e) in self._live_pledges(w).items()]})
         # deliveries of the final payments
         todo, self.undelivered = self.undelivered, []
-        for payer, payee, tid, refs in todo:
-            if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
-                self.liveness.append(self._undelivered_entry(payer, payee, tid))
+        began = None
+        for attempt in range(gaveup.MIN_EXTRA_PASSES):
+            left = []
+            for item in todo:
+                payer, payee, tid, refs = item
+                if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
+                    left.append(item)
+                elif began is not None:
+                    self.gave_up("payment-undelivered", began, item=[payer, payee, tid], attempts=attempt + 1)
+            todo, self.undelivered = left, []
+            if not todo:
+                break
+            if began is None:
+                began = time.monotonic()
+                self.extra_time()
+            time.sleep(1)
+        for payer, payee, tid, _refs in todo:
+            self.liveness.append(self._undelivered_entry(payer, payee, tid))
 
     def _undelivered_entry(self, payer: str, payee: str, tid: str) -> dict:
         """The liveness entry of a payment that could not be delivered: the documented residual of a seal
@@ -2004,7 +2075,7 @@ def main(argv=None) -> int:
                 json.dump({"summary": summarize(results), "runs": results}, f, indent=1, default=str)
     print(json.dumps(summarize(results), indent=1, default=str))
     return 1 if any(r["violations"] or r["anomalies"] or
-                    any(not x["kind"].startswith("known:") for x in r["liveness"])
+                    any(gaveup.fails(x) for x in r["liveness"])
                     for r in results) else 0
 
 

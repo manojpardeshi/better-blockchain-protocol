@@ -29,6 +29,7 @@ PARTS = {
         "tests.integration.chaos.test_product_defects",
         "tests.integration.chaos.test_refunds",
         "tests.integration.chaos.test_s6_ordering",
+        "tests.integration.chaos.test_settle_gave_up",
         "tests.integration.chaos.test_stamps_settle",
         "tests.integration.chaos.test_supply",
         "tests.integration.chaos.test_undelivered_class",
