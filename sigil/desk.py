@@ -17,7 +17,7 @@ paid. A purchase is idempotent on the client's ``purchase_id``: replaying it ret
 signatures and never charges twice. The environment variable ``SIGIL_DESK_CRASH_AT`` names a
 point at which the desk SIGKILLs itself (``CRASH_POINTS``), for the crash tests.
 
-Refunds (PAID_STAMPS section 15): a purchase the desk holds the payment of (``paid``), or a payment shown
+Refunds (PAID_STAMPS section 15; the refund request is signed by a key the payment commits to, 15.6): a purchase the desk holds the payment of (``paid``), or a payment shown
 for a quote it can no longer sell against, can be **refunded** to a fresh address of the payer's instead of
 delivered. ``paid`` becomes ``refunding`` (the refund address bound, durably) and then ``refunded``; a row in
 either state never signs, and a ``delivered`` row never refunds, so one payment buys stamps or its money back,
@@ -61,6 +61,8 @@ RETENTION = 30 * 24 * 3600           # a delivered purchase is kept this long, f
 PRUNE_EVERY = 60                     # seconds between prunes
 PURCHASE_ID = re.compile(r"[0-9a-f]{64}")
 ORDERS_MEMO = "desk-orders:"         # memo prefix of a payment that commits to the blinded values of its orders
+REFUND_MARK = digest("desk-refund-commitments", 1)   # separates the refund key digests in a commitment list
+REFUND_TAG = "desk-refund"           # domain of the buyer's signature on a refund request
 REFUND_RECORD = "refund:"            # key prefix of a refund's record in ``wallet.stamp_orders`` (saved with its pledge)
 
 # Points where SIGIL_DESK_CRASH_AT makes the desk kill itself (tests/integration/test_desk_crash.py).
@@ -291,6 +293,11 @@ def _hex(x: int) -> str:
 def quote_payload(q: dict) -> dict:
     """What the desk signs (domain ``desk-quote``): the terms of one purchase and its address's sigil."""
     return {k: q[k] for k in ("purchase_id", "count", "asset", "amount", "sigil", "expires")}
+
+
+def refund_payload(desk_pk: str, purchase_id: str, blinded_digest: str, address: dict) -> dict:
+    """What a buyer's refund key signs (domain ``desk-refund``): this desk, this purchase, this address."""
+    return {"desk": desk_pk, "purchase_id": purchase_id, "blinded": blinded_digest, "address": address}
 
 
 def verify_quote(q: dict, desk_pk: str) -> bool:
@@ -596,7 +603,7 @@ class Desk:
             return {"purchase_id": purchase_id, "signatures": sigs}
 
     def _take_payment(self, row: dict, dossier: Dossier, refs: list, blinded_hex: list, bound: str, now: int,
-                      *, late_ok: bool = False, commitments=None) -> dict:
+                      *, late_ok: bool = False, commitments=None, authorise=None) -> dict:
         """Steps 3-7 of PAID_STAMPS 4.3 for a ``quoted`` purchase: verify the payment, take custody, mark paid."""
         pid = row["purchase_id"]
         # A quote is a price offer, and the buyer's payment may be sealed before it expires and shown only
@@ -621,6 +628,8 @@ class Desk:
             raise Refused("payment not addressed to this quote")
         ref = mine[0]
         self._check_commitment(dossier, ref, bound, commitments)
+        if authorise is not None:   # a refund of a late payment: nothing is taken unless the buyer signed it
+            authorise(dossier, ref)
         if not self._within_limits(dossier):
             raise Refused("payment too large")
         # DESK-3: a charter chain is learned by the desk's registry for good, so take only the chains of
@@ -680,6 +689,27 @@ class Desk:
                 and ref["i"] < len(commitments) and commitments[ref["i"]] == bound):
             raise Refused("the payment commits to other blinded values than the purchase's")
 
+    def _check_refund_key(self, dossier: Dossier, ref: dict, bound: str, commitments, payload: dict,
+                          refund_key, refund_sig) -> None:
+        """An order whose payment commits to a refund key is refunded only on a request that key signed
+        (PAID_STAMPS 15.6). The commitment list is ``[b_0 .. b_n-1, REFUND_MARK, r_0 .. r_n-1]`` with
+        ``r_i = H("desk-refund-key", key of order i)``; the memo seals it, so nobody can strip or replace an entry.
+        A payment with no memo, or a list without the mark (a buyer from before this), is refunded as before."""
+        self._check_commitment(dossier, ref, bound, commitments)   # the list is the one the memo seals
+        try:
+            memo = dossier.transitions[ref["tx"]]["body"].get("memo", "")
+        except (KeyError, TypeError, AttributeError):
+            raise Refused("invalid payment: malformed dossier") from None
+        if not (isinstance(memo, str) and memo.startswith(ORDERS_MEMO)) or REFUND_MARK not in commitments:
+            return
+        n = commitments.index(REFUND_MARK)
+        if len(commitments) != 2 * n + 1 or ref["i"] >= n:
+            raise Refused("the payment's refund key commitments are malformed")
+        if not (isinstance(refund_key, str) and PURCHASE_ID.fullmatch(refund_key) and isinstance(refund_sig, str)
+                and digest("desk-refund-key", refund_key) == commitments[n + 1 + ref["i"]]
+                and verify(refund_key, REFUND_TAG, payload, refund_sig)):
+            raise Refused("the payment commits to a refund key, and this refund is not signed by it")
+
     def _unbind(self, pid: str) -> None:
         self.store.transition(pid, "quoted", now=int(self.clock()), frm=("paying",), blinded=None, blinded_hash=None)
 
@@ -697,11 +727,14 @@ class Desk:
             raise BadRequest("the refund address is at a constellation this desk does not trust")
         return address
 
-    def refund(self, purchase_id, blinded, address, payment=None, commitments=None) -> dict:
+    def refund(self, purchase_id, blinded, address, payment=None, commitments=None, refund_key=None,
+               refund_sig=None) -> dict:
         """Give a payer's payment back instead of stamps (PAID_STAMPS section 15).
 
         ``blinded`` must be the list the purchase was bound to (it shows the requester is the buyer), ``address``
-        a fresh address of the payer's; the first address bound is the only one the refund ever goes to. A
+        a fresh address of the payer's; the first address bound is the only one the refund ever goes to. If the
+        payment's memo commits to a refund key, ``refund_key`` and ``refund_sig`` (that key's signature on this
+        request, ``refund_payload``) are required, so nobody on the path can name the address. A
         ``paid`` purchase is refunded; so is an unpaid quote whose ``payment`` the payer shows (after the
         grace period, say). A ``delivered`` purchase is not: its signatures are re-sent by repeating the purchase.
         The answer is the payment, ``{purchase_id, refund: {dossier, refs}}``; repeating the request returns it again.
@@ -729,13 +762,23 @@ class Desk:
                 if self.store.get_refund(purchase_id)["address"] != addr_json:
                     raise Conflicted("this purchase is being refunded to another address")
                 return self._complete_refund(row)
+            payload = refund_payload(self.key.pk, purchase_id, bound, address)
+
+            def authorise(dossier, ref):
+                self._check_refund_key(dossier, ref, bound, commitments, payload, refund_key, refund_sig)
             if row["state"] == "quoted":
                 if shown is None:
                     raise Refused("nothing was paid for this quote: show the payment to have it refunded")
                 row = self._take_payment(row, shown[0], shown[1], blinded_hex, bound, now, late_ok=True,
-                                         commitments=commitments)
+                                         commitments=commitments, authorise=authorise)
             elif row["blinded_hash"] != bound:
                 raise Conflicted("purchase_id bound to a different request")
+            else:   # paid: the commitment is read from the payment the desk holds, not from the request
+                with self._wallet_lock:
+                    held = [h["ref"] for h in self.wallet.holdings.values() if h["sigil"] == row["sigil"]]
+                    if len(held) != 1:
+                        raise Unavailable("the desk does not hold the payment to refund (not settled yet): retry")
+                    authorise(self.wallet.dossier, held[0])
             self.store.bind_refund(purchase_id, addr_json, int(self.clock()))   # paid -> refunding: no signing from here on
             _crash("refund_after_bind", self)
             return self._complete_refund(self.store.get(purchase_id))
@@ -955,7 +998,8 @@ class DeskServer:
                                             body.get("commitments"))
                     elif method == "refund":
                         result = d.refund(body.get("purchase_id"), body.get("blinded"), body.get("address"),
-                                          body.get("payment"), body.get("commitments"))
+                                          body.get("payment"), body.get("commitments"), body.get("refund_key"),
+                                          body.get("refund_sig"))
                     else:
                         result = d.starter(body.get("blinded"), self._client())
                     self._reply(200, {"ok": result})

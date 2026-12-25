@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from tests.integration.compat_harness import (Daemon, free_port, make_tmpdir, new_constellation, port_in_use_error,
                                               release_port, rust_available)
+from tests.integration.harness import common
 
 
 class FreePortHold(unittest.TestCase):
@@ -39,6 +40,29 @@ class FreePortHold(unittest.TestCase):
         self.assertTrue(port_in_use_error("OSError: [Errno 98] Address already in use"))
         self.assertTrue(port_in_use_error("Error: Address already in use (os error 98)"))
         self.assertFalse(port_in_use_error("store belongs to witness key X"))
+
+
+class HeldOnEveryAddress(unittest.TestCase):
+    """A daemon told to listen on 0.0.0.0 (the open listener of ``test_admission``, ``bench/interop.py``)
+    needs its port free on every local address, not only on 127.0.0.1: clients calling from 127.0.0.2
+    (connections they closed, in TIME_WAIT) otherwise took it, six times in a row under load."""
+
+    def assert_taken_everywhere(self, port: int):
+        for host in ("127.0.0.1", "127.0.0.2"):
+            with self.subTest(host=host), socket.socket() as s:
+                with self.assertRaises(OSError) as cm:
+                    s.bind((host, port))
+                self.assertEqual(cm.exception.errno, errno.EADDRINUSE)
+
+    def test_a_picked_port_is_held_on_every_loopback_address(self):
+        port = free_port()
+        self.assert_taken_everywhere(port)
+        srv = ThreadingHTTPServer(("0.0.0.0", port), BaseHTTPRequestHandler)   # the open listener still can
+        self.addCleanup(srv.server_close)
+
+    def test_the_end_to_end_clusters_ports_are_held_too(self):
+        c = common.Cluster(make_tmpdir(self, "porthold3"))
+        self.assert_taken_everywhere(c._port())
 
 
 class DaemonFirstStartMoves(unittest.TestCase):

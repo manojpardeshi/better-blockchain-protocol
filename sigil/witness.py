@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, field
 from .charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, checkpoint_hash, quorum, sign_charter,
                       valid_checkpoint_set)
 from .crypto import KeyPair
-from .encoding import canonical
+from .encoding import canonical, digest
 from .locks import evaluate
 from .model import heartbeat_payload, sigil_of, transition_id, vote_payload
 from .proofs import acked_by, parse_settlement, proves_dead, unverifiable_death, verify_seal, verify_settlement, verify_vote
@@ -61,6 +61,10 @@ MAX_STATUS_AUTHS = 4         # authorisations one STATUS reply carries as eviden
 MAX_STATUS_SCAN = 64         # distinct transitions of a record's log one STATUS reads to find them
 # Seals a stamped witness verifies for requests without a stamp (SPEC §5.1 step 4b), all clients together.
 STAMPLESS_RATE, STAMPLESS_BURST = 4.0, 32
+# Of those, what one client may have refused after the witness did the work (the daemon names the client):
+# a few at once, then one a minute. Using the shared budget up so takes 240 addresses, not 8.
+STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST = 1.0 / 60, 4
+STAMPLESS_REFUSED_KEPT = 4096   # seals (with their authorisation) that failed verification, not verified again
 
 
 def _encoding(x):
@@ -307,6 +311,10 @@ class Witness:
         self.clock = clock
         self.stamps = stamp_mint
         self.stampless = RateLimiter(STAMPLESS_RATE, STAMPLESS_BURST)
+        self.stampless_failures = RateLimiter(STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST)
+        self.stampless_client = None            # who asks, set by a rate-limiting daemon around ``spend``
+        self._stampless_refused: dict = {}      # insertion-ordered: the digests of refused evidence
+        self._stampless_key = None              # that of the request being served
         self.cid: str | None = None
         self.version: int | None = None
         self.frozen = False
@@ -408,6 +416,7 @@ class Witness:
         # the evidence of a full-quorum seal, which ``_spend`` then verifies.
         burn: list = []
         stampless = False
+        self._stampless_key = None
         if self.stamps is not None:
             if self.stamps.redeem(req.get("stamp")):
                 burn.append(("stamp", req["stamp"]["serial"], True))
@@ -419,10 +428,14 @@ class Witness:
             out = self._spend(req, burn, stampless)
         except Rejected:
             self._burn(burn)  # a refused request still pays for the attention it took
-            raise
+            raise                # (a stampless one keeps the client's charge for the work it caused)
         except BaseException:
             self._unredeem(burn)  # a failure (a full disk, ...): nothing was answered, so the stamp is as it was
+            if stampless:
+                self._stampless_refund()
             raise
+        if stampless:
+            self._stampless_refund()
         self._burn(burn)  # no new vote was written with it (the sigil already held one)
         return out
 
@@ -450,8 +463,9 @@ class Witness:
     def _stampless_candidate(self, req: dict) -> bool:
         """May this unstamped request have its seal verified (SPEC §5.1 step 4b)? Cheapest checks first, and
         no signature is verified here: the seal must be shaped like a quorum of distinct members of our version
-        sealing exactly the request's transition, the sigil must be unbound here, and only then is one token
-        taken from the budget all such requests share."""
+        sealing exactly the request's transition, the sigil must be unbound here, and the same evidence must not
+        have failed verification before. Only then is a token taken from the client's budget for failures (given
+        back unless the request is refused) and one from the budget all such requests share."""
         seal, sigil = req.get("seal"), req.get("sigil")
         if not (isinstance(seal, dict) and isinstance(sigil, str) and req.get("home") == self.cid):
             return False
@@ -472,14 +486,36 @@ class Witness:
         if old is not None and (old.settled or old.tid is not None or gen < old.gen):
             return False   # no new binding to make: what we hold is free to read (STATUS)
         auth = {k: req.get(k) for k in ("home", "lock", "salt", "unlock", "header")}
-        if _too_big(auth, MAX_AUTH_BYTES) is not False:
+        if _too_big(auth, MAX_AUTH_BYTES) is not False or _too_big(seal, MAX_SEAL_BYTES) is not False:
             return False
         try:
             if transition_id(auth["header"]) != seal.get("tid"):
                 return False
+            key = digest("stampless-evidence", [auth, seal])
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
             return False
-        return self.stampless.admit("") == 0
+        if key in self._stampless_refused:
+            return False   # it failed before and always will: a hash, not a verification
+        client = self.stampless_client
+        if client is not None and self.stampless_failures.admit(client):
+            return False
+        if self.stampless.admit(""):
+            self._stampless_refund()      # the shared budget is empty: no work is done for this client
+            return False
+        self._stampless_key = key
+        return True
+
+    def _stampless_refund(self) -> None:
+        if self.stampless_client is not None:
+            self.stampless_failures.refund(self.stampless_client)
+
+    def _stampless_refuse_evidence(self) -> None:
+        """The evidence of the request being served does not verify: never verify it again. Only for checks
+        that depend on the request and our version's charter alone, so the verdict cannot change."""
+        if self._stampless_key is not None:
+            self._stampless_refused[self._stampless_key] = None
+            while len(self._stampless_refused) > STAMPLESS_REFUSED_KEPT:
+                del self._stampless_refused[next(iter(self._stampless_refused))]
 
     def _spend(self, req: dict, burn: list, stampless: bool = False) -> dict:
         sigil = req.get("sigil")
@@ -491,6 +527,8 @@ class Witness:
             raise Rejected("authorisation too large")
         bound = authorises(sigil, auth) if big is not None else None
         if bound is None:
+            if stampless:
+                self._stampless_refuse_evidence()
             raise Rejected("malformed request or lock not satisfied")
         gen, tid = bound
         # Time conditions are checked against our own clock: the quorum
@@ -522,6 +560,8 @@ class Witness:
             # Without a stamp (step 4b) the seal is required whether or not the authorisation expired.
             expired = int(self.clock()) > auth["unlock"]["expires"]
             if (expired or stampless) and not self._sealed_for(req, sigil, gen, tid):
+                if stampless:
+                    self._stampless_refuse_evidence()
                 raise Rejected("missing or spent stamp" if stampless else "authorisation expired")
             # Each new binding is at a higher generation than the last (a release
             # moves past it), so this bounds the bindings one sigil can collect. It

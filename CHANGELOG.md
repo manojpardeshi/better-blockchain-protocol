@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security
+- **A stamp refund cannot be redirected over plain http** (PAID_STAMPS 15.6). The payment's commitment list now also
+  holds a fresh refund key of the buyer's per order; the desk refunds such an order only on a request that key signed.
+  Additive: older desks ignore the extra entries, older buyers are refunded as before.
+- **A first stamp purchase can no longer be served a replayed advertisement with the nonce answer stripped** (PAID_STAMPS
+  15.1). A witness that answers nonces signs a validity of 299 s instead of 300; buyers then insist on the answer.
+  Behaviour change: a proxy that drops the query string of `/v0/info` now makes purchases fail.
+- **A few addresses can no longer use up the budget for stampless repairs** (SPEC §5.1 step 4b, PAID_STAMPS 17; Python and
+  Rust, no wire change). Evidence that failed verification is remembered and not verified again, and a client's refused
+  verifications are limited to 4, then one a minute. Taking the shared 4 per second up needs about 240 addresses (was 8).
+
+### Tests
+- The admission test of the per-client limit asserts the limiter's bound instead of a ratio that depended on machine speed.
+- Test ports are held on every local address (and by the end-to-end clusters), which closes a `PortConflict` seen under load.
+
 ### Fixed
 - **STATUS no longer loses the evidence of a binding behind a padded handover log** (Python and Rust witness; SPEC §5.3,
   §4 rule 3b; no wire change). ADOPT keeps every verified `bind` entry, so one faulty predecessor could repeat one old

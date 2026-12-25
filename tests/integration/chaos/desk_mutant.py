@@ -64,18 +64,18 @@ def refunddelivered() -> None:
     PAID_STAMPS 15.2 removed): one payment buys the stamps *and* the money back."""
     real = desk_mod.Desk.refund
 
-    def refund(self, purchase_id, blinded, address, payment=None, commitments=None):
+    def refund(self, purchase_id, blinded, address, payment=None, commitments=None, *signed):
         row = self.store.get(purchase_id)
         if row is not None and row["state"] == "delivered":
             self.store.transition(purchase_id, "paid", now=int(self.clock()), frm=("delivered",))
-        return real(self, purchase_id, blinded, address, payment, commitments)
+        return real(self, purchase_id, blinded, address, payment, commitments, *signed)
 
     desk_mod.Desk.refund = refund
 
 
 def refundnever() -> None:
     """The refund endpoint always says "retry": a buyer that wants its money back is left with neither stamps nor money."""
-    def refund(self, purchase_id, blinded, address, payment=None, commitments=None):
+    def refund(self, purchase_id, blinded, address, payment=None, commitments=None, *signed):
         raise desk_mod.Unavailable("refunds are not available now")
 
     desk_mod.Desk.refund = refund

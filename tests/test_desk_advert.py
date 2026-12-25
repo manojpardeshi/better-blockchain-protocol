@@ -131,10 +131,14 @@ class Honest(AdvertCase):
         self.w.clock.advance(advert.ADVERT_TTL - 30)          # 30 s left: refresh, which fails
         with mock.patch.object(RemoteWitness, "_info", side_effect=Unreachable("down")):
             out = self.buy(clients)
+        self.assertEqual(len(out["errors"]), 2)                # a marked witness that cannot be asked: not paid
+        self.assertTrue(all("cannot confirm" in e["error"] for e in out["errors"]))
+        with mock.patch.object(RemoteWitness, "_info", side_effect=Unreachable("down")):
+            out = self.buy(clients, allow_stale_desk=True)
         self.assertEqual(out["errors"], [])                    # still valid: used as held
         self.w.clock.advance(60)                               # now lapsed: refused, never used
         with mock.patch.object(RemoteWitness, "_info", side_effect=Unreachable("down")):
-            out = self.buy(clients)
+            out = self.buy(clients, allow_stale_desk=True)
         self.assertEqual(len(out["errors"]), 2)
         self.assertTrue(all("expired" in e["error"] for e in out["errors"]))
 
@@ -357,18 +361,83 @@ class Challenge(AdvertCase):
         out = self.buy([c] + self.w.remote_witnesses()[1:], allow_stale_desk=True)
         self.assertEqual(out["errors"], [])
 
-    def test_require_fresh_refuses_a_replay_and_an_old_witness_the_first_time(self):
-        def strip(info):
+    def old_witness(self, i=0):
+        """A witness from before the signed "I answer nonces" mark: 300 s of validity, no ``desk_fresh``."""
+        kp = self.w.witnesses[i].kp
+
+        def edit(info):
             info = dict(info)
             info.pop("desk_fresh", None)
+            info["desk_auth"] = advert.sign_advert(kp, info["constellation"], info["version"], info["stamps"],
+                                                   info["desk"], int(self.w.clock()), ttl=advert.ADVERT_TTL)
             return info
-        c = RemoteWitness(self.mitm(0, strip).url)
+        return RemoteWitness(self.mitm(i, edit).url)
+
+    def stripped(self, info):
+        info = dict(info)
+        info.pop("desk_fresh", None)
+        return info
+
+    def test_require_fresh_refuses_a_replay_and_an_old_witness_the_first_time(self):
+        c = self.old_witness()
         out = self.buy([c] + self.w.remote_witnesses()[1:], require_fresh_desk=True)
         self.assertIn("current", self.assert_untouched(out, 0))
-        # by default an old witness (no answer) is bought from as before, and is not remembered
+        # by default an old witness (no answer, and none announced) is bought from as before, and is not remembered
         out = self.buy([c] + self.w.remote_witnesses()[1:])
         self.assertEqual(out["errors"], [])
         self.assertNotIn(self.w.witnesses[0].pk, self.bob.desk_fresh_seen)
+
+    def test_the_first_purchase_refuses_a_stripped_answer_from_a_witness_that_says_it_answers(self):
+        """Downgrade: a wallet that has never met the witness is shown a captured advertisement without the
+        answer. The signature itself says the witness answers nonces, so silence is not "an old witness"."""
+        c = RemoteWitness(self.mitm(0, self.stripped).url)
+        self.assertEqual(self.bob.desk_fresh_seen, set())
+        out = self.buy([c] + self.w.remote_witnesses()[1:])
+        self.assertIn("current", self.assert_untouched(out, 0))
+        self.assertNotIn("quote", [meth for u, meth in self.calls if u == c.desk["url"]])
+        self.assertEqual(len(self.bob.stamps[self.w.witnesses[1].pk]), 2)       # the other witness is served
+        out = self.buy([c] + self.w.remote_witnesses()[1:], allow_stale_desk=True)
+        self.assertEqual(out["errors"], [])
+
+    def test_the_mark_cannot_be_removed_or_hidden_by_answering_the_first_request_differently(self):
+        def unmark(info):
+            info = self.stripped(info)
+            a = info["desk_auth"]
+            info["desk_auth"] = dict(a, expires=a["issued"] + advert.ADVERT_TTL)   # pretend to be an old witness
+            return info
+        c = RemoteWitness(self.mitm(0, unmark).url)
+        out = self.buy([c] + self.w.remote_witnesses()[1:])
+        self.assertIn("signature", self.assert_untouched(out, 0))
+
+        def old_then_stripped(info, seen=[]):      # noqa: B006 - the first reply is genuine and marked
+            seen.append(1)
+            return info if len(seen) == 1 else self.old_witness_reply(info)
+        self.old_witness_reply = lambda info: dict(
+            self.stripped(info), desk_auth=advert.sign_advert(self.w.witnesses[0].kp, info["constellation"],
+                                                              info["version"], info["stamps"], info["desk"],
+                                                              int(self.w.clock()), ttl=advert.ADVERT_TTL))
+        # a reply from before the witness was upgraded, shown only when challenged: the mark already seen holds
+        c = RemoteWitness(self.mitm(0, old_then_stripped).url)
+        out = self.buy([c] + self.w.remote_witnesses()[1:])
+        self.assertIn("current", self.assert_untouched(out, 0))
+
+    def test_both_witness_builds_mark_their_adverts(self):
+        info = RemoteWitness(self.w.wsrv[0].url)._get("info")
+        self.assertEqual(info["desk_auth"]["expires"] - info["desk_auth"]["issued"], advert.FRESH_ADVERT_TTL)
+        self.assertNotEqual(advert.FRESH_ADVERT_TTL, advert.ADVERT_TTL)
+        self.assertEqual(set(info["desk_auth"]), {"issued", "expires", "sig"})   # older buyers check the keys
+
+    def test_resuming_an_unpaid_quote_challenges_the_witness_before_paying(self):
+        clients = self.w.remote_witnesses()
+        with mock.patch.object(Buyer, "_pay_ready"):                    # quoted, then the run stops
+            self.buy(clients)
+        m, state = self.replaying(True)
+        c = RemoteWitness(m.url)
+        state["kept"] = c._get("info")
+        state["on"] = True
+        out = self.buy([c] + self.w.remote_witnesses()[1:], resume_only=True)
+        self.assertIn("current", self.assert_untouched(out, 0))
+        self.assertEqual(len(self.bob.stamps[self.w.witnesses[1].pk]), 2)
 
     def test_a_wrong_answer_is_never_excused(self):
         def forge(info):

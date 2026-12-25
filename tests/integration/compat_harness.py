@@ -8,17 +8,14 @@ re-exported from there. ``Daemon`` runs one witness or standby member of either 
 from explicit files (used where two processes must share a key, e.g. wire twins).
 """
 
-import atexit
 import json
 import os
 import shutil
 import signal
-import socket
 import statistics
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 import urllib.error
@@ -35,6 +32,7 @@ manual_spend = common.manual_spend
 RUST_BIN = common.RUST_BIN
 witnessd = common.witnessd
 env = common._env
+free_port, release_port = common.free_port, common.release_port
 
 KEEP = os.environ.get("SIGIL_KEEP") == "1"
 
@@ -47,53 +45,6 @@ def rust_available() -> bool:
 requires_rust = unittest.skipUnless(rust_available() or os.environ.get("SIGIL_REQUIRE_RUST") == "1",
                                     f"Rust witness not built ({RUST_BIN}): "
                                     "cargo build --release --locked --manifest-path rust/Cargo.toml")
-
-
-_HELD: dict = {}          # port -> the socket reserving it, oldest first
-_HELD_LOCK = threading.Lock()
-_HELD_MAX = 512           # more than any one test run keeps live; the oldest is let go beyond this
-
-
-def _release_held() -> None:
-    for s in list(_HELD.values()):
-        s.close()
-    _HELD.clear()
-
-
-atexit.register(_release_held)
-
-
-def free_port(host: str = "127.0.0.1") -> int:
-    """A port nobody else will be handed, held until the process ends (or the 512th later call).
-
-    Picking a free port, closing it and binding it later races with every other process on the
-    machine (another test's ``bind(0)``, an outgoing connection's ephemeral port). The socket here
-    stays bound, with ``SO_REUSEADDR`` and never listening, so the OS gives the port to no one
-    else; a daemon that binds it as the daemons do (``SO_REUSEADDR``, as ``http.server`` and
-    Rust's ``TcpListener`` set it on Linux) can still bind and listen on it. The same port is never
-    returned twice by this function. ``port_in_use_error`` and ``Daemon.start`` cover what is left
-    (a process that binds the port without ``SO_REUSEADDR``).
-    """
-    while True:
-        s = socket.socket()
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        s.bind((host, 0))
-        port = s.getsockname()[1]
-        with _HELD_LOCK:
-            if port not in _HELD:
-                _HELD[port] = s
-                while len(_HELD) > _HELD_MAX:
-                    _HELD.pop(next(iter(_HELD))).close()
-                return port
-        s.close()
-
-
-def release_port(port: int) -> None:
-    """Let go of a port ``free_port`` held (a test that needs to bind it itself)."""
-    with _HELD_LOCK:
-        s = _HELD.pop(port, None)
-    if s is not None:
-        s.close()
 
 
 def port_in_use_error(text: str) -> bool:

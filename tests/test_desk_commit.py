@@ -8,7 +8,7 @@ order's blinded values, so the desk refuses it; the buyer's own purchase still g
 import unittest
 from unittest import mock
 
-from sigil.desk import ORDERS_MEMO, Refused
+from sigil.desk import ORDERS_MEMO, REFUND_MARK, Refused
 from sigil.encoding import digest
 from sigil.stampdesk_client import DeskClient, buy_stamps
 from tests.desk_support import DeskWorld, MultiDeskWorld, blinded_batch, unblind_all
@@ -47,7 +47,11 @@ class FrontRun(unittest.TestCase):
         for i, body in seen.items():
             tx = body["payment"]["dossier"]["transitions"][body["payment"]["refs"][0]["tx"]]
             self.assertEqual(tx["body"]["memo"], ORDERS_MEMO + digest("desk-orders", body["commitments"]))
-            self.assertEqual(len(body["commitments"]), 2)
+            # one blinded digest per output, then (PAID_STAMPS 15.6) a separator and one refund key digest per output
+            self.assertEqual(len(body["commitments"]), 5)
+            self.assertEqual(body["commitments"][body["payment"]["refs"][0]["i"]],
+                             digest("desk-blinded", body["blinded"]))
+            self.assertEqual(body["commitments"][2], REFUND_MARK)
 
     def test_a_payment_without_the_memo_is_still_accepted_as_before(self):
         """A buyer from before this change cannot be protected, and is not refused."""
