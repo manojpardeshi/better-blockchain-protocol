@@ -16,7 +16,7 @@ import json
 import secrets
 
 from . import model
-from .desk import ORDERS_MEMO, verify_quote
+from .desk import ORDERS_MEMO, REFUND_MARK, REFUND_TAG, refund_payload, verify_quote
 from .encoding import digest
 from .server import _MALFORMED_JSON, MAX_RESPONSE, REPLY_DEADLINE, RemoteWitness, Unreachable, _parse
 from .stamps import blind, unblind, verify_stamp
@@ -203,6 +203,13 @@ class Buyer:
         self.w.stamp_orders.pop(order["purchase_id"], None)
         self.save()
 
+    def _forget_refund_key(self, order: dict) -> None:
+        """Drop an order's refund key once nothing can be refunded on it (not paid after all, or finished)."""
+        pk = order.pop("refund_key", None)
+        if pk is not None:
+            self.w.keys.pop(pk, None)
+            self.w.seeds.pop(pk, None)
+
     def _unfinished(self, tid: str) -> bool:
         """Does an order other than a finished one still need payment ``tid``'s history?"""
         return any(o.get("payment_tid") == tid and o.get("state") != "done" and "serials" in o
@@ -230,6 +237,7 @@ class Buyer:
         summary = {"desk": order["desk"], "witness": order["witness"], "count": order["count"], "state": "done",
                    "starter": order["starter"], "payment_tid": tid, "purchase_id": order["purchase_id"]}
         self.w.stamp_orders[order["purchase_id"]] = summary
+        self._forget_refund_key(order)
         release = tid is not None and not self._unfinished(tid)
         if release:
             # The payment's history is kept (``completed``) until every desk it pays has delivered: the
@@ -380,7 +388,12 @@ class Buyer:
             return
         # The payment commits to every order's blinded values (memo), so a purchase seen on the wire cannot be
         # sold again with someone else's values (PAID_STAMPS 15.5).
-        commitments = [digest("desk-blinded", o["blinded"]) for _t, o in items]
+        # ... and to a fresh refund key per order (15.6), so only this wallet can say where a refund goes. An older
+        # desk reads only the first entries (one per output) and ignores what follows the mark.
+        for _t, o in items:
+            o["refund_key"] = w.fresh_key().pk
+        commitments = ([digest("desk-blinded", o["blinded"]) for _t, o in items] + [REFUND_MARK]
+                       + [digest("desk-refund-key", o["refund_key"]) for _t, o in items])
         header, body, tid = w.prepare(refs, outputs, ORDERS_MEMO + digest("desk-orders", commitments))
         for i, (_t, o) in enumerate(items):
             o["payment_tid"], o["ref"], o["commitments"] = tid, model.ref(tid, i), commitments
@@ -390,6 +403,7 @@ class Buyer:
         except ValueError as e:
             for t, o in items:
                 o["payment_tid"] = o["ref"] = o["commitments"] = None
+                self._forget_refund_key(o)
                 self._error(t.witness, f"payment not authorised: {e}", purchase_id=o["purchase_id"], paid=False)
             w.outgoing_payments.discard(tid)
             return
@@ -436,6 +450,7 @@ class Buyer:
             elif status == "dead":
                 for _t, o in group:
                     o["payment_tid"] = o["ref"] = o["refs"] = o["commitments"] = None
+                    self._forget_refund_key(o)
                     o["state"] = "quoted"
                 self.save()
             else:
@@ -500,7 +515,8 @@ class Buyer:
                 payment = {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": [order["ref"]]}
                 reply = t.client.call("refund", {"purchase_id": order["purchase_id"], "blinded": order["blinded"],
                                                  "address": order["refund_address"], "payment": payment,
-                                                 **({"commitments": order["commitments"]} if order.get("commitments") else {})})
+                                                 **({"commitments": order["commitments"]} if order.get("commitments") else {}),
+                                                 **self._refund_signature(order)})
                 self._take_refund(t, order, reply)
                 result["refunded"] = True
             except DeskRefusal as e:
@@ -509,13 +525,28 @@ class Buyer:
                     # first), so the address recorded for this request was never bound: forget it, and a retry
                     # (perhaps with another ``--change-home``) is not stuck with it. Any other refusal (409: the
                     # desk bound another address) keeps the record, as the first address bound is the only one.
+                    # (A path attacker can forge a 400 over plain http after the desk did bind it, so the address is
+                    # kept aside: if the desk then says it is refunding to another address, it is asked for again.)
+                    order.setdefault("refund_earlier", []).append(order["refund_address"])
                     order["refund_address"] = None
+                    self.save()
+                elif e.status == 409 and "another address" in str(e) and order.get("refund_earlier"):
+                    order["refund_address"] = order["refund_earlier"].pop()
                     self.save()
                 self._error(t.witness, str(e), status=e.status, retryable=e.retryable, retry_after=e.retry_after,
                             purchase_id=order["purchase_id"], paid=True)
             except (Unreachable, ValueError, InvalidDossier) as e:
                 self._error(t.witness, str(e), purchase_id=order["purchase_id"], paid=True, retryable=True)
         return out
+
+    def _refund_signature(self, order: dict) -> dict:
+        """``refund_key`` and ``refund_sig`` for an order whose payment committed to a refund key (15.6)."""
+        pk = order.get("refund_key")
+        if pk is None or pk not in self.w.keys:
+            return {}
+        payload = refund_payload(order["quote"]["desk"], order["purchase_id"],
+                                 digest("desk-blinded", order["blinded"]), order["refund_address"])
+        return {"refund_key": pk, "refund_sig": self.w.keys[pk].sign(REFUND_TAG, payload)}
 
     def _refund_home(self, t: Target, order: dict) -> str:
         """The constellation for this order's refund address: one the desk trusts (it refuses any other, 400) and
@@ -559,6 +590,7 @@ class Buyer:
         summary = {"desk": order["desk"], "witness": order["witness"], "count": order["count"], "state": "done",
                    "refunded": True, "starter": False, "payment_tid": tid, "purchase_id": order["purchase_id"]}
         w.stamp_orders[order["purchase_id"]] = summary
+        self._forget_refund_key(order)
         if tid is not None and not self._unfinished(tid):
             if tid in w.completed:
                 w.completed.remove(tid)
