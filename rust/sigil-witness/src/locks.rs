@@ -133,19 +133,29 @@ pub enum Node<C> {
 }
 
 /// The combinators and time leaves of the lock language: the only code through which the clock
-/// reaches a verdict (Kani: `lock_eval_monotone_in_time`). `read` is called on a node only when
+/// reaches a verdict (Kani: `lock_eval_monotone_induction_step`). `read` is called on a node only when
 /// it is visited; `all` and `any` stop at the first child that decides.
 pub fn eval_tree<N: Copy, C: IntoIterator<Item = N>>(
     node: N,
     now: Option<i128>,
     read: &impl Fn(N) -> Node<C>,
 ) -> bool {
-    match read(node) {
+    eval_node(read(node), now, |x| eval_tree(x, now, read))
+}
+
+/// One step of [`eval_tree`]: a node's verdict from its children's, which `child` gives
+/// (Kani: `lock_eval_monotone_induction_step`).
+pub fn eval_node<N, C: IntoIterator<Item = N>>(
+    node: Node<C>,
+    now: Option<i128>,
+    child: impl FnMut(N) -> bool,
+) -> bool {
+    match node {
         Node::Fact(b) => b,
         Node::After(t) => time_after(now, t),
         Node::Before(t) => time_before(now, t),
-        Node::All(of) => of.into_iter().all(|x| eval_tree(x, now, read)),
-        Node::Any(of) => of.into_iter().any(|x| eval_tree(x, now, read)),
+        Node::All(of) => of.into_iter().all(child),
+        Node::Any(of) => of.into_iter().any(child),
     }
 }
 

@@ -69,58 +69,115 @@ pub fn counted_witnesses<'r>(
         }
     }
     let mut counted = HashSet::new();
-    let mut checks = Vec::with_capacity(by_pk.len());
-    let mut owners = Vec::with_capacity(by_pk.len());
-    let mut retry = Vec::new();
-    for (i, (_, vs)) in by_pk.iter().enumerate() {
-        match vote_check(vs[0], Some(charter)) {
-            Some(c) => {
-                checks.push(c);
-                owners.push(i);
-            }
-            None => retry.push(i),
-        }
-    }
-    for (ok, i) in verify_many(&checks, batch).into_iter().zip(owners) {
-        if ok {
-            counted.insert(by_pk[i].0.to_string());
-        } else {
-            retry.push(i);
-        }
-    }
-    for i in retry {
-        let (pk, vs) = &by_pk[i];
-        if vs[1..]
-            .iter()
-            .any(|v| vote_check(v, Some(charter)).is_some_and(|c| verify_many(&[c], false)[0]))
-        {
+    valid_signers(
+        &by_pk,
+        |v| vote_check(v, Some(charter)),
+        |checks| verify_many(checks, batch),
+        |c| verify_many(&[c], false)[0],
+        |pk| {
             counted.insert(pk.to_string());
+        },
+    );
+    Some((counted, charter))
+}
+
+/// The signers that count, of `groups` of `(signer, their votes in order)`, at least one vote
+/// each: the first vote of every signer is checked in one `verify_all` (which may batch), and
+/// for a signer whose first vote is incomplete or invalid the later ones are tried one by one.
+/// `count` is called once for each signer with a valid vote, and for no other.
+pub fn valid_signers<K: Copy, V, S: AsRef<[V]>, C>(
+    groups: &[(K, S)],
+    prepare: impl Fn(&V) -> Option<C>,
+    verify_all: impl FnOnce(&[C]) -> Vec<bool>,
+    verify_one: impl Fn(C) -> bool,
+    mut count: impl FnMut(K),
+) {
+    let mut checks = Vec::with_capacity(groups.len());
+    let mut owners = Vec::with_capacity(groups.len());
+    for (i, (_, vs)) in groups.iter().enumerate() {
+        if let Some(c) = prepare(&vs.as_ref()[0]) {
+            checks.push(c);
+            owners.push(i);
         }
     }
-    Some((counted, charter))
+    let mut first_ok = vec![false; groups.len()];
+    for (ok, i) in verify_all(&checks).into_iter().zip(owners) {
+        first_ok[i] = ok;
+    }
+    for ((k, vs), ok) in groups.iter().zip(first_ok) {
+        if ok
+            || vs.as_ref()[1..]
+                .iter()
+                .any(|v| prepare(v).is_some_and(&verify_one))
+        {
+            count(*k);
+        }
+    }
 }
 
 const SEAL_COMMON: [&str; 5] = ["constellation", "version", "sigil", "gen", "tid"];
 
+/// What [`seal_common`] and [`seal_entry_vote`] need of a JSON object. [`Map`] is the shipped
+/// one; the Kani harness gives them a small array one (`Map` is out of its reach).
+pub trait Fields: Default + Clone {
+    type Value: Clone;
+    fn field(&self, key: &str) -> Option<&Self::Value>;
+    fn count(&self) -> usize;
+    /// Insert or replace.
+    fn set(&mut self, key: &str, value: Self::Value);
+    fn each(&self) -> impl Iterator<Item = (&str, &Self::Value)>;
+}
+
+impl Fields for Map {
+    type Value = Json;
+    fn field(&self, key: &str) -> Option<&Json> {
+        self.get(key)
+    }
+    fn count(&self) -> usize {
+        self.len()
+    }
+    fn set(&mut self, key: &str, value: Json) {
+        self.insert(key.to_string(), value);
+    }
+    fn each(&self) -> impl Iterator<Item = (&str, &Json)> {
+        self.iter().map(|(k, v)| (k.as_str(), v))
+    }
+}
+
+/// The five fields every vote of `seal` shares; `None` if one is missing.
+pub fn seal_common<O: Fields>(seal: &O) -> Option<O> {
+    let mut common = O::default();
+    for k in SEAL_COMMON {
+        common.set(k, seal.field(k)?.clone());
+    }
+    Some(common)
+}
+
+/// The vote one seal entry stands for: `common` plus the entry, which must be exactly
+/// `{witness, time, sig}` (so it cannot override a common field).
+pub fn seal_entry_vote<O: Fields>(common: &O, entry: &O) -> Option<O> {
+    if entry.count() != 3
+        || !["witness", "time", "sig"]
+            .iter()
+            .all(|k| entry.field(k).is_some())
+    {
+        return None;
+    }
+    let mut v = common.clone();
+    for (k, x) in entry.each() {
+        v.set(k, x.clone());
+    }
+    Some(v)
+}
+
 /// `votes_of_seal`, refusing entries that are not exactly `{witness, time, sig}`.
 pub fn votes_of_seal(seal: &Json) -> Option<Vec<Json>> {
     let s = seal.as_obj()?;
-    let mut common = Map::new();
-    for k in SEAL_COMMON {
-        common.insert(k.to_string(), s.get(k)?.clone());
-    }
+    let common = seal_common(s)?;
     let entries = s.get("votes")?.as_arr()?;
     let mut out = Vec::with_capacity(entries.len());
     for e in entries {
-        let e = e.as_obj()?;
-        if e.len() != 3 || !["witness", "time", "sig"].iter().all(|k| e.contains_key(k)) {
-            return None;
-        }
-        let mut v = common.clone();
-        for (k, x) in e {
-            v.insert(k.clone(), x.clone());
-        }
-        out.push(Json::Obj(v));
+        out.push(Json::Obj(seal_entry_vote(&common, e.as_obj()?)?));
     }
     Some(out)
 }

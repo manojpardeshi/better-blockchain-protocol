@@ -456,6 +456,39 @@ pub fn parse_str(input: &str) -> Result<Json, ParseError> {
     parse(input.as_bytes())
 }
 
+// The three pure steps of the string scanner, apart so that Kani can check them (the parser as
+// a whole is out of its reach).
+
+/// Where the run of characters a string holds as written ends: the first `"`, `\` or control
+/// byte at or after `i`, else the end of `s`. Those bytes are ASCII, so in UTF-8 the result is a
+/// character boundary whenever `i` is one.
+pub fn plain_run_end(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && s[i] != b'"' && s[i] != b'\\' && s[i] >= 0x20 {
+        i += 1;
+    }
+    i
+}
+
+/// The value of four hex digits (`b` is the four bytes after `\u`); `None` for anything else.
+pub fn hex_quad(b: &[u8]) -> Option<u32> {
+    let mut n = 0;
+    for &c in b {
+        match (c as char).to_digit(16) {
+            Some(d) if c.is_ascii() => n = n * 16 + d,
+            _ => return None,
+        }
+    }
+    Some(n)
+}
+
+/// The code point of a surrogate pair whose first unit `hi` is a high surrogate; `None` unless
+/// `lo` is a low one.
+pub fn surrogate_pair(hi: u32, lo: u32) -> Option<u32> {
+    (0xdc00..0xe000)
+        .contains(&lo)
+        .then(|| 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))
+}
+
 struct Parser<'a> {
     s: &'a [u8],
     src: &'a str,
@@ -625,13 +658,9 @@ impl<'a> Parser<'a> {
             return Err(self.err("truncated \\u escape"));
         }
         // Bytes, not `str`: a multi-byte character here must be an error, not a slice panic.
-        let mut n = 0;
-        for &c in &self.s[self.i..self.i + 4] {
-            match (c as char).to_digit(16) {
-                Some(d) if c.is_ascii() => n = n * 16 + d,
-                _ => return Err(self.err("invalid \\u escape")),
-            }
-        }
+        let Some(n) = hex_quad(&self.s[self.i..self.i + 4]) else {
+            return Err(self.err("invalid \\u escape"));
+        };
         self.i += 4;
         Ok(n)
     }
@@ -641,13 +670,7 @@ impl<'a> Parser<'a> {
         let mut out = String::new();
         loop {
             let start = self.i;
-            while self.i < self.s.len()
-                && self.s[self.i] != b'"'
-                && self.s[self.i] != b'\\'
-                && self.s[self.i] >= 0x20
-            {
-                self.i += 1;
-            }
+            self.i = plain_run_end(self.s, self.i);
             out.push_str(&self.src[start..self.i]);
             match self.peek() {
                 None => return Err(self.err("unterminated string")),
@@ -678,10 +701,7 @@ impl<'a> Parser<'a> {
                                 }
                                 self.i += 2;
                                 let lo = self.hex4()?;
-                                if !(0xdc00..0xe000).contains(&lo) {
-                                    return Err(self.err("lone surrogate"));
-                                }
-                                0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                                surrogate_pair(u, lo).ok_or_else(|| self.err("lone surrogate"))?
                             } else if (0xdc00..0xe000).contains(&u) {
                                 return Err(self.err("lone surrogate"));
                             } else {

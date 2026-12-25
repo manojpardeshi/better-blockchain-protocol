@@ -542,6 +542,144 @@ vos_harnesses! {
     votes_of_seal_shapes_own_wts: 0b111;
 }
 
+// ------------------------------------------- votes_of_seal: the field rule, every key set (real)
+
+/// The keys a seal or an entry can have in this model: the five common fields, the entry's own
+/// three, and two other names (the functions only compare names with those eight).
+const KEYS: [&str; 10] = [
+    "constellation",
+    "version",
+    "sigil",
+    "gen",
+    "tid",
+    "witness",
+    "time",
+    "sig",
+    "x",
+    "y",
+];
+
+/// An object over [`KEYS`], in place of the shipped `Map`: each key present or not.
+#[derive(Clone, Default)]
+struct ArrayObject([Option<u8>; KEYS.len()]);
+
+impl ArrayObject {
+    fn any() -> ArrayObject {
+        ArrayObject(std::array::from_fn(|_| {
+            kani::any::<bool>().then(kani::any::<u8>)
+        }))
+    }
+    fn slot(key: &str) -> usize {
+        let mut i = 0;
+        while KEYS[i] != key {
+            i += 1; // a key outside KEYS fails the bounds check
+        }
+        i
+    }
+}
+
+impl sigil_witness::proofs::Fields for ArrayObject {
+    type Value = u8;
+    fn field(&self, key: &str) -> Option<&u8> {
+        self.0[Self::slot(key)].as_ref()
+    }
+    fn count(&self) -> usize {
+        self.0.iter().filter(|v| v.is_some()).count()
+    }
+    fn set(&mut self, key: &str, value: u8) {
+        self.0[Self::slot(key)] = Some(value);
+    }
+    fn each(&self) -> impl Iterator<Item = (&str, &u8)> {
+        KEYS.iter()
+            .zip(&self.0)
+            .filter_map(|(k, v)| v.as_ref().map(|v| (*k, v)))
+    }
+}
+
+/// `proofs::{seal_common, seal_entry_vote}`, which `votes_of_seal` is made of, for every seal
+/// and entry over [`KEYS`] (each key present or not, any value): the common fields are the
+/// seal's five or nothing; an entry gives a vote iff its keys are exactly `{witness, time,
+/// sig}`, and that vote is the seal's five fields and the entry's three, so no entry overrides
+/// a seal field. The loop of `votes_of_seal` over the entries, its `as_obj` / `as_arr` checks
+/// and the shipped `Map` are not part of this (tests/votes_of_seal_exhaustive.rs).
+#[kani::proof]
+#[kani::unwind(15)]
+fn seal_entry_never_overrides_a_seal_field() {
+    use sigil_witness::proofs::{seal_common, seal_entry_vote};
+    let seal = ArrayObject::any();
+    let entry = ArrayObject::any();
+    let common = seal_common(&seal);
+    assert_eq!(common.is_some(), (0..5).all(|i| seal.0[i].is_some()));
+    let Some(common) = common else { return };
+    for i in 0..KEYS.len() {
+        assert_eq!(common.0[i], if i < 5 { seal.0[i] } else { None });
+    }
+    let exact = (0..KEYS.len()).all(|i| entry.0[i].is_some() == (5..8).contains(&i));
+    let vote = seal_entry_vote(&common, &entry);
+    assert_eq!(vote.is_some(), exact);
+    if let Some(v) = vote {
+        for i in 0..KEYS.len() {
+            let want = match i {
+                0..=4 => seal.0[i],
+                5..=7 => entry.0[i],
+                _ => None,
+            };
+            assert_eq!(v.0[i], want);
+        }
+        kani::cover!(true, "an entry is accepted");
+    }
+}
+
+// ----------------------------------------------- verify_seal: which signers count (real)
+
+/// One vote under the signature model: whether it is complete and its key and signature decode,
+/// and whether that signature verifies.
+#[derive(Clone, Copy)]
+struct ModelVote {
+    complete: bool,
+    valid: bool,
+}
+
+/// `proofs::valid_signers`, the tally of `counted_witnesses` (so of `verify_seal` and of a
+/// votes-kind death proof): a signer is counted exactly once if some vote of it is complete and
+/// verifies, and not otherwise, whatever the order of good and bad votes. 3 signers of 1 to 3
+/// votes each. The signature model: each vote's outcome is a free boolean, and a batch
+/// verification answers for each signature what a single one would (`verify_many` checks each
+/// alone when the batch fails; that a passing batch agrees with single verification is
+/// Ed25519's, not proved).
+#[kani::proof]
+#[kani::unwind(5)]
+fn verify_seal_counts_exactly_the_validly_signed() {
+    let votes: [[ModelVote; 3]; 3] = std::array::from_fn(|_| {
+        std::array::from_fn(|_| ModelVote {
+            complete: kani::any(),
+            valid: kani::any(),
+        })
+    });
+    let lens: [usize; 3] = std::array::from_fn(|_| {
+        let n: usize = kani::any();
+        kani::assume(n >= 1 && n <= 3);
+        n
+    });
+    let groups: [(usize, &[ModelVote]); 3] = std::array::from_fn(|i| (i, &votes[i][..lens[i]]));
+    let mut counted = [0u8; 3];
+    sigil_witness::proofs::valid_signers(
+        &groups,
+        |v: &ModelVote| v.complete.then_some(v.valid),
+        |checks: &[bool]| checks.to_vec(),
+        |ok| ok,
+        |i: usize| counted[i] += 1,
+    );
+    for i in 0..3 {
+        let some_valid = (0..lens[i]).any(|j| votes[i][j].complete && votes[i][j].valid);
+        assert_eq!(counted[i], some_valid as u8);
+    }
+    kani::cover!(
+        counted[0] == 1 && !votes[0][0].valid,
+        "counted by a later vote"
+    );
+}
+
 // ----------------------------------------------------- lock evaluation monotonicity (real)
 
 // The claim `Witness::spend` relies on to evaluate a lock once ("the lock language is
@@ -615,6 +753,45 @@ fn lock_eval_monotone_in_time_all() {
 #[kani::unwind(5)]
 fn lock_eval_monotone_in_time_any() {
     check_combinators(false);
+}
+
+/// The induction step of "a lock that holds at a clock holds with the clock ignored", on the
+/// REAL `locks::eval_node`, which `eval_tree` is made of (`eval_tree(n) = eval_node(read(n),
+/// |x| eval_tree(x))`): if every child's verdict satisfies it, so does the node's, for every
+/// kind of node, any `i128` times and clock and up to `W` children, each with any pair of
+/// verdicts that satisfies the hypothesis. Induction over the (finite) lock then gives it for
+/// every lock of that width at any depth; that last step is the usual meta-argument, and a wider
+/// `all`/`any` is the same fold. The reader is never given the clock (`Ctx` does not hold it).
+#[kani::proof]
+#[kani::unwind(10)]
+fn lock_eval_monotone_induction_step() {
+    use sigil_witness::locks::eval_node;
+    const W: usize = 8;
+    let at_now: [bool; W] = kani::any();
+    let untimed: [bool; W] = kani::any();
+    for i in 0..W {
+        kani::assume(!at_now[i] || untimed[i]); // the induction hypothesis
+    }
+    let n: usize = kani::any();
+    kani::assume(n <= W);
+    let node = match kani::any::<u8>() % 5 {
+        0 => Node::Fact(kani::any()),
+        1 => Node::After(kani::any()),
+        2 => Node::Before(kani::any()),
+        3 => Node::All(0..n),
+        _ => Node::Any(0..n),
+    };
+    let now: i128 = kani::any();
+    let a = eval_node(node.clone(), Some(now), |i| at_now[i]);
+    let b = eval_node(node.clone(), None, |i| untimed[i]);
+    assert!(!a || b);
+    match node {
+        Node::All(_) => assert_eq!(a, (0..W).all(|i| i >= n || at_now[i])),
+        Node::Any(_) => assert_eq!(a, (0..W).any(|i| i < n && at_now[i])),
+        _ => {}
+    }
+    kani::cover!(a, "holds at the clock");
+    kani::cover!(!a && b, "holds only with the clock ignored");
 }
 
 /// The two clock-dependent leaves of the REAL evaluator (`locks::time_after`, `time_before`,
@@ -708,7 +885,8 @@ fn parse_unicode_escape_finds_bug_1() {
 // These harnesses check those three shipped functions.
 
 use sigil_witness::witness::{
-    lone_choice, release_outcome, select_evidence, EvidenceIndex, Finding, Release,
+    classify_entry, lone_choice, release_outcome, select_evidence, EntryChecks, EntryKind,
+    EvidenceIndex, Finding, Release,
 };
 
 /// Entries of the classified log. `E` covers every pairwise clause (an entry and the bind, the
@@ -1061,4 +1239,252 @@ fn status_evidence_is_of_what_it_names_1() {
 #[kani::unwind(5)]
 fn status_evidence_is_of_what_it_names_2() {
     check_status_evidence_matching::<2>();
+}
+
+// ------------------------------------------- STATUS: which transitions are reported (real)
+
+/// `witness::status_reported` is exactly: the candidates, then the binding if it is at `gen`,
+/// then the votes cast at `gen` with a readable tid, in that order, each listed once (SPEC §5.3).
+/// One harness per shape: `C` candidates, a binding or not (`B`), `V` votes; generations any
+/// i128 in [0, 2^62], tids any of `TIDS`, each vote's generation and tid readable or not.
+/// Larger shapes run CBMC out of memory (a `Vec` whose length is symbolic);
+/// tests/status_reported_exhaustive.rs covers ≤ 2 candidates with ≤ 3 votes.
+fn check_status_reported<const C: usize, const B: bool, const V: usize>() {
+    let cands: [(i128, u8); C] = std::array::from_fn(|_| (any_gen(), any_small_tid()));
+    let binding: Option<(i128, u8)> = B.then(|| (any_gen(), any_small_tid()));
+    let votes: [(Option<i128>, Option<u8>); V] = std::array::from_fn(|_| {
+        (
+            kani::any::<bool>().then(any_gen),
+            kani::any::<bool>().then(any_small_tid),
+        )
+    });
+    let gen = any_gen();
+    let got = sigil_witness::witness::status_reported(gen, cands, binding, votes);
+    // The specification, over a fixed array: `want[..n]`.
+    let mut want = [(0i128, 0u8); 5];
+    let mut n = 0;
+    let mut add = |x: (i128, u8)| {
+        if !(0..5).any(|i| i < n && want[i] == x) {
+            want[n] = x;
+            n += 1;
+        }
+    };
+    for c in cands {
+        add(c);
+    }
+    if let Some((g, t)) = binding {
+        if g == gen {
+            add((gen, t));
+        }
+    }
+    for v in votes {
+        if let (Some(g), Some(t)) = v {
+            if g == gen {
+                add((gen, t));
+            }
+        }
+    }
+    assert_eq!(got.len(), n);
+    let mut it = got.iter();
+    for i in 0..C + B as usize + V {
+        assert!(i >= n || it.next() == Some(&want[i]));
+    }
+}
+
+macro_rules! status_harnesses {
+    ($($name:ident: $c:literal, $b:literal, $v:literal;)*) => {
+        $(
+            #[kani::proof]
+            #[kani::unwind(7)]
+            fn $name() {
+                check_status_reported::<$c, $b, $v>();
+            }
+        )*
+    };
+}
+
+status_harnesses! {
+    status_reported_votes_2: 0, false, 2;
+    status_reported_binding_vote_1: 0, true, 1;
+    status_reported_candidate_1_votes_2: 1, false, 2;
+    status_reported_candidate_1_binding_vote_1: 1, true, 1;
+    status_reported_candidates_2_vote_1: 2, false, 1;
+    status_reported_candidates_2_binding: 2, true, 0;
+}
+
+// ------------------------------------------- the first pass of classify_evidence (real)
+
+/// A log entry whose checks answer with free booleans.
+struct ModelEntry {
+    kind: EntryKind,
+    signer_accepted: bool,
+    names_here: bool,
+    vote_verifies: bool,
+    signer_is_member: bool,
+    authorised: Option<(i128, u8)>,
+    seal_verifies: bool,
+    seal_transition: Option<(i128, u8)>,
+    release_tid: Option<u8>,
+    header_matches: bool,
+    death_proven: bool,
+    death_unverifiable: bool,
+}
+
+impl EntryChecks<u8> for ModelEntry {
+    fn kind(&self) -> EntryKind {
+        self.kind
+    }
+    fn signer_accepted(&self) -> bool {
+        self.signer_accepted
+    }
+    fn names_this_sigil_here(&self) -> bool {
+        self.names_here
+    }
+    fn vote_verifies(&self) -> bool {
+        self.vote_verifies
+    }
+    fn signer_is_member(&self) -> bool {
+        self.signer_is_member
+    }
+    fn authorised_bind(&self) -> Option<(i128, u8)> {
+        self.authorised
+    }
+    fn seal_verifies(&self) -> bool {
+        self.seal_verifies
+    }
+    fn seal_transition(&self) -> Option<(i128, u8)> {
+        self.seal_transition
+    }
+    fn release_tid(&self) -> Option<u8> {
+        self.release_tid
+    }
+    fn header_is_release_tid(&self) -> bool {
+        self.header_matches
+    }
+    fn death_proven(&self) -> bool {
+        self.death_proven
+    }
+    fn death_unverifiable(&self) -> bool {
+        self.death_unverifiable
+    }
+}
+
+/// `witness::classify_entry`, the first pass of `classify_evidence`, for every kind of entry and
+/// every outcome of every check: an entry is evidence only of its own kind and only if every
+/// check of that kind passed, carries exactly what was checked, and otherwise is `Junk`; a
+/// release that cannot be verified is recorded only by STANDBY. The checks themselves (how
+/// `CheckedEntry` reads the JSON and verifies signatures) are not part of this.
+#[kani::proof]
+fn classify_entry_needs_every_check() {
+    let small = || kani::any::<bool>().then(|| (any_gen(), any_small_tid()));
+    let e = ModelEntry {
+        kind: match kani::any::<u8>() % 5 {
+            0 => EntryKind::Vote,
+            1 => EntryKind::Bind,
+            2 => EntryKind::Seal,
+            3 => EntryKind::Release,
+            _ => EntryKind::Other,
+        },
+        signer_accepted: kani::any(),
+        names_here: kani::any(),
+        vote_verifies: kani::any(),
+        signer_is_member: kani::any(),
+        authorised: small(),
+        seal_verifies: kani::any(),
+        seal_transition: small(),
+        release_tid: kani::any::<bool>().then(any_small_tid),
+        header_matches: kani::any(),
+        death_proven: kani::any(),
+        death_unverifiable: kani::any(),
+    };
+    let standby: bool = kani::any();
+    let got = classify_entry(&e, standby);
+    let vote = e.kind == EntryKind::Vote && e.signer_accepted && e.names_here && e.vote_verifies;
+    let seal = e.kind == EntryKind::Seal && e.names_here && e.seal_verifies;
+    let release = e.kind == EntryKind::Release && e.header_matches;
+    let want = if vote {
+        Finding::Vote {
+            member: e.signer_is_member,
+        }
+    } else if let (EntryKind::Bind, Some((g, t))) = (e.kind, e.authorised) {
+        Finding::Bind(g, t)
+    } else if let (true, Some((g, t))) = (seal, e.seal_transition) {
+        Finding::Seal(g, t)
+    } else if let (true, true, Some(t)) = (release, e.death_proven, e.release_tid) {
+        Finding::Release(t)
+    } else if let (true, false, true, Some(t)) = (
+        release && standby,
+        e.death_proven,
+        e.death_unverifiable,
+        e.release_tid,
+    ) {
+        Finding::Unverifiable(t)
+    } else {
+        Finding::Junk
+    };
+    assert_eq!(got, want);
+}
+
+// ------------------------------------------- the parser's string steps (real)
+//
+// `json::parse` itself does not finish in CBMC (`parse_no_panic_4` below). These check the three
+// pure steps of its string scanner, extracted from it; the rest of the parser is covered by
+// tests/parser_exhaustive.rs and the fuzz targets.
+
+use sigil_witness::json::{hex_quad, plain_run_end, surrogate_pair};
+
+/// The `\uXXXX` digits (where bug 1 was): for any four bytes, no panic, and `Some(value)`
+/// exactly for four ASCII hex digits.
+#[kani::proof]
+#[kani::unwind(6)]
+fn hex_quad_is_four_hex_digits() {
+    let b: [u8; 4] = kani::any();
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some((c - b'0') as u32),
+        b'a'..=b'f' => Some((c - b'a') as u32 + 10),
+        b'A'..=b'F' => Some((c - b'A') as u32 + 10),
+        _ => None,
+    };
+    let want =
+        (|| Some(digit(b[0])? * 4096 + digit(b[1])? * 256 + digit(b[2])? * 16 + digit(b[3])?))();
+    assert_eq!(hex_quad(&b), want);
+}
+
+/// For every high surrogate and every 16-bit second unit: no overflow, `Some` only for a low
+/// surrogate, and then a scalar value that UTF-16 encodes back to exactly the pair.
+#[kani::proof]
+fn surrogate_pair_is_utf16() {
+    let hi: u32 = kani::any();
+    let lo: u32 = kani::any();
+    kani::assume((0xd800..0xdc00).contains(&hi) && lo <= 0xffff);
+    match surrogate_pair(hi, lo) {
+        Some(cp) => {
+            assert!((0xdc00..0xe000).contains(&lo));
+            let c = char::from_u32(cp).expect("a scalar value");
+            let mut units = [0u16; 2];
+            assert_eq!(c.encode_utf16(&mut units), [hi as u16, lo as u16]);
+        }
+        None => assert!(!(0xdc00..0xe000).contains(&lo)),
+    }
+}
+
+/// For every byte string of up to 8 bytes and every start in it: the run of plain characters
+/// ends within the string, at its end or at a `"`, `\` or control byte (all ASCII, so a `str`
+/// may be sliced there), and at the first such byte.
+#[kani::proof]
+#[kani::unwind(10)]
+fn plain_run_end_stops_at_an_ascii_byte() {
+    const N: usize = 8;
+    let buf: [u8; N] = kani::any();
+    let len: usize = kani::any();
+    let i: usize = kani::any();
+    kani::assume(i <= len && len <= N);
+    let s = &buf[..len];
+    let j = plain_run_end(s, i);
+    let stop = |c: u8| c == b'"' || c == b'\\' || c < 0x20;
+    assert!(i <= j && j <= len);
+    assert!(j == len || (stop(s[j]) && s[j].is_ascii()));
+    for k in i..j {
+        assert!(!stop(s[k]));
+    }
 }
