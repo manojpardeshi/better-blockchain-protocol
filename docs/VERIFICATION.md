@@ -465,6 +465,7 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_lrot_witness_{late,rotation,standby,release,revived}` | `SigilLateRot.tla` | probes: a late bind happens; after a rotation; at a promoted standby; a release then a new version; a released transition revived, sealed and late bound (`_revived` opt-in) | as above | **violated (expected: reachable)** | — |
 | `MC_lrot_replay` | `SigilLateRot.tla` | late bind **off**: a released transition is never mirrored by its version's committee and never sealed by any version (§1e) | as `MC_lrot_succ` | hold | 19,612 |
 | `MC_lrot_mirror_mutant`, `MC_lrot_mirror_thin_mutant` | `SigilLateRot.tla` | MIRROR without the expiry check / taking *f* votes as evidence | as `MC_lrot_succ` | **violated (expected)** | — |
+| `MC_lrot_witness_rival` | `SigilLateRot.tla` | probe: a successor holds, contested, a sealed transition and a rival that standby members alone held (the holder that lost its pledge, SPEC §4 rule 6) | as `MC_lrot_witness_standby` | **violated (expected: reachable)** | — |
 | `MC_lrot_witness_expired`, `_mirror` | `SigilLateRot.tla` | probes: a successor votes an expired, mirrored binding; a standby member takes a missed binding on the seal | as `MC_lrot_succ`; a committee of four, one transition | **violated (expected: reachable)** | — |
 | `MC_lrotp`, `MC_lrotp_succ` | `MC_lrotp.tla` (the proved `SigilLateRotAll.tla`) | the restricted late-bind machine, **three versions**, a late-entering standby member: `Inv`, `RI`, `RI2`, `Aux`, `ReleasedNoHonestVote`, `ReleasedNeverSealed`, `ReleasedNeverComplete` | v0 = {h1,h2,h3,z}, v1 = {h4} with committee {k1}, v2 = {k1}; `_succ`: v0 names {k1}, v1 = {k1}, v2 = {h4}; one coin, one transition | hold | 1,496; 1,372 |
 | `MC_lrotp_2t` *(opt-in)* | `MC_lrotp.tla` | as `MC_lrotp` with two rival transitions at one input | as `MC_lrotp` | hold | 65,304 |
@@ -1244,7 +1245,9 @@ resumed; it did not recur in 3 reruns, nor in 15 later runs. What was done about
   (SPEC §3.6, defence in depth when the bound is broken) and would flip what `tests/test_seal_reinforcement.py` pins.
   Mitigation (`Wallet.top_up_seals`, `tests/test_seal_topup.py`): a payer keeps a seal that lacks a member's vote and asks
   the missing members again while the authorisation is live (at its next payment and in `release_expired_pledges`), so a
-  member that was only restarting adds its vote and the seal then survives a conviction. A member away for longer than the
+  member that was only restarting adds its vote and the seal then survives a conviction. (On a home with a successor
+  committee the top-up added no vote until it also collected mirror acks: the witness refused the stored request, SPEC §5.5;
+  tests `HomeWithACommittee`, `tests/integration/test_top_up_daemons.py`.) A member away for longer than the
   authorisation lives still leaves the residual. Chaos on this head: `--bonds` seed 1:
   `final-payment-failed` (a wallet refused its last payment: `refusing to equivocate: sigil is already bound to another
   transition`, no pledge held). Attributed, not to the top-up: in the two kept runs with the harness diagnostic the only
