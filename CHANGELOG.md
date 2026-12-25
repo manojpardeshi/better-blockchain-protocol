@@ -38,6 +38,15 @@ All notable changes to this project are documented in this file. The format is b
   `formal/SigilLateRot.tla` with `MC_lrot*.cfg` (TLC, with mutants and reachability probes). The proof and most instances
   are part of the default `formal/check.sh` run.
 
+- **Formal: a released pledge is never sealed by any later version (docs/VERIFICATION.md §1e).** New `formal/SigilLateRotAll.tla` (TLAPS, 1,505
+  obligations, all sizes, in the default `formal/check.sh` run): under three guards that SPEC §5.5 and the code state (a late STANDBY takes the evidence the
+  members of its version adopted; a standby member mirrors only after entering standby; no faulty signer re-adds the released binding, an assumption
+  nothing guarantees), no honest key votes for a transition whose pledge was released, in any version from the releasing one on, no version seals it, and it
+  never completes. The previous proof stopped at the releasing version because its machine let a late standby member take any freezing quorum's snapshots;
+  with three versions TLC finds the replay that leaves (`MC_lrotp_standby_mutant`, 11 steps), so the property is true of the protocol as specified and
+  the earlier model was too loose. `MC_lrotp*.cfg` model-check the proved module itself on three versions, each guard has a refuted mutant. No product
+  code or test changed; the operator's STANDBY call still accepts whatever snapshots it is given.
+
 ### CI
 - The nightly Kani and fuzz steps run with `pipefail`, so a failure is no longer hidden by `tee`; the Kani toolchain is installed on every run instead of being
   restored from a cache that left it incomplete. The `rust` job also runs clippy on the proofs crate and its bounded exhaustive tests.
