@@ -52,7 +52,7 @@ pub const MAX_GEN: i128 = 16;
 pub const MAX_SETTLE_BYTES: usize = 512 << 10;
 /// Authorisations one STATUS reply carries as evidence (`witness.MAX_STATUS_AUTHS`, SPEC §5.3).
 pub const MAX_STATUS_AUTHS: usize = 4;
-/// `bind` entries of a record's log one STATUS reads to find them (`witness.MAX_STATUS_SCAN`).
+/// Distinct transitions of a record's log one STATUS reads to find them (`witness.MAX_STATUS_SCAN`).
 pub const MAX_STATUS_SCAN: usize = 64;
 
 /// `Record.settled` (SPEC §5, §5.7): a certificate showed the binding complete.
@@ -236,12 +236,18 @@ pub(crate) fn bind_key(sigil: &str, entry: &Json) -> Option<(i128, String)> {
 /// The evidence a STATUS for generation `gen` returns (`witness.status_auths`, SPEC §5.3): for
 /// the transitions the record reports at `gen` (its binding if it is at `gen`, every candidate if
 /// it is contested, and every vote it cast at `gen`, in that order, each once) the entry
-/// `{gen, tid, auth}` with the owner authorisation from its own log. At most
-/// [`MAX_STATUS_AUTHS`] entries, found among the first [`MAX_STATUS_SCAN`] `bind` entries of the
-/// log. A transition whose authorisation is not there (a checkpointed record) has no entry.
+/// `{gen, tid, auth}` with the owner authorisation from its own log. A transition whose
+/// authorisation is not there (a checkpointed record) has no entry.
+///
+/// A holder reads a missing entry as "this member has no evidence" (SPEC §4 rule 3b), so neither
+/// cap may be spent on what it did not ask for. The scan counts distinct transitions that consume
+/// `sigil` at one of the reported generations, at most [`MAX_STATUS_SCAN`]: a handover log may
+/// repeat one old authorisation any number of times (ADOPT keeps every verified `bind` entry).
+/// And when more than [`MAX_STATUS_AUTHS`] transitions have evidence, those this witness voted
+/// for at `gen` are kept first.
 pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
     let contested = rec.tid.as_deref() == Some(CONTESTED);
-    let wanted = status_reported(
+    let reported = status_reported(
         gen,
         rec.candidates
             .iter()
@@ -258,12 +264,33 @@ pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
             )
         }),
     );
+    // The cap below takes from the front: what we voted for at `gen` goes first (a stable sort).
+    let mut wanted = reported.clone();
+    wanted.sort_by_key(|(g, t)| {
+        !rec.votes.iter().any(|v| {
+            *g == gen
+                && v.get("gen").and_then(Json::as_int) == Some(gen)
+                && v.get("tid").and_then(Json::as_str) == Some(*t)
+        })
+    });
+    // Each transition once, and only at a reported generation: the rest costs no place in the scan.
+    let mut seen: Vec<&Json> = Vec::new();
     let binds = rec
         .log
         .iter()
         .filter(|e| e.get("kind").and_then(Json::as_str) == Some("bind"))
-        .map(|e| bind_key(sigil, e).zip(e.get("auth")));
-    match_evidence(&wanted, binds, MAX_STATUS_SCAN, MAX_STATUS_AUTHS)
+        .filter_map(|e| {
+            let auth = e.get("auth")?;
+            let header = auth.get("header")?;
+            if !consumes_at(header, sigil, &wanted) || seen.contains(&header) {
+                return None;
+            }
+            seen.push(header);
+            Some(bind_key(sigil, e).zip(Some(auth)))
+        });
+    let mut found = match_evidence(&wanted, binds, MAX_STATUS_SCAN, MAX_STATUS_AUTHS);
+    found.sort_by_key(|(i, _)| reported.iter().position(|k| *k == wanted[*i]));
+    found
         .into_iter()
         .map(|(i, a)| {
             let (g, t) = wanted[i];
@@ -274,6 +301,20 @@ pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
             ])
         })
         .collect()
+}
+
+/// Does `header` consume `sigil` at the generation of one of the `wanted` transitions?
+fn consumes_at(header: &Json, sigil: &str, wanted: &[(i128, &str)]) -> bool {
+    header
+        .get("inputs")
+        .and_then(Json::as_arr)
+        .is_some_and(|inputs| {
+            inputs.iter().any(|inp| {
+                matches!(inp.as_arr().map(Vec::as_slice), Some([s, g])
+                    if s.as_str() == Some(sigil)
+                        && g.as_int().is_some_and(|g| wanted.iter().any(|(wg, _)| *wg == g)))
+            })
+        })
 }
 
 /// The transitions a STATUS for generation `gen` owes evidence for, in order, each once: every

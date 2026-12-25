@@ -233,3 +233,95 @@ fn a_reply_carries_at_most_the_cap_and_reads_a_bounded_log() {
     };
     assert!(status_auths(&sigil, &late, 0).is_empty());
 }
+
+fn header_at(sigil: &str, gen: i128, k: usize) -> Json {
+    obj([
+        (
+            "inputs",
+            Json::Arr(vec![Json::Arr(vec![Json::str(sigil), Json::Int(gen)])]),
+        ),
+        ("body", Json::str(format!("{k:064x}"))),
+    ])
+}
+
+fn bind_of(header: &Json, pad: usize) -> Json {
+    obj([
+        ("kind", "bind".into()),
+        ("auth", obj([("header", header.clone())])),
+        ("pad", Json::Int(pad as i128)),
+    ])
+}
+
+fn vote_for(gen: i128, header: &Json) -> Json {
+    obj([
+        ("gen", Json::Int(gen)),
+        ("tid", Json::str(transition_id(header))),
+    ])
+}
+
+fn tids_of(auths: &[Json]) -> Vec<String> {
+    auths
+        .iter()
+        .map(|a| {
+            a.get("tid")
+                .and_then(Json::as_str)
+                .expect("tid")
+                .to_string()
+        })
+        .collect()
+}
+
+/// A handover log can repeat one old authorisation any number of times (ADOPT keeps every verified
+/// `bind` entry): neither the copies nor history at other generations cost a place in the scan.
+#[test]
+fn a_padded_log_does_not_hide_the_evidence_of_a_binding() {
+    let sigil = "ab".repeat(32);
+    let (old, live) = (header_at(&sigil, 0, 1), header_at(&sigil, 1, 2));
+    let mut rec = Record {
+        gen: 1,
+        tid: Some(transition_id(&live)),
+        ..Record::default()
+    };
+    rec.log
+        .extend((0..MAX_STATUS_SCAN + 1).map(|i| bind_of(&old, i)));
+    rec.log
+        .extend((0..MAX_STATUS_SCAN + 1).map(|k| bind_of(&header_at(&sigil, 0, 10 + k), 0)));
+    rec.log.push(bind_of(&live, 0));
+    assert_eq!(
+        tids_of(&status_auths(&sigil, &rec, 1)),
+        vec![transition_id(&live)]
+    );
+}
+
+/// A contested record with more candidates than a reply carries: what the member voted for at the
+/// asked generation is not the part left out.
+#[test]
+fn the_voted_transition_is_not_crowded_out_by_candidates() {
+    let sigil = "ab".repeat(32);
+    let candidates: Vec<Json> = (0..MAX_STATUS_AUTHS + 2)
+        .map(|k| header_at(&sigil, 1, k))
+        .collect();
+    let voted = header_at(&sigil, 0, 99);
+    let mut rec = Record {
+        gen: 1,
+        tid: Some(sigil_witness::witness::CONTESTED.to_string()),
+        candidates: candidates
+            .iter()
+            .map(|h| (1, transition_id(h), h.clone()))
+            .collect(),
+        votes: vec![vote_for(0, &voted)],
+        ..Record::default()
+    };
+    rec.log = candidates
+        .iter()
+        .chain([&voted])
+        .map(|h| bind_of(h, 0))
+        .collect();
+    // Still the report order, with the last candidate that fitted making room.
+    let want: Vec<String> = candidates[..MAX_STATUS_AUTHS - 1]
+        .iter()
+        .chain([&voted])
+        .map(transition_id)
+        .collect();
+    assert_eq!(tids_of(&status_auths(&sigil, &rec, 0)), want);
+}

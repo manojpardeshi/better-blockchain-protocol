@@ -12,9 +12,10 @@ set aside under rule 3a's count (at most f members that reported or are silent).
 
 import unittest
 
-from sigil import Network, Wallet
+from sigil import Network, Wallet, model
+from sigil.crypto import KeyPair
 from sigil.charter import faults, quorum
-from sigil.witness import CONTESTED, Witness, status_auths
+from sigil.witness import CONTESTED, MAX_STATUS_AUTHS, MAX_STATUS_SCAN, Record, Witness, status_auths
 from tests.adversary import fabricator
 
 
@@ -464,6 +465,93 @@ class Compat(unittest.TestCase):
     def test_quorum_arithmetic_is_unchanged(self):
         self.assertEqual((faults(4), quorum(4)), (1, 3))
 
+
+class PaddedLog(unittest.TestCase):
+    """A handover log an honest member inherits can hold any number of distinct entries around one old
+    authorisation (ADOPT keeps every verified ``bind`` entry, keys it does not read included). The
+    evidence of the binding the member holds must not be lost behind them (SPEC §5.3)."""
+
+    @staticmethod
+    def padded_scene():
+        """A coin at generation 1 (one aborted transition behind it), rotated to four honest members
+        by handover in which one faulty predecessor repeats the dead bind ``MAX_STATUS_SCAN`` times."""
+
+        class Padder(Witness):
+            def freeze(self, next_charter, checkpoint=None):
+                sig, snap = super().freeze(next_charter, checkpoint)
+                for s, log in snap.items():
+                    old = next(e for e in log if e["kind"] == "bind")
+                    snap[s] = [dict(old, pad=i) for i in range(MAX_STATUS_SCAN)] + log
+                return sig, snap
+
+        sc = Scene(4, {0: Padder})
+        alice = sc.alice
+        coins = {h["sigil"]: h["ref"] for h in alice.holdings.values()}
+        alice.issue("EUR", 100)
+        other = next(s for s in (h["sigil"] for h in alice.holdings.values()) if s not in coins)
+        other_ref = next(h["ref"] for h in alice.holdings.values() if h["sigil"] == other)
+        refs = [sc.refs[0], other_ref]
+        outs = [{"asset": sc.usd, "amount": 100, "lock": (a := sc.bob.address())["lock"], "home": sc.X,
+                 "salt": a["salt"]}]
+        eur = alice.dossier.output(other_ref)["asset"]
+        outs.append({**outs[0], "asset": eur, "salt": sc.bob.address()["salt"]})
+        header, body, tid = alice.prepare(refs, outs)
+        unlocks = alice.authorise(header, body)
+        req = {"sigil": sc.sigil, "header": header, "home": sc.X, "unlock": unlocks[sc.sigil],
+               **{k: alice.dossier.output(refs[0])[k] for k in ("lock", "salt")}}
+        for m in sc.members:
+            m.spend(req)                   # the first input binds; the request for the second is lost
+        del alice.pledged[other]
+        rival = [{**outs[1], "salt": sc.bob.address()["salt"]}]
+        h2, b2, _ = alice.prepare([other_ref], rival)
+        alice.seal(h2, b2, alice.authorise(h2, b2))
+        assert alice.abort(header) == [sc.sigil]     # an ordinary recovery: the coin is now at generation 1
+        sc.net.rotate(sc.X, [KeyPair.generate() for _ in range(4)])
+        sc.members = sc.net.all_witnesses(sc.X)
+        alice.evidence_required.add(sc.X)
+        return sc
+
+    def test_the_binding_behind_a_padded_log_still_carries_its_evidence_and_blocks(self):
+        sc = self.padded_scene()
+        live, deliver, _ = sc.authorise()
+        deliver(sc.members[:1])            # the other three requests are lost
+        rec = sc.members[0].records[sc.sigil]
+        self.assertGreater(sum(e["kind"] == "bind" for e in rec.log), MAX_STATUS_SCAN)
+        st = sc.members[0].status(sc.sigil, 1)
+        self.assertEqual(st["tid"], live)
+        self.assertEqual([a["tid"] for a in st["auths"]], [live])
+        sc.lose_pledge()
+        with self.assertRaisesRegex(ValueError, BLOCKED):
+            sc.alice.authorise(*sc.next_payment())
+
+    def test_a_holder_keeps_its_pledge_while_a_member_behind_a_padded_log_holds_it(self):
+        # Releasing a pledge (rule 3) reads bindings and votes, which no reply cap cuts, never evidence.
+        sc = self.padded_scene()
+        live, deliver, _ = sc.authorise()
+        deliver(sc.members[:1])
+        sc.net.clock.advance(sc.alice.pledge_ttl + sc.alice.max_skew + 1)
+        self.assertFalse(sc.alice.unpledge_if_unbound(sc.sigil))
+        self.assertEqual(sc.alice.pledged[sc.sigil][1], live)
+
+
+class TheReplyCap(unittest.TestCase):
+    """More transitions with evidence than a reply carries (a contested record): what the member
+    voted for at the asked generation is not the part left out."""
+
+    def test_the_voted_transition_is_not_crowded_out_by_candidates(self):
+        sigil = "ab" * 32
+
+        def header(gen, k):
+            return {"inputs": [[sigil, gen]], "body": f"{k:064x}"}
+        candidates = [header(1, k) for k in range(MAX_STATUS_AUTHS + 2)]
+        voted = header(0, 99)
+        tid = model.transition_id
+        rec = Record(gen=1, tid=CONTESTED, candidates=[[1, tid(h), h] for h in candidates],
+                     log=[{"kind": "bind", "auth": {"header": h}} for h in candidates + [voted]],
+                     votes=[{"gen": 0, "tid": tid(voted)}])
+        out = status_auths(sigil, rec, 0)
+        # still the report order, with the last candidate that fitted making room
+        self.assertEqual([a["tid"] for a in out], [tid(h) for h in candidates[:MAX_STATUS_AUTHS - 1] + [voted]])
 
 if __name__ == "__main__":
     unittest.main()

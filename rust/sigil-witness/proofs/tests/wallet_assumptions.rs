@@ -9,7 +9,8 @@
 //! * **F2** all evidence it returns verifies (a valid authorisation of exactly what it names), so
 //!   its reports are never "invalid";
 //! * **F3** every transition it reports carries evidence (nothing here is checkpointed, the only
-//!   case the assumption allows without, and only of a sealed transition);
+//!   case the assumption allows without, and only of a sealed transition). The reply's caps (SPEC
+//!   §5.3) are outside this world; `tests/status_evidence.rs` of the witness crate checks them;
 //! * **F4** (the witness's share of it) an active member answers. That at most `f` members are
 //!   silent is an assumption about the deployment, not about this code;
 //! * **unbound** it reports no transition it does not hold.

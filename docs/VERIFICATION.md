@@ -311,7 +311,11 @@ is evidence) and `MC_walletp_late_any_mutant` (none) break `Inv` and TLC refutes
 *Assumptions, stated in the module as `Faithful`* (the proof says what it needs): F1 an honest member that answers
 reports every transition it holds; F2 an honest member's evidence is never invalid; F3 an honest member's report
 lacks evidence only for a **sealed** transition (a checkpointed record, SPEC §5.7: assumption (E) of rule 3b, which
-a charter's `evidence` flag declares); F4 at most f members are silent. Byzantine members report anything with any
+a charter's `evidence` flag declares), **for a transition within the reply's caps** (SPEC §5.3: the witness reads at
+most 64 distinct transitions at the reported generations and returns at most 4 entries, its own votes first, so the
+binding of a record that is not contested and its own votes are never cut unless the owner signed more than 64
+transitions of the sigil at those generations. A contested record with more than 4 candidates sends no evidence for
+the surplus, but the guard judges its `CONTESTED` report as one and blocks on a single valid entry); F4 at most f members are silent. Byzantine members report anything with any
 evidence. The same shape as the TLAPS proofs above: the module's constants satisfy its own `ASSUME`s on a concrete
 instance (`MC_walletp.cfg`, n = 4: TLC evaluates them and checks the invariant and both theorems at every guarded
 signing; `MC_walletp_rot.cfg` with ADOPT), each guard clause has a mutant that TLC refutes (`MC_walletp_margin_mutant`

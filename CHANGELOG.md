@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Fixed
+- **STATUS no longer loses the evidence of a binding behind a padded handover log** (Python and Rust witness; SPEC §5.3,
+  §4 rule 3b; no wire change). ADOPT keeps every verified `bind` entry, so one faulty predecessor could repeat one old
+  authorisation of a coin 64 times; STATUS read only the first 64 `bind` entries, so every later member reported its
+  live binding of that coin without evidence, and a wallet that had lost its pledge, at an evidence-required home, set
+  the report aside and signed a second transition over it (never two seals: Lemma 1). The scan now counts distinct
+  transitions at the reported generations only, and the 4 entries of a reply keep the witness's own votes first. Upgrade
+  every member; an old witness cannot be told apart by any wallet.
 - **A short seal is topped up on a home with a successor committee** (`Wallet.top_up_seals`; no wire, witness or standby change).
   The top-up sent the stored request without mirror acks, so every member that had missed the seal refused it
   (mirror before vote, SPEC §5.5): the missing vote was never collected while the authorisation was live, and on a stamped
