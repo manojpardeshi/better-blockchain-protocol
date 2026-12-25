@@ -146,8 +146,8 @@ impl<'w> Checker<'w> {
             log_complete: false,
         };
         // Votes already in a restored store are w0's own, hence genuine.
-        for si in 0..world.sigils.len() {
-            let o = c.obs_of(&world.sigils[si].sigil.clone());
+        for s in &world.sigils {
+            let o = c.obs_of(&s.sigil);
             for v in &o.votes {
                 c.genuine.add(v);
                 c.note_cast(v);
