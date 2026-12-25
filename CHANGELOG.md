@@ -56,9 +56,9 @@ All notable changes to this project are documented in this file. The format is b
 - **Chaos harness: a settle step that runs out of the harness's own time says so.** Each step of the settle phase gets a second,
   patient window (`tests/integration/chaos/gaveup.py`). What only that window finishes is `harness:settle-gave-up` with the class it
   would have been (counted, printed; it fails the run unless the machine was loaded); what is still wrong fails as before. A short
-  budget produces `STAMPS-paid-order-lost` with `STAMPS-desk-income-mismatch`, and `pledge-unsettled`, on demand; 90 idle-ish and
-  40 loaded runs after the last harness change (and 30 `--bonds` before it) showed none of them. No product code changed
-  (docs/VERIFICATION.md §4g).
+  budget produces `STAMPS-paid-order-lost` with `STAMPS-desk-income-mismatch`, and `pledge-unsettled`, on demand. A soak of 150
+  idle-ish and 40 loaded runs showed none of these classes; its one failure was the `--bonds` report below. No product code
+  changed (docs/VERIFICATION.md §4g).
 - **Chaos harness: two false reports fixed.** `--bonds` stopped settling at the first claimer that saw the bond spent, although another
   claimer held the sealed, unfinished claim (`bond-unclaimed`, seed 29 of the soak); `op_mallory` crashed with `IndexError` when no
   member answered. Still not explained: the original S6 hit, the seed-3 `final-payment-failed`, the older `STAMPS-paid-order-lost`.

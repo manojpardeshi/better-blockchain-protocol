@@ -1601,7 +1601,8 @@ slow machine. Self-tests: `test_settle_gave_up` (fake wallets, fixed pass counts
 
 Also fixed: `op_mallory` crashed (`IndexError`, reported as an anomaly) when no member of the home answered.
 
-**Soak** (harness of this section; one 4-core machine shared with other work, so "idle" was not idle: load average 5 to 30):
+**Soak** (one 4-core machine shared with other work, so "idle" was not idle: load average 5 to 30). It ran on the product code of
+`5536ece`, with a second window of `liveness_bound` times the load factor, later shortened to `settle_extra`; no run entered it:
 
 | Mode | Runs | Failures | `harness:settle-gave-up` |
 |---|---|---|---|
@@ -1612,7 +1613,8 @@ Also fixed: `op_mallory` crashed (`IndexError`, reported as an anomaly) when no 
 | plain under load (CPU burners, four runs at once, load average 18 to 70) | 20 | 0 | 0 |
 | `--stamps` under the same load | 20 | 0 | 0 |
 
-The only other liveness entries were `known:swap-unfinishable`. No `S`-class violation or `uncertain` entry in any of them. Before the
+After the shorter window and the merge of the stamps and late-bind changes that followed: seeds 10, 8 and 29 plain, `--stamps` and
+`--bonds`, 9 runs, no failure. The only other liveness entries were `known:swap-unfinishable`. No `S`-class violation or `uncertain` entry in any of them. Before the
 change, about 30 more runs at load average 50 to 80 (plain, `--stamps`, `--bonds`) also showed none of the classes: load alone did not
 reproduce them on this machine; only a shortened budget did.
 
