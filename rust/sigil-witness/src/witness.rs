@@ -962,12 +962,8 @@ impl Witness {
         version: i128,
         client: Option<&str>,
     ) -> Option<String> {
-        let Some(seal) = req.get("seal").filter(|s| matches!(s, Json::Obj(_))) else {
-            return None;
-        };
-        let Some(sigil) = req.get("sigil").and_then(Json::as_str) else {
-            return None;
-        };
+        let seal = req.get("seal").filter(|s| matches!(s, Json::Obj(_)))?;
+        let sigil = req.get("sigil").and_then(Json::as_str)?;
         if req.get("home").and_then(Json::as_str) != Some(cid) {
             return None;
         }

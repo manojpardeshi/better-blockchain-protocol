@@ -339,9 +339,8 @@ fn a_repeated_bad_seal_takes_one_token_however_often_it_is_sent() {
 fn eight_addresses_cannot_use_up_the_shared_budget() {
     for (per_client, honest_gets_through) in [(1_000_000, false), (4, true)] {
         let mut t = stamped_world(RateLimiter::new(0.001, 40).unwrap());
-        t.w = t
-            .w
-            .with_stampless_failure_limit(RateLimiter::new(0.001, per_client).unwrap());
+        t.w =
+            t.w.with_stampless_failure_limit(RateLimiter::new(0.001, per_client).unwrap());
         let (r, s, tid) = t.req(0, "a");
         let seal = t.seal(&[0, 1, 2], &s, 0, &tid);
         for n in 0..400u32 {
