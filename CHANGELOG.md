@@ -28,6 +28,15 @@ All notable changes to this project are documented in this file. The format is b
   the report aside and signed a second transition over it (never two seals: Lemma 1). The scan now counts distinct
   transitions at the reported generations only, and the 4 entries of a reply keep the witness's own votes first. Upgrade
   every member; an old witness cannot be told apart by any wallet.
+- **A released payment could be revived by a late STANDBY (SPEC §4 rule 3, §5.5).** A standby member that had not entered
+  standby for the current version answered STATUS with nothing, so the wallet released the expired pledge; a late handover
+  (after `RotationIncomplete`, with FREEZE snapshots collected again from another quorum) then gave it the binding, and a
+  successor adopted and sealed it, with no faulty member. No sigil was sealed twice. The wallet now releases only once every
+  member and standby member of the current version says in `/v0/info` that it serves that version (the same hole existed
+  for a re-used key that had not adopted), and a standby member refuses STATUS before its first STANDBY (Python and Rust),
+  which also protects older wallets from a member that never entered. No wire or store change; an older wallet is still
+  exposed to a standby member left at the previous version. A pending ADOPT or STANDBY now holds back pledge releases in
+  that home until it is completed.
 - **A short seal is topped up on a home with a successor committee** (`Wallet.top_up_seals`; no wire, witness or standby change).
   The top-up sent the stored request without mirror acks, so every member that had missed the seal refused it
   (mirror before vote, SPEC §5.5): the missing vote was never collected while the authorisation was live, and on a stamped
@@ -60,14 +69,13 @@ All notable changes to this project are documented in this file. The format is b
   `formal/SigilLateRot.tla` with `MC_lrot*.cfg` (TLC, with mutants and reachability probes). The proof and most instances
   are part of the default `formal/check.sh` run.
 
-- **Formal: a released pledge is never sealed by any later version (docs/VERIFICATION.md §1e).** New `formal/SigilLateRotAll.tla` (TLAPS, 1,505
-  obligations, all sizes, in the default `formal/check.sh` run): under three guards that SPEC §5.5 and the code state (a late STANDBY takes the evidence the
-  members of its version adopted; a standby member mirrors only after entering standby; no faulty signer re-adds the released binding, an assumption
-  nothing guarantees), no honest key votes for a transition whose pledge was released, in any version from the releasing one on, no version seals it, and it
-  never completes. The previous proof stopped at the releasing version because its machine let a late standby member take any freezing quorum's snapshots;
-  with three versions TLC finds the replay that leaves (`MC_lrotp_standby_mutant`, 11 steps), so the property is true of the protocol as specified and
-  the earlier model was too loose. `MC_lrotp*.cfg` model-check the proved module itself on three versions, each guard has a refuted mutant. No product
-  code or test changed; the operator's STANDBY call still accepts whatever snapshots it is given.
+- **Formal: a released pledge is never sealed by any later version (docs/VERIFICATION.md §1e).** New `formal/SigilLateRotAll.tla` (TLAPS, 1,692
+  obligations, all sizes, in the default `formal/check.sh` run): no honest key votes for a transition whose pledge was released, in any version from the
+  releasing one on, no version seals it, and it never completes, provided no faulty signer re-adds the released binding to a later handover (an assumption
+  nothing guarantees). The previous proof stopped at the releasing version because its machine let a late standby member take any freezing quorum's
+  snapshots; with three versions TLC finds the replay that leaves (`MC_lrotp_standby_mutant`, 11 steps). The code allowed it (see Fixed); the module now
+  also proves the machine the code implements (`LSpec3`, `CodeRefines`: the release waits for the committee to stand by). `MC_lrotp*.cfg` model-check it
+  on three versions, each guard has a refuted mutant.
 
 ### CI
 - The nightly Kani and fuzz steps run with `pipefail`, so a failure is no longer hidden by `tee`; the Kani toolchain is installed on every run instead of being

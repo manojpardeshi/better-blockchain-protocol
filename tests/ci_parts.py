@@ -51,6 +51,7 @@ PARTS = {
         "tests.integration.test_gossip",
         "tests.integration.test_handover_adversary",
         "tests.integration.test_late_bind_daemons",
+        "tests.integration.test_late_standby_daemons",
         "tests.integration.test_listener_redteam",
         "tests.integration.test_operator_cli_smoke",
         "tests.integration.test_payments_cli",

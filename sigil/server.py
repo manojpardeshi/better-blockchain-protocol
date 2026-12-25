@@ -1120,6 +1120,15 @@ class RemoteWitness:
             st.pop("auths", None)
         return st
 
+    def membership(self) -> tuple[str | None, int | None]:
+        """The ``(constellation, version)`` the member says it serves (``/v0/info``, asked afresh; standby
+        members answer the same keys). ``(None, None)`` before it joined, adopted or entered standby."""
+        info = self._info()
+        cid, version = info.get("constellation"), info.get("version")
+        if not (cid is None and version is None or isinstance(cid, str) and _is_int(version)):
+            raise self._malformed("info")
+        return cid, version
+
     def retired(self) -> bool:
         """Does the witness say (``/v0/info``, asked afresh) it has frozen for a successor? A reply
         without a boolean ``frozen`` is malformed: the caller treats it as no answer."""

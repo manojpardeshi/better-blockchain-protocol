@@ -496,7 +496,11 @@ signed chain from the operator's registry, the handover snapshots from
 `RemoteNetwork.last_handover`, and the exception's `checkpoint`. Bring pending
 new witnesses or standby members back on their original keys and stores,
 gossip the signed chain to them, and complete `/v0/adopt` or `/v0/standby` with
-those snapshots and that same checkpoint. A re-used key whose old process did
+those snapshots and that same checkpoint. Complete it soon: until every new
+witness has adopted and every standby member stands by for the new version,
+wallets release no expired pledge of this home. If the snapshots are lost,
+FREEZE again for the same signed successor and hand over what a quorum
+answers; never hand over snapshots of an older version. A re-used key whose old process did
 not sign must first provide its own evidence by FREEZE for the **same signed
 successor**; include that evidence in its handover. The
 [local chaos runner](../tests/integration/chaos/run.py) demonstrates recovery

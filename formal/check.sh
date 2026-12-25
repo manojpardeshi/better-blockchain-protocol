@@ -218,6 +218,7 @@ else
              MC_lrot_replay.cfg MC_lrot_mirror_mutant.cfg MC_lrot_mirror_thin_mutant.cfg
              MC_lrot_witness_expired.cfg MC_lrot_witness_mirror.cfg
              MC_lrotp.cfg MC_lrotp_succ.cfg MC_lrotp_standby_mutant.cfg MC_lrotp_gate_mutant.cfg
+             MC_lrotp_code.cfg MC_lrotp_code_mutant.cfg
              MC_lrotp_forge_mutant.cfg MC_lrotp_witness_late_standby.cfg
              MC_lrotp_witness_v2_after_release_in_v1.cfg MC_lrotp_witness_v1_after_release_in_v0.cfg
              MC_deep.cfg MC_deep_mutant.cfg
