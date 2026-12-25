@@ -1,0 +1,1277 @@
+------------------------- MODULE SigilLateRotAll --------------------------
+(***************************************************************************)
+(* A pledge released by expiry is never sealed, by ANY later version, and  *)
+(* no honest member ever votes for it from the releasing version on:       *)
+(* UNBOUNDED versions, members, committees, sigils, transitions and        *)
+(* generations (TLAPS).  It completes the late-bind proof of               *)
+(* SigilLateRotProofs.tla, which covers the releasing version only.        *)
+(*                                                                         *)
+(* WHY SigilLateRotProofs.tla STOPPED AT THE RELEASING VERSION.  Its machine *)
+(* lets a member of a successor committee enter standby LATE with ANY      *)
+(* freezing quorum's snapshots -- not the ones its version's members       *)
+(* adopted.  A snapshot of a quorum that no member of the version used     *)
+(* may hold the released binding (a member that voted it while it was      *)
+(* live, and froze after the others handed over); a standby member that     *)
+(* takes it after the release mirrors the binding, its successor adopts    *)
+(* it and seals it.  TLC finds it with three versions on this very module  *)
+(* (MC_lrotp_standby_mutant.cfg).  The code never does it: STANDBY takes   *)
+(* the snapshots the members of the version ADOPT (SPEC 5.5; _install in   *)
+(* sigil/network.py and sigil/server.py hands one list to both), and a      *)
+(* standby member mirrors only after it entered standby (SPEC 5.5, the      *)
+(* standby member's _active() in sigil/succession.py).                      *)
+(*                                                                         *)
+(* THIS MODULE therefore proves the property for the machine of            *)
+(* SigilLateRotProofs.tla RESTRICTED by three guards, each a SPEC rule;    *)
+(* every run of the restricted machine is a run of that machine            *)
+(* (LateRefines2), so everything proved there still holds:                 *)
+(*   ForgeOK     (assumption NoRevive) after the release, no Byzantine     *)
+(*               signer adds the released binding to the evidence of an    *)
+(*               ADOPT or STANDBY.  Not guaranteed by anything: SPEC 4     *)
+(*               rule 3a counts the holders for exactly that reason; the   *)
+(*               theorem is about every run where it holds, and             *)
+(*               MC_lrotp_forge_mutant.cfg shows it false without it.      *)
+(*   EvOK        (SPEC 5.5 STANDBY, _install) a member of v's committee    *)
+(*               enters standby with evidence that an adopter of v          *)
+(*               adopted (or before anyone adopted: the release then        *)
+(*               sees its mirror, Unpledge's guard).                        *)
+(*   MirrorGate  (SPEC 5.5 MIRROR, succession.py _active) a standby member *)
+(*               mirrors only for the version it entered standby for.      *)
+(* A pledge whose transition already had a death proof when it was         *)
+(* released (the ghost rd) is outside the claim: such a transition can     *)
+(* never complete anyway (DeathProofsSound), whatever is sealed.           *)
+(*                                                                         *)
+(* PROVED:                                                                 *)
+(*   LateRefines2           every run of the restricted machine is a run   *)
+(*                          of SigilLateRotProofs.tla's LSpec.             *)
+(*   ReleasedNoHonestVote   no honest key votes for a released transition  *)
+(*                          in any version from the releasing one on.      *)
+(*   ReleasedNeverSealed    no version seals it (not before the release's  *)
+(*                          version either: the members of the release's   *)
+(*                          version inherited every older seal).           *)
+(*   ReleasedNeverComplete  a released transition never completes.         *)
+(***************************************************************************)
+EXTENDS SigilLateRotProofs
+
+VARIABLE rd     \* (ghost) the released <<t, s, v>> whose t already had a death proof
+
+lvars2 == <<lvars, rd>>
+
+(* ---- the three guards (overridable by TLC mutants) ---------------------- *)
+ForgeOK(XB) == \A r \in released \ rd : <<GenOf(r[1], r[2]), r[1]>> \notin XB[r[2]]
+
+EvOK(x, E) ==
+    \/ \A w \in Honest : x \notin adv[w]
+    \/ \E w \in Honest : x \in adv[w] /\ \A s \in Sigils : E[s] \subseteq hev[x][w][s]
+
+MirrorGate(m, x) == m \in sa[x]
+
+MirrorL2(m, v, s, b) == MirrorGate(m, v) /\ MirrorL(m, v, s, b)
+
+HonestOther2 ==
+    /\ \/ \E w \in Honest, s \in Sigils : Release(w, s)
+       \/ \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
+       \/ \E w \in Honest, s \in Sigils, b \in Nat \X Tids : ResolveContested(w, s, b)
+       \/ \E w \in Honest, s \in Sigils, b \in Nat \X Tids : LoneSurvivor(w, s, b)
+       \/ \E w \in Honest : Freeze(w)
+       \/ \E w \in Honest, v \in Vers, F \in SUBSET Witnesses,
+             XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+               ForgeOK(XB) /\ Adopt(w, v, F, XB, XD, XS, NG)
+       \/ \E w \in Honest, v \in Vers, T \in SUBSET Witnesses,
+             XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+               ForgeOK(XB) /\ AdoptS(w, v, T, XB, XD, XS, NG)
+       \/ \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+       \/ \E m \in Honest, v \in Vers : Fence(m, v)
+       \/ \E m \in Honest, XB \in ForgeBinds : ForgeOK(XB) /\ Standby0(m, XB)
+       \/ \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
+             ForgeOK(XB) /\ StandbyR(m, v, F, XB)
+                         /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
+       \/ \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
+             ForgeOK(XB) /\ StandbyS(m, v, T, XB)
+                         /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
+    /\ UNCHANGED <<live, released>>
+
+Other2 ==
+    \/ HonestOther2
+    \/ /\ \E b \in Byz, v \in Vers, s \in Sigils, g \in Nat, t \in Tids : ByzVote(b, v, s, g, t)
+       /\ UNCHANGED <<live, released>>
+
+LNext2 ==
+    /\ \/ \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
+       \/ Other2
+       \/ \E t \in Tids : Expire(t)
+       \/ \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v)
+    /\ rd' = rd \cup { r \in released' \ released : DeathProof(r[1]) }
+
+LInit2 == LInit /\ rd = {}
+LSpec2 == LInit2 /\ [][LNext2]_lvars2
+
+-----------------------------------------------------------------------------
+(* PART 1: the restricted machine is a run of SigilLateRotProofs.tla's.     *)
+
+LEMMA Other2Refines == Other2 => Other
+<1> SUFFICES ASSUME Other2 PROVE Other OBVIOUS
+<1>1. CASE HonestOther2
+    <2>0. UNCHANGED <<live, released>> BY <1>1 DEF HonestOther2
+    <2>1. CASE \E w \in Honest, v \in Vers, F \in SUBSET Witnesses,
+                  XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                    ForgeOK(XB) /\ Adopt(w, v, F, XB, XD, XS, NG)
+        BY <2>0, <2>1 DEF Other
+    <2>2. CASE \E w \in Honest, v \in Vers, T \in SUBSET Witnesses,
+                  XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                    ForgeOK(XB) /\ AdoptS(w, v, T, XB, XD, XS, NG)
+        BY <2>0, <2>2 DEF Other
+    <2>3. CASE \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+        BY <2>0, <2>3 DEF Other, MirrorL2
+    <2>4. CASE \E m \in Honest, XB \in ForgeBinds : ForgeOK(XB) /\ Standby0(m, XB)
+        BY <2>0, <2>4 DEF Other
+    <2>5. CASE \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
+                  ForgeOK(XB) /\ StandbyR(m, v, F, XB)
+                              /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
+        BY <2>0, <2>5 DEF Other
+    <2>6. CASE \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
+                  ForgeOK(XB) /\ StandbyS(m, v, T, XB)
+                              /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
+        BY <2>0, <2>6 DEF Other
+    <2>7. CASE \/ \E w \in Honest, s \in Sigils : Release(w, s)
+               \/ \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
+               \/ \E w \in Honest, s \in Sigils, b \in Nat \X Tids : ResolveContested(w, s, b)
+               \/ \E w \in Honest, s \in Sigils, b \in Nat \X Tids : LoneSurvivor(w, s, b)
+               \/ \E w \in Honest : Freeze(w)
+               \/ \E m \in Honest, v \in Vers : Fence(m, v)
+        BY <2>0, <2>7 DEF Other
+    <2>. QED BY <1>1, <2>1, <2>2, <2>3, <2>4, <2>5, <2>6, <2>7 DEF HonestOther2
+<1>2. CASE /\ \E b \in Byz, v \in Vers, s \in Sigils, g \in Nat, t \in Tids : ByzVote(b, v, s, g, t)
+           /\ UNCHANGED <<live, released>>
+    BY <1>2 DEF Other
+<1>. QED BY <1>1, <1>2 DEF Other2
+
+LEMMA Next2Refines == LNext2 => LNext
+<1> SUFFICES ASSUME LNext2 PROVE LNext OBVIOUS
+<1>1. CASE \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
+    BY <1>1 DEF LNext
+<1>2. CASE Other2 BY <1>2, Other2Refines DEF LNext
+<1>3. CASE \E t \in Tids : Expire(t) BY <1>3 DEF LNext
+<1>4. CASE \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v) BY <1>4 DEF LNext
+<1>. QED BY <1>1, <1>2, <1>3, <1>4 DEF LNext2
+
+THEOREM LateRefines2 == LSpec2 => LSpec
+<1>1. LInit2 => LInit BY DEF LInit2
+<1>2. [LNext2]_lvars2 => [LNext]_lvars
+    <2>1. LNext2 => LNext BY Next2Refines
+    <2>2. UNCHANGED lvars2 => UNCHANGED lvars BY DEF lvars2
+    <2>. QED BY <2>1, <2>2
+<1>. QED BY <1>1, <1>2, PTL DEF LSpec2, LSpec
+
+THEOREM Late2Inv == LSpec2 => [](Inv /\ RI)
+BY LateRefines2, LateSpecInv, LateSpecRI, PTL
+
+
+-----------------------------------------------------------------------------
+(* PART 2: three static facts of the machine.                               *)
+Aux ==
+    /\ \A x \in Vers : \A h \in fr[x] : h \in Members[x]
+    /\ \A x \in Vers : \A m \in sa[x] : m \in Committee[x]
+    /\ \A x \in Vers, m \in Honest : m \notin sa[x] => \A s \in Sigils : mir[x][m][s] = {}
+
+LEMMA AuxInit == LInit2 => Aux
+BY DEF LInit2, LInit, Init, InitRecords, Aux
+
+LEMMA AuxStep ==
+    ASSUME Inv, Aux, [LNext2]_lvars2
+    PROVE  Aux'
+<1>0. TypeOK BY DEF Inv
+<1>cls. \/ UNCHANGED <<fr, sa, mir>>
+        \/ \E w \in Honest : Freeze(w)
+        \/ \E m \in Honest, v \in Vers : \E E : StandbyCore(m, v, E)
+        \/ \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+    <2>0. CASE UNCHANGED lvars2 BY <2>0 DEF lvars2, lvars, vars
+    <2>1. CASE LNext2
+        <3>1. CASE \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
+            <4>1. PICK w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t) BY <3>1
+            <4>. QED BY <4>1 DEF SpendL, LateSpend, Spend
+        <3>2. CASE \E t \in Tids : Expire(t) BY <3>2 DEF Expire, vars
+        <3>3. CASE \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v) BY <3>3 DEF Unpledge, vars
+        <3>4. CASE Other2
+            <4>1. CASE \E b \in Byz, v \in Vers, s \in Sigils, g \in Nat, t \in Tids : ByzVote(b, v, s, g, t)
+                BY <4>1 DEF ByzVote
+            <4>2. CASE HonestOther2
+                <5>1. CASE \E w \in Honest, s \in Sigils : Release(w, s) BY <5>1 DEF Release
+                <5>2. CASE \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
+                    BY <5>2 DEF ReleaseCand
+                <5>3. CASE \E w \in Honest, s \in Sigils, b \in Nat \X Tids : ResolveContested(w, s, b)
+                    BY <5>3 DEF ResolveContested
+                <5>4. CASE \E w \in Honest, s \in Sigils, b \in Nat \X Tids : LoneSurvivor(w, s, b)
+                    BY <5>4 DEF LoneSurvivor
+                <5>5. CASE \E w \in Honest : Freeze(w) BY <5>5
+                <5>6. CASE \E w \in Honest, v \in Vers, F \in SUBSET Witnesses,
+                              XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                                ForgeOK(XB) /\ Adopt(w, v, F, XB, XD, XS, NG)
+                    BY <5>6 DEF Adopt, AdoptCore
+                <5>7. CASE \E w \in Honest, v \in Vers, T \in SUBSET Witnesses,
+                              XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                                ForgeOK(XB) /\ AdoptS(w, v, T, XB, XD, XS, NG)
+                    BY <5>7 DEF AdoptS, AdoptCore
+                <5>8. CASE \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+                    BY <5>8
+                <5>9. CASE \E m \in Honest, v \in Vers : Fence(m, v) BY <5>9 DEF Fence
+                <5>10. CASE \E m \in Honest, XB \in ForgeBinds : ForgeOK(XB) /\ Standby0(m, XB)
+                    BY <5>10 DEF Standby0
+                <5>11. CASE \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
+                              ForgeOK(XB) /\ StandbyR(m, v, F, XB)
+                                          /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
+                    BY <5>11 DEF StandbyR
+                <5>12. CASE \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
+                              ForgeOK(XB) /\ StandbyS(m, v, T, XB)
+                                          /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
+                    BY <5>12 DEF StandbyS
+                <5>. QED BY <4>2, <5>1, <5>2, <5>3, <5>4, <5>5, <5>6, <5>7, <5>8, <5>9, <5>10, <5>11, <5>12
+                         DEF HonestOther2
+            <4>. QED BY <3>4, <4>1, <4>2 DEF Other2
+        <3>. QED BY <2>1, <3>1, <3>2, <3>3, <3>4 DEF LNext2
+    <2>. QED BY <2>0, <2>1
+<1>1. CASE UNCHANGED <<fr, sa, mir>> BY <1>1 DEF Aux
+<1>2. CASE \E w \in Honest : Freeze(w)
+    <2>1. PICK w0 \in Honest : Freeze(w0) BY <1>2
+    <2>2. act[w0] /\ fr' = [fr EXCEPT ![kv[w0]] = @ \cup {w0}] /\ UNCHANGED <<sa, mir>>
+        BY <2>1 DEF Freeze
+    <2>3. kv[w0] \in Vers /\ w0 \in Members[kv[w0]] BY <2>2, <1>0 DEF Inv, AdvShape, TypeOK
+    <2>4. \A x \in Vers : fr'[x] = IF x = kv[w0] THEN fr[x] \cup {w0} ELSE fr[x]
+        BY <2>2, <1>0 DEF TypeOK
+    <2>. QED BY <2>2, <2>3, <2>4 DEF Aux
+<1>3. CASE \E m \in Honest, v \in Vers : \E E : StandbyCore(m, v, E)
+    <2>0. PICK m0 \in Honest, v0 \in Vers : \E E : StandbyCore(m0, v0, E) BY <1>3
+    <2>1. PICK E : StandbyCore(m0, v0, E) BY <2>0
+    <2>2. /\ m0 \in Committee[v0] /\ m0 \notin sa[v0]
+          /\ mir' = [mir EXCEPT ![v0][m0] = [s \in Sigils |-> mir[v0][m0][s] \cup E[s]]]
+          /\ sa'  = [sa  EXCEPT ![v0] = @ \cup {m0}]
+          /\ UNCHANGED fr
+        BY <2>1 DEF StandbyCore
+    <2>3. \A x \in Vers : sa'[x] = IF x = v0 THEN sa[x] \cup {m0} ELSE sa[x]
+        BY <2>2, <1>0 DEF TypeOK
+    <2>4. \A x \in Vers, m \in Honest, s \in Sigils :
+              mir'[x][m][s] = IF x = v0 /\ m = m0 THEN mir[x][m][s] \cup E[s] ELSE mir[x][m][s]
+        BY <2>2, <1>0 DEF TypeOK
+    <2>5. \A x \in Vers : \A m \in sa'[x] : m \in Committee[x]
+        <3> SUFFICES ASSUME NEW x \in Vers, NEW m \in sa'[x] PROVE m \in Committee[x] OBVIOUS
+        <3>1. m \in sa[x] \/ (x = v0 /\ m = m0) BY <2>3
+        <3>. QED BY <3>1, <2>2 DEF Aux
+    <2>6. \A x \in Vers, m \in Honest : m \notin sa'[x] => \A s \in Sigils : mir'[x][m][s] = {}
+        <3> SUFFICES ASSUME NEW x \in Vers, NEW m \in Honest, m \notin sa'[x], NEW s \in Sigils
+                     PROVE  mir'[x][m][s] = {}
+            OBVIOUS
+        <3>1. ~(x = v0 /\ m = m0) BY <2>3
+        <3>2. mir'[x][m][s] = mir[x][m][s] BY <2>4, <3>1
+        <3>3. m \notin sa[x] BY <2>3
+        <3>. QED BY <3>2, <3>3 DEF Aux
+    <2>. QED BY <2>2, <2>5, <2>6 DEF Aux
+<1>4. CASE \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+    <2>1. PICK m0 \in Honest, v0 \in Vers, s0 \in Sigils, b0 \in Nat \X Tids : MirrorL2(m0, v0, s0, b0) BY <1>4
+    <2>2. /\ m0 \in sa[v0]
+          /\ mir' = [mir EXCEPT ![v0][m0][s0] = @ \cup {b0}]
+          /\ UNCHANGED <<fr, sa>>
+        BY <2>1 DEF MirrorL2, MirrorGate, MirrorL, MirrorAck
+    <2>3. \A x \in Vers, m \in Honest, s \in Sigils :
+              mir'[x][m][s] = IF x = v0 /\ m = m0 /\ s = s0 THEN mir[x][m][s] \cup {b0} ELSE mir[x][m][s]
+        BY <2>2, <1>0 DEF TypeOK
+    <2>. QED BY <2>2, <2>3 DEF Aux
+<1>. QED BY <1>cls, <1>1, <1>2, <1>3, <1>4
+
+THEOREM Late2Aux == LSpec2 => []Aux
+<1>1. Inv /\ Aux /\ [LNext2]_lvars2 => Aux' BY AuxStep
+<1>2. LSpec2 => []Inv BY Late2Inv, PTL
+<1>. QED BY <1>1, <1>2, AuxInit, PTL DEF LSpec2
+
+LEMMA MembersHaveHonest ==
+    ASSUME NEW v \in Vers
+    PROVE  \E w \in Members[v] : w \in Honest
+<1> DEFINE M == Members[v]
+           n == Cardinality(M)
+           f == (n - 1) \div 3
+<1>mf. IsFiniteSet(M) BY MembersFinite
+<1>ne. M # {} BY MembersNonempty
+<1>n1. n \in Nat /\ n >= 1 BY <1>mf, <1>ne, FS_EmptySet, FS_CardinalityType
+<1>ff. f \in Nat BY <1>n1
+<1>fb. Quorum[v] = n - f BY VersionsFaultBounded DEF FaultBounded, Faults
+<1>q. Cardinality(M) >= Quorum[v] BY <1>fb, <1>n1, <1>ff, SMT
+<1>. QED BY <1>q, QuorumHasHonest
+
+LEMMA NewRecBind ==
+    ASSUME NEW EB \in SUBSET (Nat \X Tids), NEW ED, NEW ES, NEW O, NEW ng
+    PROVE  LET r == NewRec(EB, ED, ES, O, ng) IN
+           /\ r.t \in Tids => <<r.g, r.t>> \in EB
+           /\ r.t = Contested => r.c \subseteq EB
+<1> DEFINE A == Alive(EB, ED)
+           r == NewRec(EB, ED, ES, O, ng)
+<1>as. A \subseteq EB BY DEF Alive
+<1>1. CASE HasLone(EB, ED, ES, O)
+    <2> DEFINE b0 == TheLone(EB, ED, ES, O)
+    <2>1. b0 \in EB BY <1>1 DEF HasLone, TheLone
+    <2>2. r = [g |-> b0[1], t |-> b0[2], c |-> {},
+               a |-> \E o \in O : o[1] = b0[1] /\ o[2] # b0[2]]
+        BY <1>1 DEF NewRec
+    <2>3. b0 \in Nat \X Tids /\ b0 = <<b0[1], b0[2]>> BY <2>1
+    <2>4. r.t \in Tids => <<r.g, r.t>> \in EB BY <2>1, <2>2, <2>3
+    <2>5. r.t = Contested => r.c \subseteq EB BY <2>2, <2>3, ContestedFresh
+    <2>. QED BY <2>4, <2>5
+<1>2. CASE ~HasLone(EB, ED, ES, O) /\ A # {}
+    <2>1. r = [g |-> ng, t |-> Contested, c |-> A, a |-> FALSE] BY <1>2 DEF NewRec
+    <2>. QED BY <2>1, <1>as, ContestedFresh
+<1>3. CASE ~HasLone(EB, ED, ES, O) /\ A = {}
+    <2>1. r = [g |-> ng, t |-> NoTid, c |-> {}, a |-> FALSE] BY <1>3 DEF NewRec
+    <2>. QED BY <2>1, TidsNoTid, ContestedFresh
+<1>. QED BY <1>1, <1>2, <1>3
+
+-----------------------------------------------------------------------------
+(* PART 3: what a released pledge leaves behind, version after version.     *)
+(* PR(t, s, v): the pledge of (s, t) was released in version v; b = <<g, t>>. *)
+(*   P0  every honest member of v ran v;                                    *)
+(*   P1  no honest key voted for it in a version from v on;                 *)
+(*   P2  no honest key from v on holds it (bound, candidate, logged);        *)
+(*   P3  nothing an honest key adopted for a version from v on contains it;  *)
+(*   P4  no snapshot of a version from v on contains it;                     *)
+(*   P5  no mirror log of a version from v on contains it.                   *)
+PR(t, s, v) ==
+    /\ \A w \in Members[v] \cap Honest : v \in adv[w]
+    /\ \A x \in Vers, w \in Honest : x >= v => ~HV(x, w, s, GenOf(t, s), t)
+    /\ \A w \in Honest : (act[w] /\ kv[w] >= v) =>
+          /\ ~(bnd[w][s] = t /\ gen[w][s] = GenOf(t, s))
+          /\ ~(bnd[w][s] = Contested /\ <<GenOf(t, s), t>> \in cand[w][s])
+          /\ <<GenOf(t, s), t>> \notin lg[w][s]
+    /\ \A x \in Vers, w \in Honest : (x >= v /\ x \in adv[w]) => <<GenOf(t, s), t>> \notin hev[x][w][s]
+    /\ \A x \in Vers : \A h \in fr[x] : x >= v => <<GenOf(t, s), t>> \notin sb[x][h][s]
+    /\ \A x \in Vers : \A m \in sa[x] : x >= v => <<GenOf(t, s), t>> \notin mir[x][m][s]
+
+RI2 ==
+    /\ \A r \in rd : DeathProof(r[1])
+    /\ \A r \in released \ rd : PR(r[1], r[2], r[3])
+
+Ctx(t, s, v) ==
+    /\ t \in Tids /\ s \in Sigils /\ v \in Vers
+    /\ s \in SigilsOf(t) /\ t \notin live /\ RelOK(t, s, v)
+    /\ PR(t, s, v)
+
+LEMMA CtxOf ==
+    ASSUME RI, RI2, NEW r \in released \ rd
+    PROVE  Ctx(r[1], r[2], r[3])
+<1>1. r \in released OBVIOUS
+<1>2. r \in Tids \X Sigils \X Vers BY <1>1 DEF RI
+<1>3. r[1] \notin live /\ r[2] \in SigilsOf(r[1]) /\ RelOK(r[1], r[2], r[3]) BY <1>1 DEF RI
+<1>4. PR(r[1], r[2], r[3]) BY DEF RI2
+<1>. QED BY <1>2, <1>3, <1>4 DEF Ctx
+
+(* No version seals a released transition, whenever PR holds.               *)
+LEMMA NoSeal ==
+    ASSUME Inv, NEW t \in Tids, NEW s \in Sigils, NEW v \in Vers, s \in SigilsOf(t), PR(t, s, v)
+    PROVE  \A u \in Vers : ~SealedIn(u, s, GenOf(t, s), t)
+<1> SUFFICES ASSUME NEW u \in Vers, SealedIn(u, s, GenOf(t, s), t) PROVE FALSE OBVIOUS
+<1> DEFINE g == GenOf(t, s)
+           A == Voters(u, s, g, t)
+<1>1. g \in Nat BY GenOfSpec
+<1>2. A \subseteq Members[u] /\ Cardinality(A) >= Quorum[u]
+    BY DEF Voters, VotersV, SealedIn, SealedInV
+<1>3. u \in Nat /\ v \in Nat BY VersType
+<1>4. CASE u >= v
+    <2>1. PICK x \in A : x \in Honest BY <1>2, QuorumHasHonest
+    <2>2. HV(u, x, s, g, t) BY <2>1 DEF Voters, VotersV, HV
+    <2>. QED BY <2>1, <2>2, <1>4 DEF PR
+<1>5. CASE u < v
+    <2>1. PICK w \in Members[v] : w \in Honest BY MembersHaveHonest
+    <2>2. v \in adv[w] BY <2>1 DEF PR
+    <2>3. PICK h \in A : /\ h \in Honest
+                         /\ \A s2 \in Sigils, g2 \in Nat, u2 \in Tids :
+                                HV(u, h, s2, g2, u2) => <<g2, u2>> \in hev[v][w][s2]
+        BY <1>2, <1>5, <2>1, <2>2, InheritVote
+    <2>4. HV(u, h, s, g, t) BY <2>3 DEF Voters, VotersV, HV
+    <2>5. <<g, t>> \in hev[v][w][s] BY <2>3, <2>4, <1>1
+    <2>6. v >= v BY <1>3
+    <2>. QED BY <2>1, <2>2, <2>5, <2>6 DEF PR
+<1>. QED BY <1>3, <1>4, <1>5
+
+(* A version whose members never froze or fenced has no successor, and no  *)
+(* committee entered standby for a later version.                           *)
+LEMMA NotCovered ==
+    ASSUME Inv, NEW v \in Vers, fr[v] = {}, fz[v] = {}, NEW E
+    PROVE  ~Covers(E, v)
+<1> SUFFICES ASSUME Covers(E, v) PROVE FALSE BY DEF Covers
+<1>1. CASE FrozeIntoV(E, v, fr, sb)
+    <2>1. PICK F \in SUBSET Members[v] :
+              Cardinality(F) >= Quorum[v] /\ F \cap Honest \subseteq fr[v]
+        BY <1>1 DEF FrozeIntoV
+    <2>2. PICK w \in F : w \in Honest BY <2>1, QuorumHasHonest
+    <2>. QED BY <2>1, <2>2
+<1>2. CASE FencedIntoV(E, v, fz, mir)
+    <2>1. PICK T \in SUBSET Committee[v] :
+              HasSucc(v) /\ Cardinality(T) >= KQuorum[v] /\ T \cap Honest \subseteq fz[v]
+        BY <1>2 DEF FencedIntoV
+    <2>2. PICK m \in T : m \in Honest BY <2>1, KQuorumHasHonest
+    <2>. QED BY <2>1, <2>2
+<1>. QED BY <1>1, <1>2 DEF Covers, CoversV
+
+LEMMA NoAdvAbove ==
+    ASSUME Inv, NEW v \in Vers, fr[v] = {}, fz[v] = {},
+           NEW w \in Honest, NEW x \in adv[w], x > v
+    PROVE  FALSE
+<1>1. x \in Vers BY DEF Inv, TypeOK
+<1>2. Covers(hev[x][w], v) BY <1>1 DEF Inv, Lineage
+<1>. QED BY <1>2, NotCovered
+
+LEMMA NoSaAbove ==
+    ASSUME Inv, NEW v \in Vers, fr[v] = {}, fz[v] = {},
+           NEW x \in Vers, NEW m \in sa[x], x > v
+    PROVE  FALSE
+<1>1. m \in Honest BY DEF Inv, TypeOK
+<1>2. Covers(mir[x][m], v) BY <1>1 DEF Inv, StandbyLin
+<1>. QED BY <1>2, NotCovered
+
+(* The release itself establishes PR.                                       *)
+LEMMA ReleasePR ==
+    ASSUME Inv, Aux, NEW t \in Tids, NEW s \in Sigils, NEW v \in Vers,
+           Unpledge(t, s, v), ~DeathProof(t)
+    PROVE  PR(t, s, v)
+<1> DEFINE g == GenOf(t, s)
+<1>sg. s \in SigilsOf(t) BY DEF Unpledge
+<1>g. g \in Nat BY <1>sg, GenOfSpec
+<1>t. TypeOK BY DEF Inv
+<1>G1. \A w \in Members[v] \cap Honest :
+          act[w] /\ kv[w] = v /\ ~frz[w] /\ ~Holds(w, s, g, t)
+    BY DEF Unpledge
+<1>G2. fz[v] = {} BY DEF Unpledge
+<1>G3. \A m \in Committee[v] \cap Honest : <<g, t>> \notin mir[v][m][s] BY DEF Unpledge
+<1>fr. fr[v] = {}
+    <2> SUFFICES ASSUME NEW h \in fr[v] PROVE FALSE OBVIOUS
+    <2>1. h \in Honest BY <1>t DEF TypeOK
+    <2>2. h \in Members[v] BY DEF Aux
+    <2>3. act[h] /\ kv[h] = v /\ ~frz[h] BY <2>1, <2>2, <1>G1
+    <2>. QED BY <2>1, <2>3 DEF Inv, FrozenStays
+<1>noadv. \A w \in Honest : \A x \in adv[w] : x <= v
+    <2> SUFFICES ASSUME NEW w \in Honest, NEW x \in adv[w], ~(x <= v) PROVE FALSE OBVIOUS
+    <2>1. x \in Nat /\ v \in Nat BY <1>t, VersType DEF TypeOK
+    <2>. QED BY <2>1, <1>fr, <1>G2, NoAdvAbove
+<1>kv. \A w \in Honest : (act[w] /\ kv[w] >= v) => (kv[w] = v /\ w \in Members[v])
+    <2> SUFFICES ASSUME NEW w \in Honest, act[w], kv[w] >= v PROVE kv[w] = v /\ w \in Members[v] OBVIOUS
+    <2>1. kv[w] \in adv[w] /\ w \in Members[kv[w]] BY DEF Inv, AdvShape
+    <2>2. kv[w] <= v BY <2>1, <1>noadv
+    <2>3. kv[w] \in Nat /\ v \in Nat BY <1>t, VersType DEF TypeOK
+    <2>. QED BY <2>1, <2>2, <2>3
+<1>lg. \A w \in Honest : (act[w] /\ kv[w] >= v) => <<g, t>> \notin lg[w][s]
+    <2> SUFFICES ASSUME NEW w \in Honest, act[w], kv[w] >= v, <<g, t>> \in lg[w][s] PROVE FALSE OBVIOUS
+    <2>1. w \in Members[v] \cap Honest BY <1>kv
+    <2>2. ~Holds(w, s, g, t) BY <2>1, <1>G1
+    <2>3. \/ DeathProof(t) /\ g < gen[w][s]
+          \/ g = gen[w][s] /\ bnd[w][s] = t
+          \/ bnd[w][s] = Contested /\ <<g, t>> \in cand[w][s] /\ g <= gen[w][s]
+          \/ /\ g = gen[w][s] /\ bnd[w][s] \in Tids /\ DeathProof(t)
+             /\ NSealed(s, gen[w][s], bnd[w][s])
+        BY <1>sg DEF Inv, LogOK
+    <2>. QED BY <2>2, <2>3 DEF Holds
+<1>p0. \A w \in Members[v] \cap Honest : v \in adv[w]
+    <2> SUFFICES ASSUME NEW w \in Members[v] \cap Honest PROVE v \in adv[w] OBVIOUS
+    <2>1. act[w] /\ kv[w] = v BY <1>G1
+    <2>. QED BY <2>1 DEF Inv, AdvShape
+<1>p1. \A x \in Vers, w \in Honest : x >= v => ~HV(x, w, s, g, t)
+    <2> SUFFICES ASSUME NEW x \in Vers, NEW w \in Honest, x >= v, HV(x, w, s, g, t) PROVE FALSE OBVIOUS
+    <2>1. x \in adv[w] /\ w \in Members[x] BY VoteFields DEF Inv, VotesShape, HV
+    <2>2. x <= v BY <2>1, <1>noadv
+    <2>3. x \in Nat /\ v \in Nat BY VersType
+    <2>4. x = v BY <2>2, <2>3
+    <2>5. w \in Members[v] \cap Honest BY <2>1, <2>4
+    <2>. QED BY <2>5, <2>4, <1>G1 DEF Holds
+<1>p2. \A w \in Honest : (act[w] /\ kv[w] >= v) =>
+          /\ ~(bnd[w][s] = t /\ gen[w][s] = g)
+          /\ ~(bnd[w][s] = Contested /\ <<g, t>> \in cand[w][s])
+          /\ <<g, t>> \notin lg[w][s]
+    <2> SUFFICES ASSUME NEW w \in Honest, act[w], kv[w] >= v
+                 PROVE  /\ ~(bnd[w][s] = t /\ gen[w][s] = g)
+                        /\ ~(bnd[w][s] = Contested /\ <<g, t>> \in cand[w][s])
+                        /\ <<g, t>> \notin lg[w][s]
+        OBVIOUS
+    <2>1. w \in Members[v] \cap Honest BY <1>kv
+    <2>2. ~Holds(w, s, g, t) BY <2>1, <1>G1
+    <2>. QED BY <2>2, <1>lg DEF Holds
+<1>p3. \A x \in Vers, w \in Honest : (x >= v /\ x \in adv[w]) => <<g, t>> \notin hev[x][w][s]
+    <2> SUFFICES ASSUME NEW x \in Vers, NEW w \in Honest, x >= v, x \in adv[w]
+                 PROVE  <<g, t>> \notin hev[x][w][s]
+        OBVIOUS
+    <2>1. act[w] /\ x <= kv[w] /\ kv[w] \in adv[w] BY <1>t DEF Inv, AdvShape
+    <2>2. x <= v BY <1>noadv
+    <2>3. x \in Nat /\ v \in Nat /\ kv[w] \in Nat BY <1>t, VersType DEF TypeOK
+    <2>4. kv[w] >= v BY <2>1, <2>3
+    <2>5. kv[w] = v /\ x = v BY <1>kv, <2>1, <2>2, <2>3, <2>4
+    <2>6. hev[kv[w]][w][s] \subseteq lg[w][s] BY <2>1 DEF Inv, EvLogged
+    <2>. QED BY <2>1, <2>4, <2>5, <2>6, <1>lg
+<1>p4. \A x \in Vers : \A h \in fr[x] : x >= v => <<g, t>> \notin sb[x][h][s]
+    <2> SUFFICES ASSUME NEW x \in Vers, NEW h \in fr[x], x >= v PROVE <<g, t>> \notin sb[x][h][s] OBVIOUS
+    <2>1. h \in Honest BY <1>t DEF TypeOK
+    <2>2. x \in adv[h] BY <2>1 DEF Inv, FrozenAdv
+    <2>3. x <= v BY <2>1, <2>2, <1>noadv
+    <2>4. x \in Nat /\ v \in Nat BY VersType
+    <2>. QED BY <2>3, <2>4, <1>fr
+<1>p5. \A x \in Vers : \A m \in sa[x] : x >= v => <<g, t>> \notin mir[x][m][s]
+    <2> SUFFICES ASSUME NEW x \in Vers, NEW m \in sa[x], x >= v PROVE <<g, t>> \notin mir[x][m][s] OBVIOUS
+    <2>1. m \in Honest BY <1>t DEF TypeOK
+    <2>2. x \in Nat /\ v \in Nat BY VersType
+    <2>3. CASE x > v BY <2>3, <1>fr, <1>G2, NoSaAbove
+    <2>4. CASE x = v
+        <3>1. m \in Committee[v] BY <2>4 DEF Aux
+        <3>. QED BY <3>1, <2>1, <2>4, <1>G3
+    <2>. QED BY <2>2, <2>3, <2>4
+<1>. QED BY <1>p0, <1>p1, <1>p2, <1>p3, <1>p4, <1>p5 DEF PR
+
+-----------------------------------------------------------------------------
+(* The steps, one lemma each: PR survives.                                  *)
+
+LEMMA PRSpend ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW w0 \in Honest, NEW s0 \in Sigils, NEW t0 \in Tids,
+           SpendL(w0, s0, t0) \/ LateSpend(w0, s0, t0)
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+           g0 == GenOf(t0, s0)
+           nv == Vote(kv[w0], w0, s0, g0, t0)
+<1>c. t \in Tids /\ s \in Sigils /\ v \in Vers /\ s \in SigilsOf(t) /\ t \notin live /\ PR(t, s, v)
+    BY DEF Ctx
+<1>0. TypeOK BY DEF Inv
+<1>1. Spend(w0, s0, t0) BY DEF SpendL, LateSpend
+<1>2. /\ act[w0] /\ s0 \in SigilsOf(t0)
+      /\ \/ g0 >= gen[w0][s0] /\ bnd[w0][s0] = NoTid
+         \/ g0 = gen[w0][s0] /\ bnd[w0][s0] = t0 /\ ~abst[w0][s0]
+      /\ gen' = [gen EXCEPT ![w0][s0] = g0]
+      /\ bnd' = [bnd EXCEPT ![w0][s0] = t0]
+      /\ lg'  = [lg  EXCEPT ![w0][s0] = @ \cup {<<g0, t0>>}]
+      /\ votes' = votes \cup {nv}
+      /\ UNCHANGED <<act, kv, adv, frz, cand, abst, ld, fr, sb, sd, hev, mir, fz, sa>>
+    BY <1>1 DEF Spend
+<1>3. g \in Nat /\ g0 \in Nat BY <1>c, <1>2, GenOfSpec
+<1>4. ASSUME kv[w0] >= v, t0 = t, s0 = s PROVE FALSE
+    <2>1. kv[w0] \in Vers BY <1>0 DEF TypeOK
+    <2>2. CASE SpendL(w0, s0, t0)
+        <3>1. bnd[w0][s0] = t0 \/ t0 \in live BY <2>2 DEF SpendL
+        <3>2. bnd[w0][s] = t BY <3>1, <1>4, <1>c
+        <3>3. t # NoTid BY <1>c, TidsNoTid
+        <3>4. gen[w0][s] = g BY <3>2, <3>3, <1>2, <1>4
+        <3>. QED BY <3>2, <3>4, <1>4, <1>2, <1>c DEF Ctx, PR
+    <2>3. CASE LateSpend(w0, s0, t0)
+        <3>1. SealedIn(kv[w0], s0, g0, t0) BY <2>3 DEF LateSpend
+        <3>2. ~SealedIn(kv[w0], s, g, t) BY <1>c, <2>1, NoSeal
+        <3>. QED BY <3>1, <3>2, <1>4
+    <2>. QED BY <2>2, <2>3
+<1>5. \A x \in Vers, w \in Honest : x >= v => ~HV(x, w, s, g, t)'
+    <2> SUFFICES ASSUME NEW x \in Vers, NEW w \in Honest, x >= v, HV(x, w, s, g, t)' PROVE FALSE OBVIOUS
+    <2>1. Vote(x, w, s, g, t) \in votes \/ Vote(x, w, s, g, t) = nv BY <1>2 DEF HV
+    <2>2. CASE Vote(x, w, s, g, t) \in votes BY <2>2, <1>c DEF PR, HV
+    <2>3. CASE Vote(x, w, s, g, t) = nv
+        <3>1. x = kv[w0] /\ w = w0 /\ s = s0 /\ g = g0 /\ t = t0 BY <2>3, VoteEq
+        <3>. QED BY <3>1, <1>4
+    <2>. QED BY <2>1, <2>2, <2>3
+<1>6. \A w \in Honest : (act'[w] /\ kv'[w] >= v) =>
+          /\ ~(bnd'[w][s] = t /\ gen'[w][s] = g)
+          /\ ~(bnd'[w][s] = Contested /\ <<g, t>> \in cand'[w][s])
+          /\ <<g, t>> \notin lg'[w][s]
+    <2> SUFFICES ASSUME NEW w \in Honest, act'[w], kv'[w] >= v
+                 PROVE  /\ ~(bnd'[w][s] = t /\ gen'[w][s] = g)
+                        /\ ~(bnd'[w][s] = Contested /\ <<g, t>> \in cand'[w][s])
+                        /\ <<g, t>> \notin lg'[w][s]
+        OBVIOUS
+    <2>1. act[w] /\ kv[w] >= v BY <1>2
+    <2>2. CASE w = w0 /\ s0 = s
+        <3>1. t0 # t BY <2>1, <2>2, <1>4
+        <3>2. bnd'[w][s] = t0 /\ gen'[w][s] = g0 /\ lg'[w][s] = lg[w][s] \cup {<<g0, t0>>}
+            BY <2>2, <1>2, <1>0, <1>c DEF TypeOK
+        <3>3. cand'[w][s] = cand[w][s] BY <1>2
+        <3>4. t0 # Contested BY ContestedFresh
+        <3>5. <<g, t>> \notin lg[w][s] BY <2>1, <1>c DEF PR
+        <3>. QED BY <3>1, <3>2, <3>3, <3>4, <3>5
+    <2>3. CASE ~(w = w0 /\ s0 = s)
+        <3>1. bnd'[w][s] = bnd[w][s] /\ gen'[w][s] = gen[w][s] /\ lg'[w][s] = lg[w][s]
+            BY <2>3, <1>2, <1>0, <1>c DEF TypeOK
+        <3>2. /\ ~(bnd[w][s] = t /\ gen[w][s] = g)
+              /\ ~(bnd[w][s] = Contested /\ <<g, t>> \in cand[w][s])
+              /\ <<g, t>> \notin lg[w][s]
+            BY <2>1, <1>c DEF PR
+        <3>3. cand'[w][s] = cand[w][s] BY <1>2
+        <3>. QED BY <3>1, <3>2, <3>3
+    <2>. QED BY <2>2, <2>3
+<1>. QED BY <1>5, <1>6, <1>2, <1>c DEF PR, HV
+
+LEMMA PRRelease ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW w0 \in Honest, NEW s0 \in Sigils, Release(w0, s0)
+    PROVE  PR(t, s, v)'
+<1>c. t \in Tids /\ s \in Sigils /\ PR(t, s, v) BY DEF Ctx
+<1>0. TypeOK BY DEF Inv
+<1>1. /\ bnd' = [bnd EXCEPT ![w0][s0] = NoTid]
+      /\ UNCHANGED <<votes, act, kv, adv, cand, lg, fr, sb, hev, mir, sa>>
+    BY DEF Release
+<1>2. \A w \in Honest : (act'[w] /\ kv'[w] >= v) =>
+          /\ ~(bnd'[w][s] = t /\ gen'[w][s] = GenOf(t, s))
+          /\ ~(bnd'[w][s] = Contested /\ <<GenOf(t, s), t>> \in cand'[w][s])
+          /\ <<GenOf(t, s), t>> \notin lg'[w][s]
+    <2> SUFFICES ASSUME NEW w \in Honest, act'[w], kv'[w] >= v
+                 PROVE  /\ ~(bnd'[w][s] = t /\ gen'[w][s] = GenOf(t, s))
+                        /\ ~(bnd'[w][s] = Contested /\ <<GenOf(t, s), t>> \in cand'[w][s])
+                        /\ <<GenOf(t, s), t>> \notin lg'[w][s]
+        OBVIOUS
+    <2>1. CASE w = w0 /\ s = s0
+        <3>1. bnd'[w][s] = NoTid BY <2>1, <1>1, <1>0, <1>c DEF TypeOK
+        <3>. QED BY <3>1, <1>c, <1>1, TidsNoTid, ContestedFresh DEF PR
+    <2>2. CASE ~(w = w0 /\ s = s0)
+        <3>1. bnd'[w][s] = bnd[w][s] BY <2>2, <1>1, <1>0, <1>c DEF TypeOK
+        <3>2. gen'[w][s] = gen[w][s] BY <2>2, <1>0, <1>c DEF Release, TypeOK
+        <3>. QED BY <3>1, <3>2, <1>1, <1>c DEF PR
+    <2>. QED BY <2>1, <2>2
+<1>. QED BY <1>1, <1>2, <1>c DEF PR, HV
+
+LEMMA PRReleaseCand ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW w0 \in Honest, NEW s0 \in Sigils, NEW c \in Nat \X Tids, NEW ng \in Nat,
+           ReleaseCand(w0, s0, c, ng)
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+<1>c. t \in Tids /\ s \in Sigils /\ PR(t, s, v) BY DEF Ctx
+<1>0. TypeOK BY DEF Inv
+<1>1. /\ bnd[w0][s0] = Contested
+      /\ cand' = [cand EXCEPT ![w0][s0] = @ \ {c}]
+      /\ bnd' = [bnd EXCEPT ![w0][s0] = IF cand[w0][s0] \ {c} = {} THEN NoTid ELSE Contested]
+      /\ UNCHANGED <<votes, act, kv, adv, frz, abst, lg, fr, sb, sd, hev, mir, fz, sa>>
+    BY DEF ReleaseCand
+<1>2. \A w \in Honest : (act'[w] /\ kv'[w] >= v) =>
+          /\ ~(bnd'[w][s] = t /\ gen'[w][s] = g)
+          /\ ~(bnd'[w][s] = Contested /\ <<g, t>> \in cand'[w][s])
+          /\ <<g, t>> \notin lg'[w][s]
+    <2> SUFFICES ASSUME NEW w \in Honest, act'[w], kv'[w] >= v
+                 PROVE  /\ ~(bnd'[w][s] = t /\ gen'[w][s] = g)
+                        /\ ~(bnd'[w][s] = Contested /\ <<g, t>> \in cand'[w][s])
+                        /\ <<g, t>> \notin lg'[w][s]
+        OBVIOUS
+    <2>0. /\ ~(bnd[w][s] = t /\ gen[w][s] = g)
+          /\ ~(bnd[w][s] = Contested /\ <<g, t>> \in cand[w][s])
+          /\ <<g, t>> \notin lg[w][s]
+        BY <1>1, <1>c DEF PR
+    <2>1. CASE w = w0 /\ s = s0
+        <3>1. bnd'[w][s] \in {NoTid, Contested} BY <2>1, <1>1, <1>0, <1>c DEF TypeOK
+        <3>2. cand'[w][s] = cand[w][s] \ {c} BY <2>1, <1>1, <1>0, <1>c DEF TypeOK
+        <3>3. <<g, t>> \notin cand[w][s] BY <2>0, <2>1, <1>1
+        <3>. QED BY <3>1, <3>2, <3>3, <1>c, <1>1, <2>0, TidsNoTid, ContestedFresh
+    <2>2. CASE ~(w = w0 /\ s = s0)
+        <3>1. bnd'[w][s] = bnd[w][s] /\ cand'[w][s] = cand[w][s] BY <2>2, <1>1, <1>0, <1>c DEF TypeOK
+        <3>2. gen'[w][s] = gen[w][s] BY <2>2, <1>0, <1>c DEF ReleaseCand, TypeOK
+        <3>. QED BY <3>1, <3>2, <2>0, <1>1
+    <2>. QED BY <2>1, <2>2
+<1>. QED BY <1>1, <1>2, <1>c DEF PR, HV
+
+LEMMA PRResolve ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW w0 \in Honest, NEW s0 \in Sigils, NEW b0 \in Nat \X Tids,
+           ResolveContested(w0, s0, b0) \/ LoneSurvivor(w0, s0, b0)
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+<1>c. t \in Tids /\ s \in Sigils /\ PR(t, s, v) BY DEF Ctx
+<1>0. TypeOK BY DEF Inv
+<1>1. /\ bnd[w0][s0] = Contested /\ b0 \in cand[w0][s0]
+      /\ gen' = [gen EXCEPT ![w0][s0] = b0[1]]
+      /\ bnd' = [bnd EXCEPT ![w0][s0] = b0[2]]
+      /\ cand' = [cand EXCEPT ![w0][s0] = {}]
+      /\ UNCHANGED <<votes, act, kv, adv, frz, lg, fr, sb, sd, hev, mir, fz, sa>>
+    BY DEF ResolveContested, LoneSurvivor
+<1>2. \A w \in Honest : (act'[w] /\ kv'[w] >= v) =>
+          /\ ~(bnd'[w][s] = t /\ gen'[w][s] = g)
+          /\ ~(bnd'[w][s] = Contested /\ <<g, t>> \in cand'[w][s])
+          /\ <<g, t>> \notin lg'[w][s]
+    <2> SUFFICES ASSUME NEW w \in Honest, act'[w], kv'[w] >= v
+                 PROVE  /\ ~(bnd'[w][s] = t /\ gen'[w][s] = g)
+                        /\ ~(bnd'[w][s] = Contested /\ <<g, t>> \in cand'[w][s])
+                        /\ <<g, t>> \notin lg'[w][s]
+        OBVIOUS
+    <2>0. /\ ~(bnd[w][s] = t /\ gen[w][s] = g)
+          /\ ~(bnd[w][s] = Contested /\ <<g, t>> \in cand[w][s])
+          /\ <<g, t>> \notin lg[w][s]
+        BY <1>1, <1>c DEF PR
+    <2>1. CASE w = w0 /\ s = s0
+        <3>1. bnd'[w][s] = b0[2] /\ gen'[w][s] = b0[1] /\ cand'[w][s] = {}
+            BY <2>1, <1>1, <1>0, <1>c DEF TypeOK
+        <3>2. b0 # <<g, t>> BY <2>0, <2>1, <1>1
+        <3>3. b0 = <<b0[1], b0[2]>> /\ b0[2] \in Tids BY <1>1
+        <3>4. b0[2] # Contested BY <3>3, ContestedFresh
+        <3>. QED BY <3>1, <3>2, <3>3, <3>4, <2>0, <1>1
+    <2>2. CASE ~(w = w0 /\ s = s0)
+        <3>1. bnd'[w][s] = bnd[w][s] /\ cand'[w][s] = cand[w][s] /\ gen'[w][s] = gen[w][s]
+            BY <2>2, <1>1, <1>0, <1>c DEF TypeOK
+        <3>. QED BY <3>1, <2>0, <1>1
+    <2>. QED BY <2>1, <2>2
+<1>. QED BY <1>1, <1>2, <1>c DEF PR, HV
+
+LEMMA PRFreeze ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW w0 \in Honest, Freeze(w0)
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+<1>c. t \in Tids /\ s \in Sigils /\ v \in Vers /\ PR(t, s, v) BY DEF Ctx
+<1>0. TypeOK BY DEF Inv
+<1>1. /\ act[w0]
+      /\ fr' = [fr EXCEPT ![kv[w0]] = @ \cup {w0}]
+      /\ sb' = [sb EXCEPT ![kv[w0]][w0] = lg[w0]]
+      /\ UNCHANGED <<votes, act, kv, adv, gen, bnd, cand, lg, hev, mir, sa>>
+    BY DEF Freeze
+<1>k. kv[w0] \in Vers BY <1>0 DEF TypeOK
+<1>2. \A x \in Vers : \A h \in fr'[x] : x >= v => <<g, t>> \notin sb'[x][h][s]
+    <2> SUFFICES ASSUME NEW x \in Vers, NEW h \in fr'[x], x >= v
+                 PROVE  <<g, t>> \notin sb'[x][h][s]
+        OBVIOUS
+    <2>1. h \in Honest BY <1>0, <1>1, <1>k DEF TypeOK
+    <2>2. CASE x = kv[w0] /\ h = w0
+        <3>1. sb'[x][h][s] = lg[w0][s] BY <2>2, <1>1, <1>0, <1>c DEF TypeOK
+        <3>. QED BY <3>1, <2>2, <1>1, <1>c DEF PR
+    <2>3. CASE ~(x = kv[w0] /\ h = w0)
+        <3>1. h \in fr[x] BY <2>3, <1>1, <1>0, <1>k DEF TypeOK
+        <3>2. sb'[x][h][s] = sb[x][h][s] BY <2>3, <1>1, <1>0, <2>1, <1>c DEF TypeOK
+        <3>. QED BY <3>1, <3>2, <1>c DEF PR
+    <2>. QED BY <2>2, <2>3
+<1>3. \A x \in Vers : \A h \in fr[x] : x >= v => <<g, t>> \notin sb[x][h][s] BY <1>c DEF PR
+<1>. QED BY <1>1, <1>2, <1>c DEF PR, HV
+
+LEMMA PRAdoptCore ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW w0 \in Honest, NEW v1 \in Vers, NEW EB, NEW ED, NEW XS, NEW NG,
+           EB \in [Sigils -> SUBSET (Nat \X Tids)],
+           AdoptCore(w0, v1, EB, ED, XS, NG),
+           v1 > v => <<GenOf(t, s), t>> \notin EB[s]
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+           NR(s2) == NewRec(EB[s2], ED[s2], XS[s2], Own(w0, s2), NG[s2])
+<1>c. t \in Tids /\ s \in Sigils /\ v \in Vers /\ RelOK(t, s, v) /\ PR(t, s, v) BY DEF Ctx
+<1>0. TypeOK BY DEF Inv
+<1>1. /\ w0 \in Members[v1]
+      /\ act[w0] => kv[w0] < v1
+      /\ gen'  = [gen  EXCEPT ![w0] = [s2 \in Sigils |-> NR(s2).g]]
+      /\ bnd'  = [bnd  EXCEPT ![w0] = [s2 \in Sigils |-> NR(s2).t]]
+      /\ cand' = [cand EXCEPT ![w0] = [s2 \in Sigils |-> NR(s2).c]]
+      /\ lg'   = [lg   EXCEPT ![w0] = EB]
+      /\ hev'  = [hev  EXCEPT ![v1][w0] = EB]
+      /\ act'  = [act  EXCEPT ![w0] = TRUE]
+      /\ kv'   = [kv   EXCEPT ![w0] = v1]
+      /\ adv'  = [adv  EXCEPT ![w0] = @ \cup {v1}]
+      /\ UNCHANGED <<votes, fr, sb, sd, mir, fz, sa>>
+    BY DEF AdoptCore
+<1>n. v1 \in Nat /\ v \in Nat /\ kv[w0] \in Nat BY VersType, <1>0, <1>c DEF TypeOK
+<1>ne. v1 # v
+    <2> SUFFICES ASSUME v1 = v PROVE FALSE OBVIOUS
+    <2>1. w0 \in Members[v] \cap Honest BY <1>1
+    <2>2. act[w0] /\ kv[w0] >= v BY <2>1, <1>c DEF RelOK
+    <2>. QED BY <2>2, <1>1, <1>n
+<1>p. v1 > v => /\ <<g, t>> \notin EB[s]
+                /\ ~(NR(s).t = t /\ NR(s).g = g)
+                /\ ~(NR(s).t = Contested /\ <<g, t>> \in NR(s).c)
+    <2> SUFFICES ASSUME v1 > v
+                 PROVE  /\ <<g, t>> \notin EB[s]
+                        /\ ~(NR(s).t = t /\ NR(s).g = g)
+                        /\ ~(NR(s).t = Contested /\ <<g, t>> \in NR(s).c)
+        OBVIOUS
+    <2>1. <<g, t>> \notin EB[s] OBVIOUS
+    <2>2. NR(s).t \in Tids => <<NR(s).g, NR(s).t>> \in EB[s] BY <1>c, NewRecBind
+    <2>3. NR(s).t = Contested => NR(s).c \subseteq EB[s] BY <1>c, NewRecBind
+    <2>. QED BY <2>1, <2>2, <2>3, <1>c
+<1>p0. \A w \in Members[v] \cap Honest : v \in adv'[w]
+    <2> SUFFICES ASSUME NEW w \in Members[v] \cap Honest PROVE v \in adv'[w] OBVIOUS
+    <2>1. v \in adv[w] BY <1>c DEF PR
+    <2>. QED BY <2>1, <1>1, <1>0 DEF TypeOK
+<1>p1. \A x \in Vers, w \in Honest : x >= v => ~HV(x, w, s, g, t)'
+    BY <1>1, <1>c DEF PR, HV
+<1>p2. \A w \in Honest : (act'[w] /\ kv'[w] >= v) =>
+          /\ ~(bnd'[w][s] = t /\ gen'[w][s] = g)
+          /\ ~(bnd'[w][s] = Contested /\ <<g, t>> \in cand'[w][s])
+          /\ <<g, t>> \notin lg'[w][s]
+    <2> SUFFICES ASSUME NEW w \in Honest, act'[w], kv'[w] >= v
+                 PROVE  /\ ~(bnd'[w][s] = t /\ gen'[w][s] = g)
+                        /\ ~(bnd'[w][s] = Contested /\ <<g, t>> \in cand'[w][s])
+                        /\ <<g, t>> \notin lg'[w][s]
+        OBVIOUS
+    <2>1. CASE w = w0
+        <3>1. kv'[w] = v1 /\ bnd'[w][s] = NR(s).t /\ gen'[w][s] = NR(s).g
+              /\ cand'[w][s] = NR(s).c /\ lg'[w][s] = EB[s]
+            BY <2>1, <1>1, <1>0, <1>c DEF TypeOK
+        <3>2. v1 > v BY <3>1, <1>ne, <1>n
+        <3>. QED BY <3>1, <3>2, <1>p
+    <2>2. CASE w # w0
+        <3>1. act'[w] = act[w] /\ kv'[w] = kv[w] /\ bnd'[w] = bnd[w] /\ gen'[w] = gen[w]
+              /\ cand'[w] = cand[w] /\ lg'[w] = lg[w]
+            BY <2>2, <1>1, <1>0 DEF TypeOK
+        <3>. QED BY <3>1, <1>c DEF PR
+    <2>. QED BY <2>1, <2>2
+<1>p3. \A x \in Vers, w \in Honest : (x >= v /\ x \in adv'[w]) => <<g, t>> \notin hev'[x][w][s]
+    <2> SUFFICES ASSUME NEW x \in Vers, NEW w \in Honest, x >= v, x \in adv'[w]
+                 PROVE  <<g, t>> \notin hev'[x][w][s]
+        OBVIOUS
+    <2>1. CASE x = v1 /\ w = w0
+        <3>1. hev'[x][w][s] = EB[s] BY <2>1, <1>1, <1>0, <1>c DEF TypeOK
+        <3>2. v1 > v BY <2>1, <1>ne, <1>n
+        <3>. QED BY <3>1, <3>2
+    <2>2. CASE ~(x = v1 /\ w = w0)
+        <3>1. hev'[x][w][s] = hev[x][w][s] BY <2>2, <1>1, <1>0, <1>c DEF TypeOK
+        <3>2. x \in adv[w]
+            <4>1. adv'[w] = IF w = w0 THEN adv[w] \cup {v1} ELSE adv[w] BY <1>1, <1>0 DEF TypeOK
+            <4>. QED BY <4>1, <2>2
+        <3>. QED BY <3>1, <3>2, <1>c DEF PR
+    <2>. QED BY <2>1, <2>2
+<1>. QED BY <1>p0, <1>p1, <1>p2, <1>p3, <1>1, <1>c DEF PR
+
+LEMMA PureB ==
+    ASSUME NEW x \in Vers, NEW F, NEW XB, NEW s, NEW b,
+           b \notin XB[s], \A h \in F \cap Honest : b \notin sb[x][h][s]
+    PROVE  b \notin EvB(x, F, XB, s)
+<1> SUFFICES ASSUME b \in EvB(x, F, XB, s) PROVE FALSE OBVIOUS
+<1>1. b \in UNION { sb[x][h][s] : h \in F \cap Honest } \/ b \in XB[s] BY DEF EvB
+<1>2. CASE b \in UNION { sb[x][h][s] : h \in F \cap Honest }
+    <2>1. PICK h \in F \cap Honest : b \in sb[x][h][s] BY <1>2
+    <2>. QED BY <2>1
+<1>. QED BY <1>1, <1>2
+
+LEMMA PureM ==
+    ASSUME NEW x \in Vers, NEW T, NEW XB, NEW s, NEW b,
+           b \notin XB[s], \A m \in T \cap Honest : b \notin mir[x][m][s]
+    PROVE  b \notin EvM(x, T, XB, s)
+<1> SUFFICES ASSUME b \in EvM(x, T, XB, s) PROVE FALSE OBVIOUS
+<1>1. b \in UNION { mir[x][m][s] : m \in T \cap Honest } \/ b \in XB[s] BY DEF EvM
+<1>2. CASE b \in UNION { mir[x][m][s] : m \in T \cap Honest }
+    <2>1. PICK m \in T \cap Honest : b \in mir[x][m][s] BY <1>2
+    <2>. QED BY <2>1
+<1>. QED BY <1>1, <1>2
+
+LEMMA PRAdopt ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW w0 \in Honest, NEW v1 \in Vers, NEW F, NEW XB, NEW XD, NEW XS, NEW NG,
+           <<GenOf(t, s), t>> \notin XB[s],
+           Adopt(w0, v1, F, XB, XD, XS, NG)
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+           EBf == [s2 \in Sigils |-> EvB(v1 - 1, F, XB, s2)]
+<1>c. t \in Tids /\ s \in Sigils /\ v \in Vers /\ PR(t, s, v) BY DEF Ctx
+<1>1. /\ v1 - 1 \in Vers /\ v1 >= 1
+      /\ F \subseteq Members[v1 - 1] /\ F \cap Honest \subseteq fr[v1 - 1]
+      /\ XB \in [Sigils -> SUBSET (Nat \X Tids)]
+      /\ AdoptCore(w0, v1, EBf, [s2 \in Sigils |-> EvD(v1 - 1, F, XD, s2)], XS, NG)
+    BY DEF Adopt
+<1>2. EBf \in [Sigils -> SUBSET (Nat \X Tids)] BY <1>1, EvBType
+<1>n. v1 \in Nat /\ v \in Nat BY VersType, <1>c
+<1>3. v1 > v => <<g, t>> \notin EBf[s]
+    <2> SUFFICES ASSUME v1 > v PROVE <<g, t>> \notin EBf[s] OBVIOUS
+    <2>1. \A h \in F \cap Honest : <<g, t>> \notin sb[v1 - 1][h][s]
+        <3> SUFFICES ASSUME NEW h \in F \cap Honest PROVE <<g, t>> \notin sb[v1 - 1][h][s] OBVIOUS
+        <3>1. h \in fr[v1 - 1] /\ v1 - 1 >= v BY <1>1, <1>n
+        <3>. QED BY <3>1, <1>1, <1>c DEF PR
+    <2>2. <<g, t>> \notin EvB(v1 - 1, F, XB, s) BY <2>1, <1>1, PureB
+    <2>. QED BY <2>2, <1>c
+<1>. QED BY <1>1, <1>2, <1>3, PRAdoptCore
+
+LEMMA PRAdoptS ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW w0 \in Honest, NEW v1 \in Vers, NEW T, NEW XB, NEW XD, NEW XS, NEW NG,
+           <<GenOf(t, s), t>> \notin XB[s],
+           AdoptS(w0, v1, T, XB, XD, XS, NG)
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+           EMf == [s2 \in Sigils |-> EvM(v1 - 1, T, XB, s2)]
+<1>c. t \in Tids /\ s \in Sigils /\ v \in Vers /\ PR(t, s, v) BY DEF Ctx
+<1>1. /\ v1 - 1 \in Vers /\ v1 >= 1
+      /\ T \subseteq Committee[v1 - 1] /\ T \cap Honest \subseteq fz[v1 - 1]
+      /\ XB \in [Sigils -> SUBSET (Nat \X Tids)]
+      /\ AdoptCore(w0, v1, EMf, XD, XS, NG)
+    BY DEF AdoptS
+<1>2. EMf \in [Sigils -> SUBSET (Nat \X Tids)] BY <1>1, EvMType
+<1>n. v1 \in Nat /\ v \in Nat BY VersType, <1>c
+<1>3. v1 > v => <<g, t>> \notin EMf[s]
+    <2> SUFFICES ASSUME v1 > v PROVE <<g, t>> \notin EMf[s] OBVIOUS
+    <2>1. \A m \in T \cap Honest : <<g, t>> \notin mir[v1 - 1][m][s]
+        <3> SUFFICES ASSUME NEW m \in T \cap Honest PROVE <<g, t>> \notin mir[v1 - 1][m][s] OBVIOUS
+        <3>1. m \in fz[v1 - 1] /\ v1 - 1 >= v BY <1>1, <1>n
+        <3>2. m \in sa[v1 - 1] BY <3>1, <1>1 DEF Inv, FenceShape
+        <3>. QED BY <3>1, <3>2, <1>1, <1>c DEF PR
+    <2>2. <<g, t>> \notin EvM(v1 - 1, T, XB, s) BY <2>1, <1>1, PureM
+    <2>. QED BY <2>2, <1>c
+<1>. QED BY <1>1, <1>2, <1>3, PRAdoptCore
+
+LEMMA PRMirror ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW m0 \in Honest, NEW v0 \in Vers, NEW s0 \in Sigils, NEW b0 \in Nat \X Tids,
+           MirrorL2(m0, v0, s0, b0)
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+<1>c. t \in Tids /\ s \in Sigils /\ v \in Vers /\ s \in SigilsOf(t) /\ t \notin live /\ PR(t, s, v)
+    BY DEF Ctx
+<1>0. TypeOK BY DEF Inv
+<1>1. /\ m0 \in sa[v0]
+      /\ \/ b0 \in mir[v0][m0][s0] \/ b0[2] \in live \/ SealedIn(v0, s0, b0[1], b0[2])
+      /\ mir' = [mir EXCEPT ![v0][m0][s0] = @ \cup {b0}]
+      /\ UNCHANGED <<votes, act, kv, adv, gen, bnd, cand, lg, fr, sb, hev, sa>>
+    BY DEF MirrorL2, MirrorGate, MirrorL, MirrorAck
+<1>2. \A x \in Vers : \A m \in sa'[x] : x >= v => <<g, t>> \notin mir'[x][m][s]
+    <2> SUFFICES ASSUME NEW x \in Vers, NEW m \in sa'[x], x >= v
+                 PROVE  <<g, t>> \notin mir'[x][m][s]
+        OBVIOUS
+    <2>1. m \in Honest /\ m \in sa[x] BY <1>1, <1>0 DEF TypeOK
+    <2>2. CASE x = v0 /\ m = m0 /\ s = s0
+        <3>1. mir'[x][m][s] = mir[x][m][s] \cup {b0} BY <2>2, <1>1, <1>0, <1>c DEF TypeOK
+        <3>2. <<g, t>> \notin mir[x][m][s] BY <2>1, <1>c DEF PR
+        <3>3. b0 # <<g, t>>
+            <4> SUFFICES ASSUME b0 = <<g, t>> PROVE FALSE OBVIOUS
+            <4>1. b0[2] = t /\ b0[1] = g OBVIOUS
+            <4>2. ~SealedIn(v0, s0, g, t) BY <2>2, <1>c, NoSeal
+            <4>. QED BY <1>1, <2>2, <3>2, <4>1, <4>2, <1>c
+        <3>. QED BY <3>1, <3>2, <3>3
+    <2>3. CASE ~(x = v0 /\ m = m0 /\ s = s0)
+        <3>1. mir'[x][m][s] = mir[x][m][s] BY <2>3, <1>1, <1>0, <1>c, <2>1 DEF TypeOK
+        <3>. QED BY <3>1, <2>1, <1>c DEF PR
+    <2>. QED BY <2>2, <2>3
+<1>. QED BY <1>1, <1>2, <1>c DEF PR, HV
+
+LEMMA PRStandby ==
+    ASSUME Inv, Aux, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW m0 \in Honest, NEW v0 \in Vers, NEW E,
+           StandbyCore(m0, v0, E),
+           E \in [Sigils -> SUBSET (Nat \X Tids)],
+           v0 >= v => <<GenOf(t, s), t>> \notin E[s]
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+<1>c. t \in Tids /\ s \in Sigils /\ v \in Vers /\ PR(t, s, v) BY DEF Ctx
+<1>0. TypeOK BY DEF Inv
+<1>1. /\ m0 \notin sa[v0]
+      /\ mir' = [mir EXCEPT ![v0][m0] = [s2 \in Sigils |-> mir[v0][m0][s2] \cup E[s2]]]
+      /\ sa'  = [sa  EXCEPT ![v0] = @ \cup {m0}]
+      /\ UNCHANGED <<votes, act, kv, adv, frz, gen, bnd, cand, abst, lg, ld, fr, sb, sd, hev, fz>>
+    BY DEF StandbyCore
+<1>2. \A x \in Vers : \A m \in sa'[x] : x >= v => <<g, t>> \notin mir'[x][m][s]
+    <2> SUFFICES ASSUME NEW x \in Vers, NEW m \in sa'[x], x >= v
+                 PROVE  <<g, t>> \notin mir'[x][m][s]
+        OBVIOUS
+    <2>1. m \in Honest BY <1>1, <1>0 DEF TypeOK
+    <2>2. CASE x = v0 /\ m = m0
+        <3>1. mir'[x][m][s] = mir[x][m][s] \cup E[s] BY <2>2, <1>1, <1>0, <1>c DEF TypeOK
+        <3>2. mir[x][m][s] = {} BY <2>2, <1>1, <1>c DEF Aux
+        <3>. QED BY <3>1, <3>2, <2>2
+    <2>3. CASE ~(x = v0 /\ m = m0)
+        <3>1. mir'[x][m][s] = mir[x][m][s] BY <2>3, <1>1, <1>0, <1>c, <2>1 DEF TypeOK
+        <3>2. m \in sa[x]
+            <4>1. sa'[x] = IF x = v0 THEN sa[x] \cup {m0} ELSE sa[x] BY <1>1, <1>0 DEF TypeOK
+            <4>. QED BY <4>1, <2>3
+        <3>. QED BY <3>1, <3>2, <1>c DEF PR
+    <2>. QED BY <2>2, <2>3
+<1>. QED BY <1>1, <1>2, <1>c DEF PR, HV
+
+LEMMA PRFence ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v), NEW m \in Honest, NEW x \in Vers, Fence(m, x)
+    PROVE  PR(t, s, v)'
+BY DEF Fence, PR, HV, Ctx
+
+LEMMA PRByz ==
+    ASSUME Inv, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW b \in Byz, NEW x \in Vers, NEW s0 \in Sigils, NEW g0 \in Nat, NEW t0 \in Tids,
+           ByzVote(b, x, s0, g0, t0)
+    PROVE  PR(t, s, v)'
+<1>1. votes' = votes \cup {Vote(x, b, s0, g0, t0)}
+      /\ UNCHANGED <<act, kv, adv, frz, gen, bnd, cand, abst, lg, ld, fr, sb, sd, hev, mir, fz, sa>>
+    BY DEF ByzVote
+<1>2. \A y \in Vers, w \in Honest : HV(y, w, s, GenOf(t, s), t)' => HV(y, w, s, GenOf(t, s), t)
+    <2> SUFFICES ASSUME NEW y \in Vers, NEW w \in Honest, HV(y, w, s, GenOf(t, s), t)'
+                 PROVE  HV(y, w, s, GenOf(t, s), t)
+        OBVIOUS
+    <2>1. w # b BY HonestByzDisjoint
+    <2>2. Vote(y, w, s, GenOf(t, s), t) # Vote(x, b, s0, g0, t0) BY <2>1, VoteEq
+    <2>. QED BY <1>1, <2>2 DEF HV
+<1>. QED BY <1>1, <1>2 DEF PR, Ctx
+
+LEMMA PRStandby0 ==
+    ASSUME Inv, Aux, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW m0 \in Honest, NEW XB,
+           <<GenOf(t, s), t>> \notin XB[s],
+           Standby0(m0, XB)
+    PROVE  PR(t, s, v)'
+<1>1. 0 \in Vers /\ XB \in [Sigils -> SUBSET (Nat \X Tids)] /\ StandbyCore(m0, 0, XB)
+    BY DEF Standby0
+<1>. QED BY <1>1, PRStandby
+
+LEMMA PRStandbyR ==
+    ASSUME Inv, Aux, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW m0 \in Honest, NEW v0 \in Vers, NEW F, NEW XB,
+           <<GenOf(t, s), t>> \notin XB[s],
+           StandbyR(m0, v0, F, XB),
+           EvOK(v0, [s2 \in Sigils |-> EvB(v0 - 1, F, XB, s2)])
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+           E == [s2 \in Sigils |-> EvB(v0 - 1, F, XB, s2)]
+<1>c. t \in Tids /\ s \in Sigils /\ v \in Vers /\ PR(t, s, v) BY DEF Ctx
+<1>1. /\ v0 - 1 \in Vers /\ v0 >= 1
+      /\ F \subseteq Members[v0 - 1] /\ F \cap Honest \subseteq fr[v0 - 1]
+      /\ XB \in [Sigils -> SUBSET (Nat \X Tids)]
+      /\ StandbyCore(m0, v0, E)
+    BY DEF StandbyR
+<1>2. E \in [Sigils -> SUBSET (Nat \X Tids)] BY <1>1, EvBType
+<1>n. v0 \in Nat /\ v \in Nat BY VersType, <1>c
+<1>3. v0 >= v => <<g, t>> \notin E[s]
+    <2> SUFFICES ASSUME v0 >= v PROVE <<g, t>> \notin E[s] OBVIOUS
+    <2>1. CASE v0 > v
+        <3>1. \A h \in F \cap Honest : <<g, t>> \notin sb[v0 - 1][h][s]
+            <4> SUFFICES ASSUME NEW h \in F \cap Honest PROVE <<g, t>> \notin sb[v0 - 1][h][s] OBVIOUS
+            <4>1. h \in fr[v0 - 1] /\ v0 - 1 >= v BY <1>1, <1>n, <2>1
+            <4>. QED BY <4>1, <1>1, <1>c DEF PR
+        <3>2. <<g, t>> \notin EvB(v0 - 1, F, XB, s) BY <3>1, <1>1, PureB
+        <3>. QED BY <3>2, <1>c
+    <2>2. CASE v0 = v
+        <3>1. PICK w \in Members[v] : w \in Honest BY MembersHaveHonest, <1>c
+        <3>2. v \in adv[w] BY <3>1, <1>c DEF PR
+        <3>3. PICK w2 \in Honest : v \in adv[w2] /\ \A s2 \in Sigils : E[s2] \subseteq hev[v][w2][s2]
+            BY <2>2, <3>1, <3>2 DEF EvOK
+        <3>4. <<g, t>> \notin hev[v][w2][s] BY <3>3, <1>c, <1>n DEF PR
+        <3>. QED BY <3>3, <3>4, <1>c
+    <2>. QED BY <2>1, <2>2, <1>n
+<1>. QED BY <1>1, <1>2, <1>3, PRStandby
+
+LEMMA PRStandbyS ==
+    ASSUME Inv, Aux, NEW t, NEW s, NEW v, Ctx(t, s, v),
+           NEW m0 \in Honest, NEW v0 \in Vers, NEW T, NEW XB,
+           <<GenOf(t, s), t>> \notin XB[s],
+           StandbyS(m0, v0, T, XB),
+           EvOK(v0, [s2 \in Sigils |-> EvM(v0 - 1, T, XB, s2)])
+    PROVE  PR(t, s, v)'
+<1> DEFINE g == GenOf(t, s)
+           E == [s2 \in Sigils |-> EvM(v0 - 1, T, XB, s2)]
+<1>c. t \in Tids /\ s \in Sigils /\ v \in Vers /\ PR(t, s, v) BY DEF Ctx
+<1>1. /\ v0 - 1 \in Vers /\ v0 >= 1
+      /\ T \subseteq Committee[v0 - 1] /\ T \cap Honest \subseteq fz[v0 - 1]
+      /\ XB \in [Sigils -> SUBSET (Nat \X Tids)]
+      /\ StandbyCore(m0, v0, E)
+    BY DEF StandbyS
+<1>2. E \in [Sigils -> SUBSET (Nat \X Tids)] BY <1>1, EvMType
+<1>n. v0 \in Nat /\ v \in Nat BY VersType, <1>c
+<1>3. v0 >= v => <<g, t>> \notin E[s]
+    <2> SUFFICES ASSUME v0 >= v PROVE <<g, t>> \notin E[s] OBVIOUS
+    <2>1. CASE v0 > v
+        <3>1. \A m \in T \cap Honest : <<g, t>> \notin mir[v0 - 1][m][s]
+            <4> SUFFICES ASSUME NEW m \in T \cap Honest PROVE <<g, t>> \notin mir[v0 - 1][m][s] OBVIOUS
+            <4>1. m \in fz[v0 - 1] /\ v0 - 1 >= v BY <1>1, <1>n, <2>1
+            <4>2. m \in sa[v0 - 1] BY <4>1, <1>1 DEF Inv, FenceShape
+            <4>. QED BY <4>1, <4>2, <1>1, <1>c DEF PR
+        <3>2. <<g, t>> \notin EvM(v0 - 1, T, XB, s) BY <3>1, <1>1, PureM
+        <3>. QED BY <3>2, <1>c
+    <2>2. CASE v0 = v
+        <3>1. PICK w \in Members[v] : w \in Honest BY MembersHaveHonest, <1>c
+        <3>2. v \in adv[w] BY <3>1, <1>c DEF PR
+        <3>3. PICK w2 \in Honest : v \in adv[w2] /\ \A s2 \in Sigils : E[s2] \subseteq hev[v][w2][s2]
+            BY <2>2, <3>1, <3>2 DEF EvOK
+        <3>4. <<g, t>> \notin hev[v][w2][s] BY <3>3, <1>c, <1>n DEF PR
+        <3>. QED BY <3>3, <3>4, <1>c
+    <2>. QED BY <2>1, <2>2, <1>n
+<1>. QED BY <1>1, <1>2, <1>3, PRStandby
+
+(* Votes only grow.                                                         *)
+LEMMA VotesMono ==
+    ASSUME Inv, [LNext2]_lvars2
+    PROVE  votes \subseteq votes'
+<1>0. CASE UNCHANGED lvars2 BY <1>0 DEF lvars2, lvars, vars
+<1>1. CASE LNext2
+    <2>1. CASE \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
+        BY <2>1 DEF SpendL, LateSpend, Spend
+    <2>2. CASE \E t \in Tids : Expire(t) BY <2>2 DEF Expire, vars
+    <2>3. CASE \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v) BY <2>3 DEF Unpledge, vars
+    <2>4. CASE Other2
+        <3>1. CASE \E b \in Byz, v \in Vers, s \in Sigils, g \in Nat, t \in Tids : ByzVote(b, v, s, g, t)
+            BY <3>1 DEF ByzVote
+        <3>2. CASE HonestOther2
+            <4>1. CASE \E w \in Honest, s \in Sigils : Release(w, s) BY <4>1 DEF Release
+            <4>2. CASE \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
+                BY <4>2 DEF ReleaseCand
+            <4>3. CASE \E w \in Honest, s \in Sigils, b \in Nat \X Tids : ResolveContested(w, s, b)
+                BY <4>3 DEF ResolveContested
+            <4>4. CASE \E w \in Honest, s \in Sigils, b \in Nat \X Tids : LoneSurvivor(w, s, b)
+                BY <4>4 DEF LoneSurvivor
+            <4>5. CASE \E w \in Honest : Freeze(w) BY <4>5 DEF Freeze
+            <4>6. CASE \E w \in Honest, v \in Vers, F \in SUBSET Witnesses,
+                          XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                            ForgeOK(XB) /\ Adopt(w, v, F, XB, XD, XS, NG)
+                BY <4>6 DEF Adopt, AdoptCore
+            <4>7. CASE \E w \in Honest, v \in Vers, T \in SUBSET Witnesses,
+                          XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                            ForgeOK(XB) /\ AdoptS(w, v, T, XB, XD, XS, NG)
+                BY <4>7 DEF AdoptS, AdoptCore
+            <4>8. CASE \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+                BY <4>8 DEF MirrorL2, MirrorL, MirrorAck
+            <4>9. CASE \E m \in Honest, v \in Vers : Fence(m, v) BY <4>9 DEF Fence
+            <4>10. CASE \E m \in Honest, XB \in ForgeBinds : ForgeOK(XB) /\ Standby0(m, XB)
+                BY <4>10 DEF Standby0, StandbyCore
+            <4>11. CASE \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
+                          ForgeOK(XB) /\ StandbyR(m, v, F, XB)
+                                      /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
+                BY <4>11 DEF StandbyR, StandbyCore
+            <4>12. CASE \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
+                          ForgeOK(XB) /\ StandbyS(m, v, T, XB)
+                                      /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
+                BY <4>12 DEF StandbyS, StandbyCore
+            <4>. QED BY <3>2, <4>1, <4>2, <4>3, <4>4, <4>5, <4>6, <4>7, <4>8, <4>9, <4>10, <4>11, <4>12
+                     DEF HonestOther2
+        <3>. QED BY <2>4, <3>1, <3>2 DEF Other2
+    <2>. QED BY <1>1, <2>1, <2>2, <2>3, <2>4 DEF LNext2
+<1>. QED BY <1>0, <1>1
+
+-----------------------------------------------------------------------------
+LEMMA RI2Step ==
+    ASSUME Inv, RI, Aux, RI2, [LNext2]_lvars2
+    PROVE  RI2'
+<1>0. CASE UNCHANGED lvars2
+    <2>1. UNCHANGED <<vars, live, released, rd>> BY <1>0 DEF lvars2, lvars
+    <2>2. \A r : DeathProof(r)' <=> DeathProof(r) BY <2>1 DEF vars, DeathProof, DeathProofV, SealedV, SealedInV, VotersV, AgainstV
+    <2>3. \A a, b, c : PR(a, b, c)' <=> PR(a, b, c) BY <2>1 DEF vars, PR, HV
+    <2>. QED BY <2>1, <2>2, <2>3 DEF RI2
+<1>1. CASE LNext2
+    <2>d. rd' = rd \cup { r \in released' \ released : DeathProof(r[1]) } BY <1>1 DEF LNext2
+    <2>m. votes \subseteq votes' BY <1>1, VotesMono
+    <2>dm. \A tt : DeathProof(tt) => DeathProof(tt)'
+        BY <2>m, DeathMonotone DEF DeathProof
+    <2>a. \A r \in rd' : DeathProof(r[1])'
+        <3> SUFFICES ASSUME NEW r \in rd' PROVE DeathProof(r[1])' OBVIOUS
+        <3>1. CASE r \in rd BY <3>1, <2>dm DEF RI2
+        <3>2. CASE r \in { r2 \in released' \ released : DeathProof(r2[1]) } BY <3>2, <2>dm
+        <3>. QED BY <2>d, <3>1, <3>2
+    <2>b. \A r \in released' \ rd' : PR(r[1], r[2], r[3])'
+        <3>0. CASE \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
+            <4>0. released' = released BY <3>0 DEF SpendL, LateSpend
+            <4>r. rd' = rd BY <2>d, <4>0
+            <4>. SUFFICES ASSUME NEW r \in released \ rd PROVE PR(r[1], r[2], r[3])' BY <4>0, <4>r
+            <4>1. Ctx(r[1], r[2], r[3]) BY CtxOf
+            <4>2. PICK w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t) BY <3>0
+            <4>. QED BY <4>1, <4>2, PRSpend
+        <3>1. CASE Other2
+            <4>0. released' = released BY <3>1 DEF Other2, HonestOther2
+            <4>1. rd' = rd BY <2>d, <4>0
+            <4>. SUFFICES ASSUME NEW r \in released \ rd PROVE PR(r[1], r[2], r[3])' BY <4>0, <4>1
+            <4>c. Ctx(r[1], r[2], r[3]) BY CtxOf
+            <4>t. r[1] \in Tids /\ r[2] \in Sigils /\ r[3] \in Vers BY <4>c DEF Ctx
+            <4>2. CASE \E b \in Byz, v \in Vers, s \in Sigils, g \in Nat, t \in Tids : ByzVote(b, v, s, g, t)
+                BY <4>2, <4>c, PRByz
+            <4>3. CASE HonestOther2
+                <5>1. CASE \E w \in Honest, s \in Sigils : Release(w, s) BY <5>1, <4>c, PRRelease
+                <5>2. CASE \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
+                    BY <5>2, <4>c, PRReleaseCand
+                <5>3. CASE \E w \in Honest, s \in Sigils, b \in Nat \X Tids :
+                              ResolveContested(w, s, b) \/ LoneSurvivor(w, s, b)
+                    BY <5>3, <4>c, PRResolve
+                <5>4. CASE \E w \in Honest : Freeze(w) BY <5>4, <4>c, PRFreeze
+                <5>5. CASE \E w \in Honest, v \in Vers, F \in SUBSET Witnesses,
+                              XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                                ForgeOK(XB) /\ Adopt(w, v, F, XB, XD, XS, NG)
+                    <6>1. PICK w \in Honest, v \in Vers, F \in SUBSET Witnesses,
+                              XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                                ForgeOK(XB) /\ Adopt(w, v, F, XB, XD, XS, NG) BY <5>5
+                    <6>2. <<GenOf(r[1], r[2]), r[1]>> \notin XB[r[2]] BY <6>1 DEF ForgeOK
+                    <6>. QED BY <6>1, <6>2, <4>c, PRAdopt
+                <5>6. CASE \E w \in Honest, v \in Vers, T \in SUBSET Witnesses,
+                              XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                                ForgeOK(XB) /\ AdoptS(w, v, T, XB, XD, XS, NG)
+                    <6>1. PICK w \in Honest, v \in Vers, T \in SUBSET Witnesses,
+                              XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                                ForgeOK(XB) /\ AdoptS(w, v, T, XB, XD, XS, NG) BY <5>6
+                    <6>2. <<GenOf(r[1], r[2]), r[1]>> \notin XB[r[2]] BY <6>1 DEF ForgeOK
+                    <6>. QED BY <6>1, <6>2, <4>c, PRAdoptS
+                <5>7. CASE \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+                    BY <5>7, <4>c, PRMirror
+                <5>8. CASE \E m \in Honest, v \in Vers : Fence(m, v) BY <5>8, <4>c, PRFence
+                <5>9. CASE \E m \in Honest, XB \in ForgeBinds : ForgeOK(XB) /\ Standby0(m, XB)
+                    <6>1. PICK m \in Honest, XB \in ForgeBinds : ForgeOK(XB) /\ Standby0(m, XB) BY <5>9
+                    <6>2. <<GenOf(r[1], r[2]), r[1]>> \notin XB[r[2]] BY <6>1 DEF ForgeOK
+                    <6>. QED BY <6>1, <6>2, <4>c, PRStandby0
+                <5>10. CASE \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
+                              ForgeOK(XB) /\ StandbyR(m, v, F, XB)
+                                          /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
+                    <6>1. PICK m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
+                              ForgeOK(XB) /\ StandbyR(m, v, F, XB)
+                                          /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)]) BY <5>10
+                    <6>2. <<GenOf(r[1], r[2]), r[1]>> \notin XB[r[2]] BY <6>1 DEF ForgeOK
+                    <6>. QED BY <6>1, <6>2, <4>c, PRStandbyR
+                <5>11. CASE \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
+                              ForgeOK(XB) /\ StandbyS(m, v, T, XB)
+                                          /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
+                    <6>1. PICK m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
+                              ForgeOK(XB) /\ StandbyS(m, v, T, XB)
+                                          /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)]) BY <5>11
+                    <6>2. <<GenOf(r[1], r[2]), r[1]>> \notin XB[r[2]] BY <6>1 DEF ForgeOK
+                    <6>. QED BY <6>1, <6>2, <4>c, PRStandbyS
+                <5>. QED BY <4>3, <5>1, <5>2, <5>3, <5>4, <5>5, <5>6, <5>7, <5>8, <5>9, <5>10, <5>11
+                         DEF HonestOther2
+            <4>. QED BY <3>1, <4>2, <4>3 DEF Other2
+        <3>2. CASE \E t \in Tids : Expire(t)
+            <4>1. UNCHANGED <<vars, released>> BY <3>2 DEF Expire
+            <4>2. rd' = rd BY <2>d, <4>1
+            <4>3. \A a, b, c : PR(a, b, c)' <=> PR(a, b, c) BY <4>1 DEF vars, PR, HV
+            <4>. QED BY <4>1, <4>2, <4>3 DEF RI2
+        <3>3. CASE \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v)
+            <4>1. PICK t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v) BY <3>3
+            <4>2. UNCHANGED vars /\ released' = released \cup {<<t, s, v>>} BY <4>1 DEF Unpledge
+            <4>3. \A a, b, c : PR(a, b, c)' <=> PR(a, b, c) BY <4>2 DEF vars, PR, HV
+            <4> SUFFICES ASSUME NEW r \in released' \ rd' PROVE PR(r[1], r[2], r[3])' OBVIOUS
+            <4>4. r \notin rd BY <2>d
+            <4>5. CASE r \in released
+                <5>1. r \in released \ rd BY <4>5, <4>4
+                <5>2. PR(r[1], r[2], r[3]) BY <5>1 DEF RI2
+                <5>. QED BY <5>2, <4>3
+            <4>6. CASE r \notin released
+                <5>1. r = <<t, s, v>> BY <4>6, <4>2
+                <5>2. ~DeathProof(t) BY <5>1, <4>6, <2>d
+                <5>3. PR(t, s, v) BY <4>1, <5>2, ReleasePR
+                <5>. QED BY <5>1, <5>3, <4>3
+            <4>. QED BY <4>5, <4>6
+        <3>. QED BY <1>1, <3>0, <3>1, <3>2, <3>3 DEF LNext2
+    <2>. QED BY <2>a, <2>b DEF RI2
+<1>. QED BY <1>0, <1>1
+
+THEOREM Late2RI2 == LSpec2 => []RI2
+<1>1. LInit2 => RI2 BY DEF LInit2, LInit, RI2
+<1>2. Inv /\ RI /\ Aux /\ RI2 /\ [LNext2]_lvars2 => RI2' BY RI2Step
+<1>. QED BY <1>1, <1>2, Late2Inv, Late2Aux, PTL DEF LSpec2
+
+-----------------------------------------------------------------------------
+(* THE RESULTS.                                                             *)
+
+\* No honest key votes for a released transition in any version from the one that released it.
+ReleasedNoHonestVote ==
+    \A r \in released \ rd :
+        \A x \in Vers, w \in Honest :
+            x >= r[3] => ~HV(x, w, r[2], GenOf(r[1], r[2]), r[1])
+
+\* No version seals it: not the releasing one, not an earlier one, not any later one.
+ReleasedNeverSealed ==
+    \A r \in released \ rd : ~Sealed(r[2], GenOf(r[1], r[2]), r[1])
+
+\* A released transition never completes (an already dead one cannot).
+ReleasedNeverComplete == \A r \in released : ~Complete(r[1])
+
+THEOREM Late2NoHonestVote == LSpec2 => []ReleasedNoHonestVote
+<1>1. RI2 => ReleasedNoHonestVote BY DEF RI2, PR, ReleasedNoHonestVote
+<1>. QED BY <1>1, Late2RI2, PTL
+
+LEMMA NeverSealedNow ==
+    ASSUME Inv, RI, RI2
+    PROVE  ReleasedNeverSealed
+<1> SUFFICES ASSUME NEW r \in released \ rd PROVE ~Sealed(r[2], GenOf(r[1], r[2]), r[1])
+    BY DEF ReleasedNeverSealed
+<1>1. Ctx(r[1], r[2], r[3]) BY CtxOf
+<1>2. \A u \in Vers : ~SealedIn(u, r[2], GenOf(r[1], r[2]), r[1])
+    BY <1>1, NoSeal DEF Ctx
+<1>. QED BY <1>2 DEF Sealed, SealedV, SealedIn
+
+THEOREM Late2NeverSealed == LSpec2 => []ReleasedNeverSealed
+<1>1. Inv /\ RI /\ RI2 => ReleasedNeverSealed BY NeverSealedNow
+<1>. QED BY <1>1, Late2Inv, Late2RI2, PTL
+
+THEOREM Late2NeverComplete == LSpec2 => []ReleasedNeverComplete
+<1>1. Inv /\ RI /\ RI2 => ReleasedNeverComplete
+    <2> SUFFICES ASSUME Inv, RI, RI2, NEW r \in released PROVE ~Complete(r[1]) BY DEF ReleasedNeverComplete
+    <2>1. CASE r \in rd
+        <3>1. DeathProof(r[1]) BY <2>1 DEF RI2
+        <3>2. r[1] \in Tids BY DEF RI
+        <3>. QED BY <3>1, <3>2, Inv_DeathProofsSound DEF DeathProofsSound
+    <2>2. CASE r \notin rd
+        <3>1. ReleasedNeverSealed BY <2>2, NeverSealedNow
+        <3>2. r[1] \in Tids /\ r[2] \in SigilsOf(r[1]) BY DEF RI
+        <3>3. <<r[2], GenOf(r[1], r[2])>> \in Header[r[1]] BY <3>2, GenOfSpec
+        <3>4. ~Sealed(r[2], GenOf(r[1], r[2]), r[1]) BY <3>1, <2>2 DEF ReleasedNeverSealed
+        <3>. QED BY <3>3, <3>4 DEF Complete, CompleteV, Sealed
+    <2>. QED BY <2>1, <2>2
+<1>. QED BY <1>1, Late2Inv, Late2RI2, PTL
+=============================================================================
