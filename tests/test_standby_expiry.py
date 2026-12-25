@@ -13,7 +13,7 @@ from sigil.locks import empty_unlock, sign_unlock
 from sigil.proofs import verify_seal
 from sigil.succession import Standby
 from sigil.wallet import mirror_acks
-from sigil.witness import Rejected
+from sigil.witness import CONTESTED, Rejected
 
 DEAD = 100
 EXPIRED = "authorisation expired"
@@ -265,6 +265,59 @@ class RedTeam(unittest.TestCase):
             self.assertEqual(live.mirror(req=None, header=header, unlock=u)[1], [])
         live.expire()
         self.assertEqual(live.mirror()[1], ["too many transitions mirrored at this generation"] * 4)
+
+
+class AHolderWithoutItsPledge(unittest.TestCase):
+    """SPEC §4 rule 6 asks the members only. A holder whose pledge is gone (a restored backup) may sign a second
+    transition while standby members alone hold the first. That is never two seals (§8 Lemma 1 across versions),
+    and refusing would freeze the coin: nothing but the lost transition could ever move it."""
+
+    def setUp(self):
+        self.w = World()
+        self.first = self.w.mirror(self.w.standbys()[:2])[0]       # standby members alone hold it
+        self.w.alice.pledged.clear()                              # the backup predates the authorisation
+        self.w.alice.pending.clear()
+        self.w.expire()
+
+    def second(self):
+        """Another payment of the same coin at the same generation, as ``authorise`` allows it now."""
+        w = self.w
+        header, body, tid = w.alice.prepare(*w.alice.payment_outputs(w.usd, 20, w.bob.address()))
+        unlocks = w.alice.authorise(header, body)
+        return header, body, tid, dict(w.req, header=header, unlock=unlocks[w.sigil])
+
+    def states(self, members):
+        return {m.status(self.w.sigil)["tid"] for m in members}
+
+    def test_the_coin_still_moves_and_the_first_is_never_sealed(self):
+        w = self.w
+        self.assertEqual(len(self.first), 2)
+        header, body, tid, req = self.second()
+        unlocks = {w.sigil: req["unlock"]}
+        (seal,) = w.alice.seal(header, body, unlocks)              # no member holds the first: all vote the second
+        w.alice.finalise(header, body, unlocks)
+        self.assertEqual(len(seal["votes"]), 4)
+        self.assertEqual(w.alice.balance(w.usd), 80)
+        new = w.succeed()                                          # inherits both bindings
+        self.assertEqual(w.vote_all(new)[0], [], "the first transition got a vote: two seals for one coin")
+        self.assertTrue(verify_seal(seal, w.net.registry))
+
+    def test_a_succession_before_the_second_is_voted_seals_at_most_one_of_them(self):
+        """The second reached the committee but no member: the successor finds both and seals neither."""
+        w = self.w
+        _header, _body, _tid, req = self.second()
+        self.assertEqual(len(mirror_acks(w.net, req)), 4)
+        new = w.succeed()
+        self.assertEqual(self.states(new), {CONTESTED})
+        self.assertEqual(w.vote_all(new)[0] + w.vote_all(new, req)[0], [])
+
+    def test_once_a_successor_holds_the_first_the_guard_sees_it(self):
+        """After the takeover the members themselves report the binding (rule 6 as it stands)."""
+        w = self.w
+        new = w.succeed()
+        self.assertEqual(self.states(new), {w.tid})
+        with self.assertRaisesRegex(ValueError, "already bound"):
+            self.second()
 
 
 class OldStandby(Standby):

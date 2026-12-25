@@ -640,7 +640,8 @@ not infer that it works.
   afterwards (VERIFICATION §4c): one three-input transition was sealed by the Byzantine member and two honest ones while
   the third honest member restarted; with the harness's 4 s pledge life it could never bind, and once the payee knew
   the equivocation proof the seal had two counted votes of three for ever, on a home the harness never rotates (the
-  documented residual below). Mitigated (`Wallet.top_up_seals`), then closed by the late bind (C4b).
+  documented residual below). Mitigated (`Wallet.top_up_seals`; on a home with a successor committee only since it sends
+  mirror acks, without which the witness refuses), then closed by the late bind (C4b).
 * **One faulty member freezing a coin through a late vote or a fabricated report (chaos `--bonds` seed 1 `final-payment-failed`): resolved for evidence-required homes, partly resolved by default.**
   A member that votes a released transition late (it ignores authorisation expiry) made `Wallet._bound_elsewhere` refuse the
   coin on that single report, for good (`tests/test_byzantine_late_vote.py`). SPEC §4 rule 3a sets a report aside for a
