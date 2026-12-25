@@ -7,40 +7,46 @@
 (* SigilLateRotProofs.tla, which covers the releasing version only.        *)
 (*                                                                         *)
 (* WHY SigilLateRotProofs.tla STOPPED AT THE RELEASING VERSION.  Its machine *)
-(* lets a member of a successor committee enter standby LATE with ANY      *)
-(* freezing quorum's snapshots -- not the ones its version's members       *)
-(* adopted.  A snapshot of a quorum that no member of the version used     *)
-(* may hold the released binding (a member that voted it while it was      *)
-(* live, and froze after the others handed over); a standby member that     *)
-(* takes it after the release mirrors the binding, its successor adopts    *)
-(* it and seals it.  TLC finds it with three versions on this very module  *)
-(* (MC_lrotp_standby_mutant.cfg).  The code never does it: STANDBY takes   *)
-(* the snapshots the members of the version ADOPT (SPEC 5.5; _install in   *)
-(* sigil/network.py and sigil/server.py hands one list to both), and a      *)
-(* standby member mirrors only after it entered standby (SPEC 5.5, the      *)
-(* standby member's _active() in sigil/succession.py).                      *)
+(* lets a member of a successor committee enter standby LATE, after a      *)
+(* pledge was released in that version, with ANY freezing quorum's         *)
+(* snapshots.  A quorum that no member of the version used may hold the    *)
+(* released binding (a member that voted it while it was live, and froze   *)
+(* after the others handed over); the late standby member mirrors it, its  *)
+(* successor adopts it and seals it.  TLC finds it with three versions on  *)
+(* this very module (MC_lrotp_standby_mutant.cfg), and the code could do it: *)
+(* the wallet released while a standby member had not entered standby yet  *)
+(* (tests/test_late_standby_release.py).                                   *)
 (*                                                                         *)
-(* THIS MODULE therefore proves the property for the machine of            *)
-(* SigilLateRotProofs.tla RESTRICTED by three guards, each a SPEC rule;    *)
-(* every run of the restricted machine is a run of that machine            *)
-(* (LateRefines2), so everything proved there still holds:                 *)
+(* THEREFORE the property is proved for the machine of SigilLateRotProofs.tla *)
+(* RESTRICTED by three guards; every run of the restricted machine is a run *)
+(* of that machine (LateRefines2), so everything proved there still holds: *)
 (*   ForgeOK     (assumption NoRevive) after the release, no Byzantine     *)
 (*               signer adds the released binding to the evidence of an    *)
 (*               ADOPT or STANDBY.  Not guaranteed by anything: SPEC 4     *)
 (*               rule 3a counts the holders for exactly that reason; the   *)
 (*               theorem is about every run where it holds, and             *)
 (*               MC_lrotp_forge_mutant.cfg shows it false without it.      *)
-(*   EvOK        (SPEC 5.5 STANDBY, _install) a member of v's committee    *)
-(*               enters standby with evidence that an adopter of v          *)
-(*               adopted (or before anyone adopted: the release then        *)
-(*               sees its mirror, Unpledge's guard).                        *)
+(*   EntryOK     a standby member enters standby for v either with evidence *)
+(*               that an adopter of v adopted (EvOK), or while nothing has *)
+(*               been released in v.                                       *)
 (*   MirrorGate  (SPEC 5.5 MIRROR, succession.py _active) a standby member *)
 (*               mirrors only for the version it entered standby for.      *)
 (* A pledge whose transition already had a death proof when it was         *)
 (* released (the ghost rd) is outside the claim: such a transition can     *)
 (* never complete anyway (DeathProofsSound), whatever is sealed.           *)
 (*                                                                         *)
+(* THE CODE'S MACHINE (LSpec3) has no guard on the evidence a standby member *)
+(* takes.  Instead the release waits (Entered): a pledge is released in v  *)
+(* only once every honest member of v's committee stands by for v, as      *)
+(* Unpledge already asks every honest member of v to have adopted v.  The  *)
+(* code enforces it in sigil/wallet.py unpledge_if_unbound (_serves: each  *)
+(* member of the current charter says, before its STATUS, that it serves   *)
+(* this version).  LSpec3 => LSpec2 (CodeRefines): an honest member enters *)
+(* standby for v once, so it never enters after a release in v.            *)
+(*                                                                         *)
 (* PROVED:                                                                 *)
+(*   CodeRefines            every run of the code's machine is a run of    *)
+(*                          the restricted one, so the results hold of it. *)
 (*   LateRefines2           every run of the restricted machine is a run   *)
 (*                          of SigilLateRotProofs.tla's LSpec.             *)
 (*   ReleasedNoHonestVote   no honest key votes for a released transition  *)
@@ -63,6 +69,9 @@ EvOK(x, E) ==
     \/ \A w \in Honest : x \notin adv[w]
     \/ \E w \in Honest : x \in adv[w] /\ \A s \in Sigils : E[s] \subseteq hev[x][w][s]
 
+\* A standby member enters v with adopted evidence, or before anything was released in v.
+EntryOK(x, E) == EvOK(x, E) \/ \A r \in released \ rd : r[3] # x
+
 MirrorGate(m, x) == m \in sa[x]
 
 MirrorL2(m, v, s, b) == MirrorGate(m, v) /\ MirrorL(m, v, s, b)
@@ -84,10 +93,10 @@ HonestOther2 ==
        \/ \E m \in Honest, XB \in ForgeBinds : ForgeOK(XB) /\ Standby0(m, XB)
        \/ \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
              ForgeOK(XB) /\ StandbyR(m, v, F, XB)
-                         /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
+                         /\ EntryOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
        \/ \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
              ForgeOK(XB) /\ StandbyS(m, v, T, XB)
-                         /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
+                         /\ EntryOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
     /\ UNCHANGED <<live, released>>
 
 Other2 ==
@@ -126,11 +135,11 @@ LEMMA Other2Refines == Other2 => Other
         BY <2>0, <2>4 DEF Other
     <2>5. CASE \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
                   ForgeOK(XB) /\ StandbyR(m, v, F, XB)
-                              /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
+                              /\ EntryOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
         BY <2>0, <2>5 DEF Other
     <2>6. CASE \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
                   ForgeOK(XB) /\ StandbyS(m, v, T, XB)
-                              /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
+                              /\ EntryOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
         BY <2>0, <2>6 DEF Other
     <2>7. CASE \/ \E w \in Honest, s \in Sigils : Release(w, s)
                \/ \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
@@ -176,6 +185,58 @@ Aux ==
 LEMMA AuxInit == LInit2 => Aux
 BY DEF LInit2, LInit, Init, InitRecords, Aux
 
+LEMMA StepClass ==
+    ASSUME [LNext2]_lvars2
+    PROVE  \/ UNCHANGED <<fr, sa, mir>>
+           \/ \E w \in Honest : Freeze(w)
+           \/ \E m \in Honest, v \in Vers : \E E : StandbyCore(m, v, E)
+           \/ \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+<1>0. CASE UNCHANGED lvars2 BY <1>0 DEF lvars2, lvars, vars
+<1>1. CASE LNext2
+    <2>1. CASE \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
+        <3>1. PICK w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t) BY <2>1
+        <3>. QED BY <3>1 DEF SpendL, LateSpend, Spend
+    <2>2. CASE \E t \in Tids : Expire(t) BY <2>2 DEF Expire, vars
+    <2>3. CASE \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v) BY <2>3 DEF Unpledge, vars
+    <2>4. CASE Other2
+        <3>1. CASE \E b \in Byz, v \in Vers, s \in Sigils, g \in Nat, t \in Tids : ByzVote(b, v, s, g, t)
+            BY <3>1 DEF ByzVote
+        <3>2. CASE HonestOther2
+            <4>1. CASE \E w \in Honest, s \in Sigils : Release(w, s) BY <4>1 DEF Release
+            <4>2. CASE \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
+                BY <4>2 DEF ReleaseCand
+            <4>3. CASE \E w \in Honest, s \in Sigils, b \in Nat \X Tids : ResolveContested(w, s, b)
+                BY <4>3 DEF ResolveContested
+            <4>4. CASE \E w \in Honest, s \in Sigils, b \in Nat \X Tids : LoneSurvivor(w, s, b)
+                BY <4>4 DEF LoneSurvivor
+            <4>5. CASE \E w \in Honest : Freeze(w) BY <4>5
+            <4>6. CASE \E w \in Honest, v \in Vers, F \in SUBSET Witnesses,
+                          XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                            ForgeOK(XB) /\ Adopt(w, v, F, XB, XD, XS, NG)
+                BY <4>6 DEF Adopt, AdoptCore
+            <4>7. CASE \E w \in Honest, v \in Vers, T \in SUBSET Witnesses,
+                          XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
+                            ForgeOK(XB) /\ AdoptS(w, v, T, XB, XD, XS, NG)
+                BY <4>7 DEF AdoptS, AdoptCore
+            <4>8. CASE \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+                BY <4>8
+            <4>9. CASE \E m \in Honest, v \in Vers : Fence(m, v) BY <4>9 DEF Fence
+            <4>10. CASE \E m \in Honest, XB \in ForgeBinds : ForgeOK(XB) /\ Standby0(m, XB)
+                BY <4>10 DEF Standby0
+            <4>11. CASE \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
+                          ForgeOK(XB) /\ StandbyR(m, v, F, XB)
+                                      /\ EntryOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
+                BY <4>11 DEF StandbyR
+            <4>12. CASE \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
+                          ForgeOK(XB) /\ StandbyS(m, v, T, XB)
+                                      /\ EntryOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
+                BY <4>12 DEF StandbyS
+            <4>. QED BY <3>2, <4>1, <4>2, <4>3, <4>4, <4>5, <4>6, <4>7, <4>8, <4>9, <4>10, <4>11, <4>12
+                     DEF HonestOther2
+        <3>. QED BY <2>4, <3>1, <3>2 DEF Other2
+    <2>. QED BY <1>1, <2>1, <2>2, <2>3, <2>4 DEF LNext2
+<1>. QED BY <1>0, <1>1
+
 LEMMA AuxStep ==
     ASSUME Inv, Aux, [LNext2]_lvars2
     PROVE  Aux'
@@ -184,51 +245,7 @@ LEMMA AuxStep ==
         \/ \E w \in Honest : Freeze(w)
         \/ \E m \in Honest, v \in Vers : \E E : StandbyCore(m, v, E)
         \/ \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
-    <2>0. CASE UNCHANGED lvars2 BY <2>0 DEF lvars2, lvars, vars
-    <2>1. CASE LNext2
-        <3>1. CASE \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
-            <4>1. PICK w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t) BY <3>1
-            <4>. QED BY <4>1 DEF SpendL, LateSpend, Spend
-        <3>2. CASE \E t \in Tids : Expire(t) BY <3>2 DEF Expire, vars
-        <3>3. CASE \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v) BY <3>3 DEF Unpledge, vars
-        <3>4. CASE Other2
-            <4>1. CASE \E b \in Byz, v \in Vers, s \in Sigils, g \in Nat, t \in Tids : ByzVote(b, v, s, g, t)
-                BY <4>1 DEF ByzVote
-            <4>2. CASE HonestOther2
-                <5>1. CASE \E w \in Honest, s \in Sigils : Release(w, s) BY <5>1 DEF Release
-                <5>2. CASE \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
-                    BY <5>2 DEF ReleaseCand
-                <5>3. CASE \E w \in Honest, s \in Sigils, b \in Nat \X Tids : ResolveContested(w, s, b)
-                    BY <5>3 DEF ResolveContested
-                <5>4. CASE \E w \in Honest, s \in Sigils, b \in Nat \X Tids : LoneSurvivor(w, s, b)
-                    BY <5>4 DEF LoneSurvivor
-                <5>5. CASE \E w \in Honest : Freeze(w) BY <5>5
-                <5>6. CASE \E w \in Honest, v \in Vers, F \in SUBSET Witnesses,
-                              XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
-                                ForgeOK(XB) /\ Adopt(w, v, F, XB, XD, XS, NG)
-                    BY <5>6 DEF Adopt, AdoptCore
-                <5>7. CASE \E w \in Honest, v \in Vers, T \in SUBSET Witnesses,
-                              XB \in ForgeBinds, XD \in ForgeDead, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
-                                ForgeOK(XB) /\ AdoptS(w, v, T, XB, XD, XS, NG)
-                    BY <5>7 DEF AdoptS, AdoptCore
-                <5>8. CASE \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
-                    BY <5>8
-                <5>9. CASE \E m \in Honest, v \in Vers : Fence(m, v) BY <5>9 DEF Fence
-                <5>10. CASE \E m \in Honest, XB \in ForgeBinds : ForgeOK(XB) /\ Standby0(m, XB)
-                    BY <5>10 DEF Standby0
-                <5>11. CASE \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
-                              ForgeOK(XB) /\ StandbyR(m, v, F, XB)
-                                          /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
-                    BY <5>11 DEF StandbyR
-                <5>12. CASE \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
-                              ForgeOK(XB) /\ StandbyS(m, v, T, XB)
-                                          /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
-                    BY <5>12 DEF StandbyS
-                <5>. QED BY <4>2, <5>1, <5>2, <5>3, <5>4, <5>5, <5>6, <5>7, <5>8, <5>9, <5>10, <5>11, <5>12
-                         DEF HonestOther2
-            <4>. QED BY <3>4, <4>1, <4>2 DEF Other2
-        <3>. QED BY <2>1, <3>1, <3>2, <3>3, <3>4 DEF LNext2
-    <2>. QED BY <2>0, <2>1
+    BY StepClass
 <1>1. CASE UNCHANGED <<fr, sa, mir>> BY <1>1 DEF Aux
 <1>2. CASE \E w \in Honest : Freeze(w)
     <2>1. PICK w0 \in Honest : Freeze(w0) BY <1>2
@@ -993,7 +1010,8 @@ LEMMA PRStandbyR ==
            NEW m0 \in Honest, NEW v0 \in Vers, NEW F, NEW XB,
            <<GenOf(t, s), t>> \notin XB[s],
            StandbyR(m0, v0, F, XB),
-           EvOK(v0, [s2 \in Sigils |-> EvB(v0 - 1, F, XB, s2)])
+           EntryOK(v0, [s2 \in Sigils |-> EvB(v0 - 1, F, XB, s2)]),
+           <<t, s, v>> \in released \ rd
     PROVE  PR(t, s, v)'
 <1> DEFINE g == GenOf(t, s)
            E == [s2 \in Sigils |-> EvB(v0 - 1, F, XB, s2)]
@@ -1017,8 +1035,11 @@ LEMMA PRStandbyR ==
     <2>2. CASE v0 = v
         <3>1. PICK w \in Members[v] : w \in Honest BY MembersHaveHonest, <1>c
         <3>2. v \in adv[w] BY <3>1, <1>c DEF PR
+        <3>0. EvOK(v0, E)
+            <4>1. <<t, s, v>>[3] = v0 BY <2>2
+            <4>. QED BY <4>1 DEF EntryOK
         <3>3. PICK w2 \in Honest : v \in adv[w2] /\ \A s2 \in Sigils : E[s2] \subseteq hev[v][w2][s2]
-            BY <2>2, <3>1, <3>2 DEF EvOK
+            BY <2>2, <3>0, <3>1, <3>2 DEF EvOK
         <3>4. <<g, t>> \notin hev[v][w2][s] BY <3>3, <1>c, <1>n DEF PR
         <3>. QED BY <3>3, <3>4, <1>c
     <2>. QED BY <2>1, <2>2, <1>n
@@ -1029,7 +1050,8 @@ LEMMA PRStandbyS ==
            NEW m0 \in Honest, NEW v0 \in Vers, NEW T, NEW XB,
            <<GenOf(t, s), t>> \notin XB[s],
            StandbyS(m0, v0, T, XB),
-           EvOK(v0, [s2 \in Sigils |-> EvM(v0 - 1, T, XB, s2)])
+           EntryOK(v0, [s2 \in Sigils |-> EvM(v0 - 1, T, XB, s2)]),
+           <<t, s, v>> \in released \ rd
     PROVE  PR(t, s, v)'
 <1> DEFINE g == GenOf(t, s)
            E == [s2 \in Sigils |-> EvM(v0 - 1, T, XB, s2)]
@@ -1054,8 +1076,11 @@ LEMMA PRStandbyS ==
     <2>2. CASE v0 = v
         <3>1. PICK w \in Members[v] : w \in Honest BY MembersHaveHonest, <1>c
         <3>2. v \in adv[w] BY <3>1, <1>c DEF PR
+        <3>0. EvOK(v0, E)
+            <4>1. <<t, s, v>>[3] = v0 BY <2>2
+            <4>. QED BY <4>1 DEF EntryOK
         <3>3. PICK w2 \in Honest : v \in adv[w2] /\ \A s2 \in Sigils : E[s2] \subseteq hev[v][w2][s2]
-            BY <2>2, <3>1, <3>2 DEF EvOK
+            BY <2>2, <3>0, <3>1, <3>2 DEF EvOK
         <3>4. <<g, t>> \notin hev[v][w2][s] BY <3>3, <1>c, <1>n DEF PR
         <3>. QED BY <3>3, <3>4, <1>c
     <2>. QED BY <2>1, <2>2, <1>n
@@ -1098,11 +1123,11 @@ LEMMA VotesMono ==
                 BY <4>10 DEF Standby0, StandbyCore
             <4>11. CASE \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
                           ForgeOK(XB) /\ StandbyR(m, v, F, XB)
-                                      /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
+                                      /\ EntryOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
                 BY <4>11 DEF StandbyR, StandbyCore
             <4>12. CASE \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
                           ForgeOK(XB) /\ StandbyS(m, v, T, XB)
-                                      /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
+                                      /\ EntryOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
                 BY <4>12 DEF StandbyS, StandbyCore
             <4>. QED BY <3>2, <4>1, <4>2, <4>3, <4>4, <4>5, <4>6, <4>7, <4>8, <4>9, <4>10, <4>11, <4>12
                      DEF HonestOther2
@@ -1178,20 +1203,30 @@ LEMMA RI2Step ==
                     <6>. QED BY <6>1, <6>2, <4>c, PRStandby0
                 <5>10. CASE \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
                               ForgeOK(XB) /\ StandbyR(m, v, F, XB)
-                                          /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
+                                          /\ EntryOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)])
                     <6>1. PICK m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
                               ForgeOK(XB) /\ StandbyR(m, v, F, XB)
-                                          /\ EvOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)]) BY <5>10
+                                          /\ EntryOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)]) BY <5>10
                     <6>2. <<GenOf(r[1], r[2]), r[1]>> \notin XB[r[2]] BY <6>1 DEF ForgeOK
-                    <6>. QED BY <6>1, <6>2, <4>c, PRStandbyR
+                    <6>3. <<r[1], r[2], r[3]>> \in released \ rd
+                        <7>1. r \in released /\ r \notin rd
+                            BY <6>1 DEF StandbyR, StandbyS, StandbyCore
+                        <7>2. r = <<r[1], r[2], r[3]>> BY <7>1 DEF RI
+                        <7>. QED BY <7>1, <7>2
+                    <6>. QED BY <6>1, <6>2, <6>3, <4>c, PRStandbyR
                 <5>11. CASE \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
                               ForgeOK(XB) /\ StandbyS(m, v, T, XB)
-                                          /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
+                                          /\ EntryOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)])
                     <6>1. PICK m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
                               ForgeOK(XB) /\ StandbyS(m, v, T, XB)
-                                          /\ EvOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)]) BY <5>11
+                                          /\ EntryOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)]) BY <5>11
                     <6>2. <<GenOf(r[1], r[2]), r[1]>> \notin XB[r[2]] BY <6>1 DEF ForgeOK
-                    <6>. QED BY <6>1, <6>2, <4>c, PRStandbyS
+                    <6>3. <<r[1], r[2], r[3]>> \in released \ rd
+                        <7>1. r \in released /\ r \notin rd
+                            BY <6>1 DEF StandbyR, StandbyS, StandbyCore
+                        <7>2. r = <<r[1], r[2], r[3]>> BY <7>1 DEF RI
+                        <7>. QED BY <7>1, <7>2
+                    <6>. QED BY <6>1, <6>2, <6>3, <4>c, PRStandbyS
                 <5>. QED BY <4>3, <5>1, <5>2, <5>3, <5>4, <5>5, <5>6, <5>7, <5>8, <5>9, <5>10, <5>11
                          DEF HonestOther2
             <4>. QED BY <3>1, <4>2, <4>3 DEF Other2
@@ -1274,4 +1309,132 @@ THEOREM Late2NeverComplete == LSpec2 => []ReleasedNeverComplete
         <3>. QED BY <3>3, <3>4 DEF Complete, CompleteV, Sealed
     <2>. QED BY <2>1, <2>2
 <1>. QED BY <1>1, Late2Inv, Late2RI2, PTL
+-----------------------------------------------------------------------------
+(* THE CODE'S MACHINE: any evidence at STANDBY; the release waits instead.  *)
+
+Entered(v) == \A m \in Committee[v] \cap Honest : m \in sa[v]
+
+\* STANDBY after a rotation or a succession with whatever a freezing or fenced quorum hands over.
+StandbyAny ==
+    /\ \/ \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
+             ForgeOK(XB) /\ StandbyR(m, v, F, XB)
+       \/ \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
+             ForgeOK(XB) /\ StandbyS(m, v, T, XB)
+    /\ UNCHANGED <<live, released>>
+
+LNext3 ==
+    /\ \/ \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
+       \/ Other2
+       \/ StandbyAny
+       \/ \E t \in Tids : Expire(t)
+       \/ \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v)
+    /\ \A r \in released' \ released : Entered(r[3])
+    /\ rd' = rd \cup { r \in released' \ released : DeathProof(r[1]) }
+
+LSpec3 == LInit2 /\ [][LNext3]_lvars2
+
+\* Every release so far was made with the committee of its version standing by.
+EI == \A r \in released : r[3] \in Vers /\ Entered(r[3])
+
+LEMMA CodeStep == EI /\ [LNext3]_lvars2 => [LNext2]_lvars2
+<1> SUFFICES ASSUME EI, LNext3 PROVE LNext2 OBVIOUS
+<1>r. rd' = rd \cup { r \in released' \ released : DeathProof(r[1]) } BY DEF LNext3
+<1>1. CASE \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
+    BY <1>1, <1>r DEF LNext2
+<1>2. CASE Other2 BY <1>2, <1>r DEF LNext2
+<1>3. CASE \E t \in Tids : Expire(t) BY <1>3, <1>r DEF LNext2
+<1>4. CASE \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v) BY <1>4, <1>r DEF LNext2
+<1>5. CASE StandbyAny
+    <2>u. UNCHANGED <<live, released>> BY <1>5 DEF StandbyAny
+    <2> SUFFICES HonestOther2 BY <1>r DEF LNext2, Other2
+    <2>e. ASSUME NEW m \in Honest, NEW v \in Vers, NEW E, StandbyCore(m, v, E), NEW F
+          PROVE  EntryOK(v, F)
+        <3>1. m \in Committee[v] /\ m \notin sa[v] BY <2>e DEF StandbyCore
+        <3>2. \A r \in released : r[3] # v BY <3>1 DEF EI, Entered
+        <3>. QED BY <3>2 DEF EntryOK
+    <2>1. CASE \E m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
+                  ForgeOK(XB) /\ StandbyR(m, v, F, XB)
+        <3>1. PICK m \in Honest, v \in Vers, F \in SUBSET Witnesses, XB \in ForgeBinds :
+                  ForgeOK(XB) /\ StandbyR(m, v, F, XB) BY <2>1
+        <3>2. EntryOK(v, [s \in Sigils |-> EvB(v - 1, F, XB, s)]) BY <3>1, <2>e DEF StandbyR
+        <3>. QED BY <3>1, <3>2, <2>u DEF HonestOther2
+    <2>2. CASE \E m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
+                  ForgeOK(XB) /\ StandbyS(m, v, T, XB)
+        <3>1. PICK m \in Honest, v \in Vers, T \in SUBSET Witnesses, XB \in ForgeBinds :
+                  ForgeOK(XB) /\ StandbyS(m, v, T, XB) BY <2>2
+        <3>2. EntryOK(v, [s \in Sigils |-> EvM(v - 1, T, XB, s)]) BY <3>1, <2>e DEF StandbyS
+        <3>. QED BY <3>1, <3>2, <2>u DEF HonestOther2
+    <2>. QED BY <1>5, <2>1, <2>2 DEF StandbyAny
+<1>. QED BY <1>1, <1>2, <1>3, <1>4, <1>5 DEF LNext3
+
+LEMMA EIStep ==
+    ASSUME Inv, EI, [LNext3]_lvars2
+    PROVE  EI'
+<1>0. TypeOK BY DEF Inv
+<1>1. [LNext2]_lvars2 BY CodeStep
+<1>2. \A x \in Vers : sa[x] \subseteq sa'[x]
+    <2>cls. \/ UNCHANGED <<fr, sa, mir>>
+            \/ \E w \in Honest : Freeze(w)
+            \/ \E m \in Honest, v \in Vers : \E E : StandbyCore(m, v, E)
+            \/ \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+        BY <1>1, StepClass
+    <2>1. CASE UNCHANGED sa BY <2>1
+    <2>2. CASE \E w \in Honest : Freeze(w) BY <2>2 DEF Freeze
+    <2>3. CASE \E m \in Honest, v \in Vers : \E E : StandbyCore(m, v, E)
+        <3>1. PICK m \in Honest, v \in Vers : \E E : StandbyCore(m, v, E) BY <2>3
+        <3>2. sa' = [sa EXCEPT ![v] = @ \cup {m}] BY <3>1 DEF StandbyCore
+        <3>. QED BY <3>2, <1>0 DEF TypeOK
+    <2>4. CASE \E m \in Honest, v \in Vers, s \in Sigils, b \in Nat \X Tids : MirrorL2(m, v, s, b)
+        BY <2>4 DEF MirrorL2, MirrorL, MirrorAck
+    <2>. QED BY <2>cls, <2>1, <2>2, <2>3, <2>4
+<1>3. ASSUME NEW r \in released' PROVE r[3] \in Vers /\ Entered(r[3])'
+    <2>0. CASE UNCHANGED lvars2
+        <3>1. r \in released BY <2>0 DEF lvars2, lvars
+        <3>2. UNCHANGED sa BY <2>0 DEF lvars2, lvars, vars
+        <3>. QED BY <3>1, <3>2 DEF EI, Entered
+    <2>1. CASE LNext3
+        <3>1. r[3] \in Vers /\ Entered(r[3])
+            <4>1. CASE r \in released BY <4>1 DEF EI
+            <4>2. CASE r \notin released
+                <5>1. Entered(r[3]) BY <4>2, <2>1 DEF LNext3
+                <5>2. r[3] \in Vers
+                    <6>1. PICK t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v)
+                        BY <4>2, <2>1 DEF LNext3, Other2, HonestOther2, ByzVote, StandbyAny, SpendL, LateSpend, Expire
+                    <6>2. r = <<t, s, v>> BY <6>1, <4>2, <1>3 DEF Unpledge
+                    <6>. QED BY <6>2
+                <5>. QED BY <5>1, <5>2
+            <4>. QED BY <4>1, <4>2
+        <3>. QED BY <3>1, <1>2 DEF Entered
+    <2>. QED BY <2>0, <2>1
+<1>. QED BY <1>3 DEF EI
+
+THEOREM CodeRefines == LSpec3 => LSpec2
+<1>1. LInit2 => EI /\ Inv
+    <2> SUFFICES ASSUME LInit2 PROVE EI /\ Inv OBVIOUS
+    <2>1. EI BY DEF LInit2, LInit, EI
+    <2>2. Init BY DEF LInit2, LInit
+    <2>. QED BY <2>1, <2>2, InitInv
+<1>2. Inv /\ EI /\ [LNext3]_lvars2 => [LNext2]_lvars2 /\ EI' /\ Inv'
+    <2> SUFFICES ASSUME Inv, EI, [LNext3]_lvars2 PROVE [LNext2]_lvars2 /\ EI' /\ Inv' OBVIOUS
+    <2>1. [LNext2]_lvars2 BY CodeStep
+    <2>2. EI' BY EIStep
+    <2>3. [LNext]_lvars
+        <3>1. LNext2 => LNext BY Next2Refines
+        <3>2. UNCHANGED lvars2 => UNCHANGED lvars BY DEF lvars2
+        <3>. QED BY <2>1, <3>1, <3>2
+    <2>4. [Next]_vars
+        <3>1. LNext => [Next]_vars BY NextRefines
+        <3>2. UNCHANGED lvars => UNCHANGED vars BY DEF lvars
+        <3>. QED BY <2>3, <3>1, <3>2
+    <2>. QED BY <2>1, <2>2, <2>4, NextInv
+<1>. QED BY <1>1, <1>2, PTL DEF LSpec3, LSpec2
+
+THEOREM CodeNeverSealed == LSpec3 => []ReleasedNeverSealed
+BY CodeRefines, Late2NeverSealed, PTL
+
+THEOREM CodeNoHonestVote == LSpec3 => []ReleasedNoHonestVote
+BY CodeRefines, Late2NoHonestVote, PTL
+
+THEOREM CodeNeverComplete == LSpec3 => []ReleasedNeverComplete
+BY CodeRefines, Late2NeverComplete, PTL
 =============================================================================

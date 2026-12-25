@@ -786,6 +786,11 @@ class Witness:
             out["auths"] = [] if rec is None else status_auths(sigil, rec, gen)
         return out
 
+    def membership(self) -> tuple[str | None, int | None]:
+        """The charter version we are a member of, ``(cid, version)``; ``(None, None)`` before JOIN or ADOPT.
+        A holder asks before it frees a pledge (SPEC §4 rule 3)."""
+        return self.cid, self.version
+
     def retired(self) -> bool:
         """Has this witness frozen for a successor? A frozen witness never votes again, and its
         version is being replaced: a holder that is about to free a pledge asks (SPEC §4 rule 3)."""
