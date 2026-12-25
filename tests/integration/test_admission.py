@@ -13,7 +13,7 @@ import unittest
 import urllib.parse
 
 from sigil import model, wallet_store
-from sigil.ratelimit import DEFAULT_BURST
+from sigil.ratelimit import DEFAULT_BURST, DEFAULT_RATE
 from sigil.validate import InvalidDossier
 from sigil.wallet import SealFailed, Wallet
 from sigil.witness import Rejected
@@ -52,11 +52,14 @@ class AdmissionTests(IntegrationCase):
         usd = self.cli("alice", "issue", "USD", "100")["asset"]
 
         # An abusive client exhausts its bucket at every witness, Rust and Python alike.
+        empty_since = {}     # url -> when the request answered 429 was sent: its bucket held under a token then
         for url in urls:
             n = 0
             while True:
+                sent = time.monotonic()
                 code, body, headers = post_from(ATTACKER, url, "/v0/status", {"sigil": "00" * 32})
                 if code == 429:
+                    empty_since[url] = sent
                     break
                 self.assertEqual(code, 200, body)
                 n += 1
@@ -69,13 +72,14 @@ class AdmissionTests(IntegrationCase):
             self.assertEqual((code, body["message"]), (403, "bad admin token"))
 
         # It keeps hammering while the honest wallets pay: they are not affected.
-        stop, counts = threading.Event(), {200: 0, 429: 0}
+        stop = threading.Event()
+        counts = {url: {} for url in urls}       # url -> {status: how often}
 
         def hammer():
             while not stop.is_set():
                 for url in urls:
                     code = post_from(ATTACKER, url, "/v0/status", {"sigil": "00" * 32})[0]
-                    counts[code] = counts.get(code, 0) + 1
+                    counts[url][code] = counts[url].get(code, 0) + 1
 
         t = threading.Thread(target=hammer, daemon=True)
         t.start()
@@ -83,12 +87,36 @@ class AdmissionTests(IntegrationCase):
             for amount in (10, 20, 30):
                 pay, _ = self.cli_pay("alice", "bob", usd, amount)
                 self.cli("bob", "receive", pay, "--deep")
+                for url in urls:     # the quiet client has its own bucket: never refused while the other hammers
+                    code, body, _ = post_from("127.0.0.1", url, "/v0/status", {"sigil": "00" * 32})
+                    self.assertEqual(code, 200, body)
         finally:
             stop.set()
             t.join(30)
-        self.assertGreater(counts[429], 10 * counts[200], counts)
+        self.assertFalse(t.is_alive())
+        # Throttled to its rate: however fast or slow the hammering ran, a bucket that was empty gives at most
+        # what has refilled since. (How many 429s there were depends on the machine; this bound does not.)
+        for url in urls:
+            self.assertEqual(set(counts[url]) - {200, 429}, set(), counts[url])
+            self.assert_at_most_the_rate(url, counts[url].get(200, 0), empty_since[url])
+        # And it is throttled now: asked back to back it is refused again, having had no more than its rate.
+        for url in urls:
+            had = counts[url].get(200, 0)
+            for _ in range(DEFAULT_BURST + 200):
+                if post_from(ATTACKER, url, "/v0/status", {"sigil": "00" * 32})[0] == 429:
+                    break
+                had += 1
+            else:
+                self.fail(f"{url} never refused the hammering client again")
+            self.assert_at_most_the_rate(url, had, empty_since[url])
         self.assertEqual((self.cli_balance("alice", usd), self.cli_balance("bob", usd)), (40, 60))
         self.check_invariants({w: self.load_wallet(w) for w in ("alice", "bob")})
+
+    def assert_at_most_the_rate(self, url: str, served: int, empty_since: float) -> None:
+        """A token bucket that held under one token at ``empty_since`` has served at most one more than the
+        tokens refilled since (read after the last reply, so the bound is never too small)."""
+        elapsed = time.monotonic() - empty_since
+        self.assertLessEqual(served, int(1 + DEFAULT_RATE * elapsed), f"{url}: {served} served in {elapsed:.2f} s")
 
     def test_wallet_over_its_own_limit_fails_cleanly_and_recovers(self):
         T, idx = self.open_constellation("tight", MIXED, extra={"rust": ["--rate-limit", "5", "--rate-burst", "15"],

@@ -127,7 +127,7 @@ class Constellations(Cluster):
                 with open(w["log"], errors="replace") as f:
                     tail = f.read()[-2000:]
                 if "in use" in tail.lower() or "os error 98" in tail.lower() or "errno 98" in tail.lower():
-                    raise PortConflict(w["name"])
+                    raise PortConflict(f"{w['name']} on port {w['port']}: {tail[-600:]}")
                 raise RuntimeError(f"{w['name']} exited with {p.returncode}:\n{tail}")
             try:
                 with urllib.request.urlopen(self.url(i) + "/v0/info", timeout=1) as r:
@@ -135,7 +135,9 @@ class Constellations(Cluster):
                 if pk == want:
                     return
                 if p is None or p.poll() is not None or time.monotonic() > deadline - timeout / 2:
-                    raise PortConflict(w["name"])  # somebody else's process holds the port
+                    # somebody else's process holds the port
+                    raise PortConflict(f"{w['name']} on port {w['port']}: answered by key {pk[:12]}, "
+                                       f"process {None if p is None else p.poll()}")
             except (OSError, ValueError, KeyError):
                 pass
             if time.monotonic() > deadline:

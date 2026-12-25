@@ -1007,8 +1007,9 @@ def parser() -> argparse.ArgumentParser:
                    help="pay only on an advertisement the witness signs for a fresh nonce of ours (refuses a witness "
                         "from before the challenge)")
     g.add_argument("--allow-stale-desk", action="store_true",
-                   help="accept the 300 s signature alone from a witness that has answered a nonce before (it was "
-                        "rolled back to an older build); a replay within 300 s is then possible")
+                   help="accept the witness's short-lived signature alone when it says (or has shown before) that it "
+                        "answers nonces and does not (rolled back, or a proxy dropping the query); a replay within "
+                        "300 s is then possible")
     s.add_argument("--top-up", action="store_true",
                    help="COUNT is the number of stamps to hold per witness: buy only what is missing (e.g. after a desk was down)")
     s = sub.add_parser("refund-stamps", help="have the desks of CID return the payment of orders paid but not delivered")

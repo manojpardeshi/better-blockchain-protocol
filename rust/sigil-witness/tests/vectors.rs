@@ -78,6 +78,9 @@ fn keys_and_signatures() {
 #[test]
 fn desk_advert_signatures_match_reference() {
     let v = vectors();
+    // the validity a witness signs is itself the mark "I answer nonces": the two builds must agree
+    let ttl = v.get("desk_advert_ttl").and_then(Json::as_int).unwrap();
+    assert_eq!(ttl, sigil_witness::witness::DESK_ADVERT_TTL as i128);
     for c in arr(&v, "desk_advert") {
         let kp = KeyPair::from_py_seed(&hex::decode(s(c, "py_seed")).unwrap());
         assert_eq!(kp.pk, s(c, "pk"));

@@ -8,12 +8,14 @@
 * ``manual_spend`` signs a transition without the wallet's anti-equivocation guard.
 """
 
+import atexit
 import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -28,10 +30,53 @@ RUST_BIN = os.environ.get("SIGIL_WITNESS_BIN", os.path.join(ROOT, "rust", "targe
 AUTH_TTL = 600  # seconds an owner authorisation may newly bind a sigil
 
 
+_HELD: dict = {}          # port -> the socket reserving it, oldest first
+_HELD_LOCK = threading.Lock()
+_HELD_MAX = 512           # more than any one test run keeps live; the oldest is let go beyond this
+
+
+def _release_held() -> None:
+    for s in list(_HELD.values()):
+        s.close()
+    _HELD.clear()
+
+
+atexit.register(_release_held)
+
+
 def free_port(host: str = "127.0.0.1") -> int:
-    with socket.socket() as s:
-        s.bind((host, 0))
-        return s.getsockname()[1]
+    """A port nobody else will be handed, held until the process ends (or the 512th later call).
+
+    Picking a free port, closing it and binding it later races with every other process on the
+    machine (another test's ``bind(0)``, an outgoing connection's ephemeral port). The socket here
+    stays bound, with ``SO_REUSEADDR`` and never listening, so the OS gives the port to no one
+    else; a daemon that binds it as the daemons do (``SO_REUSEADDR``, as ``http.server`` and
+    Rust's ``TcpListener`` set it on Linux) can still bind and listen on it. For an IPv4 ``host``
+    the hold is on every local address (0.0.0.0): a daemon may be told to listen on all of them,
+    and a client's closed connection from 127.0.0.2 must not have the port either. The same port is
+    never returned twice by this function.
+    """
+    while True:
+        ipv6 = ":" in host
+        s = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host if ipv6 else "0.0.0.0", 0))
+        port = s.getsockname()[1]
+        with _HELD_LOCK:
+            if port not in _HELD:
+                _HELD[port] = s
+                while len(_HELD) > _HELD_MAX:
+                    _HELD.pop(next(iter(_HELD))).close()
+                return port
+        s.close()
+
+
+def release_port(port: int) -> None:
+    """Let go of a port ``free_port`` held (a test that needs to bind it itself)."""
+    with _HELD_LOCK:
+        s = _HELD.pop(port, None)
+    if s is not None:
+        s.close()
 
 
 def _env() -> dict:
