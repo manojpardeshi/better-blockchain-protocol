@@ -5,7 +5,8 @@
 #   formal/check.sh MC.cfg ...      run only the given TLC configs (no TLAPS)
 #   SIGIL_SKIP_TLAPS=1 formal/check.sh      skip the TLAPS proof
 #   SIGIL_TLC_EXTRA="MC_proofs.cfg" formal/check.sh   add slow opt-in configs
-#     (late bind: MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg)
+#     (late bind: MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg
+#      MC_lrotp_2t.cfg)
 #   SIGIL_ROT_PROOF=1 formal/check.sh       + the rotation proof and its TLC instances
 #   SIGIL_SUCC_PROOF=1 formal/check.sh      + the succession proof and its TLC instances
 #   SIGIL_WALLET_PROOF=1 formal/check.sh    + the wallet-guard proof and its TLC instances
@@ -23,6 +24,9 @@
 #     SigilLateRotProofs.tla (run by default, about a minute) proves the late
 #     bind of SPEC 5.1 step 4a under rotation and succession on top of
 #     SigilSuccProofs.tla, whose own obligations only SIGIL_SUCC_PROOF=1 checks.
+#     SigilLateRotAll.tla (run by default, about three minutes) proves, for every
+#     number of versions, that a pledge released by expiry is never sealed by
+#     any version (under the guards its header lists).
 #   * TLC exhaustively checks the bounded models (the original witness model,
 #     the proof's own non-vacuity instance, charter rotation, owner-signed
 #     expiry, deep confirmation and the wallet state machine) on small
@@ -30,6 +34,8 @@
 #
 # Module per config:
 #   MC_late*   -> MC_late.tla (SigilLate: late bind on a seal, SPEC 5.1 step 4a)
+#   MC_lrotp_witness* -> MC_lrotpw.tla   MC_lrotp* -> MC_lrotp.tla
+#              (SigilLateRotAll: the proved restricted machine, three versions)
 #   MC_lrot*   -> SigilLateRot.tla (the late bind with rotation and succession)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
@@ -135,6 +141,7 @@ if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
     if [[ "$(uname -s)-$(uname -m)" == "Linux-x86_64" ]] && ensure_tlapm; then
         prove SigilProofs.tla
         prove SigilLateRotProofs.tla
+        prove SigilLateRotAll.tla
         if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
             prove SigilRotProofs.tla
         fi
@@ -207,9 +214,12 @@ else
              MC_lrot_thin_mutant.cfg MC_lrot_noguard_mutant.cfg MC_lrot_anytid_mutant.cfg
              MC_lrot_newer_mutant.cfg MC_lrot_stale_mutant.cfg
              MC_lrot_witness_late.cfg MC_lrot_witness_rotation.cfg MC_lrot_witness_standby.cfg
-             MC_lrot_witness_release.cfg
+             MC_lrot_witness_release.cfg MC_lrot_witness_rival.cfg
              MC_lrot_replay.cfg MC_lrot_mirror_mutant.cfg MC_lrot_mirror_thin_mutant.cfg
              MC_lrot_witness_expired.cfg MC_lrot_witness_mirror.cfg
+             MC_lrotp.cfg MC_lrotp_succ.cfg MC_lrotp_standby_mutant.cfg MC_lrotp_gate_mutant.cfg
+             MC_lrotp_forge_mutant.cfg MC_lrotp_witness_late_standby.cfg
+             MC_lrotp_witness_v2_after_release_in_v1.cfg MC_lrotp_witness_v1_after_release_in_v0.cfg
              MC_deep.cfg MC_deep_mutant.cfg
              MC_wallet.cfg MC_wallet_live.cfg MC_wallet_code.cfg
              MC_wallet_gen_mutant.cfg MC_wallet_pending_mutant.cfg MC_wallet_abort_mutant.cfg
@@ -237,6 +247,8 @@ module_for() {   # map a config name to its TLA module
         MC_rot*)    echo MC_rot.tla ;;
         MC_expiry*) echo SigilExpiry.tla ;;
         MC_late*)   echo MC_late.tla ;;
+        MC_lrotp_witness*) echo MC_lrotpw.tla ;;
+        MC_lrotp*)  echo MC_lrotp.tla ;;
         MC_lrot*)   echo SigilLateRot.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;
         MC_walletp*) echo MC_walletp.tla ;;

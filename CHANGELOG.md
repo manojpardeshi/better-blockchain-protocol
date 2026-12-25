@@ -20,6 +20,18 @@ All notable changes to this project are documented in this file. The format is b
 - The admission test of the per-client limit asserts the limiter's bound instead of a ratio that depended on machine speed.
 - Test ports are held on every local address (and by the end-to-end clusters), which closes a `PortConflict` seen under load.
 
+### Fixed
+- **A short seal is topped up on a home with a successor committee** (`Wallet.top_up_seals`; no wire, witness or standby change).
+  The top-up sent the stored request without mirror acks, so every member that had missed the seal refused it
+  (mirror before vote, SPEC §5.5): the missing vote was never collected while the authorisation was live, and on a stamped
+  home each attempt burned a stamp. It now collects the acks as sealing does. This was a liveness defect only: the
+  witness enforces mirror before vote, so no vote was ever created unmirrored.
+
+### Documentation
+- SPEC §4 rule 6 says why the check before signing asks witnesses and not standby members (unlike the release of rule 3):
+  it cannot lead to two seals, and refusing would freeze a coin whose lost transition nothing can complete. Pinned by
+  `AHolderWithoutItsPledge` (`tests/test_standby_expiry.py`) and the TLC probe `MC_lrot_witness_rival`.
+
 ### Added
 - **Rust verification: more of the shipped witness is proved, and the wallet proof's assumptions are checked on it** (docs/VERIFY_RUST.md §2 and §3.5; no wire or behaviour change).
   Pure functions extracted from `witness.rs` and `locks.rs` (`seal_names`, `release_outcome`, `lone_choice`, `select_evidence`, `status_reported`,
@@ -40,6 +52,15 @@ All notable changes to this project are documented in this file. The format is b
   held or sealed by that version; a member of a later version already holds what an earlier one sealed. New
   `formal/SigilLateRot.tla` with `MC_lrot*.cfg` (TLC, with mutants and reachability probes). The proof and most instances
   are part of the default `formal/check.sh` run.
+
+- **Formal: a released pledge is never sealed by any later version (docs/VERIFICATION.md §1e).** New `formal/SigilLateRotAll.tla` (TLAPS, 1,505
+  obligations, all sizes, in the default `formal/check.sh` run): under three guards that SPEC §5.5 and the code state (a late STANDBY takes the evidence the
+  members of its version adopted; a standby member mirrors only after entering standby; no faulty signer re-adds the released binding, an assumption
+  nothing guarantees), no honest key votes for a transition whose pledge was released, in any version from the releasing one on, no version seals it, and it
+  never completes. The previous proof stopped at the releasing version because its machine let a late standby member take any freezing quorum's snapshots;
+  with three versions TLC finds the replay that leaves (`MC_lrotp_standby_mutant`, 11 steps), so the property is true of the protocol as specified and
+  the earlier model was too loose. `MC_lrotp*.cfg` model-check the proved module itself on three versions, each guard has a refuted mutant. No product
+  code or test changed; the operator's STANDBY call still accepts whatever snapshots it is given.
 
 ### CI
 - The nightly Kani and fuzz steps run with `pipefail`, so a failure is no longer hidden by `tee`; the Kani toolchain is installed on every run instead of being
