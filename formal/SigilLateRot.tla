@@ -12,15 +12,19 @@
 (*              held is always allowed);                                   *)
 (*   LateSpend  a new binding of an expired one, on a seal of the member's *)
 (*              own version for exactly (sigil, gen, tid);                 *)
+(*   MirrorL    MIRROR (SPEC 5.5): a standby member stores a binding it   *)
+(*              does not hold only while it is live, or on a seal of its  *)
+(*              own version for exactly (sigil, gen, tid);                *)
 (*   Unpledge   the wallet's release by expiry (SPEC 4 rule 3) in the      *)
 (*              CURRENT version v: every honest member of v runs v,        *)
 (*              unfrozen, and holds nothing for t; no standby member of    *)
 (*              v's committee has fenced or mirrors the binding.           *)
-(* MIRROR takes an expired authorisation (SPEC 5.5: now = null), as in the *)
-(* code, and ADOPT inherits whatever the evidence shows.  So a released    *)
-(* transition CAN come back in a LATER version (REVIVED: ADOPT evidence    *)
-(* holds its binding); SPEC 4 rule 3a counts those holders.  What must     *)
-(* hold with the late bind in the run:                                     *)
+(* ADOPT inherits whatever its evidence shows.  So a released transition   *)
+(* CAN come back in a LATER version when that evidence holds its binding   *)
+(* (REVIVED): a faulty signer can put it there (Forge); SPEC 4 rule 3a     *)
+(* counts those holders.  With MIRROR taking an expired authorisation      *)
+(* (MirrorNeed = "none", the rule before) no faulty member was needed: see *)
+(* MC_lrot_mirror_mutant.  What must hold:                                 *)
 (*   ReleasedFreeThere      no honest member still in version v ever holds *)
 (*                          a transition released in v;                    *)
 (*   ReleasedNotSealedUpTo  and it is never sealed by v or an earlier one; *)
@@ -31,6 +35,10 @@
 (*                          never free to bind that (sigil, gen): it holds *)
 (*                          it by ADOPT (so a late bind on an OLDER        *)
 (*                          version's seal has nothing left to do).        *)
+(*   ReleasedNotMirrored    no honest standby member of v's committee ever *)
+(*                          stores a binding released in v;                *)
+(*   ReleasedNeverSealed    without forged evidence it is never sealed, by *)
+(*                          any version.                                   *)
 (* together with Inv and the theorems of the proved spec.                  *)
 (***************************************************************************)
 EXTENDS MC_succ
@@ -43,6 +51,9 @@ CONSTANTS
                  \* earlier), "newer" (own or later: MUTATION)
     LateStale,   \* MUTATION: the late bind ignores that the record moved past g (a release)
     Forge,       \* TRUE: a Byzantine signer may add a bind entry to the ADOPT evidence
+    MirrorNeed,  \* evidence a standby member needs for a NEW binding of an expired
+                 \* authorisation: "q" (the rule), "byz" (f votes: MUTATION), "none"
+                 \* (no expiry check, the rule before: MUTATION)
     Probe        \* TRUE: record the ghost ev (probe configs only)
 
 VARIABLES live, released, ev
@@ -60,6 +71,12 @@ EvidenceVers(w) ==
     CASE LateVer = "own"   -> {kv[w]}
       [] LateVer = "older" -> { v \in Vers : v <= kv[w] }
       [] LateVer = "newer" -> { v \in Vers : v >= kv[w] }
+
+MirrorEvidence(v, s, g, t) ==
+    Cardinality(Voters(v, s, g, t)) >=
+        CASE MirrorNeed = "q"    -> Quorum[v]
+          [] MirrorNeed = "byz"  -> Faults(Cardinality(Members[v]))
+          [] MirrorNeed = "none" -> 0
 
 LateEvidence(w, s, g, t) ==
     \E v \in EvidenceVers(w) :
@@ -83,7 +100,10 @@ Note(x) == ev' = IF Probe THEN ev \cup x ELSE ev
 SpendL(w, s, t) ==
     /\ bnd[w][s] = t \/ t \in live
     /\ Spend(w, s, t)
-    /\ UNCHANGED <<live, released, ev>>
+    /\ UNCHANGED <<live, released>>
+    \* a binding held, voted for the first time under a successor after it expired
+    /\ Note(IF t \notin live /\ kv[w] > 0 /\ fr[0] = {} /\ ~HV(kv[w], w, s, MCGenOf(t, s), t)
+            THEN {"expired_successor_vote"} ELSE {})
 
 LateSpend(w, s, t) ==
     /\ LateOn
@@ -98,6 +118,14 @@ LateSpend(w, s, t) ==
             \* a committee member of version 0 that became a member of the successor
             \cup (IF kv[w] > 0 /\ fr[0] = {} /\ w \in Committee[0] THEN {"late_standby"} ELSE {})
             \cup (IF \E r \in released : r[1] = t /\ r[2] = s /\ r[3] < kv[w] THEN {"late_revived"} ELSE {}))
+
+\* MIRROR (SPEC 5.5): a binding held is acknowledged again (a stutter); a new one only
+\* while live, or on a seal of the standby member's version.
+MirrorL(m, v, s, b) ==
+    /\ b \in mir[v][m][s] \/ b[2] \in live \/ MirrorEvidence(v, s, b[1], b[2])
+    /\ MirrorAck(m, v, s, b)
+    /\ UNCHANGED <<live, released>>
+    /\ Note(IF b[2] \notin live /\ b \notin mir[v][m][s] THEN {"late_mirror"} ELSE {})
 
 \* MUTATION: the record was released past g and the member binds g again on the seal.
 StaleSpend(w, s, t) ==
@@ -129,7 +157,8 @@ Unpledge(t, s, v) ==
     /\ released' = released \cup {<<t, s, v>>}
     /\ UNCHANGED <<vars, live, ev>>
 
-\* Every other step of the proved spec, unchanged: SigilSuccProofs HonestNext without Spend. Only the
+\* Every other step of the proved spec, unchanged: SigilSuccProofs HonestNext without Spend and
+\* MirrorAck. Only the
 \* bounds of its choices are narrowed, to what can satisfy the actions anyway: a freezing quorum F
 \* and a signing quorum T are subsets of the version they belong to, v ranges over the versions.
 Forged == \E w \in Honest : \E v \in Vers \ {0} :
@@ -146,7 +175,6 @@ Other ==
        \/ \E w \in Honest, s \in Sigils, b \in (0..MaxGen) \X Tids : LoneSurvivor(w, s, b)
        \/ \E w \in Honest : Freeze(w)
        \/ Forged
-       \/ \E m \in Honest, v \in Vers, s \in Sigils, b \in (0..MaxGen) \X Tids : MirrorAck(m, v, s, b)
        \/ \E m \in Honest, v \in Vers : Fence(m, v)
        \/ \E m \in Honest, XB \in ForgeBinds : Standby0(m, XB)
        \/ \E m \in Honest : \E v \in Vers \ {0} : \E F \in SUBSET Members[v - 1], XB \in ForgeBinds :
@@ -157,6 +185,7 @@ Other ==
 
 LNext ==
     \/ \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t) \/ StaleSpend(w, s, t)
+    \/ \E m \in Honest, v \in Vers, s \in Sigils, b \in (0..MaxGen) \X Tids : MirrorL(m, v, s, b)
     \/ \E t \in Tids : Expire(t)
     \/ \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v)
     \/ Other
@@ -184,8 +213,13 @@ SealInherited ==
         (act[w] /\ v < kv[w] /\ s \in SigilsOf(t) /\ SealedIn(v, s, MCGenOf(t, s), t))
             => ~(bnd[w][s] = NoTid /\ gen[w][s] <= MCGenOf(t, s))
 
-\* FALSE under rotation and succession with no late bind at all: a released transition is revived and
-\* sealed by a later version (the mirror-replay probe, MC_lrot_witness_replay.cfg).
+ReleasedNotMirrored ==
+    \A r \in released :
+        \A m \in Committee[r[3]] \cap Honest : <<MCGenOf(r[1], r[2]), r[1]>> \notin mir[r[3]][m][r[2]]
+
+\* Holds without forged evidence (Forge = FALSE). With MirrorNeed = "none" it is FALSE with no faulty
+\* member at all: the expired authorisation is replayed to a standby member and the successor seals it
+\* (MC_lrot_mirror_mutant.cfg).
 ReleasedNeverSealed ==
     \A r \in released : ~Sealed(r[2], MCGenOf(r[1], r[2]), r[1])
 
@@ -194,6 +228,8 @@ NoLate            == "late" \notin ev
 NoLateRotation    == "late_rot" \notin ev
 NoLateStandby     == "late_standby" \notin ev
 NoLateRevived     == "late_revived" \notin ev
+NoLateMirror      == "late_mirror" \notin ev
+NoExpiredSuccessorVote == "expired_successor_vote" \notin ev
 \* a release in version 0, then version 1 runs (without the released transition having been revived)
 NoReleaseThenNewVersion ==
     ~\E r \in released : r[3] = 0 /\ (\E w \in Honest : act[w] /\ kv[w] = 1)
@@ -203,6 +239,8 @@ NoReleaseThenNewVersion ==
 CONSTANTS ta, tb      \* model values, so that the two rival transitions are interchangeable too
 TidsL == {ta, tb}
 HdrL  == [t \in TidsL |-> {<<"s", 0>>}]
+TidsOne == {ta}       \* probes that need one transition only
+HdrOne  == [t \in TidsOne |-> {<<"s", 0>>}]
 \* Members that play the same role are interchangeable.
 LSymmetry == Permutations((M0 \cap M1) \ (K0 \cup Byz)) \cup Permutations(TidsL)
 =============================================================================

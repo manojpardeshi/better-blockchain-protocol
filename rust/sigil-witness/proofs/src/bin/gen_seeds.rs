@@ -33,11 +33,12 @@ fn main() {
     ))
     .expect("vectors.json");
     let v = parse(&vectors).expect("parse vectors");
-    let mut n = 0;
-    for c in v
+    for (n, c) in v
         .get("canonical")
         .and_then(Json::as_arr)
         .expect("canonical")
+        .iter()
+        .enumerate()
     {
         if n % 7 == 0 {
             write(
@@ -49,7 +50,6 @@ fn main() {
                     .as_bytes(),
             );
         }
-        n += 1;
     }
     for (i, hi) in [0usize, 2, 4].iter().enumerate() {
         write(
@@ -64,8 +64,7 @@ fn main() {
 
     // witness_http_body: spend a in t_hi, then a release with a valid proof, then status.
     let hdir = out.join("witness_http_body");
-    let mut k = 0;
-    for hi in [0usize, 2, 3, 4, 6] {
+    for (k, hi) in [0usize, 2, 3, 4, 6].into_iter().enumerate() {
         let si = 0;
         let req = world.spend_request(si, hi, true, false);
         let mut c = Checker::new(&world);
@@ -118,7 +117,6 @@ fn main() {
             bytes.extend(obj([("request", next)]).canonical());
             write(&hdir, &format!("seq{k}-{j}"), &bytes);
         }
-        k += 1;
     }
     // server_router: operator calls on every listener config with each token, plain and encoded.
     let rdir = out.join("server_router");
