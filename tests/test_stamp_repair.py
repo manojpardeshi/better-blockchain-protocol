@@ -179,12 +179,15 @@ class StamplessDoorRedTeam(unittest.TestCase):
     def test_forged_seals_are_verified_at_a_bounded_rate(self):
         w = World()
         w.away.stampless = RateLimiter(0.001, 3)
-        forged = dict(w.seal, votes=[dict(v, sig="00" * 64) for v in w.seal["votes"]])
+        # a different forgery each time: the same one is remembered and costs nothing (test_stampless_budget)
+        forgeries = [dict(w.seal, votes=[dict(v, sig=format(i + 1, "0128x")) for v in w.seal["votes"]])
+                     for i in range(50)]
         import sigil.proofs as proofs
         real, seen = proofs.verify_vote, []
         with mock.patch("sigil.proofs.verify_vote", side_effect=lambda v: seen.append(1) or real(v)):
-            for _ in range(50):
+            for forged in forgeries:
                 self.refused(w, w.evidence(forged))
+        self.assertGreaterEqual(len(seen), 3)
         self.assertLessEqual(len(seen), 3 * len(forged["votes"]))
         self.refused(w, w.evidence())       # the budget is spent: even a good one waits (a stamp still works)
         w.bob.buy_stamps(w.X, 1)

@@ -1317,10 +1317,22 @@ one request unstamped (SPEC §5.1 step 4b): a full-quorum seal shows the home wa
 | Attempt | Cost to the attacker | Cost to the witness | Bound |
 |---|---|---|---|
 | no seal, short, padded, foreign, another transition | a request | structural checks, no signature | the daemon's rate limit |
-| right shape, forged signatures | a request | authorisation (≤ 64 signatures) + ≤ *n* seal signatures | 0.5/s per client (burst 8), 4/s in all (burst 32) |
+| right shape, forged signatures | a request | authorisation (≤ 64 signatures) + ≤ *n* seal signatures | per client: 4 refused verifications, then one a minute; 4/s in all (burst 32) |
+| the same forged request again, from anywhere | a request | one hash | remembered (the last 4096); no token taken |
 | replaying a real seal (anyone with the dossier and unlocks) | a dossier | one binding and one disk write | once per member; only the sealed transition |
 | replaying it at a bound member | a request | structure and a lookup | never served |
-| exhausting the shared budget | about 8 addresses, continuously | — | delays stampless repairs only; a stamp still works |
+| exhausting the shared budget | about 240 addresses, continuously (before: 8) | — | delays stampless repairs only; a stamp still works |
+
+**Fairness.** The daemon's per-client limit of attempts (0.5/s, burst 8) let 8 addresses take all 4 verifications a second.
+Now each client also has a budget for verifications that end refused (`STAMPLESS_FAIL_RATE`, `STAMPLESS_FAIL_BURST`: 4, then
+one a minute), taken before the shared one and given back when the request succeeds or when the shared one is empty, so an
+honest client is not charged for an attack on others. Failed evidence is remembered by digest. Simulated on a fake clock
+(`tests/test_stampless_budget.py`; n = 4, 600 s of steady flood after 60 s): 8 attacking addresses caused 4.0 verifications
+a second before (and the honest repair sent right after them was refused), 0.13 a second after (and it got through);
+60 addresses cause 1.0 a second; 240 reach the 4.0 again. **Residual:** an attacker with 240 addresses (or IPv6 /64s), or
+who re-enters from fresh ones (each brings 4 verifications), still delays stampless repairs. Clients behind one NAT share a
+budget. A daemon without a rate limit (loopback) names no client and keeps only the shared budget and the memory.
+No door was opened: every request costs at most what it did, and a repeat costs less.
 
 The stamps were not bought automatically by the wallet instead: that spends a user's money unasked, and fails for exactly
 the payee who has none yet (no coin where the desk is paid, desk down).

@@ -287,6 +287,21 @@ fn short_padded_foreign_and_badly_stamped_requests_are_refused() {
     assert!(unstamped(&t.w.spend(&stamped).0));
 }
 
+/// `seal` with every vote signature replaced by one that depends on `n`: a forgery of its own.
+fn forge(seal: &Json, n: u32) -> Json {
+    let mut forged = seal.clone();
+    if let Json::Obj(m) = &mut forged {
+        if let Some(Json::Arr(votes)) = m.get_mut("votes") {
+            for v in votes {
+                if let Json::Obj(v) = v {
+                    v.insert("sig".into(), Json::str(format!("{n:0128x}")));
+                }
+            }
+        }
+    }
+    forged
+}
+
 #[test]
 fn forged_seals_draw_on_a_bounded_budget_that_cheap_junk_does_not_touch() {
     let t = stamped_world(RateLimiter::new(0.001, 2).unwrap());
@@ -297,22 +312,61 @@ fn forged_seals_draw_on_a_bounded_budget_that_cheap_junk_does_not_touch() {
             &t.w.spend(&with(&r, t.seal(&[0, 1], &s, 0, &tid))).0
         ));
     }
-    let mut forged = t.seal(&[0, 1, 2], &s, 0, &tid);
-    if let Some(Json::Int(_)) = forged.get("gen") {
-        if let Json::Obj(m) = &mut forged {
-            if let Some(Json::Arr(votes)) = m.get_mut("votes") {
-                for v in votes {
-                    if let Json::Obj(v) = v {
-                        v.insert("sig".into(), Json::str("00".repeat(64)));
-                    }
-                }
-            }
-        }
-    }
-    for _ in 0..2 {
-        assert!(unstamped(&t.w.spend(&with(&r, forged.clone())).0));
+    let seal = t.seal(&[0, 1, 2], &s, 0, &tid);
+    for n in 1..=2 {
+        assert!(unstamped(&t.w.spend(&with(&r, forge(&seal, n))).0));
     }
     // The budget is spent: even the good one waits, and binds nothing.
-    let good = with(&r, t.seal(&[0, 1, 2], &s, 0, &tid));
-    assert!(unstamped(&t.w.spend(&good).0));
+    assert!(unstamped(&t.w.spend(&with(&r, seal)).0));
+    assert!(t.w.record(&s).is_none());
+}
+
+#[test]
+fn a_repeated_bad_seal_takes_one_token_however_often_it_is_sent() {
+    let t = stamped_world(RateLimiter::new(0.001, 2).unwrap());
+    let (r, s, tid) = t.req(0, "a");
+    let seal = t.seal(&[0, 1, 2], &s, 0, &tid);
+    let bad = with(&r, forge(&seal, 1));
+    for i in 0..1000 {
+        // from as many addresses as you like
+        assert!(unstamped(&t.w.spend_for(&bad, Some(&format!("c{i}"))).0));
+    }
+    assert!(t.w.spend(&with(&r, seal)).0.is_ok());
+}
+
+/// The twin of `tests/test_stampless_budget.py` (the limiters refill too slowly to matter here).
+#[test]
+fn eight_addresses_cannot_use_up_the_shared_budget() {
+    for (per_client, honest_gets_through) in [(1_000_000, false), (4, true)] {
+        let mut t = stamped_world(RateLimiter::new(0.001, 40).unwrap());
+        t.w = t
+            .w
+            .with_stampless_failure_limit(RateLimiter::new(0.001, per_client).unwrap());
+        let (r, s, tid) = t.req(0, "a");
+        let seal = t.seal(&[0, 1, 2], &s, 0, &tid);
+        for n in 0..400u32 {
+            let who = format!("10.0.0.{}", n % 8);
+            let bad = with(&r, forge(&seal, n + 1));
+            assert!(unstamped(&t.w.spend_for(&bad, Some(&who)).0));
+        }
+        let good = t.w.spend_for(&with(&r, seal), Some("198.51.100.1")).0;
+        assert_eq!(good.is_ok(), honest_gets_through, "{per_client}");
+    }
+}
+
+#[test]
+fn a_client_pays_only_for_work_that_ended_refused() {
+    let mut t = stamped_world(RateLimiter::new(0.001, 100).unwrap());
+    t.w =
+        t.w.with_stampless_failure_limit(RateLimiter::new(0.001, 2).unwrap());
+    let (r, s, tid) = t.req(0, "a");
+    let seal = t.seal(&[0, 1, 2], &s, 0, &tid);
+    let bad = with(&r, forge(&seal, 1));
+    assert!(unstamped(&t.w.spend_for(&bad, Some("me")).0)); // one of two
+    assert!(t.w.spend_for(&with(&r, seal), Some("me")).0.is_ok()); // success is given back
+    let (r2, s2, tid2) = t.req(1, "b");
+    let seal2 = t.seal(&[0, 1, 2], &s2, 1, &tid2);
+    assert_eq!(s, s2);
+    // bound now, so refused on structure: nothing charged
+    assert!(unstamped(&t.w.spend_for(&with(&r2, seal2), Some("me")).0));
 }

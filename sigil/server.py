@@ -262,6 +262,7 @@ class WitnessServer:
         self.stampless_limiter = (RateLimiter(STAMPLESS_CLIENT_RATE, STAMPLESS_CLIENT_BURST)
                                   if self.limiter is not None else None)
         self.proxies = TrustedProxies(trusted_proxies)  # --trusted-proxy: whose X-Forwarded-For is believed
+        self._caller = threading.local()   # the client of the unstamped seal request this thread serves
         self._lock = threading.Lock()
         self._closing = threading.Event()
         # Gossip shares the witness's registry: a verified rotation learned
@@ -300,13 +301,17 @@ class WitnessServer:
 
             def _admitted_unstamped(self, req) -> bool:
                 """A SPEND without a stamp that asks a stamped witness to verify a seal (SPEC §5.1 step 4b) is
-                also charged to its client's much smaller budget for those."""
+                also charged to its client's much smaller budget for those, and the witness is told who asks
+                (it charges the client again for work that ends in a refusal)."""
+                server._caller.client = None
                 if (server.stampless_limiter is None or getattr(server.witness, "stamps", None) is None
                         or not isinstance(req, dict) or req.get("stamp") is not None or req.get("seal") is None):
                     return True
-                wait = server.stampless_limiter.admit(client_key(server.proxies.client(
-                    self.client_address[0], self.headers.get_all(FORWARDED_HEADER, []))))
+                key = client_key(server.proxies.client(
+                    self.client_address[0], self.headers.get_all(FORWARDED_HEADER, [])))
+                wait = server.stampless_limiter.admit(key)
                 if not wait:
+                    server._caller.client = key
                     return True
                 self._reply(429, {"error": "rejected", "message": "rate limited", "vote": None},
                             {"Retry-After": str(wait)})
@@ -485,7 +490,14 @@ class WitnessServer:
             if method in ADMIN_METHODS:
                 return self._admin(method, body)
             if method == "spend":
-                return w.spend(body["request"])
+                client = getattr(self._caller, "client", None)
+                if client is None:
+                    return w.spend(body["request"])
+                w.stampless_client = client
+                try:
+                    return w.spend(body["request"])
+                finally:
+                    w.stampless_client = None
             if method == "release":
                 return w.release(body["sigil"], body["proof"])
             if method == "status":

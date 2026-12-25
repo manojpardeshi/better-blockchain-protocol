@@ -528,7 +528,9 @@ async fn call(
             Ok(req) => match unstamped_wait(&app, req, client.as_ref()) {
                 0 => {
                     let req = req.clone();
-                    blocking(move || w.spend(&req)).await
+                    // The witness is told who asks only where unstamped requests are limited.
+                    let who = client.filter(|_| app.stampless.is_some()).map(|c| c.0 .0);
+                    blocking(move || w.spend_for(&req, who.as_deref())).await
                 }
                 wait => {
                     let mut r = error(
