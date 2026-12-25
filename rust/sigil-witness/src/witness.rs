@@ -15,14 +15,14 @@
 //! RELEASE that raced a FREEZE is refused unless it committed before the FREEZE took its
 //! snapshot of the evidence.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::charter::{
     charter_hash, checkpoint_hash, quorum, short, valid_checkpoint_set, Charter, Registry,
     MAX_CHARTER_BYTES,
 };
-use crate::crypto::KeyPair;
+use crate::crypto::{digest, KeyPair};
 use crate::gossip::{check_message, CowRegistry, GossipStore};
 use crate::json::{obj, Json};
 use crate::locks::evaluate;
@@ -346,13 +346,40 @@ pub fn match_evidence<T: PartialEq + ?Sized, K: std::borrow::Borrow<T>, A: Clone
 /// together (`witness.STAMPLESS_RATE`, `STAMPLESS_BURST`).
 pub const STAMPLESS_RATE: f64 = 4.0;
 pub const STAMPLESS_BURST: u32 = 32;
+/// Of those, what one client may have refused after the witness did the work (the daemon names the
+/// client): a few at once, then one a minute (`witness.STAMPLESS_FAIL_RATE`, `STAMPLESS_FAIL_BURST`).
+pub const STAMPLESS_FAIL_RATE: f64 = 1.0 / 60.0;
+pub const STAMPLESS_FAIL_BURST: u32 = 4;
+/// Seals (with their authorisation) that failed verification, remembered and not verified again.
+pub const STAMPLESS_REFUSED_KEPT: usize = 4096;
+
+/// The evidence that failed verification, oldest first.
+#[derive(Default)]
+struct RefusedEvidence {
+    keys: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl RefusedEvidence {
+    fn insert(&mut self, key: String) {
+        if self.keys.insert(key.clone()) {
+            self.order.push_back(key);
+        }
+        while self.order.len() > STAMPLESS_REFUSED_KEPT {
+            if let Some(old) = self.order.pop_front() {
+                self.keys.remove(&old);
+            }
+        }
+    }
+}
 
 /// Domain of the witness's signature on its stamp-desk advertisement (`sigil/advert.py`).
 pub const DESK_ADVERT_TAG: &str = "desk-advert";
 /// Domain of the signature over the advertisement and a buyer's nonce.
 pub const DESK_FRESH_TAG: &str = "desk-advert-fresh";
-/// Seconds a signature on the advertisement is good for.
-pub const DESK_ADVERT_TTL: i64 = 300;
+/// Validity of the advertisement, seconds. 299 (not the 300 of older witnesses) is the signed mark
+/// "I answer nonces" (`sigil/advert.py`, `FRESH_ADVERT_TTL`): a buyer then insists on `desk_fresh`.
+pub const DESK_ADVERT_TTL: i64 = 299;
 
 /// What the witness signs for its advertisement: `{witness, constellation, version, stamps, desk,
 /// issued, expires}` (the twin of `sigil.advert.advert_payload`).
@@ -417,6 +444,9 @@ pub struct Witness {
     /// The budget for seals verified for requests without a stamp (SPEC §5.1 step 4b), all clients
     /// together ([`STAMPLESS_RATE`], [`STAMPLESS_BURST`]).
     stampless: RateLimiter,
+    /// Each client's budget for such requests that end refused after the work was done.
+    stampless_failures: RateLimiter,
+    stampless_refused: Mutex<RefusedEvidence>,
     /// The stamp desk `/v0/info` advertises (`witnessd run --desk-config`).
     desk: Option<Json>,
     redeemed: Mutex<HashSet<String>>,
@@ -567,6 +597,9 @@ impl Witness {
             }),
             stamps: None,
             stampless: RateLimiter::new(STAMPLESS_RATE, STAMPLESS_BURST).expect("valid limit"),
+            stampless_failures: RateLimiter::new(STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST)
+                .expect("valid limit"),
+            stampless_refused: Mutex::default(),
             desk: None,
             redeemed: Mutex::new(loaded.stamps),
             store_format,
@@ -587,6 +620,12 @@ impl Witness {
     /// Replace the budget for unstamped seal requests (tests).
     pub fn with_stampless_limit(mut self, limit: RateLimiter) -> Witness {
         self.stampless = limit;
+        self
+    }
+
+    /// Replace the budget of one client's refused unstamped requests (tests).
+    pub fn with_stampless_failure_limit(mut self, limit: RateLimiter) -> Witness {
+        self.stampless_failures = limit;
         self
     }
 
@@ -683,11 +722,17 @@ impl Witness {
     /// [mirror]: in a version with a successor committee, a vote is created only with mirror
     /// acks from a quorum of the committee (SPEC §5.5).
     pub fn spend(&self, req: &Json) -> Outcome {
-        let r = self.spend_inner(req);
+        self.spend_for(req, None)
+    }
+
+    /// [`Witness::spend`] for a request from `client` (a rate-limiting daemon's key for it), which
+    /// is charged for unstamped seal requests that cost work and end refused (SPEC §5.1 step 4b).
+    pub fn spend_for(&self, req: &Json, client: Option<&str>) -> Outcome {
+        let r = self.spend_inner(req, client);
         (r, self.store.last_submitted())
     }
 
-    fn spend_inner(&self, req: &Json) -> Result<Json, Error> {
+    fn spend_inner(&self, req: &Json, client: Option<&str>) -> Result<Json, Error> {
         let Some((cid, version)) = self.state.lock().expect("state lock").active() else {
             return rejected("witness not active");
         };
@@ -700,7 +745,7 @@ impl Witness {
         let mut stamp: Option<String> = None;
         // The one request taken without a stamp (SPEC §5.1 step 4b): it carries none and would
         // newly bind on the evidence of a full-quorum seal, which `spend_body` then verifies.
-        let mut stampless = false;
+        let mut stampless: Option<String> = None; // the digest of its evidence
         if let Some(key) = &self.stamps {
             match self.redeem(key, req.get("stamp")) {
                 Some(serial) => {
@@ -717,15 +762,19 @@ impl Witness {
                         stamp = Some(serial);
                     }
                 }
-                None if matches!(req.get("stamp"), None | Some(Json::Null))
-                    && self.stampless_candidate(req, &cid, version) =>
-                {
-                    stampless = true;
+                None if matches!(req.get("stamp"), None | Some(Json::Null)) => {
+                    stampless = self.stampless_candidate(req, &cid, version, client);
+                    if stampless.is_none() {
+                        return rejected("missing or spent stamp");
+                    }
                 }
                 None => return rejected("missing or spent stamp"),
             }
         }
-        let out = self.spend_body(req, &cid, version, &mut stamp, stampless);
+        let out = self.spend_body(req, &cid, version, &mut stamp, stampless.as_deref());
+        if let (Some(_), Ok(_), Some(c)) = (&stampless, &out, client) {
+            self.stampless_failures.refund(c); // success costs the client nothing
+        }
         if let Some(serial) = stamp.filter(|_| keep_stamp_burns()) {
             self.store.submit(vec![stamp_entry(serial)]); // no new vote: the burn stands alone
         }
@@ -738,8 +787,16 @@ impl Witness {
         cid: &str,
         version: i128,
         stamp: &mut Option<String>,
-        stampless: bool,
+        evidence: Option<&str>,
     ) -> Result<Json, Error> {
+        let stampless = evidence.is_some();
+        let refuse_evidence = || {
+            // It failed a check that depends on the request and our version's charter alone.
+            if let Some(key) = evidence {
+                let mut refused = self.stampless_refused.lock().expect("evidence lock");
+                refused.insert(key.to_string());
+            }
+        };
         let (cid, version) = (cid.to_string(), version);
         let null = Json::Null;
         let sigil_v = req.get("sigil").unwrap_or(&null);
@@ -759,7 +816,10 @@ impl Witness {
             None => {
                 return match authorises(sigil_v, &auth, None, self.batch_verify)? {
                     Some(_) => rejected("lock not satisfied now"),
-                    None => rejected("malformed request or lock not satisfied"),
+                    None => {
+                        refuse_evidence();
+                        rejected("malformed request or lock not satisfied")
+                    }
                 };
             }
         };
@@ -796,6 +856,9 @@ impl Witness {
         // Without a stamp (step 4b) the seal is required whether or not the authorisation expired.
         let needs_seal = now > expires || stampless;
         let late_ok = needs_seal && self.sealed_for(req, &cid, version, sigil, gen, &tid);
+        if stampless && !late_ok {
+            refuse_evidence();
+        }
 
         // The vote is fully determined by (membership, sigil, gen, tid, now), so sign it before
         // taking the lock; it is only used (and only ever leaves) if the record logic says so.
@@ -889,17 +952,20 @@ impl Witness {
 
     /// May this unstamped request have its seal verified (`Witness._stampless_candidate`)? Cheapest
     /// checks first and no signature: the seal is shaped like a quorum of distinct members of our
-    /// version sealing exactly the request's transition, the sigil is unbound here, and only then is
-    /// one token taken from the shared budget.
-    fn stampless_candidate(&self, req: &Json, cid: &str, version: i128) -> bool {
-        let Some(seal) = req.get("seal").filter(|s| matches!(s, Json::Obj(_))) else {
-            return false;
-        };
-        let Some(sigil) = req.get("sigil").and_then(Json::as_str) else {
-            return false;
-        };
+    /// version sealing exactly the request's transition, the sigil is unbound here, the same
+    /// evidence has not failed before, and only then are tokens taken from the client's budget for
+    /// failures and the shared one. Returns the digest of the evidence.
+    fn stampless_candidate(
+        &self,
+        req: &Json,
+        cid: &str,
+        version: i128,
+        client: Option<&str>,
+    ) -> Option<String> {
+        let seal = req.get("seal").filter(|s| matches!(s, Json::Obj(_)))?;
+        let sigil = req.get("sigil").and_then(Json::as_str)?;
         if req.get("home").and_then(Json::as_str) != Some(cid) {
-            return false;
+            return None;
         }
         let registry = self.registry();
         let (Some(charter), Some(votes), Some(gen)) = (
@@ -907,24 +973,24 @@ impl Witness {
             seal.get("votes").and_then(Json::as_arr),
             seal.get("gen").and_then(Json::as_int),
         ) else {
-            return false;
+            return None;
         };
         let n = charter.witnesses.len();
         if votes.len() < quorum(n) || votes.len() > n {
-            return false;
+            return None;
         }
         let mut names = HashSet::new();
         for v in votes {
             match v.get("witness").and_then(Json::as_str) {
                 Some(pk) if charter.is_member(pk) && names.insert(pk) => {}
-                _ => return false,
+                _ => return None,
             }
         }
         if seal.get("constellation").and_then(Json::as_str) != Some(cid)
             || seal.get("version").and_then(Json::as_int) != Some(version)
             || seal.get("sigil").and_then(Json::as_str) != Some(sigil)
         {
-            return false;
+            return None;
         }
         let unbound = self
             .state
@@ -934,15 +1000,35 @@ impl Witness {
             .get(sigil)
             .is_none_or(|r| r.settled == 0 && r.tid.is_none() && gen >= r.gen);
         if !unbound {
-            return false; // no new binding to make: what we hold is free to read (STATUS)
+            return None; // no new binding to make: what we hold is free to read (STATUS)
         }
         let auth = obj(["home", "lock", "salt", "unlock", "header"]
             .map(|k| (k, req.get(k).cloned().unwrap_or(Json::Null))));
         if auth.canonical().len() > MAX_AUTH_BYTES {
-            return false;
+            return None;
         }
         let tid = auth.get("header").map(transition_id);
-        tid.as_deref() == seal.get("tid").and_then(Json::as_str) && self.stampless.admit("") == 0
+        if tid.as_deref() != seal.get("tid").and_then(Json::as_str)
+            || seal.canonical().len() > MAX_SEAL_BYTES
+        {
+            return None;
+        }
+        let key = digest("stampless-evidence", &Json::Arr(vec![auth, seal.clone()]));
+        let refused = self.stampless_refused.lock().expect("evidence lock");
+        if refused.keys.contains(&key) {
+            return None; // it failed before and always will: a hash, not a verification
+        }
+        drop(refused);
+        if client.is_some_and(|c| self.stampless_failures.admit(c) != 0) {
+            return None;
+        }
+        if self.stampless.admit("") != 0 {
+            if let Some(c) = client {
+                self.stampless_failures.refund(c); // no work is done for this client
+            }
+            return None;
+        }
+        Some(key)
     }
 
     /// Does `req.seal` show `(sigil, gen, tid)` sealed by a quorum of our own charter version

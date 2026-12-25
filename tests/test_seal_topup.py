@@ -16,13 +16,14 @@ import unittest
 
 from sigil import InvalidDossier, Network, Wallet, model
 from sigil.proofs import verify_seal
+from sigil.witness import Rejected
 from tests.adversary import Equivocator
 
 
 class World:
-    def __init__(self):
+    def __init__(self, **home):
         self.net = Network()
-        self.X = self.net.create_constellation("x", 4, byzantine={0: Equivocator})
+        self.X = self.net.create_constellation("x", 4, byzantine={0: Equivocator}, **home)
         ws = self.net.all_witnesses(self.X)
         self.byz, self.away = ws[0], ws[3]
         self.alice = Wallet("alice", self.net, self.X)
@@ -118,6 +119,60 @@ class SealTopUp(unittest.TestCase):
         self.assertEqual(w.alice.top_up_seals(), 0)
         self.assertIsNone(w.away.status(w.sigil).get("tid"))
         self.assertEqual(w.alice._thin_seals, {})
+
+
+class HomeWithACommittee(unittest.TestCase):
+    """A member of such a home creates a vote only with mirror acks (SPEC §5.1 step 4, §5.5). The top-up collects
+    them as sealing does; without them every member that missed a seal refused it."""
+
+    SUCCESSOR = {"n": 4, "dead_man": 100}
+
+    def world(self, **home):
+        return World(successor=self.SUCCESSOR, **home)
+
+    def test_top_up_collects_the_acks_the_member_needs(self):
+        w = self.world()
+        tid = w.pay()
+        self.assertEqual(w.alice.top_up_seals(), 1)
+        self.assertEqual(len(w.seal(tid)["votes"]), 4)
+        self.assertEqual(w.away.status(w.sigil)["tid"], tid)
+        w.convict(w.bob)
+        w.net.clock.advance(10_000)
+        w.bob.receive(w.alice.dossier.ancestry([tid]), [model.ref(tid, 0)])
+        self.assertEqual(w.bob.balance(w.usd), 10)
+
+    def test_the_member_itself_still_refuses_a_request_without_acks(self):
+        """Mirror before vote is the witness's gate, not the wallet's: the stored request alone gets no vote."""
+        w = self.world()
+        w.pay()
+        (req,) = w.alice._thin_seals.values()
+        self.assertNotIn("mirror", req)
+        with self.assertRaisesRegex(Rejected, "needs mirror acks"):
+            w.away.spend(req)
+        self.assertEqual(w.away.status(w.sigil)["votes"], [])
+
+    def test_without_a_quorum_of_the_committee_nothing_is_added_and_a_later_call_succeeds(self):
+        w = self.world()
+        tid = w.pay()
+        two = [m.pk for m in w.net.committee(w.X)[:2]]
+        w.net.down.update(two)
+        self.assertEqual(w.alice.top_up_seals(), 0)
+        self.assertEqual(w.away.status(w.sigil)["votes"], [])
+        w.net.down.difference_update(two)
+        self.assertEqual(w.alice.top_up_seals(), 1)
+        self.assertEqual(len(w.seal(tid)["votes"]), 4)
+
+    def test_a_stamped_member_takes_one_stamp_and_gives_one_vote(self):
+        """A refused request burns its stamp (PAID_STAMPS §16): the top-up burned one on each pass for nothing."""
+        w = self.world(stamps=True, stamp_bits=1024)
+        w.alice.buy_stamps(w.X, 6)
+        tid = w.pay()
+        left = len(w.alice.stamps[w.away.pk])
+        self.assertEqual(w.alice.top_up_seals(), 1)
+        self.assertEqual(len(w.alice.stamps[w.away.pk]), left - 1)
+        self.assertEqual(len(w.seal(tid)["votes"]), 4)
+        self.assertEqual(w.alice.top_up_seals(), 0)
+        self.assertEqual(len(w.alice.stamps[w.away.pk]), left - 1)
 
 
 class Interleavings(unittest.TestCase):

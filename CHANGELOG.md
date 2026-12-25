@@ -5,6 +5,21 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security
+- **A stamp refund cannot be redirected over plain http** (PAID_STAMPS 15.6). The payment's commitment list now also
+  holds a fresh refund key of the buyer's per order; the desk refunds such an order only on a request that key signed.
+  Additive: older desks ignore the extra entries, older buyers are refunded as before.
+- **A first stamp purchase can no longer be served a replayed advertisement with the nonce answer stripped** (PAID_STAMPS
+  15.1). A witness that answers nonces signs a validity of 299 s instead of 300; buyers then insist on the answer.
+  Behaviour change: a proxy that drops the query string of `/v0/info` now makes purchases fail.
+- **A few addresses can no longer use up the budget for stampless repairs** (SPEC §5.1 step 4b, PAID_STAMPS 17; Python and
+  Rust, no wire change). Evidence that failed verification is remembered and not verified again, and a client's refused
+  verifications are limited to 4, then one a minute. Taking the shared 4 per second up needs about 240 addresses (was 8).
+
+### Tests
+- The admission test of the per-client limit asserts the limiter's bound instead of a ratio that depended on machine speed.
+- Test ports are held on every local address (and by the end-to-end clusters), which closes a `PortConflict` seen under load.
+
 ### Fixed
 - **A released payment could be revived by a late STANDBY (SPEC §4 rule 3, §5.5).** A standby member that had not entered
   standby for the current version answered STATUS with nothing, so the wallet released the expired pledge; a late handover
@@ -15,6 +30,16 @@ All notable changes to this project are documented in this file. The format is b
   which also protects older wallets from a member that never entered. No wire or store change; an older wallet is still
   exposed to a standby member left at the previous version. A pending ADOPT or STANDBY now holds back pledge releases in
   that home until it is completed.
+- **A short seal is topped up on a home with a successor committee** (`Wallet.top_up_seals`; no wire, witness or standby change).
+  The top-up sent the stored request without mirror acks, so every member that had missed the seal refused it
+  (mirror before vote, SPEC §5.5): the missing vote was never collected while the authorisation was live, and on a stamped
+  home each attempt burned a stamp. It now collects the acks as sealing does. This was a liveness defect only: the
+  witness enforces mirror before vote, so no vote was ever created unmirrored.
+
+### Documentation
+- SPEC §4 rule 6 says why the check before signing asks witnesses and not standby members (unlike the release of rule 3):
+  it cannot lead to two seals, and refusing would freeze a coin whose lost transition nothing can complete. Pinned by
+  `AHolderWithoutItsPledge` (`tests/test_standby_expiry.py`) and the TLC probe `MC_lrot_witness_rival`.
 
 ### Added
 - **Rust verification: more of the shipped witness is proved, and the wallet proof's assumptions are checked on it** (docs/VERIFY_RUST.md §2 and §3.5; no wire or behaviour change).

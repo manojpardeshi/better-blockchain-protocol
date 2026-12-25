@@ -276,6 +276,15 @@ impl RateLimiter {
         wait
     }
 
+    /// Give back a token `admit` took for `key`, for a request that turned out not to count.
+    pub fn refund(&self, key: &str) {
+        let mut b = self.inner.lock().expect("rate limiter lock");
+        let burst = self.burst;
+        if let Some(bucket) = b.by_key.get_mut(key) {
+            bucket.tokens = burst.min(bucket.tokens + 1.0);
+        }
+    }
+
     /// How many clients are tracked.
     pub fn len(&self) -> usize {
         self.inner.lock().expect("rate limiter lock").by_key.len()

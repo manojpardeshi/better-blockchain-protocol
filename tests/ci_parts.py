@@ -70,6 +70,7 @@ PARTS = {
         "tests.integration.test_succession",
         "tests.integration.test_swap",
         "tests.integration.test_tls_interop",
+        "tests.integration.test_top_up_daemons",
         "tests.integration.test_trusted_proxy",
         "tests.integration.test_wallet_kill",
         "tests.integration.test_wire_compat",

@@ -1263,7 +1263,9 @@ class Wallet:
         of equivocation (SPEC §3.6) is no seal for a holder that knows the proof, and a member that
         missed the vote cannot bind on the authorisation once it expired (SPEC §5.1). A member that
         was only restarting is back within the authorisation's life, so the missing votes are
-        collected here, member by member, never replacing a vote already in the seal. This only
+        collected here, member by member, never replacing a vote already in the seal. For a home
+        with a successor committee the request carries fresh mirror acks, as when sealing (SPEC
+        §5.5): without them a member that missed the vote cannot create one. This only
         narrows the window: after the expiry a holder repairs a short seal with the seal itself as
         evidence of a late bind (SPEC §5.1 step 4a, ``reinforce_seals``).
         Returns the number of votes added. Best effort, bounded, memory only.
@@ -1288,6 +1290,7 @@ class Wallet:
                 continue
             have = {v["witness"] for v in seal["votes"]}
             new = []
+            acks = None   # the home's mirror acks, collected for the first member we have to send a SPEND
             for w in self.network.witnesses(req["home"]):
                 if w.pk in have or self._ledger.skip(w):
                     continue
@@ -1300,7 +1303,10 @@ class Wallet:
                         self._ledger.outcome(w, None, e)
                         continue
                 if v is None:
-                    r = dict(req)
+                    if acks is None:
+                        # A member of a home with a successor committee creates a vote only with them (SPEC §5.5).
+                        acks = mirror_acks(self.network, req)
+                    r = dict(req, mirror=acks) if acks else dict(req)
                     stamp = self._stamp_for(w)
                     if stamp is not None:
                         r["stamp"] = stamp

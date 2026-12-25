@@ -100,9 +100,15 @@ class Refunds(ChaosCase):
         self.paid_undelivered(run, "after_deliver_commit")   # delivered at the desk, the reply lost: the order is still paid
         old = {pid: copy.deepcopy(o) for pid, o in w.stamp_orders.items() if o.get("state") == "paid"}
         self.assertTrue(old)
+        keys, seeds = dict(w.keys), dict(w.seeds)            # the backup has the order's refund key too (15.6)
         self.resume_all(run)                                 # the signatures arrive: the orders are done
         self.assertTrue(all(w.stamp_orders[pid].get("state") == "done" for pid in old))
         w.stamp_orders.update(old)
+        for o in old.values():
+            pk = o["refund_key"]
+            w.keys[pk] = keys[pk]
+            if pk in seeds:
+                w.seeds[pk] = seeds[pk]
         return self.refund(run)
 
     def test_mutation_a_desk_that_refunds_a_delivered_purchase_is_caught_as_both(self):

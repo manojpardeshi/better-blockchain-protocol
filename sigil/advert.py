@@ -19,8 +19,14 @@ domain ``desk-advert``, over ``{witness, constellation, version, stamps, desk, i
 **Challenge.** A buyer may ask ``GET /v0/info?nonce=<64 hex>``; the reply then also carries
 ``desk_fresh = {nonce, sig}``, the witness's signature (domain ``desk-advert-fresh``) over the very same object
 plus ``nonce``. A captured reply cannot answer a nonce it has not seen, which closes the replay window for a
-buyer that knows the witness answers (it remembers that) or insists (``--require-fresh-desk``). ``desk_auth``
-is unchanged, so older buyers, who check its keys exactly, are unaffected.
+buyer that knows the witness answers, or insists (``--require-fresh-desk``). ``desk_auth`` keeps its keys, so older
+buyers, who check them exactly, are unaffected.
+
+**The mark.** A witness that answers nonces says so inside what it signs: its advertisement is valid for exactly
+``FRESH_ADVERT_TTL`` (299 s) instead of the ``ADVERT_TTL`` (300 s) of the witnesses from before. A buyer that sees
+a marked advertisement refuses a reply without ``desk_fresh`` (``declares_fresh``), even from a witness it has never
+met; the mark cannot be removed without breaking the signature, and an older buyer only sees a validity one second
+shorter.
 
 The Rust witness signs the same bytes (``witness.rs``, ``info``); ``tests/vectors.json`` pins them.
 """
@@ -32,6 +38,7 @@ from .crypto import KeyPair, verify
 ADVERT_TAG = "desk-advert"
 ADVERT_TTL = 300        # seconds a witness's signature on its advertisement is good for
 MAX_TTL = 3600          # the longest validity a buyer accepts, whatever the witness signed
+FRESH_ADVERT_TTL = 299  # the validity a witness signs if it answers nonces: the mark (module docstring)
 FRESH_TAG = "desk-advert-fresh"
 NONCE = re.compile(r"[0-9a-f]{64}")
 SKEW = 120              # how far in the future an ``issued`` may be (clock difference)
@@ -48,6 +55,12 @@ def sign_advert(kp: KeyPair, constellation, version, stamps, desk: dict, now: in
     issued, expires = int(now), int(now) + ttl
     sig = kp.sign(ADVERT_TAG, advert_payload(kp.pk, constellation, version, stamps, desk, issued, expires))
     return {"issued": issued, "expires": expires, "sig": sig}
+
+
+def declares_fresh(auth) -> bool:
+    """Does this ``desk_auth`` carry the mark of a witness that answers nonces? (The caller verifies the signature.)"""
+    return (isinstance(auth, dict) and _is_int(auth.get("issued")) and _is_int(auth.get("expires"))
+            and auth["expires"] - auth["issued"] == FRESH_ADVERT_TTL)
 
 
 def sign_fresh(kp: KeyPair, constellation, version, stamps, desk: dict, auth: dict, nonce: str) -> dict:

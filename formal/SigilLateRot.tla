@@ -229,6 +229,15 @@ NoLateRotation    == "late_rot" \notin ev
 NoLateStandby     == "late_standby" \notin ev
 NoLateRevived     == "late_revived" \notin ev
 NoLateMirror      == "late_mirror" \notin ev
+\* A successor holds both of two transitions of s, one of which only a standby member ever held in
+\* version 0 (every honest member of version 0 voted the other, which is sealed): what a holder that
+\* lost its pledge produces (SPEC 4 rule 6 asks members only). Inv and OneSealAcrossVersions hold there.
+NoRivalOverStandbyOnly ==
+    ~\E s \in Sigils, t \in Tids, u \in Tids :
+        /\ t # u
+        /\ \A w \in Members[0] \cap Honest : HV(0, w, s, MCGenOf(u, s), u)
+        /\ \E m \in Committee[0] \cap Honest : <<MCGenOf(t, s), t>> \in mir[0][m][s]
+        /\ \E w \in Honest : act[w] /\ kv[w] = 1 /\ bnd[w][s] = Contested
 NoExpiredSuccessorVote == "expired_successor_vote" \notin ev
 \* a release in version 0, then version 1 runs (without the released transition having been revived)
 NoReleaseThenNewVersion ==
