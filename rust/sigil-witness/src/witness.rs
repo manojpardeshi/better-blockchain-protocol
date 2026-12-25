@@ -351,8 +351,9 @@ pub const STAMPLESS_BURST: u32 = 32;
 pub const DESK_ADVERT_TAG: &str = "desk-advert";
 /// Domain of the signature over the advertisement and a buyer's nonce.
 pub const DESK_FRESH_TAG: &str = "desk-advert-fresh";
-/// Seconds a signature on the advertisement is good for.
-pub const DESK_ADVERT_TTL: i64 = 300;
+/// Validity of the advertisement, seconds. 299 (not the 300 of older witnesses) is the signed mark
+/// "I answer nonces" (`sigil/advert.py`, `FRESH_ADVERT_TTL`): a buyer then insists on `desk_fresh`.
+pub const DESK_ADVERT_TTL: i64 = 299;
 
 /// What the witness signs for its advertisement: `{witness, constellation, version, stamps, desk,
 /// issued, expires}` (the twin of `sigil.advert.advert_payload`).

@@ -1105,15 +1105,20 @@ on the rule above, because the only unsigned adverts it ever takes are ones no n
 **What a replay can still do, and the challenge.** An attacker who captured an advertisement can show it for at most
 300 s. It matters only if the desk changed in that time (a stolen desk key rotated), and then a payment can go to the old
 desk. `GET /v0/info?nonce=N` now has the witness sign the buyer's nonce with the advertisement (`desk_fresh`, WIRE.md);
-a buyer about to pay sends one. It could not be made mandatory: an older witness does not answer, and an attacker who
-strips the answer looks exactly like one. So the wallet remembers which witnesses have answered and refuses silence from
-them (`--allow-stale-desk` overrides after a rollback), and `--require-fresh-desk` refuses silence from anyone. **Residual:**
-a buyer's first purchase from a witness, without that flag and over plain http, can still be served a replay inside the
-window. Shortening the 300 s was rejected: it is also the clock difference a buyer tolerates.
+a buyer about to pay sends one. An older witness does not answer, and an attacker who strips the answer would look
+exactly like one, so the witness says that it answers **inside what it signs**: its validity is 299 s instead of 300
+(`FRESH_ADVERT_TTL`; `desk_auth` keeps its three keys, so older buyers, who check them exactly, see only a second less).
+A buyer refuses silence from a witness that says so (also on a first purchase, and on a resumed run that still has a
+quote to pay), or that has answered before (`--allow-stale-desk` overrides after a rollback), and from anyone with
+`--require-fresh-desk`. The mark cannot be stripped or added without breaking the signature. **Residual:** an
+advertisement captured before the witness was upgraded is still accepted for its 300 s, and a witness from before the
+mark is bought from on its signature alone. A proxy in front of a witness that drops the query string now makes
+purchases fail until it is fixed. A second signature field in `desk_auth` was rejected (older buyers refuse an unknown
+key), as was a new top-level key (it can simply be removed).
 
 **What it does not do.** The witness's own key signs, so a dishonest operator can advertise a dishonest desk (T5: in
 scope trust). The quote does not bind the blinded values: an on-path attacker on plain http *between buyer and desk*
-can still front-run a purchase (use https). The chaos harness and any tool that reads `/v0/info` are unaffected:
+can front-run a purchase of a buyer from before 15.5 (use https). The chaos harness and any tool that reads `/v0/info` are unaffected:
 `desk_auth` is a new key.
 
 Tests: `tests/test_desk_advert.py` (a man in the middle proxy that rewrites `/v0/info`: swapped desk, swapped stamp key,
@@ -1143,7 +1148,7 @@ constellation the desk trusts). The state machine gains `refunding` and `refunde
   `delivered` never refunds. In `paid` no signature has left the desk (it commits `delivered` before it replies, and a
   crash after signing, `after_sign`, discards the signatures), so the payer holds nothing yet to double-claim with.
 * **Who may ask.** The requester must present the `blinded` list the purchase is bound to (a bearer fact of the buyer; an
-  attacker on plain http could read it: use https, as for everything else the desk says). The first address bound is the
+  attacker on plain http can read it, which is why the payment also commits to a refund key, section 15.6). The first address bound is the
   only one the refund ever goes to; the same request repeated returns the same payment, another address is `conflict`.
 * **Crash safety.** The refund is an ordinary payment of the desk wallet, written ahead: its record (in
   `wallet.stamp_orders["refund:<purchase_id>"]`, so it commits with the wallet's pledge) is saved before any witness sees
@@ -1198,8 +1203,9 @@ a payment sealed after `expires` is reported as such and left to the reader.
 * Delete a purchase row (retention: delivered rows after 30 days, refunded rows after 30 days) and then say "unknown
   purchase": a buyer that comes back after the retention without stamps or refund loses the money. The buyer cannot
   prove it was owed.
-* Refund to its own address if asked the first time with the wrong address: the address is the payer's choice, signed by
-  nothing; whoever learns `purchase_id` and the blinded list first (a path attacker on plain http) can name the address.
+* Refund to its own address if asked the first time with the wrong address: the address is the payer's choice. It is
+  signed by the key the payment commits to (15.6), so only the payer can name it; a payment from a buyer before that
+  commitment is still refunded to whatever address whoever knows `purchase_id` and the blinded list names first.
 * A payment to a quote the desk has forgotten (unpaid quotes are forgotten after 24 h; the key goes with the row) is lost.
 * A desk that is down for longer than the buyer's patience, then restarts: it recovers every purchase and every bound
   refund from its files (sections 5 and 9.1).
@@ -1229,10 +1235,49 @@ from loopback; `--allow-unsigned-desk` removes that and prints a warning each ti
 change: a buyer from before signed adverts believes any advertisement on plain http (upgrade it, or use https), and a
 buyer from before the memo is front-runnable as above. **Residual for every buyer:** the desk's own URL may be plain
 `http://` (the desk needs `--insecure-http` to listen that way off loopback). Then someone on the path can read the
-purchase and, on a refund request, put their own address in place of the payer's (nothing signs it, and the first address
-bound wins), or take a starter allowance by swapping the blinded values. Serve desks over https. Over https the desk and buyer channel is authentic and the attack needs
+purchase (and, by replaying it first, make the desk deliver, which gives them nothing usable and the payer the same
+signatures on repeating it), or take a starter allowance by swapping the blinded values (15.6). A refund cannot be
+redirected (15.6). https still protects privacy and availability. Over https the desk and buyer channel is authentic and the attack needs
 the wire. Tests: `tests/test_desk_commit.py` (every variant of the attacker's request is refused, the buyer's goes
 through; mutant `commit1`).
+
+### 15.6 The payment commits to a refund key
+
+**The gap.** A refund request named its address and nothing signed it; the first address bound wins. Someone on a
+plain-http path could rewrite the payer's request, or send their own first, and be paid the refund.
+
+**What the payment already commits to.** The memo seals a list of digests, one per order (15.5). Two things could be
+added to it: the refund *address*, or a refund *key*. The address would have to be chosen before paying, and could
+then not be changed, although the desk may refuse its home (`--change-home`, 15.2). So the buyer commits to a fresh
+key per order and chooses the address when it asks for the refund, signing `{desk, purchase_id, blinded digest,
+address}` with that key (WIRE.md "Payment commits to the refund key"). The key is kept in the wallet's key file and
+dropped when the order is finished.
+
+**Desk.** It reads the commitment from the sealed memo (of the payment it holds; for a late payment, of the payment
+shown, before taking it; the transaction ID is the hash of the body, so the memo cannot be edited out). No new state
+and no database change: an older desk rolled back onto the same database simply does not check.
+
+| Buyer | Desk | Refund |
+|---|---|---|
+| new | new | only on the committed key's signature |
+| new | older | as before (the desk ignores the extra list entries and the two new request fields) |
+| older, memo with blinded digests only | new | as before: unsigned (the attack above remains for this payment) |
+| older, no memo | new | as before |
+
+**Replay.** A captured signed request only returns the same payment to the same address (the address is bound once);
+with any other address it needs a new signature. It names the desk and the purchase, so it is good for no other.
+
+**A forged answer** can still mislead the buyer (plain http): a 400 makes it forget the address it recorded, although
+the desk may have bound it. The buyer now keeps such addresses (`refund_earlier`) and asks for them again when the
+desk says it is refunding to another one.
+
+**Starter allowance: not fixable this way.** It is free and tied to the client's network address, which whoever is on
+the path controls: they can put their own blinded values in the request, whatever it is signed with, because the desk
+knows no key of the buyer's. They gain at most `starter.count` stamps per window and no money, and the buyer notices
+(its signatures do not verify). Use https, or `--starter-count 0`.
+
+Tests: `tests/redteam/test_desk_refund_auth.py` (rewritten address, a thief's request first, a late payment shown by a
+thief, swapped blinded values, replays, another order's signature, old buyers, a forged 400).
 
 ## 16. Stamps spent while a wallet recovers pending payments
 

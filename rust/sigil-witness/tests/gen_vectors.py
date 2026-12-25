@@ -1746,6 +1746,7 @@ def evidence_script():
 
 
 def main():
+    from sigil.advert import FRESH_ADVERT_TTL
     vectors = {
         "canonical": canonical_cases(), "keys": key_cases(), "model": model_cases(), "locks": lock_cases(),
         "proofs": proof_cases(), "witness": witness_script(), "rotation": rotation_script(), "rotation_top": rotation_top_scripts(),
@@ -1759,6 +1760,7 @@ def main():
     vectors["evidence"] = evidence_script()
     vectors["ed25519_edge"] = ed25519_edge_cases()
     vectors["desk_advert"] = desk_advert_cases()
+    vectors["desk_advert_ttl"] = FRESH_ADVERT_TTL   # the signed "I answer nonces" mark
     json.dump(vectors, sys.stdout, sort_keys=True, indent=None, separators=(",", ":"))
     sys.stdout.write("\n")
 

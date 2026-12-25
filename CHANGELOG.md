@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Security
+- **A stamp refund cannot be redirected over plain http** (PAID_STAMPS 15.6). The payment's commitment list now also
+  holds a fresh refund key of the buyer's per order; the desk refunds such an order only on a request that key signed.
+  Additive: older desks ignore the extra entries, older buyers are refunded as before.
+- **A first stamp purchase can no longer be served a replayed advertisement with the nonce answer stripped** (PAID_STAMPS
+  15.1). A witness that answers nonces signs a validity of 299 s instead of 300; buyers then insist on the answer.
+  Behaviour change: a proxy that drops the query string of `/v0/info` now makes purchases fail.
+
 ### Added
 - **Rust verification: more of the shipped witness is proved, and the wallet proof's assumptions are checked on it** (docs/VERIFY_RUST.md §2 and §3.5; no wire or behaviour change).
   Pure functions extracted from `witness.rs` and `locks.rs` (`seal_names`, `release_outcome`, `lone_choice`, `select_evidence`, `status_reported`,

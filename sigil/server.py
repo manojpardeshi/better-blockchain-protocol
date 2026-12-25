@@ -34,7 +34,8 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .advert import ADVERT_TTL, NONCE, check_advert, check_fresh, sign_advert, sign_fresh
+from .advert import (FRESH_ADVERT_TTL, NONCE, check_advert, check_fresh, declares_fresh, sign_advert,
+                     sign_fresh)
 from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quorum, serves_evidence,
                       successor_clause)
 from .crypto import verify
@@ -433,7 +434,7 @@ class WitnessServer:
         # The advertisement is signed afresh on every call (docs/WIRE.md "Stamp desk", sigil/advert.py).
         # (the normalised form a client reads: ``_desk_advert``).
         desk = _desk_advert(self.desk)
-        auth = (sign_advert(w.kp, w.cid, w.version, stamps, desk, int(w.clock()), ADVERT_TTL)
+        auth = (sign_advert(w.kp, w.cid, w.version, stamps, desk, int(w.clock()), FRESH_ADVERT_TTL)
                 if desk is not None else None)
         out = {"pk": w.pk, "constellation": w.cid, "version": w.version, "frozen": w.frozen,
                "stamps": stamps, "features": FEATURES, "desk": self.desk, "desk_auth": auth}
@@ -873,6 +874,10 @@ class RemoteWitness:
                 return why
         self._take_info(info)
         return "unanswered" if fresh is None else None
+
+    def declares_fresh(self) -> bool:
+        """Does the advertisement held say its witness answers nonces (``sigil.advert``)?"""
+        return self.desk_auth is not None and declares_fresh(self.desk_auth)
 
     def refresh_desk(self) -> None:
         """Ask ``/v0/info`` afresh for the desk advertisement and its signature (a client kept for a

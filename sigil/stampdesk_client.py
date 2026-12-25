@@ -148,27 +148,34 @@ class Buyer:
         current, so nothing new may be paid on it, or ``None``.
 
         An answer that does not verify is never excused. No answer (an older witness, a stripped or a replayed
-        reply, an unreachable endpoint) matters only for a witness that has answered before, unless the operator
-        allows it (``allow_stale_desk``), or for every witness with ``require_fresh_desk``."""
+        reply, an unreachable endpoint) matters for a witness whose signed advertisement says it answers
+        (``sigil.advert.declares_fresh``) or that has answered before, unless the operator allows it
+        (``allow_stale_desk``), and for every witness with ``require_fresh_desk``."""
         challenge = getattr(witness, "challenge_desk", None)
         if challenge is None:
             return None   # an in-process witness object: no network between us
-        must = self.require_fresh_desk or (witness.pk in self.w.desk_fresh_seen and not self.allow_stale_desk)
+        declared = witness.declares_fresh()      # the advertisement first read ...
+
+        def must_answer() -> bool:
+            if self.require_fresh_desk:
+                return True
+            known = declared or witness.declares_fresh() or witness.pk in self.w.desk_fresh_seen  # ... or now held
+            return known and not self.allow_stale_desk
         unconfirmed = ("cannot confirm the desk advertisement is current: {}; nothing new was paid "
                        "(--allow-stale-desk accepts the witness's 300 s signature alone)")
         if witness.desk_auth is None:
-            return unconfirmed.format("it is unsigned") if must else None
+            return unconfirmed.format("it is unsigned") if must_answer() else None
         try:
             why = challenge()
         except Unreachable as e:
-            return unconfirmed.format(e) if must else None
+            return unconfirmed.format(e) if must_answer() else None
         if why is None:
             if witness.pk not in self.w.desk_fresh_seen:
                 self.w.desk_fresh_seen.add(witness.pk)
                 self.save()
             return None
         if why == "unanswered":
-            return unconfirmed.format("the witness did not sign our nonce") if must else None
+            return unconfirmed.format("the witness did not sign our nonce") if must_answer() else None
         return why
 
     def _check_desk(self, witness, client: DeskClient) -> dict:
@@ -756,7 +763,10 @@ def buy_stamps(wallet, save, cid: str, count: int, *, max_price: int | None = No
     b = Buyer(wallet, save, max_price=max_price, change_home=change_home, exact=exact, timeout=timeout,
               allow_unsigned_desk=allow_unsigned_desk, require_fresh_desk=require_fresh_desk,
               allow_stale_desk=allow_stale_desk)
-    _open_desks(b, wallet, cid, timeout, challenge=not resume_only)
+    # A resumed run pays quotes it left unpaid, so it confirms the advertisement too; paid orders only need delivery.
+    unpaid = any(o.get("quote") is not None and o.get("payment_tid") is None and o.get("state") != "done"
+                 for o in wallet.stamp_orders.values())
+    _open_desks(b, wallet, cid, timeout, challenge=not resume_only or unpaid)
     got = b.starter(count) if starter else b.run(count, resume_only=resume_only, top_up=top_up)
     return {"stamps": {pk: len(v) for pk, v in wallet.stamps.items() if v}, "bought": got, "spent": b.spent,
             "payments": b.payments, "orders": b.orders, "errors": b.errors, "skipped": b.skipped}
