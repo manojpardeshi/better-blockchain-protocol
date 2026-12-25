@@ -792,14 +792,8 @@ class BondsMode(Mode):
             p.faults.clear()
             p.faults.partition = None
 
-    def settle(self, deadline: float) -> None:
-        """Liveness: an equivocation an honest wallet observed is claimed once the faults stopped."""
-        for v in self.victims:     # one more look: every proof the honest wallets can gather now
-            self._victim_gossip(v, scan=10)
-        if not self.proof_seen:
-            return
-        end = max(deadline, time.monotonic()) + 240
-        tries = 0
+    def _claim_until(self, end: float, warp_limit: int) -> int:
+        tries, spent = 0, set()
         while time.monotonic() < end and not self.receipts:
             tries += 1
             for i in self.auditors:
@@ -809,12 +803,34 @@ class BondsMode(Mode):
             what = self._claim_once(cl, kill=None, timeout=200)
             self.count("settle-claim-step:" + what.split(":")[0])
             if what == "blocked":
-                if not self._warp(MAX_SETTLE_WARPS):
+                if not self._warp(warp_limit):
                     time.sleep(2.0)
             elif what == "spent":
-                break
+                # Spent to this claimer's eyes. The claim that spent it may be another claimer's, sealed and not
+                # finalised (killed in between): only that wallet can finish it, so every claimer gets its turn.
+                spent.add(tries % len(self.claimers))
+                if len(spent) == len(self.claimers):
+                    break
+                time.sleep(1.0)
             elif what not in ("claimed", "recovered"):
                 time.sleep(1.0)
+        return tries
+
+    def settle(self, deadline: float) -> None:
+        """Liveness: an equivocation an honest wallet observed is claimed once the faults stopped."""
+        for v in self.victims:     # one more look: every proof the honest wallets can gather now
+            self._victim_gossip(v, scan=10)
+        if not self.proof_seen:
+            return
+        end = max(deadline, time.monotonic()) + 240
+        tries = self._claim_until(end, MAX_SETTLE_WARPS)
+        if not self.receipts:
+            # The second window (gaveup.py): a claim made in it was the harness giving up, one still missing is
+            # ``bond-unclaimed`` as before.
+            began = time.monotonic()
+            more = self._claim_until(began + self.run.extra_time(), MAX_SETTLE_WARPS + 5)
+            if self.receipts:
+                self.run.gave_up("bond-unclaimed", began, tries=tries, extra_tries=more, warps=self.warps)
         # Once a claim is done, confirm the others are refused (never paid twice).
         if self.receipts:
             self._claim_once(self.claimers[0], kill=None)

@@ -68,6 +68,15 @@ All notable changes to this project are documented in this file. The format is b
   `test_undelivered_class` (the residual mechanism and its classifier).
 
 ### Changed
+- **Chaos harness: a settle step that runs out of the harness's own time says so.** Each step of the settle phase gets a second,
+  patient window (`tests/integration/chaos/gaveup.py`). What only that window finishes is `harness:settle-gave-up` with the class it
+  would have been (counted, printed; it fails the run unless the machine was loaded); what is still wrong fails as before. A short
+  budget produces `STAMPS-paid-order-lost` with `STAMPS-desk-income-mismatch`, and `pledge-unsettled`, on demand. A soak of 150
+  idle-ish and 40 loaded runs showed none of these classes; its one failure was the `--bonds` report below. No product code
+  changed (docs/VERIFICATION.md §4g).
+- **Chaos harness: two false reports fixed.** `--bonds` stopped settling at the first claimer that saw the bond spent, although another
+  claimer held the sealed, unfinished claim (`bond-unclaimed`, seed 29 of the soak); `op_mallory` crashed with `IndexError` when no
+  member answered. Still not explained: the original S6 hit, the seed-3 `final-payment-failed`, the older `STAMPS-paid-order-lost`.
 - **CI: the `integration` job is a matrix of three parallel parts** (`chaos-core`, `chaos-rest`, `e2e`). The suite had grown past the
   job's 50-minute limit (about 54 minutes on one runner). Each part has its own timeout at about twice its expected time, and the
   modules of each part are listed in `tests/ci_parts.py`; `tests/test_ci_parts.py` fails if a `tests/integration` module is in no part or

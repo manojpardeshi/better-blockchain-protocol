@@ -1578,6 +1578,69 @@ the repair runs and succeeds in the schedules the harness makes (9 late binds in
 not show: that the rate fell to zero (0 in 123 only bounds the rate below 2.4% at 95%); the old class showed in 2.7% of plain runs, so 123 runs would
 have shown it with probability about 97%.
 
+### 4g. The unexplained chaos entries re-examined: what the harness's own clock and loop can report
+
+The entries: `STAMPS-paid-order-lost` (3) with `STAMPS-desk-income-mismatch` (2) at `--stamps` seed 10 (load average about 22)
+and an older `STAMPS-paid-order-lost`; `pledge-unsettled` (8) at plain seed 11 (337 s run); one `bond-unclaimed`; one
+`final-payment-failed` at plain seed 3; the original S6 hit. A seed does not fix the schedule, so none can be replayed. What was
+done instead: list every place where the harness stops waiting, force each one, and soak with a run directory kept on failure.
+No product code changed: nothing found here is a product defect.
+
+**Where the harness gave up.** Each liveness class of the settle phase meant "not done when the harness looked": the pledge and
+delivery passes stop at `liveness_bound` (150 s), the final payments 30 s later, the stamp resumes after `max(deadline, now) + 60 s`
+and five rounds, the claim after 240 s; all with the fault phase's 1.5 s client timeout.
+
+| Class | Forced how | Result |
+|---|---|---|
+| `STAMPS-paid-order-lost` + `STAMPS-desk-income-mismatch` | the first resume round given no time (client timeouts 0.02 s and 0.3 s), `--stamps` seeds 10 and 8, the second window switched off | both classes together (11 lost + 7 mismatches, 8 + 6): the mismatch is the same event, an order with a recorded payment that its desk has not been shown |
+| the same, second window on | the same runs | 0 violations; 12 `harness:settle-gave-up`, `settle-left` 0 |
+| `pledge-unsettled` | `--set liveness_bound=0.5` | plain seed 3 ended `pledge-unsettled` + `S3-value-not-accounted` with every member unbound past the expiry margin and no recovery attempt: one more pass frees it. With the second window: `harness:settle-gave-up` |
+| `bond-unclaimed` | found by the soak (`--bonds` seed 29, run kept) | a harness defect that needs no load: below |
+
+**`bond-unclaimed`: the settle loop stopped at the first "bond already spent".** A claimer is killed after the bond's home bound its
+claim and before it finalised; its wallet keeps the claim as pending, and only that wallet can finish it (`recover-payment`). The
+settle loop asked the three claimers in turn but stopped at the first that answered "bond already spent". In the kept run the
+auditors had signed claim `8edcbb85` twice (k = 2), claimer `cl-2` held it pending with its pledge, and the loop asked `cl-1`.
+Fixed: the loop asks every claimer before it stops. `test_chaos.BondsMode.test_a_claim_sealed_by_a_killed_claimer_is_recovered_at_the_settle`
+builds that state on a real cluster; with the old `break` it fails with `bond already spent` and two settle steps. Whether the earlier
+single `bond-unclaimed` was this state cannot be known (its run was not kept).
+
+**The second window (`tests/integration/chaos/gaveup.py`).** After its normal time each settle step gets one more, patient window
+(client timeout 10 s, `settle_extra` = 60 s times the load factor of up to four, at least ten passes or attempts; for claims five more
+warps). Still wrong after it: the same class as before, a failure, now with the passes made and the
+load. Done in it: `harness:settle-gave-up` with the class it would have been, counted in the summary and printed. It is excused from the
+exit status only when the load average per CPU was at least 1.5; on an idle machine it fails the run, so a product that has become
+slow is not hidden. Safety invariants are untouched. What it cannot tell apart: a product slowness that only shows under load from a
+slow machine. Self-tests: `test_settle_gave_up` (fake wallets, fixed pass counts).
+
+Also fixed: `op_mallory` crashed (`IndexError`, reported as an anomaly) when no member of the home answered.
+
+**Soak** (one 4-core machine shared with other work, so "idle" was not idle: load average 5 to 30). It ran on the product code of
+`5536ece`, with a second window of `liveness_bound` times the load factor, later shortened to `settle_extra`; no run entered it:
+
+| Mode | Runs | Failures | `harness:settle-gave-up` |
+|---|---|---|---|
+| plain (seeds 1 to 52, 3 and 11 four more times each) | 60 | 0 | 0 |
+| `--stamps` (1 to 30) | 30 | 0 | 0 |
+| `--bonds` (1 to 30, before the claimer fix) | 30 | 1 `bond-unclaimed` (seed 29, above) | 0 |
+| `--bonds` (29 and 1 to 29, after it) | 30 | 0 | 0 |
+| plain under load (CPU burners, four runs at once, load average 18 to 70) | 20 | 0 | 0 |
+| `--stamps` under the same load | 20 | 0 | 0 |
+
+After the shorter window and the merge of the stamps and late-bind changes that followed: seeds 10, 8 and 29 plain, `--stamps` and
+`--bonds`, 9 runs, no failure. The only other liveness entries were `known:swap-unfinishable`. No `S`-class violation or `uncertain` entry in any of them. Before the
+change, about 30 more runs at load average 50 to 80 (plain, `--stamps`, `--bonds`) also showed none of the classes: load alone did not
+reproduce them on this machine; only a shortened budget did.
+
+**What is explained and what is not.** The `--stamps` seed 10 entries and the seed 11 `pledge-unsettled` fit the harness giving up
+(the first says so in its own detail: 210 s, 4 orders left, load 22), and both are produced on demand by a short budget; the original
+run directories are gone, so that each was this and not a stuck state is **inferred**. The older `STAMPS-paid-order-lost`: unexplained
+(the dead-desk cause above and this one both give its signature). `final-payment-failed` at seed 3: **not reproduced**; its error was not
+kept; a second window now separates a slow case from a refusal. The original S6 hit: **not reproduced, cause not found**; no timeout
+of the harness can produce it (it compares the order of events, not their timing).
+
+---
+
 ## 5. What is **not** verified (the honest gaps)
 
 The results above concern the **witness protocol and its abstract model** under
