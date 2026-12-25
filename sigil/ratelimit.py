@@ -166,6 +166,13 @@ class RateLimiter:
                 self._buckets.popitem(last=False)
             return wait
 
+    def refund(self, key: str) -> None:
+        """Give back a token ``admit`` took for ``key``, for a request that turned out not to count."""
+        with self._lock:
+            if key in self._buckets:
+                tokens, last = self._buckets[key]
+                self._buckets[key] = (min(self.burst, tokens + 1.0), last)
+
     def __len__(self) -> int:
         return len(self._buckets)
 
