@@ -451,6 +451,10 @@ class Standby:
             raise TypeError("unhashable sigil")
         if gen is not None and not (_is_int(gen) and 0 <= gen < MAX_GEN_VALUE):
             raise TypeError("gen must be an integer below 2**62")
+        # As ``Witness.status``: before STANDBY we know nothing yet, and "no binding" from us would read as
+        # an answer about the version (SPEC §4 rule 3); the handover may still bring one.
+        if self.cid is None:
+            raise Rejected("not standing by")
         out = {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ()))}
         if gen is not None:
             wanted = [(g, t) for g, t in sorted(self._by_sigil.get(sigil, ())) if g == gen]
@@ -476,6 +480,11 @@ class Standby:
     def settled_records(self) -> dict:
         """SETTLED (SPEC §5.7): a standby member only knows its version's checkpoint."""
         return {"settled": [], "checkpointed": [list(e) for e in self.checkpoint]}
+
+    def membership(self) -> tuple[str | None, int | None]:
+        """The charter version we stand by for, ``(cid, version)``; ``(None, None)`` before STANDBY.
+        See ``Witness.membership``."""
+        return self.cid, self.version
 
     def retired(self) -> bool:
         """Has this standby member signed a successor (and so fenced)? See ``Witness.retired``."""

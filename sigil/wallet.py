@@ -567,6 +567,18 @@ class Wallet:
         except (Rejected, OSError):
             return None
 
+    @staticmethod
+    def _serves(w, home: str, version: int) -> bool:
+        """Does member ``w`` say it is a member of, or stands by for, exactly ``(home, version)``? False if it
+        cannot say; a stub that has no such question is not asked."""
+        ask = getattr(w, "membership", None)
+        if ask is None:
+            return True
+        try:
+            return ask() == (home, version)
+        except (Rejected, OSError):
+            return False
+
     def _status(self, w, sigil: str, gen: int | None = None) -> dict | None:
         """STATUS of ``sigil`` from ``w`` (None if it could not be asked); its votes are noted.
         With ``gen`` the reply also carries the evidence at that generation (SPEC §5.3)."""
@@ -1504,7 +1516,9 @@ class Wallet:
         skew (``now > expires + max_skew``), so no delayed request can still
         newly bind the sigil; and every member of the home answered and
         none holds a binding or vote for it, nor (with a successor committee)
-        does any standby member hold it in its mirror log.
+        does any standby member hold it in its mirror log. Each of them must also
+        say that it serves the home's current version (asked before its STATUS): one
+        that has not adopted or entered standby yet may still be handed the binding.
 
         "Every member" means one answer from each distinct key of the home's
         *current* charter: an entry for a retired key, or a second entry for one
@@ -1546,7 +1560,9 @@ class Wallet:
                 return False
         for ws in members.values():
             for w in ws:  # every entry claiming the key must answer, and none may hold it
-                st = None if w.pk in self.network.down else self._status(w, sigil)
+                if w.pk in self.network.down or not self._serves(w, home, charter["version"]):
+                    return False  # unreachable, or not (yet) a member of this version: ADOPT may still hand it the binding
+                st = self._status(w, sigil)
                 if st is None:
                     return False  # unreachable: it might hold a vote
                 if st["tid"] == CONTESTED:
@@ -1562,7 +1578,9 @@ class Wallet:
             committee_members = {m.pk: m for m in self.network.committee(home)}
             for pk in committee["committee"]:
                 m = committee_members.get(pk)
-                st = self._status(m, sigil, gen) if m is not None else None
+                if m is None or not self._serves(m, home, charter["version"]):
+                    return False  # a late STANDBY may still hand it the binding (SPEC §5.5)
+                st = self._status(m, sigil, gen)
                 if st is None:
                     return False  # unreachable: it might hold the binding
                 if [gen, tid] in st["bindings"]:
