@@ -12,6 +12,13 @@ All notable changes to this project are documented in this file. The format is b
 - **A first stamp purchase can no longer be served a replayed advertisement with the nonce answer stripped** (PAID_STAMPS
   15.1). A witness that answers nonces signs a validity of 299 s instead of 300; buyers then insist on the answer.
   Behaviour change: a proxy that drops the query string of `/v0/info` now makes purchases fail.
+- **A few addresses can no longer use up the budget for stampless repairs** (SPEC §5.1 step 4b, PAID_STAMPS 17; Python and
+  Rust, no wire change). Evidence that failed verification is remembered and not verified again, and a client's refused
+  verifications are limited to 4, then one a minute. Taking the shared 4 per second up needs about 240 addresses (was 8).
+
+### Tests
+- The admission test of the per-client limit asserts the limiter's bound instead of a ratio that depended on machine speed.
+- Test ports are held on every local address (and by the end-to-end clusters), which closes a `PortConflict` seen under load.
 
 ### Added
 - **Rust verification: more of the shipped witness is proved, and the wallet proof's assumptions are checked on it** (docs/VERIFY_RUST.md §2 and §3.5; no wire or behaviour change).
