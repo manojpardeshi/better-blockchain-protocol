@@ -74,8 +74,8 @@ fn apply(world: &World, w: &Witness, act: Act, held: &mut Held) {
         }
     }
     // The binding itself, whether or not a vote left.
-    for si in 0..world.sigils.len() {
-        if let Some(r) = w.record(&world.sigils[si].sigil) {
+    for (si, s) in world.sigils.iter().enumerate() {
+        if let Some(r) = w.record(&s.sigil) {
             if let Some(t) = r.tid {
                 held.insert((si, r.gen, t));
             }
