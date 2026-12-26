@@ -20,11 +20,12 @@ from dataclasses import asdict, dataclass, field
 
 from .charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, checkpoint_hash, quorum, sign_charter,
                       valid_checkpoint_set)
-from .crypto import KeyPair
+from .crypto import KeyPair, verify
 from .encoding import canonical, digest
-from .locks import evaluate
-from .model import heartbeat_payload, sigil_of, transition_id, vote_payload
-from .proofs import acked_by, parse_settlement, proves_dead, unverifiable_death, verify_seal, verify_settlement, verify_vote
+from .locks import evaluate, keys_in, unlock_message
+from .model import heartbeat_payload, release_payload, sigil_of, transition_id, vote_payload
+from .proofs import (RELEASE_WITNESS, acked_by, parse_settlement, proves_dead, release_cert_key, unverifiable_death,
+                     verify_seal, verify_settlement, verify_vote)
 from .ratelimit import RateLimiter
 from .stamps import StampMint
 from .store import WitnessStore, charter_entries, restore_charters
@@ -32,6 +33,10 @@ from .store import WitnessStore, charter_entries, restore_charters
 
 class Rejected(Exception):
     """The witness declined to vote."""
+
+
+class Unsupported(Rejected):
+    """The daemon does not know the call: it is older than this client (never raised by a witness itself)."""
 
 
 class Conflict(Rejected):
@@ -50,6 +55,8 @@ CONTESTED = "!contested"
 MAX_AUTH_BYTES = 32 << 10    # enc({home, lock, salt, unlock, header}) of a SPEND
 MAX_PROOF_BYTES = 128 << 10  # enc(proof) of a RELEASE (a death proof for 128 witnesses fits)
 MAX_SEAL_BYTES = 64 << 10    # enc(req.seal), the evidence of a late bind (SPEC §5.1 step 4a)
+MAX_CERT_BYTES = 64 << 10    # enc(certificate) of an EXPIRE (128 members and 128 standby members fit)
+MAX_RELEASE_CERTS = 64       # release certificates one record takes through EXPIRE (SPEC §5.8)
 MAX_GEN = 16                 # a sigil is newly bound only below this generation (so at most 16 times)
 MAX_SETTLE_BYTES = 512 << 10  # enc(settlement) of a SETTLE (SPEC §5.7)
 
@@ -130,6 +137,62 @@ def authorises(sigil: str, auth: dict) -> tuple[int, str] | None:
         return gen, tid
     except (KeyError, TypeError, ValueError, AttributeError):  # e.g. a non-object unlock
         return None
+
+
+def holder_signed(sigil: str, auth: dict) -> tuple[int, str, int] | None:
+    """``(gen, tid, expires)`` of a release request (SPEC §5.8): shaped as an authorisation of ``sigil``, and
+    signed by at least one key its lock names (or satisfying the lock). Unlike ``authorises`` it does not ask
+    that the lock be satisfied: one party of a multi-party lock may release what only it pledged."""
+    try:
+        h, unlock = auth["header"], auth["unlock"]
+        if sigil_of(auth) != sigil:
+            return None
+        gens = [g for s, g in h["inputs"] if s == sigil]
+        sigils = [s for s, _ in h["inputs"]]
+        if len(gens) != 1 or len(set(sigils)) != len(sigils):
+            return None
+        gen, exp = gens[0], unlock.get("expires")
+        if not (_is_int(gen) and 0 <= gen < MAX_GEN_VALUE and _is_int(exp) and 0 <= exp < MAX_GEN_VALUE):
+            return None
+        tid = transition_id(h)
+        if not evaluate(auth["lock"], unlock, sigil, tid, None):
+            msg = unlock_message(sigil, tid, exp)
+            keys = keys_in(auth["lock"])
+            if not any(pk in keys and verify(pk, "unlock", msg, sig) for pk, sig in unlock["sigs"].items()):
+                return None
+        return gen, tid, exp
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return None
+
+
+def release_request(req: dict, cid: str, version: int, clock) -> tuple[str, int, str, int]:
+    """The checks a witness and a standby member make alike before they sign a release statement."""
+    if not isinstance(req, dict):
+        raise Rejected("malformed request")
+    if req.get("home") != cid or not _is_int(req.get("version")) or req["version"] != version:
+        raise Rejected("not serving this constellation version")
+    sigil = req.get("sigil")
+    auth = {k: req.get(k) for k in ("home", "lock", "salt", "unlock", "header")}
+    big = _too_big(auth, MAX_AUTH_BYTES)
+    if big:
+        raise Rejected("authorisation too large")
+    got = holder_signed(sigil, auth) if big is not None else None
+    if got is None:
+        raise Rejected("malformed request or not signed by a holder")
+    gen, tid, expires = got
+    if int(clock()) <= expires:
+        raise Rejected("the authorisation has not expired")
+    return sigil, gen, tid, expires
+
+
+def certs_of(log: list) -> int:
+    return sum(1 for e in log if isinstance(e, dict) and e.get("kind") == "expired")
+
+
+def covered(log: list, gen: int, tid: str, expires: int) -> bool:
+    """Does ``log`` already hold a release certificate of ``(gen, tid)`` reaching ``expires``?"""
+    return any(isinstance(e, dict) and e.get("kind") == "expired" and e.get("gen") == gen and e.get("tid") == tid
+               and e.get("expires", -1) >= expires for e in log)
 
 
 def seals_binding(seal, registry, cid: str, version: int, sigil: str, gen: int, tid: str) -> bool:
@@ -222,6 +285,7 @@ class Evidence:
         self.votes: list = []                # verified votes of this constellation on the sigil
         self.log: list = []                  # verified evidence bearing on a binding, in order
         self.kept: list = []                 # ``log`` plus the verified vote entries, in order
+        self.released: dict = {}             # (gen, tid) -> (expires, entry) of verified release certificates
 
 
 def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | None = None,
@@ -244,10 +308,14 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
     over, so a re-used key's own votes travel): votes on made-up sigils are padding.
     """
     ev = Evidence()
-    releases, seals, votes, unknown = [], [], [], []
+    releases, seals, votes, unknown, bound = [], [], [], [], []
     for e in log:
         kind = e.get("kind")
-        if kind == "vote":
+        if kind == "expired":
+            k = release_cert_key(sigil, e, cid, registry) if _too_big(e, MAX_CERT_BYTES) is False else None
+            if k is not None and k[2] > ev.released.get(k[:2], (-1,))[0]:
+                ev.released[k[:2]] = (k[2], e)
+        elif kind == "vote":
             v = e.get("vote")
             try:
                 # A vote counts only if signed by a member of the version it names (or, for
@@ -264,8 +332,7 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
         elif kind == "bind":
             b = authorises(sigil, e.get("auth", {}))
             if b is not None:
-                ev.binds[b] = e["auth"]["header"]
-                ev.log.append(e)
+                bound.append((b, e))
         elif kind == "seal":
             sl = e.get("seal")
             try:
@@ -286,8 +353,16 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
                     unknown.append((t, e))
             except (KeyError, TypeError, ValueError):
                 pass
+    # A release certificate voids every authorisation of its transition up to its expiry, however it got
+    # into this evidence (SPEC §5.8): unless a seal shows the transition was bound by a quorum after all.
+    for b, e in bound:
+        if b in ev.released and b not in ev.sealed and e["auth"]["unlock"]["expires"] <= ev.released[b][0]:
+            continue
+        ev.binds[b] = e["auth"]["header"]
+        ev.log.append(e)
     bound_tids = {t for (_g, t) in ev.binds}
     useful = {id(e) for e in ev.log}
+    useful |= {id(e) for _x, e in ev.released.values()}
     useful |= {id(e) for t, e in releases if t in bound_tids}
     useful |= {id(e) for b, e in seals if b in ev.binds}
     ev.log = [e for e in log if id(e) in useful]
@@ -711,6 +786,44 @@ class Witness:
         except (KeyError, TypeError, AttributeError):
             return None
 
+    # ------------------------------------------------------- release by expiry
+
+    def unheld(self, req: dict) -> dict:
+        """Our statement for a release certificate (SPEC §5.8): the request's authorisation has expired by our
+        clock and we hold no binding, candidate or vote of its transition. A frozen witness signs nothing:
+        the certificate could no longer reach its snapshot."""
+        if self.cid is None or self.frozen:
+            raise Rejected("witness not active")
+        sigil, gen, tid, expires = release_request(req, self.cid, self.version, self.clock)
+        rec = self.records.get(sigil)
+        if rec is not None and ((rec.gen, rec.tid) == (gen, tid)
+                                or any((c[0], c[1]) == (gen, tid) for c in rec.candidates)
+                                or any((v["gen"], v["tid"]) == (gen, tid) for v in rec.votes)):
+            raise Rejected("this witness holds the binding")
+        body = release_payload(self.cid, self.version, sigil, gen, tid, expires)
+        return {"witness": self.pk, "sig": self.kp.sign(RELEASE_WITNESS, body)}
+
+    def expire(self, sigil: str, cert: dict) -> bool:
+        """Keep a release certificate of our version in ``sigil``'s log, so every handover carries it."""
+        if self.cid is None or self.frozen:
+            raise Rejected("witness not active")
+        big = _too_big(cert, MAX_CERT_BYTES)
+        if big is not False:
+            raise Rejected("release certificate too large" if big else "invalid release certificate")
+        key = release_cert_key(sigil, cert, self.cid, self.registry) if isinstance(sigil, str) else None
+        if key is None or cert["version"] != self.version:
+            raise Rejected("invalid release certificate")
+        old = self.records.get(sigil)
+        if old is not None and covered(old.log, *key):
+            return True
+        if old is not None and certs_of(old.log) >= MAX_RELEASE_CERTS:
+            raise Rejected("too many release certificates for this sigil")
+        rec = old.copy() if old is not None else Record()
+        rec.log.append(cert)
+        self._persist(self._rec(sigil, rec))   # durable before the holder forgets its pledge
+        self.records[sigil] = rec
+        return True
+
     # ------------------------------------------------------------ settlement
 
     def settle(self, cert) -> dict:
@@ -954,6 +1067,9 @@ class Witness:
             if sigil in ck:
                 continue
             prior = self.records.get(sigil)
+            if prior is not None:   # a re-used key keeps the release certificates it stored itself
+                have = seen[sigil]
+                log = log + [e for e in prior.log if e.get("kind") == "expired" and _encoding(e) not in have]
             ev = classify_evidence(sigil, log, cid, self.registry, voter=self.pk)
             own = {(v["gen"], v["tid"]): v for v in (prior.votes if prior else [])}  # votes our key cast
             for v in ev.votes:

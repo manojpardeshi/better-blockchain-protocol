@@ -61,7 +61,7 @@ MCCandGenOK(g0, c, rest, O, ng) ==
 \* ---- Mutations (each must be caught) ----
 EvAny(x, E)       == TRUE
 GateAny(m, x)     == TRUE
-ForgeAny(XB)      == TRUE
+ForgeAny(x, XB)   == TRUE
 EnteredAny(v)     == TRUE
 
 \* ---- Byzantine evidence ----
@@ -74,6 +74,7 @@ NoOrAllSeals == { [s \in Sigils |-> {}],
 
 ByzVotes == { Vote(v, b, s, g, t) : v \in Vers, b \in Byz, s \in Sigils, g \in 0..MaxGen, t \in Tids }
 MCInit == votes = ByzVotes /\ InitRecords /\ live = Tids /\ released = {} /\ rd = {}
+          /\ tb = NoCerts /\ tbm = NoCerts     \* only MCSpec4 ever changes them
 
 MCNext ==
     /\ \/ \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
@@ -81,6 +82,7 @@ MCNext ==
        \/ \E t \in Tids : Expire(t)
        \/ \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v)
     /\ rd' = rd \cup { r \in released' \ released : DeathProof(r[1]) }
+    /\ UNCHANGED <<tb, tbm>>
 MCSpec == MCInit /\ [][MCNext]_lvars2
 
 MCNext3 ==
@@ -91,7 +93,20 @@ MCNext3 ==
        \/ \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v)
     /\ \A r \in released' \ released : Entered(r[3])
     /\ rd' = rd \cup { r \in released' \ released : DeathProof(r[1]) }
+    /\ UNCHANGED <<tb, tbm>>
 MCSpec3 == MCInit /\ [][MCNext3]_lvars2
+
+(* THE CERTIFICATE MACHINE (MCSpec4, MC_lrotp_cert*.cfg): LSpec4, no guard on what a Byzantine    *)
+(* signer adds; the release certificates strip it.  Mutants: NoStrip (an adopter keeps what a     *)
+(* certificate names) and NoCarry (a handover does not carry the certificates).                   *)
+NoStrip(XB, C) == XB
+NoCarry(x, F)  == {}
+MCSpec4 == MCInit /\ [][LNext4]_lvars4
+MCVers2     == {0, 1}       \* the CI instances: one handover
+MCMembers2  == [v \in MCVers2 |-> IF v = 0 THEN M0 ELSE M1]
+MCCommittee2 == [v \in MCVers2 |-> IF v = 0 THEN K0 ELSE K1]
+MCQuorum2   == [v \in MCVers2 |-> Q(MCMembers2[v])]
+MCKQuorum2  == [v \in MCVers2 |-> IF MCCommittee2[v] = {} THEN 0 ELSE Q(MCCommittee2[v])]
 
 (* Instance E: one sigil s; one transition Ta (the pledge), or Ta and Tb.   *)
 SigilsE == {"s"}

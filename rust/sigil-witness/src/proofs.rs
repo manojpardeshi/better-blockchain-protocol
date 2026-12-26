@@ -10,9 +10,9 @@
 use std::collections::HashSet;
 
 use crate::charter::{quorum, Charter, Registry};
-use crate::crypto::{decode_pk, decode_sig, signing_message, verify_many, SigCheck};
+use crate::crypto::{decode_pk, decode_sig, signing_message, verify, verify_many, SigCheck};
 use crate::json::{Json, Map};
-use crate::model::{sigil_of, vote_payload};
+use crate::model::{release_payload, sigil_of, vote_payload};
 
 /// A vote's signature check, if the vote is complete and its key and signature decode.
 fn vote_check(v: &Json, charter: Option<&Charter>) -> Option<SigCheck> {
@@ -295,6 +295,53 @@ pub fn acked_by(
 
 /// `proves_dead`: does `proof` show that transition `tid` (with `header`) can never be sealed?
 /// The evidence must come from the target sigil's home (SPEC §3.9).
+/// Signing domains of a release certificate (SPEC §5.8): a member's and a standby member's statement.
+pub const RELEASE_WITNESS: &str = "unheld";
+pub const RELEASE_STANDBY: &str = "unmirrored";
+
+/// `release_cert_key`: `(gen, tid, expires)` if `entry` is a valid release certificate of `sigil` in
+/// `cid`: every member of the charter version it names signed it, and so did a quorum of that version's
+/// successor committee if it has one; every listed signature verifies and no other key is listed.
+pub fn release_cert_key(
+    sigil: &str,
+    entry: &Json,
+    cid: &str,
+    registry: &Registry,
+) -> Option<(i128, String, i128)> {
+    let int = |k: &str| match entry.get(k) {
+        Some(Json::Int(v)) if (0..(1i128 << 62)).contains(v) => Some(*v),
+        _ => None,
+    };
+    if entry.get("kind").and_then(Json::as_str) != Some("expired") {
+        return None;
+    }
+    let (version, gen, expires) = (int("version")?, int("gen")?, int("expires")?);
+    let tid = entry.get("tid")?.as_str()?;
+    let sigs = entry.get("sigs")?.as_obj()?;
+    let standby = entry.get("standby")?.as_obj()?;
+    let charter = registry.charter(cid, version)?;
+    let members: HashSet<&str> = charter.witnesses.iter().map(String::as_str).collect();
+    let committee: HashSet<&str> = charter
+        .successor
+        .as_ref()
+        .map(|k| k.committee.iter().map(String::as_str).collect())
+        .unwrap_or_default();
+    if sigs.len() != members.len()
+        || !sigs.keys().all(|k| members.contains(k.as_str()))
+        || !standby.keys().all(|k| committee.contains(k.as_str()))
+        || (!committee.is_empty() && standby.len() < quorum(committee.len()))
+    {
+        return None;
+    }
+    let body = release_payload(cid, version, sigil, gen, tid, expires);
+    let all = |m: &crate::json::Map, tag: &str| {
+        m.iter()
+            .all(|(pk, s)| s.as_str().is_some_and(|s| verify(pk, tag, &body, s)))
+    };
+    (all(sigs, RELEASE_WITNESS) && all(standby, RELEASE_STANDBY))
+        .then(|| (gen, tid.to_string(), expires))
+}
+
 /// `unverifiable_death`: does `proof` pass every check of [`proves_dead`] that needs no charter,
 /// while the charter version its evidence names is one `registry` does not know (no chain for the
 /// home, or not that version yet)? It cannot be verified here, but may be by someone who knows it.

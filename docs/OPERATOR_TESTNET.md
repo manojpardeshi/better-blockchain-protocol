@@ -341,6 +341,10 @@ what it does and what an operator can do when it cannot.
   is not affected. The payer lowers the odds: it keeps a seal that lacks a member's vote and asks
   that member again at its next payment and in `release_expired_pledges` while the authorisation
   lives (`Wallet.top_up_seals`).
+- **An expired pledge is not released** although every member is reachable. A release leaves a certificate at every
+  witness and standby member (SPEC §5.8), so the wallet keeps the pledge while one of them does not sign or does not
+  store it: a member on an older build (1 to *f* of them; upgrade every witness and standby member, then the wallets),
+  a frozen or unreachable one, or one that says it holds the binding.
 - **"deep confirmation failed"** after a dead-man takeover of the payer's home. If a coin's release
   never reached the standby committee, the successor holds the record contested. Only the payer
   has the death proof; its wallet keeps it after spending and shows it again before handing a

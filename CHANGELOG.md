@@ -6,6 +6,13 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Security
+- **A faulty member can no longer revive a released payment in a later version** (SPEC §5.8; Python and Rust). It could put the expired
+  authorisation back into its FREEZE snapshot or mirror log; the next version then held, and a replay completed, a payment the holder had been told
+  failed. A release now leaves a certificate, signed by every member and a quorum of the successor committee, at all of them; handovers carry it and
+  drop what it names, unless a seal shows it was bound by a quorum. A binding one honest member holds is still inherited (that member refuses to
+  sign). New calls `unheld` and `expire` and log entry `expired` (WIRE.md). **Upgrade every witness and standby member, then wallets:** a new
+  wallet keeps a pledge while 1 to *f* members are older, and releases without a certificate (exposed) when *f*+1 are. A release now needs every
+  member's signature, so a member that refuses holds it, as one that does not answer already did.
 - **A stamp refund cannot be redirected over plain http** (PAID_STAMPS 15.6). The payment's commitment list now also
   holds a fresh refund key of the buyer's per order; the desk refunds such an order only on a request that key signed.
   Additive: older desks ignore the extra entries, older buyers are refunded as before.
@@ -71,10 +78,10 @@ All notable changes to this project are documented in this file. The format is b
   `formal/SigilLateRot.tla` with `MC_lrot*.cfg` (TLC, with mutants and reachability probes). The proof and most instances
   are part of the default `formal/check.sh` run.
 
-- **Formal: a released pledge is never sealed by any later version (docs/VERIFICATION.md §1e).** New `formal/SigilLateRotAll.tla` (TLAPS, 1,692
+- **Formal: a released pledge is never sealed by any later version (docs/VERIFICATION.md §1e).** New `formal/SigilLateRotAll.tla` (TLAPS, 2,354
   obligations, all sizes, in the default `formal/check.sh` run): no honest key votes for a transition whose pledge was released, in any version from the
-  releasing one on, no version seals it, and it never completes, provided no faulty signer re-adds the released binding to a later handover (an assumption
-  nothing guarantees). The previous proof stopped at the releasing version because its machine let a late standby member take any freezing quorum's
+  releasing one on, no version seals it, and it never completes, where the release left a certificate (see Security; without one, provided no faulty signer
+  re-adds the released binding to a later handover). The previous proof stopped at the releasing version because its machine let a late standby member take any freezing quorum's
   snapshots; with three versions TLC finds the replay that leaves (`MC_lrotp_standby_mutant`, 11 steps). The code allowed it (see Fixed); the module now
   also proves the machine the code implements (`LSpec3`, `CodeRefines`: the release waits for the committee to stand by). `MC_lrotp*.cfg` model-check it
   on three versions, each guard has a refuted mutant.

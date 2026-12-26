@@ -20,6 +20,25 @@ pub fn transition_id(header: &Json) -> String {
     digest("transition", header)
 }
 
+/// `release_payload`: what a member of `cid`'s charter `version` signs for a release certificate (SPEC §5.8).
+pub fn release_payload(
+    cid: &str,
+    version: i128,
+    sigil: &str,
+    gen: i128,
+    tid: &str,
+    expires: i128,
+) -> Json {
+    crate::json::obj([
+        ("constellation", Json::str(cid)),
+        ("version", Json::Int(version)),
+        ("sigil", Json::str(sigil)),
+        ("gen", Json::Int(gen)),
+        ("tid", Json::str(tid)),
+        ("expires", Json::Int(expires)),
+    ])
+}
+
 /// What a lock's signatures sign (tag "unlock"): consume `sigil` in `tid`, if bound by `expires`.
 pub fn unlock_message(sigil: &str, tid: &str, expires: Json) -> Json {
     obj([

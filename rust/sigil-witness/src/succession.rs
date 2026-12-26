@@ -36,13 +36,16 @@ use crate::charter::{
 use crate::crypto::{verify, KeyPair};
 use crate::gossip::{check_message, CowRegistry, GossipStore};
 use crate::json::{obj, Json};
-use crate::model::{ack_payload, transition_id};
-use crate::proofs::{proves_dead, verify_heartbeat, verify_seal};
+use crate::model::{ack_payload, release_payload, transition_id};
+use crate::proofs::{
+    proves_dead, release_cert_key, verify_heartbeat, verify_seal, RELEASE_STANDBY,
+};
 use crate::store::{charter_entries, charter_entry, restore_charters, Entry, Loaded, Store};
 use crate::witness::checkpoint_for;
 use crate::witness::{
-    authorises, bind_key, classify_evidence, Clock, Error, Outcome, MAX_AUTH_BYTES, MAX_GEN,
-    MAX_PROOF_BYTES, MAX_SEAL_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
+    authorises, bind_key, certs_of, classify_evidence, covered, release_request, Clock, Error,
+    Outcome, MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_PROOF_BYTES, MAX_RELEASE_CERTS,
+    MAX_SEAL_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
 };
 
 /// Distinct transitions a member mirrors per (sigil, generation) (`succession.MAX_MIRROR_TIDS`).
@@ -578,6 +581,73 @@ impl Standby {
     /// Store a release entry whose death proof verifies, for a binding we hold. Releases need no
     /// ack (they are not needed for safety); they let a successor see that a binding died
     /// instead of finding the record contested. Answers whether the entry was new.
+    /// `standby.unheld` (SPEC §5.8): our statement for a release certificate. The authorisation has
+    /// expired by our clock and our mirror log holds no binding of its transition.
+    pub fn unheld(&self, req: &Json) -> Outcome {
+        let r = self.unheld_inner(req);
+        (r, self.store.last_submitted())
+    }
+
+    fn unheld_inner(&self, req: &Json) -> Result<Json, Error> {
+        let (cid, version) = Self::active(&self.state.lock().expect("state lock"))?;
+        let (sigil, gen, tid, expires) =
+            release_request(req, &cid, version, &self.clock, self.batch_verify)?;
+        let st = self.state.lock().expect("state lock");
+        if Self::active(&st)? != (cid.clone(), version) {
+            return rejected("not standing by for this constellation version");
+        }
+        if st.mirrored.contains(&(sigil.clone(), gen, tid.clone())) {
+            return rejected("this member holds the binding");
+        }
+        let body = release_payload(&cid, version, &sigil, gen, &tid, expires);
+        Ok(obj([
+            ("witness", Json::str(&self.pk)),
+            ("sig", Json::str(self.kp.sign(RELEASE_STANDBY, &body))),
+        ]))
+    }
+
+    /// `standby.expire`: keep a release certificate of our version in `sigil`'s mirror log.
+    pub fn expire(&self, sigil: &Json, cert: &Json) -> Outcome {
+        let r = self.expire_inner(sigil, cert);
+        (r, self.store.last_submitted())
+    }
+
+    fn expire_inner(&self, sigil: &Json, cert: &Json) -> Result<Json, Error> {
+        let (cid, version) = Self::active(&self.state.lock().expect("state lock"))?;
+        if cert.canonical().len() > MAX_CERT_BYTES {
+            return rejected("release certificate too large");
+        }
+        let registry = self.registry();
+        let key = sigil
+            .as_str()
+            .and_then(|s| release_cert_key(s, cert, &cid, &registry).map(|k| (s, k)));
+        let Some((sigil, (gen, tid, expires))) = key else {
+            return rejected("invalid release certificate");
+        };
+        if cert.get("version").and_then(Json::as_int) != Some(version) {
+            return rejected("invalid release certificate");
+        }
+        let mut st = self.state.lock().expect("state lock");
+        if Self::active(&st)? != (cid, version) {
+            return rejected("not standing by for this constellation version");
+        }
+        let mut log = st.mirror.get(sigil).cloned().unwrap_or_default();
+        if covered(&log, gen, &tid, expires) {
+            return Ok(Json::Bool(true));
+        }
+        if certs_of(&log) >= MAX_RELEASE_CERTS {
+            return rejected("too many release certificates for this sigil");
+        }
+        log.push(cert.clone());
+        self.store.submit(vec![(
+            "mirror".into(),
+            format!("{version}|{sigil}"),
+            Json::Arr(log.clone()),
+        )]);
+        st.mirror.insert(sigil.to_string(), log);
+        Ok(Json::Bool(true))
+    }
+
     pub fn note_release(&self, sigil: &Json, entry: &Json) -> Outcome {
         let r = self.release_inner(sigil, entry);
         (r, self.store.last_submitted())
