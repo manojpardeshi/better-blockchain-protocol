@@ -124,8 +124,8 @@ MUTANTS = {
     ),
     "f3-evidence-missing": (
         "witness.rs",
-        "match_evidence(&wanted, binds, MAX_STATUS_SCAN, MAX_STATUS_AUTHS)",
-        "match_evidence(&wanted, binds, 1, MAX_STATUS_AUTHS)",
+        '.filter(|e| e.get("kind").and_then(Json::as_str) == Some("bind"))\n        .filter_map(',
+        '.filter(|e| e.get("kind").and_then(Json::as_str) == Some("bind"))\n        .take(1)\n        .filter_map(',
         "F3: STATUS reads only the first bind of the log, so later bindings lack evidence",
         "wallet_assumptions",
     ),

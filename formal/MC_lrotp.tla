@@ -19,12 +19,17 @@
 (* Byzantine votes are eager (MCInit), a sound over-approximation, so        *)
 (* ByzVote is left out of MCNext.                                           *)
 (*                                                                         *)
+(* THE CODE'S MACHINE (MCSpec3, MC_lrotp_code*.cfg): a standby member takes  *)
+(* any freezing quorum's snapshots; the release waits (Entered).             *)
+(*                                                                         *)
 (* Mutations, by overriding one guard of the restricted machine:             *)
 (*   EvOK        <- EvAny      a standby member takes any freezing quorum's  *)
 (*                             snapshots after the release                   *)
 (*   MirrorGate  <- GateAny    a member mirrors before it entered standby    *)
 (*   ForgeOK     <- ForgeAny   a Byzantine signer adds the released binding  *)
 (*                             to ADOPT evidence (with ForgeBinds <- ForgeT)  *)
+(*   Entered     <- EnteredAny (MCSpec3) the release does not wait for the   *)
+(*                             committee to stand by                         *)
 (***************************************************************************)
 EXTENDS SigilLateRotAll, TLC
 
@@ -57,6 +62,7 @@ MCCandGenOK(g0, c, rest, O, ng) ==
 EvAny(x, E)       == TRUE
 GateAny(m, x)     == TRUE
 ForgeAny(XB)      == TRUE
+EnteredAny(v)     == TRUE
 
 \* ---- Byzantine evidence ----
 NoForgeB == { [s \in Sigils |-> {}] }
@@ -76,6 +82,16 @@ MCNext ==
        \/ \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v)
     /\ rd' = rd \cup { r \in released' \ released : DeathProof(r[1]) }
 MCSpec == MCInit /\ [][MCNext]_lvars2
+
+MCNext3 ==
+    /\ \/ \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
+       \/ HonestOther2
+       \/ StandbyAny
+       \/ \E t \in Tids : Expire(t)
+       \/ \E t \in Tids, s \in Sigils, v \in Vers : Unpledge(t, s, v)
+    /\ \A r \in released' \ released : Entered(r[3])
+    /\ rd' = rd \cup { r \in released' \ released : DeathProof(r[1]) }
+MCSpec3 == MCInit /\ [][MCNext3]_lvars2
 
 (* Instance E: one sigil s; one transition Ta (the pledge), or Ta and Tb.   *)
 SigilsE == {"s"}

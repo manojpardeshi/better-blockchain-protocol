@@ -922,6 +922,14 @@ impl Standby {
             }
         };
         let st = self.state.lock().expect("state lock");
+        // Before STANDBY we know nothing yet: "no binding" would read as an answer about the version
+        // (SPEC §4 rule 3), and the handover may still bring one.
+        if st.member.is_none() {
+            return (
+                Err(Error::Rejected("not standing by".into())),
+                self.store.last_submitted(),
+            );
+        }
         let mut binds: Vec<(i128, String)> = sigil
             .as_str()
             .and_then(|s| st.by_sigil.get(s))

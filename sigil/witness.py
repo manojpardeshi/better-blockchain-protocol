@@ -58,7 +58,7 @@ UNSETTLED, SETTLED, CHECKPOINTED = 0, 1, 2
 MAX_UNVERIFIED_RELEASES = 4  # per tid, releases a standby member keeps that it cannot verify (§5.5)
 MAX_GEN_VALUE = 1 << 62      # no authorisation names a generation at or above this (SPEC §5.1 step 3)
 MAX_STATUS_AUTHS = 4         # authorisations one STATUS reply carries as evidence (SPEC §5.3)
-MAX_STATUS_SCAN = 64         # bind entries of a record's log one STATUS reads to find them
+MAX_STATUS_SCAN = 64         # distinct transitions of a record's log one STATUS reads to find them
 # Seals a stamped witness verifies for requests without a stamp (SPEC §5.1 step 4b), all clients together.
 STAMPLESS_RATE, STAMPLESS_BURST = 4.0, 32
 # Of those, what one client may have refused after the witness did the work (the daemon names the client):
@@ -165,34 +165,51 @@ def status_auths(sigil: str, rec: "Record", gen: int) -> list:
     """The evidence a STATUS for generation ``gen`` returns (SPEC §5.3): for the transitions the
     record reports at ``gen`` (its binding if it is at ``gen``, every candidate if it is contested,
     and every vote it cast at ``gen``, in that order, each tid once), the entry
-    ``{gen, tid, auth}`` with the owner authorisation from its own log. At most MAX_STATUS_AUTHS
-    entries, found among the first MAX_STATUS_SCAN ``bind`` entries of the log; a transition whose
-    authorisation is not there (a checkpointed record, §5.7) simply has no entry: "unavailable"."""
-    wanted: list = []
+    ``{gen, tid, auth}`` with the owner authorisation from its own log; a transition whose
+    authorisation is not there (a checkpointed record, §5.7) simply has no entry: "unavailable".
+
+    A holder reads a missing entry as "this member has no evidence" (§4 rule 3b), so neither cap
+    may be spent on what it did not ask for. The scan counts distinct transitions that consume
+    ``sigil`` at one of the reported generations, at most MAX_STATUS_SCAN: a handover log may
+    repeat one old authorisation any number of times (ADOPT keeps every verified ``bind`` entry).
+    And when more than MAX_STATUS_AUTHS transitions have evidence, those this witness voted for
+    at ``gen`` are kept first."""
+    reported: list = []
 
     def want(g, tid):
-        if (g, tid) not in wanted:
-            wanted.append((g, tid))
+        if (g, tid) not in reported:
+            reported.append((g, tid))
     if rec.tid == CONTESTED:
         for c in rec.candidates:
             want(c[0], c[1])
     elif rec.tid is not None and rec.gen == gen:
         want(gen, rec.tid)
+    voted = []
     for v in rec.votes:
         if v.get("gen") == gen:
             want(gen, v.get("tid"))
+            voted.append((gen, v.get("tid")))
+    gens = {g for g, _ in reported}
     found: dict = {}
-    scanned = 0
+    seen: list = []      # headers already read, at most MAX_STATUS_SCAN
     for e in rec.log:
-        if scanned >= MAX_STATUS_SCAN or len(found) >= len(wanted):
+        if len(seen) >= MAX_STATUS_SCAN or len(found) >= len(reported):
             break
         if not isinstance(e, dict) or e.get("kind") != "bind":
             continue
-        scanned += 1
+        try:
+            header = e["auth"]["header"]
+            if not any(s == sigil and g in gens for s, g in header["inputs"]) or header in seen:
+                continue
+        except (KeyError, TypeError, ValueError):
+            continue
+        seen.append(header)
         k = _bind_key(sigil, e)
-        if k in wanted and k not in found:
+        if k in reported and k not in found:
             found[k] = e["auth"]
-    return [{"gen": g, "tid": t, "auth": found[(g, t)]} for g, t in wanted if (g, t) in found][:MAX_STATUS_AUTHS]
+    have = [k for k in reported if k in found]
+    chosen = sorted(have, key=lambda k: k not in voted)[:MAX_STATUS_AUTHS]     # stable: our votes first
+    return [{"gen": g, "tid": t, "auth": found[(g, t)]} for g, t in have if (g, t) in chosen]
 
 
 class Evidence:
@@ -785,6 +802,11 @@ class Witness:
         if gen is not None:
             out["auths"] = [] if rec is None else status_auths(sigil, rec, gen)
         return out
+
+    def membership(self) -> tuple[str | None, int | None]:
+        """The charter version we are a member of, ``(cid, version)``; ``(None, None)`` before JOIN or ADOPT.
+        A holder asks before it frees a pledge (SPEC §4 rule 3)."""
+        return self.cid, self.version
 
     def retired(self) -> bool:
         """Has this witness frozen for a successor? A frozen witness never votes again, and its
