@@ -22,13 +22,16 @@ use crate::charter::{
     charter_hash, checkpoint_hash, quorum, short, valid_checkpoint_set, Charter, Registry,
     MAX_CHARTER_BYTES,
 };
-use crate::crypto::{digest, KeyPair};
+use crate::crypto::{digest, verify, KeyPair};
 use crate::gossip::{check_message, CowRegistry, GossipStore};
 use crate::json::{obj, Json};
-use crate::locks::evaluate;
-use crate::model::{heartbeat_payload, sigil_of, transition_id, vote_payload};
+use crate::locks::{evaluate, keys_in};
+use crate::model::{
+    heartbeat_payload, release_payload, sigil_of, transition_id, unlock_message, vote_payload,
+};
 use crate::proofs::{
-    acked_by, parse_settlement, proves_dead, unverifiable_death, verify_seal, verify_vote,
+    acked_by, parse_settlement, proves_dead, release_cert_key, unverifiable_death, verify_seal,
+    verify_vote, RELEASE_WITNESS,
 };
 use crate::ratelimit::RateLimiter;
 use crate::stamps::StampKey;
@@ -48,6 +51,10 @@ pub const MAX_SEAL_BYTES: usize = 64 << 10;
 /// A sigil is newly bound only below this generation, so at most this many times
 /// (`witness.MAX_GEN`).
 pub const MAX_GEN: i128 = 16;
+/// `enc(certificate)` of an EXPIRE (`witness.MAX_CERT_BYTES`).
+pub const MAX_CERT_BYTES: usize = 64 << 10;
+/// Release certificates one record takes through EXPIRE (`witness.MAX_RELEASE_CERTS`, SPEC §5.8).
+pub const MAX_RELEASE_CERTS: usize = 64;
 /// `enc(settlement)` of a SETTLE (`witness.MAX_SETTLE_BYTES`, SPEC §5.7).
 pub const MAX_SETTLE_BYTES: usize = 512 << 10;
 /// Authorisations one STATUS reply carries as evidence (`witness.MAX_STATUS_AUTHS`, SPEC §5.3).
@@ -149,6 +156,107 @@ impl Record {
             },
         })
     }
+}
+
+/// `holder_signed`: `(gen, tid, expires)` of a release request (SPEC §5.8): shaped as an authorisation
+/// of `sigil`, and signed by at least one key its lock names (or satisfying the lock).
+fn holder_signed(sigil: &str, auth: &Json, batch: bool) -> Option<(i128, String, i128)> {
+    let null = Json::Null;
+    let get = |k: &str| auth.get(k).unwrap_or(&null);
+    let header = get("header");
+    let inputs = header.get("inputs")?.as_arr()?;
+    if sigil_of(get("home"), get("lock"), get("salt")) != sigil {
+        return None;
+    }
+    let mut sigils: Vec<&str> = Vec::with_capacity(inputs.len());
+    let mut gens = Vec::new();
+    for inp in inputs {
+        let [s, g] = <&[Json; 2]>::try_from(inp.as_arr()?.as_slice()).ok()?;
+        let s = s.as_str()?;
+        if s == sigil {
+            gens.push(g);
+        }
+        sigils.push(s);
+    }
+    let n = sigils.len();
+    sigils.sort_unstable();
+    sigils.dedup();
+    if gens.len() != 1 || sigils.len() != n {
+        return None;
+    }
+    let small = |j: &Json| match j {
+        Json::Int(v) if (0..(1i128 << 62)).contains(v) => Some(*v),
+        _ => None,
+    };
+    let unlock = get("unlock");
+    let gen = small(gens[0])?;
+    let expires = small(unlock.get("expires")?)?;
+    let tid = transition_id(header);
+    if !evaluate(get("lock"), unlock, sigil, &tid, None, batch) {
+        let msg = unlock_message(sigil, &tid, Json::Int(expires));
+        let keys = keys_in(get("lock"));
+        let signed = unlock.get("sigs")?.as_obj()?.iter().any(|(pk, s)| {
+            keys.contains(pk) && s.as_str().is_some_and(|s| verify(pk, "unlock", &msg, s))
+        });
+        if !signed {
+            return None;
+        }
+    }
+    Some((gen, tid, expires))
+}
+
+/// The checks a witness and a standby member make alike before they sign a release statement:
+/// `(sigil, gen, tid, expires)`.
+pub(crate) fn release_request(
+    req: &Json,
+    cid: &str,
+    version: i128,
+    clock: &Clock,
+    batch: bool,
+) -> Result<(String, i128, String, i128), Error> {
+    if req.as_obj().is_none() {
+        return rejected("malformed request");
+    }
+    if req.get("home").and_then(Json::as_str) != Some(cid)
+        || !matches!(req.get("version"), Some(Json::Int(v)) if *v == version)
+    {
+        return rejected("not serving this constellation version");
+    }
+    let auth = obj(["home", "lock", "salt", "unlock", "header"]
+        .map(|k| (k, req.get(k).cloned().unwrap_or(Json::Null))));
+    if auth.canonical().len() > MAX_AUTH_BYTES {
+        return rejected("authorisation too large");
+    }
+    let got = req
+        .get("sigil")
+        .and_then(Json::as_str)
+        .and_then(|s| holder_signed(s, &auth, batch).map(|k| (s.to_string(), k)));
+    let Some((sigil, (gen, tid, expires))) = got else {
+        return rejected("malformed request or not signed by a holder");
+    };
+    if (clock)() <= expires {
+        return rejected("the authorisation has not expired");
+    }
+    Ok((sigil, gen, tid, expires))
+}
+
+/// How many release certificates `log` holds.
+pub(crate) fn certs_of(log: &[Json]) -> usize {
+    log.iter()
+        .filter(|e| e.get("kind").and_then(Json::as_str) == Some("expired"))
+        .count()
+}
+
+/// Does `log` already hold a release certificate of `(gen, tid)` reaching `expires`?
+pub(crate) fn covered(log: &[Json], gen: i128, tid: &str, expires: i128) -> bool {
+    log.iter().any(|e| {
+        e.get("kind").and_then(Json::as_str) == Some("expired")
+            && e.get("gen").and_then(Json::as_int) == Some(gen)
+            && e.get("tid").and_then(Json::as_str) == Some(tid)
+            && e.get("expires")
+                .and_then(Json::as_int)
+                .is_some_and(|x| x >= expires)
+    })
 }
 
 /// `authorises`: validate an owner authorisation, returning the `(gen, tid)` it binds.
@@ -1097,6 +1205,82 @@ impl Witness {
     /// RELEASE (SPEC §5.2): abandon the binding if `proof` shows it can never be sealed. A
     /// CONTESTED record drops each candidate that `proof` kills, and is released once none is
     /// left.
+    /// EXPIRE, first half (`witness.unheld`, SPEC §5.8): our statement for a release certificate. The
+    /// request's authorisation has expired by our clock and we hold no binding, candidate or vote of its
+    /// transition. A frozen witness signs nothing: the certificate could no longer reach its snapshot.
+    pub fn unheld(&self, req: &Json) -> Outcome {
+        let r = self.unheld_inner(req);
+        (r, self.store.last_submitted())
+    }
+
+    fn unheld_inner(&self, req: &Json) -> Result<Json, Error> {
+        let Some((cid, version)) = self.state.lock().expect("state lock").active() else {
+            return rejected("witness not active");
+        };
+        // Verified outside the lock (owner signatures).
+        let (sigil, gen, tid, expires) =
+            release_request(req, &cid, version, &self.clock, self.batch_verify)?;
+        let st = self.state.lock().expect("state lock");
+        if st.active() != Some((cid.clone(), version)) {
+            return rejected("witness not active");
+        }
+        if let Some(rec) = st.records.get(&sigil) {
+            let key = Some((gen, tid.clone()));
+            if (rec.gen == gen && rec.tid.as_deref() == Some(tid.as_str()))
+                || rec.candidates.iter().any(|c| c.0 == gen && c.1 == tid)
+                || rec.votes.iter().any(|v| vote_key(v) == key)
+            {
+                return rejected("this witness holds the binding");
+            }
+        }
+        let body = release_payload(&cid, version, &sigil, gen, &tid, expires);
+        Ok(obj([
+            ("witness", Json::str(&self.pk)),
+            ("sig", Json::str(self.kp.sign(RELEASE_WITNESS, &body))),
+        ]))
+    }
+
+    /// EXPIRE, second half (`witness.expire`): keep a release certificate of our version in `sigil`'s
+    /// log, so every handover carries it.
+    pub fn expire(&self, sigil: &Json, cert: &Json) -> Outcome {
+        let r = self.expire_inner(sigil, cert);
+        (r, self.store.last_submitted())
+    }
+
+    fn expire_inner(&self, sigil: &Json, cert: &Json) -> Result<Json, Error> {
+        let Some((cid, version)) = self.state.lock().expect("state lock").active() else {
+            return rejected("witness not active");
+        };
+        if cert.canonical().len() > MAX_CERT_BYTES {
+            return rejected("release certificate too large");
+        }
+        let registry = self.registry();
+        let key = sigil
+            .as_str()
+            .and_then(|s| release_cert_key(s, cert, &cid, &registry).map(|k| (s, k)));
+        let Some((sigil, (gen, tid, expires))) = key else {
+            return rejected("invalid release certificate");
+        };
+        if cert.get("version").and_then(Json::as_int) != Some(version) {
+            return rejected("invalid release certificate");
+        }
+        let mut st = self.state.lock().expect("state lock");
+        if st.active() != Some((cid, version)) {
+            return rejected("witness not active");
+        }
+        let mut rec = st.records.get(sigil).cloned().unwrap_or_default();
+        if covered(&rec.log, gen, &tid, expires) {
+            return Ok(Json::Bool(true));
+        }
+        if certs_of(&rec.log) >= MAX_RELEASE_CERTS {
+            return rejected("too many release certificates for this sigil");
+        }
+        rec.log.push(cert.clone());
+        self.persist(sigil, &rec, None); // durable before the holder forgets its pledge
+        st.records.insert(sigil.to_string(), rec);
+        Ok(Json::Bool(true))
+    }
+
     pub fn release(&self, sigil: &Json, proof: &Json) -> Outcome {
         let r = self.release_inner(sigil, proof);
         (r, self.store.last_submitted())
@@ -1761,9 +1945,22 @@ impl Witness {
             };
             records.push((sigil.clone(), rec));
         }
-        for (sigil, (log, _)) in evidence.items {
+        for (sigil, (mut log, seen)) in evidence.items {
             if ck.contains_key(&sigil) {
                 continue;
+            }
+            // A re-used key keeps the release certificates it stored itself.
+            if let Some(prior) = st.records.get(&sigil) {
+                log.extend(
+                    prior
+                        .log
+                        .iter()
+                        .filter(|e| {
+                            e.get("kind").and_then(Json::as_str) == Some("expired")
+                                && !seen.contains(&e.canonical())
+                        })
+                        .cloned(),
+                );
             }
             let ev = classify_evidence(
                 &sigil,
@@ -2247,7 +2444,6 @@ pub(crate) fn classify_evidence(
 ) -> Evidence {
     let sigil_j = Json::str(sigil);
     let mut index = Index::default();
-    let mut headers: Vec<Json> = Vec::new(); // of the verified binds, in order
     let mut votes = Vec::new();
     let mut findings: Vec<Finding<String>> = Vec::with_capacity(log.len());
     for e in log.iter() {
@@ -2262,24 +2458,70 @@ pub(crate) fn classify_evidence(
             members,
         };
         let found = classify_entry(&entry, voter.is_none());
-        match found {
-            Finding::Vote { .. } => votes.push(e.get("vote").expect("a vote").clone()),
-            Finding::Bind(..) => headers.push(
-                e.get("auth")
-                    .and_then(|a| a.get("header"))
-                    .cloned()
-                    .unwrap_or(Json::Null),
-            ),
-            _ => {}
+        if let Finding::Vote { .. } = found {
+            votes.push(e.get("vote").expect("a vote").clone());
         }
         findings.push(found);
     }
-    let selected = select_evidence(
+    // A release certificate voids every authorisation of its transition up to its expiry, however it
+    // got into this evidence (SPEC §5.8): unless a seal shows the transition was bound by a quorum after
+    // all. Of several for one transition the one reaching furthest is kept (the first of equals).
+    let mut released: HashMap<(i128, String), (i128, usize)> = HashMap::new();
+    for (i, e) in log.iter().enumerate() {
+        if e.get("kind").and_then(Json::as_str) != Some("expired")
+            || e.canonical().len() > MAX_CERT_BYTES
+        {
+            continue;
+        }
+        if let Some((g, t, x)) = release_cert_key(sigil, e, cid, registry) {
+            let best = released.entry((g, t)).or_insert((x, i));
+            if x > best.0 {
+                *best = (x, i);
+            }
+        }
+    }
+    let sealed_binds: HashSet<(i128, String)> = findings
+        .iter()
+        .filter_map(|f| match f {
+            Finding::Seal(g, t) => Some((*g, t.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut headers: Vec<Json> = Vec::new(); // of the verified binds that stand, in order
+    for (f, e) in findings.iter_mut().zip(log.iter()) {
+        let Finding::Bind(g, t) = f else { continue };
+        let auth = e.get("auth");
+        let expires = auth
+            .and_then(|a| a.get("unlock"))
+            .and_then(|u| u.get("expires"))
+            .and_then(Json::as_int);
+        let key = (*g, t.clone());
+        let void = !sealed_binds.contains(&key)
+            && released
+                .get(&key)
+                .is_some_and(|(x, _)| expires.is_some_and(|exp| exp <= *x));
+        if void {
+            *f = Finding::Junk;
+        } else {
+            headers.push(
+                auth.and_then(|a| a.get("header"))
+                    .cloned()
+                    .unwrap_or(Json::Null),
+            );
+        }
+    }
+    let mut selected = select_evidence(
         &findings,
         voter.is_some(),
         MAX_UNVERIFIED_RELEASES,
         &mut index,
     );
+    for (_, i) in released.values() {
+        selected[*i] = Selected {
+            log: true,
+            kept: true,
+        };
+    }
     let mut binds: OrderedMap<(i128, String), Json> = OrderedMap::new();
     let mut headers = headers.into_iter();
     for f in &findings {

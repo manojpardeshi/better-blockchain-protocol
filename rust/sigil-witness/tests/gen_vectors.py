@@ -1745,6 +1745,134 @@ def evidence_script():
     return sc.done(registries={"v0": {X: chain0}}, cid=X)
 
 
+def release_script():
+    """Release certificates (SPEC §5.8): UNHELD and EXPIRE on a witness and a standby member, and the
+    replay they refuse after the rotation.
+
+    X v0 = w0..w3 with committee k0..k3; v1 is n0 alone. Replayed by the Rust test: w0, k0 and n0. Two
+    authorisations expire at ``exp``: ``sA``'s reaches only w1, ``sH``'s is mirrored to k0 and voted by
+    w0 (both hold it).
+    """
+    ws = [kp(1500 + i) for i in range(4)]
+    ks = [kp(1510 + i) for i in range(4)]
+    new = kp(1520)
+    body0 = charter_body("rel", 0, [k.pk for k in ws], None, successor_clause([k.pk for k in ks], 10 ** 7))
+    X = constellation_id(body0)
+    chain0 = [{"body": body0, "sigs": {}}]
+    reg0 = Registry()
+    reg0.add_chain(X, chain0)
+    clock = [1700000000]
+    sc = Script(clock)
+    w = [Witness(k, reg0, lambda: clock[0]) for k in ws]
+    for x in w:
+        x.join(X, 0)
+    sc.add("w0", w[0], 1500, "v0")
+    m = [Standby(k, reg0, lambda: clock[0]) for k in ks]
+    for x in m:
+        x.enter(X, 0, [])
+    sc.add_standby("k0", m[0], 1510, "v0")
+    owner = kp(1550)
+    exp, late = 1700000100, 1700000200
+
+    def mk(salt):
+        p = {"home": X, "lock": locks.sig(owner.pk), "salt": salt}
+        return p, model.sigil_of(p)
+
+    def req(sigil, p, tag, expires=exp, gen=0, version=0, signer=owner):
+        h = {"inputs": [[sigil, gen]], "body": tag * 32}
+        u = locks.empty_unlock(expires)
+        u["sigs"][signer.pk] = locks.sign_unlock(signer, sigil, model.transition_id(h), expires)
+        return {"sigil": sigil, "header": h, "home": X, "lock": p["lock"], "salt": p["salt"], "unlock": u,
+                "version": version}
+
+    pA, sA = mk("a1")
+    pH, sH = mk("b2")
+    rA, rH = req(sA, pA, "a1"), req(sH, pH, "b2")
+    tA = model.transition_id(rA["header"])
+    acks = [m[0].mirror_bind(rH)] + [x.mirror_bind(rH) for x in m[1:3]]
+    sc.run("w0", "spend", 1700000010, dict(rH, mirror=acks))
+    sc.run("k0", "mirror", 1700000011, rH)
+    sc.run("w0", "unheld", exp, rA)                                   # not expired: exactly at expiry
+    sc.run("k0", "unheld", exp, rA)
+    for who in ("w0", "k0"):
+        for bad in ("not a request", dict(rA, version=1), dict(rA, home="x"), dict(rA, sigil=sH),
+                    req(sA, pA, "a1", signer=kp(1599)), dict(rA, unlock=locks.empty_unlock(exp)),
+                    req(sA, pA, "a1", expires=1 << 62)):
+            sc.run(who, "unheld", late, bad)
+        sc.run(who, "unheld", late, rH)                               # it holds this binding
+        sc.run(who, "unheld", late, rA)
+
+    def cert(sigil, tid, gen=0, expires=exp, version=0, members=ws, standby=ks[:3]):
+        body = model.release_payload(X, version, sigil, gen, tid, expires)
+        return {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
+                "sigs": {k.pk: k.sign("unheld", body) for k in members},
+                "standby": {k.pk: k.sign("unmirrored", body) for k in standby}}
+
+    good = cert(sA, tA)
+    forged = dict(good, sigs=dict(good["sigs"], **{ws[0].pk: "00" * 64}))
+    bad = [cert(sA, tA, members=ws[:3]), cert(sA, tA, standby=ks[:2]), forged, dict(good, expires=exp + 1),
+           dict(good, gen=1), dict(good, version=1), dict(good, gen=True), dict(good, sigs=[]),
+           cert(sA, tA, members=ws + [new]), cert(sA, tA, standby=ks + [new]), "not a certificate",
+           dict(good, pad="x" * (64 << 10))]
+    for who in ("w0", "k0"):
+        for c in bad:
+            sc.run(who, "expire", late, sA, c)
+        sc.run(who, "expire", late, sH, good)                         # another sigil's
+        sc.run(who, "expire", late, 7, good)
+        sc.run(who, "expire", late, sA, good)
+        sc.run(who, "expire", late, sA, good)                         # idempotent
+        sc.run(who, "expire", late, sA, cert(sA, tA, expires=exp - 1))  # covered
+    sc.run("w0", "record", late, sA)
+    # A seal of the certified transition outranks the certificate (it takes every member lying).
+    over_seal = cert(sH, model.transition_id(rH["header"]))
+    votes = []
+    for k in ws[:3]:
+        v = {"constellation": X, "version": 0, "witness": k.pk, "sigil": sH, "gen": 0,
+             "tid": model.transition_id(rH["header"]), "time": 5}
+        v["sig"] = k.sign("vote", model.vote_payload(v))
+        votes.append(v)
+
+    nxt = charter_body("rel", 1, [new.pk], charter_hash(body0), None)
+    sigs, snaps = {}, []
+    for i, x in enumerate(w):
+        if i == 0:
+            out = sc.run("w0", "freeze", late + 1, nxt)["ok"]
+            sig, snap = out["sig"], out["snapshot"]
+        else:
+            sig, snap = x.freeze(nxt)
+        sigs[ws[i].pk] = sig
+        snaps.append(snap)
+    for who in ("w0",):
+        sc.run(who, "unheld", late + 2, rA)                           # frozen: signs nothing, keeps nothing
+        sc.run(who, "expire", late + 2, sA, good)
+    out = sc.run("k0", "succeed", late + 3, nxt, sigs)["ok"]
+    snaps.append(out["snapshot"])
+    sigs[ks[0].pk] = out["sig"]
+    for i in (1, 2):
+        sigs[ks[i].pk] = m[i].succeed(nxt, sigs)[0]
+    reg1 = Registry()
+    reg1.add_chain(X, chain0 + [{"body": nxt, "sigs": sigs}])
+
+    def bind(r):
+        return {"kind": "bind", "gen": r["header"]["inputs"][0][1],
+                "auth": {k: r[k] for k in ("home", "lock", "salt", "unlock", "header")}}
+
+    pB, sB = mk("c3")
+    rB = req(sB, pB, "c3")
+    pC, sC = mk("d4")
+    rC, rC_again = req(sC, pC, "d4"), req(sC, pC, "d4", expires=exp + 10 ** 6)
+    forged_bind = {sA: [bind(rA)], sB: [cert(sB, model.transition_id(rB["header"]), members=ws[:3]), bind(rB)],
+                   sC: [bind(rC_again), cert(sC, model.transition_id(rC["header"]))],
+                   sH: [over_seal, {"kind": "seal", "seal": model.seal_from_votes(votes)}]}
+    sc.add("n0", Witness(new, reg1, lambda: clock[0]), 1520, "v1", adopt=True)
+    sc.run("n0", "adopt", late + 4, X, 1, snaps + [forged_bind])
+    for x in (sA, sB, sC, sH):
+        sc.run("n0", "record", late + 5, x)
+    sc.run("n0", "spend", late + 6, dict(rA, version=1))              # voided, and expired
+    sc.run("n0", "spend", late + 6, dict(rC_again, version=1))        # a later authorisation is not voided
+    return sc.done(cid=X, registries={"v0": {X: chain0}, "v1": {X: reg1.chain(X)}})
+
+
 def main():
     from sigil.advert import FRESH_ADVERT_TTL
     vectors = {
@@ -1758,6 +1886,7 @@ def main():
     vectors["succession"] = succession_script()
     vectors["compaction"] = compaction_script()
     vectors["evidence"] = evidence_script()
+    vectors["release_certificate"] = release_script()
     vectors["ed25519_edge"] = ed25519_edge_cases()
     vectors["desk_advert"] = desk_advert_cases()
     vectors["desk_advert_ttl"] = FRESH_ADVERT_TTL   # the signed "I answer nonces" mark

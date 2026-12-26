@@ -380,8 +380,8 @@ standby member that missed a binding takes it later on the seal: both reachable)
 
 **A released pledge is never sealed by any later version (`formal/SigilLateRotAll.tla`).** The module above proves "no version
 that released it, or an earlier one, seals it"; that no LATER version does was only model-checked, on two versions. It is
-now proved for all sizes: **TLAPS, 1,692 obligations** of its own (it extends the module above, whose 468 are checked as
-before), run by the default `formal/check.sh` (about 3 minutes). The earlier proof stopped because the machine it
+now proved for all sizes: **TLAPS, 2,354 obligations** of its own (it extends the module above, whose 468 are checked as
+before), run by the default `formal/check.sh` (about 6 minutes). The earlier proof stopped because the machine it
 is about lets a member of a version's successor committee enter standby **late with the snapshots of any freezing quorum**,
 not those the members of its version adopted. A quorum no member of the version used can hold a binding that an honest
 key voted while it was live and froze after the others handed over; the committee member mirrors it after the pledge was
@@ -396,7 +396,7 @@ SPEC; every run of the restricted machine is a run of the unrestricted one (`Lat
 |---|---|---|---|
 | `EntryOK` | a member of *v*'s committee enters standby for *v* with evidence that an adopter of *v* adopted (`EvOK`), **or** while nothing has been released in *v* | SPEC §4 rule 3: the release waits until every member of the current version, standby members included, says it serves it; `Wallet._serves` in `unpledge_if_unbound` | enforced by the wallet: the machine it implements (`LSpec3`: any evidence at STANDBY, release only when v's committee stands by, `Entered`) is proved to refine the restricted one (`CodeRefines`), so `CodeNeverSealed`, `CodeNoHonestVote`, `CodeNeverComplete` hold of it (`tests/test_late_standby_release.py`, `tests/integration/test_late_standby_daemons.py`; `MC_lrotp_code`, refuted without the wait: `MC_lrotp_code_mutant`, `MC_lrotp_standby_mutant`) |
 | `MirrorGate` | a standby member mirrors only for the version it entered standby for | SPEC §5.5 ("MUST NOT acknowledge, sign or fence before"); `Standby._active()`, `mirror_bind` rejects another `version` | enforced by the standby member (without it: `MC_lrotp_gate_mutant`) |
-| `ForgeOK` (**assumption `NoRevive`**) | after the release, no Byzantine signer adds the released binding to the evidence of an ADOPT or STANDBY | none: SPEC §4 rule 3a counts holders because it can happen | **not guaranteed**: a faulty member that holds the owner's authorisation can; the theorem is about runs where it does not (`MC_lrotp_forge_mutant` is the revival) |
+| `ForgeOK` | no Byzantine signer adds a binding released below the adopting version to the evidence of an ADOPT or STANDBY | SPEC §5.8, release certificates: `Wallet._certify`, `UNHELD`/`EXPIRE`, and the certificates' effect in ADOPT and STANDBY (`classify_evidence`) | **enforced** when the release left a certificate: the machine with certificates (`LSpec4`, no `ForgeOK` in it) is proved to refine the code's machine (`CertRefines`). Without one (an older wallet, a home of older daemons) it is an assumption, and `MC_lrotp_forge_mutant` is the revival |
 
 *Proved* (`LSpec2`, the restricted machine, for every number of versions, members, committees, sigils, transitions and
 generations): `ReleasedNoHonestVote` (no honest key votes for a released transition in any version from the releasing one on),
@@ -414,16 +414,26 @@ standby after the release, that version 2 is adopted after a release in version 
 `MC_lrotp_code` checks the code's machine (`LSpec3`, with the release record invariant `EI`), 1,460 distinct states.
 `MC_lrotp_2t` (opt-in, two rival transitions, 65,304 distinct states, about 12 min on a shared machine) is the same with an equivocating owner.
 
-**What is still not true or not proved.** With a **faulty** member a released transition can still be revived by forged
-ADOPT evidence (SPEC §4 rule 3a counts the holders): the theorem above is about the runs without it.
-This is inherent in ADOPT and STANDBY: a sealed transition is guaranteed only **one** honest copy in a handover (n = 4: a
-sealing quorum and a handing-over quorum share two members, one of which may be the faulty one and omit it), so one faulty
-copy of a real authorisation looks exactly like it and must be kept. The only other place to stop it is the vote: refusing
-a first vote on an inherited binding once its authorisation expired (unless sealed) would, but it also stops legitimate
+**The replay by a faulty member, closed by release certificates (SPEC §5.8).** A sealed transition is guaranteed only
+**one** honest copy in a handover (n = 4: a sealing quorum and a handing-over quorum share two members, one of which may
+be faulty and omit it), so one faulty copy of a real authorisation looks exactly like it, and no rule that counts copies
+separates them. A rule at the vote instead (no first vote on an inherited expired binding) also stops legitimate
 completions (a successor voting a mirrored payment, healing a rotated home, a swap whose counter-party does not sign
-again; `tests/test_standby_expiry.py`, `tests/test_late_bind.py` pin some), so it is not done. A sigil used again before
-the handover is contested by the forged copy, never completed. The `SigilLateRot.tla`
-statement `ReleasedNeverSealed` stays model-checked there (two versions; false with `Forge`).
+again; `tests/test_standby_expiry.py`, `tests/test_late_bind.py` pin some). So the release itself leaves the evidence:
+every member and a quorum of the committee sign that they hold nothing, and the certificate travels with the honest
+members' handovers and voids the authorisation. *Proved* (`LSpec4`, all sizes): `CertNeverSealed`, `CertNoHonestVote`,
+`CertNeverComplete`, with `CI` (who holds a certificate) the new invariant. The action strips the Byzantine additions;
+the honest part of the evidence holds nothing to strip (`PR`), so this is what the code's stripping of the whole union
+does. *Checked by TLC* (one handover): `MC_lrotp_cert` 11,008 distinct states; `MC_lrotp_cert_strip_mutant` (the adopter
+keeps what a certificate names) and `MC_lrotp_cert_carry_mutant` (the handover drops certificates) are refuted;
+`MC_lrotp_cert_succ` (opt-in) adds the committee, 30,976 distinct states. *Assumed, not proved:* the model's certificate
+exists exactly for the releases the wallet's rule allowed. A certificate obtained without that rule (a holder that asks
+`UNHELD` without the STATUS sweep) voids only authorisations no member of the version holds, argued in SPEC §5.8, not
+modelled; signatures are unforgeable; the holder of a release is the machine's honest wallet; and every honest member of
+a later version runs a build that reads certificates. Tests: `tests/test_late_standby_release.py`,
+`tests/test_release_certificate.py`, `tests/integration/test_release_certificate_daemons.py`, `vectors.json`
+(`release_certificate`). The `SigilLateRot.tla` statement `ReleasedNeverSealed` stays model-checked there (two versions;
+false with `Forge`: it has no certificates).
 
 *What it does not cover.* Clocks and skew (`SigilExpiry.tla`, single version; the standby member's clock is assumed to
 lag the holder's by at most `skew`, as a witness's is), signing a released transition again, more than one coin or
@@ -484,6 +494,8 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_lrotp_{standby,gate,forge}_mutant` | `MC_lrotp.tla` | a late standby member takes any quorum's snapshots / a member mirrors before standby / a Byzantine signer adds the released binding | as `MC_lrotp` | **violated (expected)**: `ReleasedNeverSealed` | — |
 | `MC_lrotp_code`, `MC_lrotp_code_mutant` | `MC_lrotp.tla` | the code's machine `LSpec3`: any quorum's snapshots at STANDBY, a release only once the committee stands by / without that wait | as `MC_lrotp` | hold / **violated (expected)** | 1,460; — |
 | `MC_lrotp_witness_{late_standby,v2_after_release_in_v1,v1_after_release_in_v0}` | `MC_lrotpw.tla` | probes: a committee member enters standby after the release; version 2 adopted after a release in version 1; version 1 after one in version 0 | as `MC_lrotp` | **violated (expected: reachable)** | — |
+| `MC_lrotp_cert` (`_succ` opt-in) | `MC_lrotp.tla` | release certificates, `LSpec4`: a Byzantine signer adds any binding, the certificates strip the released ones (one handover) | `Inv`, `RI`, `RI2`, `Aux`, `EI`, `CI`, the three release theorems | hold | 11,008 (30,976) |
+| `MC_lrotp_cert_{strip,carry}_mutant` | `MC_lrotp.tla` | the adopter keeps what a certificate names / handovers drop certificates | `ReleasedNeverSealed` | **violated (expected)** | — |
 | `MC_late_witness`, `MC_late_witness_stuck` | `SigilLate.tla` | probes: with the rule the stuck state is escapable (`NotRepaired` violated); the stuck state is reachable at all (`NotStuck` violated) | same | **violated (expected)** | — |
 | `MC_deep` | `SigilDeep.tla` | **deep confirmation** (SPEC §9): `f+1` current-charter confirmations ⇒ the binding is real, against a retired-key forgery; and the true binding is always confirmable | current n=4 f=1, threshold 2 | hold | 4 |
 | `MC_deep_mutant` | `SigilDeep.tla` | threshold `f` instead of `f+1` | same | **violated (expected)** | — |
@@ -1707,9 +1719,9 @@ The results above concern the **witness protocol and its abstract model** under
   succession (SPEC §5.5 L1–L3: the committee gates progress, no premature
   takeover under the stated timing, recovery after death) is argued, tested
   (`tests/test_succession.py`, `bench/interop.py`) and not proved.
-* **A released pledge across a succession** is not revived by a replay of its expired authorisation (§1e), but that
-  this holds in every *later* version is only checked by TLC on two versions, and it needs every honest standby member
-  to run the MIRROR expiry check (WIRE.md "MIRROR expiry: mixed builds").
+* **A released pledge** is not revived in any later version (§1e, all sizes), given that the release left a certificate
+  (SPEC §5.8), that every honest member of the later versions reads certificates, and that every honest standby member
+  runs the MIRROR expiry check (WIRE.md "MIRROR expiry: mixed builds", "Release certificates: mixed builds").
 * **Wallet logic** is model-checked on small instances (one parcel,
   ≤ 4 transitions, generations ≤ 2, `SigilWallet.tla`) and conformance-tested
   (§3b). **Only the guard** of SPEC §4 rules 3a/3b is proved for all sizes

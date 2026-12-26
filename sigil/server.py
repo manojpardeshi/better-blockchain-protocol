@@ -46,7 +46,7 @@ from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CO
                         ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
 from .network import plan_checkpoint, settled_answers
 from .stamps import parse_hex
-from .witness import MAX_STATUS_AUTHS, Conflict, Rejected, Witness
+from .witness import MAX_STATUS_AUTHS, Conflict, Rejected, Unsupported, Witness
 
 MAX_BODY = 1 << 20
 MAX_ADMIN_BODY = 256 << 20  # ADOPT carries every predecessor's evidence; read only once authorised
@@ -500,6 +500,10 @@ class WitnessServer:
                     w.stampless_client = None
             if method == "release":
                 return w.release(body["sigil"], body["proof"])
+            if method == "unheld":
+                return w.unheld(body["request"])
+            if method == "expire":
+                return w.expire(body["sigil"], body["certificate"])
             if method == "status":
                 # Without ``gen`` exactly the call of before (a witness object that takes none still serves).
                 if body.get("gen") is None:
@@ -641,6 +645,10 @@ class StandbyServer(WitnessServer):
                 return s.mirror_bind(body["request"])
             if method == "note_release":
                 return s.note_release(body["sigil"], body["entry"])
+            if method == "unheld":
+                return s.unheld(body["request"])
+            if method == "expire":
+                return s.expire(body["sigil"], body["certificate"])
             if method == "status":
                 if body.get("gen") is None:
                     return s.status(body["sigil"])
@@ -1077,6 +1085,8 @@ class RemoteWitness:
             raise Unreachable(f"{self.url}: HTTP {e.status}") from e
         msg = err.get("message")
         msg = msg if isinstance(msg, str) else "rejected"
+        if not get and msg.startswith(("unknown method", "unknown path")):
+            raise Unsupported(msg) from e
         if get:
             raise Unreachable(f"{self.url}: HTTP {e.status}: {msg}") from e
         if err.get("error") == "conflict":
@@ -1097,6 +1107,18 @@ class RemoteWitness:
         if not _is_int(gen):
             raise self._malformed("RELEASE")
         return gen
+
+    def unheld(self, req: dict) -> dict:
+        """A release statement ``{witness, sig}`` (SPEC §5.8); the caller verifies the signature."""
+        st = self._call("unheld", {"request": req})
+        if not (isinstance(st, dict) and isinstance(st.get("witness"), str) and isinstance(st.get("sig"), str)):
+            raise self._malformed("unheld")
+        return st
+
+    def expire(self, sigil: str, cert: dict) -> bool:
+        if self._call("expire", {"sigil": sigil, "certificate": cert}) is not True:
+            raise self._malformed("expire")
+        return True
 
     def status(self, sigil: str, gen: int | None = None) -> dict:
         # A reply of the wrong shape counts as no answer, and votes that are not well-formed vote

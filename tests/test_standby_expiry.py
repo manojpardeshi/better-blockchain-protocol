@@ -13,7 +13,7 @@ from sigil.locks import empty_unlock, sign_unlock
 from sigil.proofs import verify_seal
 from sigil.succession import Standby
 from sigil.wallet import mirror_acks
-from sigil.witness import CONTESTED, Rejected
+from sigil.witness import CONTESTED, Rejected, Unsupported
 
 DEAD = 100
 EXPIRED = "authorisation expired"
@@ -329,6 +329,12 @@ class OldStandby(Standby):
             return super().mirror_bind({k: v for k, v in req.items() if k != "seal"})
         finally:
             self.clock = clock
+
+    def unheld(self, req):       # nor does it know release certificates (SPEC §5.8)
+        raise Unsupported("unknown method 'unheld'")
+
+    def expire(self, sigil, cert):
+        raise Unsupported("unknown method 'expire'")
 
 
 class MixedVersions(unittest.TestCase):

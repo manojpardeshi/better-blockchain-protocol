@@ -38,11 +38,12 @@ from .charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, c
                       signers, valid_checkpoint_set)
 from .crypto import KeyPair
 from .encoding import canonical
-from .model import ack_payload, transition_id
-from .proofs import proves_dead, verify_heartbeat
+from .model import ack_payload, release_payload, transition_id
+from .proofs import RELEASE_STANDBY, proves_dead, release_cert_key, verify_heartbeat
 from .store import WitnessStore, charter_entries, restore_charters
-from .witness import (MAX_AUTH_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
-                      Rejected, _bind_key, _encoding, _too_big, authorises, classify_evidence, seals_binding)
+from .witness import (MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_RELEASE_CERTS,
+                      MAX_STATUS_AUTHS, MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises, certs_of,
+                      classify_evidence, covered, release_request, seals_binding)
 
 # Distinct transitions a member mirrors per (sigil, generation). An honest owner binds
 # one transition per generation, and re-pledges another only after the first expired
@@ -335,6 +336,37 @@ class Standby:
         # Releases kept from a handover that we could not verify give way to one that verifies.
         log = [e for e in log if not (e.get("kind") == "release" and e.get("tid") == t)]
         log = log + [{"kind": "release", "gen": entry["gen"], "tid": t, "header": h, "proof": proof}]
+        self._persist(("mirror", f"{self.version}|{sigil}", log))
+        self.mirror[sigil] = log
+        return True
+
+    # ------------------------------------------------------- release by expiry
+
+    def unheld(self, req: dict) -> dict:
+        """Our statement for a release certificate (SPEC §5.8): the authorisation has expired by our clock and
+        our mirror log holds no binding of its transition. See ``Witness.unheld``."""
+        self._active()
+        sigil, gen, tid, expires = release_request(req, self.cid, self.version, self.clock)
+        if (sigil, gen, tid) in self.mirrored:
+            raise Rejected("this member holds the binding")
+        body = release_payload(self.cid, self.version, sigil, gen, tid, expires)
+        return {"witness": self.pk, "sig": self.kp.sign(RELEASE_STANDBY, body)}
+
+    def expire(self, sigil: str, cert: dict) -> bool:
+        """Keep a release certificate of our version in ``sigil``'s mirror log (see ``Witness.expire``)."""
+        self._active()
+        big = _too_big(cert, MAX_CERT_BYTES)
+        if big is not False:
+            raise Rejected("release certificate too large" if big else "invalid release certificate")
+        key = release_cert_key(sigil, cert, self.cid, self.registry) if isinstance(sigil, str) else None
+        if key is None or cert["version"] != self.version:
+            raise Rejected("invalid release certificate")
+        log = self.mirror.get(sigil, [])
+        if covered(log, *key):
+            return True
+        if certs_of(log) >= MAX_RELEASE_CERTS:
+            raise Rejected("too many release certificates for this sigil")
+        log = log + [cert]
         self._persist(("mirror", f"{self.version}|{sigil}", log))
         self.mirror[sigil] = log
         return True

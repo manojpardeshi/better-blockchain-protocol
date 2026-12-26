@@ -230,6 +230,7 @@ class Finding2InducedEquivocation(unittest.TestCase):
         net = Network()
         c = net.create_constellation("c", 4, byzantine={3: _LyingWitness})
         alice, bob = Wallet("a", net, c), Wallet("b", net, c, deep_threshold=1)
+        alice._certify = lambda *a: True       # an older wallet's release: no certificate to void the liar's bind
         usd = alice.issue("USD", 100)
         honest = net.all_witnesses(c)[:3]
 

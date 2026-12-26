@@ -223,7 +223,10 @@ class StillBlocks(unittest.TestCase):
     def test_a_release_does_not_hide_a_binding_the_new_members_inherited(self):
         # A faulty OLD member that bound the released transition late hands that binding to every new member
         # by ADOPT (SPEC §5.4), whatever the expiry: now more than f members show it, so it blocks.
+        # The release is an older wallet's, which leaves no release certificate: with one, the handover drops
+        # the late binding (the next test).
         sc = Scene(byz=())
+        sc.alice._certify = lambda *a: True
         tid, deliver = sc.authorise()
         sc.expire()
         self.assertTrue(sc.alice.unpledge_if_unbound(sc.sigil))
@@ -234,6 +237,18 @@ class StillBlocks(unittest.TestCase):
         self.assertGreater(sum(1 for m in new if m.status(sc.sigil)["tid"] == tid), 1)
         with self.assertRaisesRegex(ValueError, "already bound to another transition"):
             sc.alice.authorise(*sc.next_payment())
+
+    def test_with_a_release_certificate_the_late_binding_is_not_inherited(self):
+        sc = Scene(byz=())
+        tid, deliver = sc.authorise()
+        sc.expire()
+        self.assertTrue(sc.alice.unpledge_if_unbound(sc.sigil))
+        sc.members[0].clock = lambda: 0                            # the same faulty member
+        deliver(sc.members[:1])
+        sc.net.rotate(sc.X, [KeyPair.generate() for _ in range(4)])
+        new = sc.net.all_witnesses(sc.X)
+        self.assertEqual([m.status(sc.sigil)["tid"] for m in new], [None] * 4)
+        sc.alice.authorise(*sc.next_payment())
 
     def test_a_contested_record_blocks(self):
         sc = Scene()

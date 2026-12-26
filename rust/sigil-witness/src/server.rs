@@ -555,6 +555,21 @@ async fn call(
             (Err(r), _) | (_, Err(r)) => Err(r),
         },
         "status" => field(&body, "sigil").map(|s| w.status_at(s, body.get("gen"))),
+        "unheld" => match field(&body, "request") {
+            Ok(req) => {
+                let req = req.clone();
+                blocking(move || w.unheld(&req)).await
+            }
+            Err(r) => Err(r),
+        },
+        "expire" => match (field(&body, "sigil"), field(&body, "certificate")) {
+            (Ok(s), Ok(c)) => {
+                let (sigil, cert) = (s.clone(), c.clone());
+                // A certificate carries a signature per member.
+                blocking(move || w.expire(&sigil, &cert)).await
+            }
+            (Err(r), _) | (_, Err(r)) => Err(r),
+        },
         "settle" => match field(&body, "settlement") {
             Ok(c) => {
                 let c = c.clone();
@@ -717,6 +732,20 @@ async fn sb_call(
         },
         "gossip" => blocking(move || s.gossip(&body)).await,
         "status" => field(&body, "sigil").map(|x| s.status_at(x, body.get("gen"))),
+        "unheld" => match field(&body, "request") {
+            Ok(req) => {
+                let req = req.clone();
+                blocking(move || s.unheld(&req)).await
+            }
+            Err(r) => Err(r),
+        },
+        "expire" => match (field(&body, "sigil"), field(&body, "certificate")) {
+            (Ok(x), Ok(c)) => {
+                let (sigil, cert) = (x.clone(), c.clone());
+                blocking(move || s.expire(&sigil, &cert)).await
+            }
+            (Err(r), _) | (_, Err(r)) => Err(r),
+        },
         "settled" => Ok((Ok(s.settled_records()), 0)),
         "standby" => {
             let checked = field(&body, "constellation")

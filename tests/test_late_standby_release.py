@@ -197,9 +197,9 @@ class Forger(Witness):
 
 
 class WhatAFaultyMemberCanPutIntoAHandover(unittest.TestCase):
-    """The open limit of the released-pledge theorem (formal/SigilLateRotAll.tla, assumption NoRevive; docs
-    VERIFICATION §1e). An ADOPT cannot tell a forger's copy of a real authorisation from the one copy of a
-    binding a single honest member voted, so it must keep it. These tests pin how far that goes."""
+    """An ADOPT cannot tell a forger's copy of a real authorisation from the one copy of a binding a single
+    honest member voted, so it keeps it unless a release certificate voids it (SPEC §5.8;
+    tests/test_release_certificate.py)."""
 
     def setUp(self):
         self.net = Network()
@@ -229,19 +229,55 @@ class WhatAFaultyMemberCanPutIntoAHandover(unittest.TestCase):
                 pass
         return votes
 
-    def test_known_limit_a_replayed_authorisation_revives_a_released_payment(self):
+    def release_as_an_older_wallet(self):
+        """A wallet from before release certificates: it asks STATUS and forgets the pledge."""
+        self.alice._certify = lambda *a: True
         self.assertTrue(self.alice.unpledge_if_unbound(self.sigil))
+
+    def test_a_replayed_authorisation_does_not_revive_a_released_payment(self):
+        self.assertTrue(self.alice.unpledge_if_unbound(self.sigil))
+        new = self.rotate()
+        for w in new:
+            self.assertIsNone(w.status(self.sigil)["tid"])
+        self.assertEqual(self.replay(new), [])
+
+    def test_nor_in_any_later_version(self):
+        """The certificate travels with every hand-over, so it also meets a replay made rotations later."""
+        Forger.seen = []
+        self.assertTrue(self.alice.unpledge_if_unbound(self.sigil))
+        self.net.rotate(self.X, [KeyPair.generate() for _ in range(4)])
+        members = [w.kp for w in self.net.all_witnesses(self.X)]
+        forger = Forger(members[3], self.net.registry, self.net.clock)
+        forger.join(self.X, 1)
+        forger.records = self.net.members[self.X][3].records
+        self.net.members[self.X][3] = forger
+        Forger.seen = [self.req]
+        for version in (2, 3):
+            new = self.rotate()
+            self.assertEqual(self.replay(new), [])
+
+    def test_an_older_wallet_that_leaves_no_certificate_is_still_exposed(self):
+        self.release_as_an_older_wallet()
         new = self.rotate()
         votes = self.replay(new)
         self.assertEqual(len(votes), 4)
         self.assertTrue(verify_seal(model.seal_from_votes(votes), self.net.registry))
 
     def test_a_coin_used_again_before_the_handover_is_contested_not_revived(self):
-        self.assertTrue(self.alice.unpledge_if_unbound(self.sigil))
+        self.release_as_an_older_wallet()
         self.alice.pay(self.bob, self.usd, 7)
         new = self.rotate(compact=False)        # (a checkpointed sigil would ignore the evidence altogether)
         for w in new:
             self.assertEqual(w.status(self.sigil)["tid"], CONTESTED)
+        self.assertEqual(self.replay(new), [])
+        self.assertEqual(self.bob.balance(self.usd), 7)
+
+    def test_with_a_certificate_the_coin_used_again_is_not_even_contested(self):
+        self.assertTrue(self.alice.unpledge_if_unbound(self.sigil))
+        self.alice.pay(self.bob, self.usd, 7)
+        new = self.rotate(compact=False)
+        for w in new:
+            self.assertNotEqual(w.status(self.sigil)["tid"], CONTESTED)
         self.assertEqual(self.replay(new), [])
         self.assertEqual(self.bob.balance(self.usd), 7)
 

@@ -580,6 +580,7 @@ class RotationFindings(unittest.TestCase):
         net = Network()
         X = net.create_constellation("orion", byzantine={3: StatusLiar})
         bob, carol, dave = (Wallet(n, net, X) for n in ("bob", "carol", "dave"))
+        bob._certify = lambda *a: True       # an older wallet's release: no certificate, which would void z's bind
         usd = bob.issue("USD", 100)
         ws = net.witnesses(X)
         net.down.update(w.pk for w in ws[:3])     # only the liar is reachable

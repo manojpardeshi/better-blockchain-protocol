@@ -12,14 +12,15 @@ from collections import OrderedDict, defaultdict
 
 from . import locks, model
 from .charter import charter_hash, faults, quorum, serves_evidence, taken_over
-from .crypto import KeyPair
+from .crypto import KeyPair, verify
 from .exposure import cap_for, held_at
 from .locks import keys_in, sign_unlock
 from .network import Network
-from .proofs import proves_dead, verify_ack, verify_equivocation, verify_seal, verify_vote
+from .proofs import (RELEASE_STANDBY, RELEASE_WITNESS, proves_dead, release_cert_key, verify_ack, verify_equivocation,
+                     verify_seal, verify_vote)
 from .stamps import buy_stamp
 from .validate import Dossier, InvalidDossier, TrustPolicy, Verifier, check_transfer_values
-from .witness import CONTESTED, MAX_GEN, Conflict, Rejected, authorises
+from .witness import CONTESTED, MAX_GEN, Conflict, Rejected, Unsupported, authorises
 
 log = logging.getLogger(__name__)
 
@@ -566,6 +567,80 @@ class Wallet:
             return bool(ask())
         except (Rejected, OSError):
             return None
+
+    def _release_auth(self, h: dict, sigil: str, tid: str, expires: int) -> dict | None:
+        """The SPEND-shaped request behind an expired pledge, as ``unheld`` takes it (SPEC §5.8)."""
+        pending = self.pending.get(tid)
+        if pending is None:
+            return None
+        parcel = h["parcel"]
+        unlock = locks.empty_unlock(expires)
+        for pk in keys_in(parcel["lock"]) & set(self.keys):
+            unlock["sigs"][pk] = sign_unlock(self.keys[pk], sigil, tid, expires)
+        mine = pending.get("mine", {}).get(sigil)
+        if mine is not None and mine.get("expires") == expires:
+            unlock = locks.merge_unlocks(unlock, mine)
+        return {"sigil": sigil, "header": pending["header"], "home": parcel["home"], "lock": parcel["lock"],
+                "salt": parcel["salt"], "unlock": unlock}
+
+    def _certify(self, h: dict, sigil: str, pledge: tuple, charter: dict, members: dict, standby: dict) -> bool:
+        """Leave a release certificate with the home before forgetting a pledge (SPEC §4 rule 3, §5.8), so that
+        nobody can bring the transition back into a later version by handing its authorisation over.
+
+        Needs a statement from every member and a quorum of the successor committee, and every one of them to
+        store the certificate. A home of older daemons (at least f + 1 of the members, or of the committee,
+        do not know the call, which f faulty ones cannot fake) keeps no certificate: the release goes through
+        as it did before, with the replay a faulty member could then make (docs/VERIFICATION.md §1e).
+        """
+        gen, tid, expires = pledge
+        home, version = h["parcel"]["home"], charter["version"]
+        req = self._release_auth(h, sigil, tid, expires)
+        succ = charter.get("successor")
+        committee = {} if succ is None else {pk: [standby[pk]] for pk in succ["committee"]}
+
+        def old(group: dict, unknown: set) -> bool:
+            return bool(group) and len(unknown) >= len(group) - quorum(len(group)) + 1
+
+        def ask(group: dict, call) -> tuple[dict, set]:
+            got, unknown = {}, set()
+            for pk, ws in group.items():
+                for w in ws:
+                    try:
+                        if not hasattr(w, "unheld"):
+                            raise Unsupported("unknown method")
+                        got[pk] = call(pk, w)
+                        break
+                    except Unsupported:
+                        unknown.add(pk)
+                    except (Rejected, OSError, KeyError, TypeError, ValueError):
+                        pass
+            return got, unknown
+
+        body = None if req is None else model.release_payload(home, version, sigil, gen, tid, expires)
+
+        def statement(domain: str):
+            def call(pk: str, w):
+                if req is None:
+                    raise Rejected("no header for this pledge")
+                st = w.unheld(dict(req, version=version))
+                if not verify(pk, domain, body, st["sig"]):
+                    raise Rejected("invalid release statement")
+                return st["sig"]
+            return call
+
+        sigs, old_members = ask(members, statement(RELEASE_WITNESS))
+        standby_sigs, old_committee = ask(committee, statement(RELEASE_STANDBY))
+        if old(members, old_members) or old(committee, old_committee):
+            return True
+        cert = {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
+                "sigs": sigs, "standby": standby_sigs}
+        if release_cert_key(sigil, cert, home, self.network.registry) is None:
+            return False   # a member or too much of the committee gave no statement: keep the pledge
+        for group in (members, committee):
+            stored, _ = ask(group, lambda _pk, w: w.expire(sigil, cert))
+            if set(stored) != set(group):
+                return False
+        return True
 
     @staticmethod
     def _serves(w, home: str, version: int) -> bool:
@@ -1522,7 +1597,8 @@ class Wallet:
         skew (``now > expires + max_skew``), so no delayed request can still
         newly bind the sigil; and every member of the home answered and
         none holds a binding or vote for it, nor (with a successor committee)
-        does any standby member hold it in its mirror log. Each of them must also
+        does any standby member hold it in its mirror log. The wallet then leaves a release
+        certificate with all of them (``_certify``). Each of them must also
         say that it serves the home's current version (asked before its STATUS): one
         that has not adopted or entered standby yet may still be handed the binding.
 
@@ -1600,6 +1676,10 @@ class Wallet:
                         self._note_false_report(m, sigil, gen, tid, "a mirrored binding whose authorisation does not verify")
                         continue
                     return False
+        # Nothing holds it. Say so durably, at every member, before we forget it: otherwise a faulty member
+        # could hand the authorisation to a later version, which would adopt it and seal it.
+        if not self._certify(h, sigil, pledge, charter, members, committee_members):
+            return False
         # Every answer above came from the version we believe is current. If a member says its
         # version is retired (frozen for a successor, or a standby member fenced for one), a
         # successor exists that we may not know: its members can hold a vote that these answers

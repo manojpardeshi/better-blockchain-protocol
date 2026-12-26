@@ -379,6 +379,8 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
                 "enter" => m.enter(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3)).0,
                 "mirror" => m.mirror_bind(&a[0]).0,
                 "note_release" => m.note_release(&a[0], &a[1]).0,
+                "unheld" => m.unheld(&a[0]).0,
+                "expire" => m.expire(&a[0], &a[1]).0,
                 "observe" => Ok(Json::Bool(m.observe(&a[0], a[1].as_str().unwrap()))),
                 "dead" => Ok(Json::Bool(m.dead())),
                 "succeed" => m.succeed(&a[0], a.get(1), a.get(2)).0,
@@ -396,6 +398,8 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
         let got = match s(step, "op") {
             "spend" => w.spend(&a[0]).0,
             "release" => w.release(&a[0], &a[1]).0,
+            "unheld" => w.unheld(&a[0]).0,
+            "expire" => w.expire(&a[0], &a[1]).0,
             "status" => w.status_at(&a[0], a.get(1)).0,
             "heartbeat" => w.heartbeat(&a[0]).0,
             "freeze" => w.freeze_with(&a[0], a.get(1)).0,
@@ -558,6 +562,15 @@ fn succession_script_matches_reference() {
     let v = vectors();
     let n = replay_script(v.get("succession").unwrap(), None);
     assert!(n > 100, "{n} steps");
+}
+
+/// Release certificates (SPEC §5.8): UNHELD and EXPIRE with every refusal, and an ADOPT in which a
+/// replayed authorisation of a released transition is dropped, a later one and a sealed one are not.
+#[test]
+fn release_certificate_script_matches_reference() {
+    let v = vectors();
+    let n = replay_script(v.get("release_certificate").unwrap(), None);
+    assert!(n > 60, "{n} steps");
 }
 
 /// Compaction (SPEC §5.7): SETTLE and its refusals (partial, forged and misdirected
