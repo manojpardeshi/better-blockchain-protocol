@@ -21,6 +21,13 @@ All notable changes to this project are documented in this file. The format is b
 - Test ports are held on every local address (and by the end-to-end clusters), which closes a `PortConflict` seen under load.
 
 ### Fixed
+- **STATUS no longer loses the evidence of a binding behind a padded handover log** (Python and Rust witness; SPEC §5.3,
+  §4 rule 3b; no wire change). ADOPT keeps every verified `bind` entry, so one faulty predecessor could repeat one old
+  authorisation of a coin 64 times; STATUS read only the first 64 `bind` entries, so every later member reported its
+  live binding of that coin without evidence, and a wallet that had lost its pledge, at an evidence-required home, set
+  the report aside and signed a second transition over it (never two seals: Lemma 1). The scan now counts distinct
+  transitions at the reported generations only, and the 4 entries of a reply keep the witness's own votes first. Upgrade
+  every member; an old witness cannot be told apart by any wallet.
 - **A released payment could be revived by a late STANDBY (SPEC §4 rule 3, §5.5).** A standby member that had not entered
   standby for the current version answered STATUS with nothing, so the wallet released the expired pledge; a late handover
   (after `RotationIncomplete`, with FREEZE snapshots collected again from another quorum) then gave it the binding, and a

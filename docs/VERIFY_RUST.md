@@ -333,7 +333,7 @@ state it reads STATUS for every sigil and generation as `Wallet._bound_elsewhere
 | a member that holds no binding reports none; a report never names a transition it did not bind | the report is a subset of the history | `status_reported_exhaustive` | `unbound-report` |
 
 Limits: the world's records are never contested and never checkpointed, so F3's exception is not
-exercised; STATUS reads at most `MAX_STATUS_SCAN` = 64 bind entries of a record's log and returns at
+exercised; STATUS reads at most `MAX_STATUS_SCAN` = 64 distinct transitions of a record's log and returns at
 most `MAX_STATUS_AUTHS` = 4 (the Python witness has the same caps), so beyond them F3 does not hold
 of the code and evidence can be missing; a record restored from a compacted store has no log and so
 no evidence (§3).
