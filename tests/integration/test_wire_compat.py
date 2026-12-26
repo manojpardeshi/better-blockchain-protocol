@@ -236,6 +236,41 @@ class WireCompatTests(unittest.TestCase):
     def seal(self, keys, cid, sigil, gen, tid):
         return model.seal_from_votes([self.vote(k, cid, sigil, gen, tid) for k in keys])
 
+    def certificate(self, keys, cid, sigil, gen, tid, expires, committee=(), version=0):
+        """A release certificate (SPEC 5.8) of charter ``version``."""
+        body = model.release_payload(cid, version, sigil, gen, tid, expires)
+        return {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
+                "sigs": {k.pk: k.sign("unheld", body) for k in keys},
+                "standby": {k.pk: k.sign("unmirrored", body) for k in committee}}
+
+    def release_cases(self, twins, role: str, cid: str, keys, committee, held_sigil, held, p, sigil):
+        """UNHELD and EXPIRE (SPEC 5.8). ``held`` is a request whose binding the pair holds."""
+        r, past = self.rec, int(time.time()) - 60
+        gone = self.req(self.hdr([(sigil, 0)], "d"), sigil, p, exp=past)
+        gone = dict(gone, version=0)
+        tid = model.transition_id(gone["header"])
+        r.send(f"{role} unheld valid", twins, role, "/v0/unheld", {"request": gone}, expect=200)
+        r.send(f"{role} unheld held", twins, role, "/v0/unheld", {"request": held}, expect=403)
+        r.send(f"{role} unheld unexpired", twins, role, "/v0/unheld",
+               {"request": dict(self.req(gone["header"], sigil, p), version=0)}, expect=403)
+        r.send(f"{role} unheld other version", twins, role, "/v0/unheld", {"request": dict(gone, version=1)}, expect=403)
+        r.send(f"{role} unheld unsigned", twins, role, "/v0/unheld",
+               {"request": dict(gone, unlock=locks.empty_unlock(past))}, expect=403)
+        for f in ("version", "sigil", "header", "home", "lock", "salt", "unlock"):
+            r.send(f"{role} unheld without {f}", twins, role, "/v0/unheld",
+                   {"request": {k: v for k, v in gone.items() if k != f}})
+        cert = self.certificate(keys, cid, sigil, 0, tid, past, committee)
+        r.send(f"{role} expire junk", twins, role, "/v0/expire", {"sigil": sigil, "certificate": {"kind": "expired"}},
+               expect=403)
+        r.send(f"{role} expire one signature short", twins, role, "/v0/expire",
+               {"sigil": sigil, "certificate": dict(cert, sigs=dict(list(cert["sigs"].items())[1:]))}, expect=403)
+        r.send(f"{role} expire of another sigil", twins, role, "/v0/expire",
+               {"sigil": held_sigil, "certificate": cert}, expect=403)
+        r.send(f"{role} expire too large", twins, role, "/v0/expire",
+               {"sigil": sigil, "certificate": dict(cert, pad="x" * (65 << 10))}, expect=403)
+        r.send(f"{role} expire valid", twins, role, "/v0/expire", {"sigil": sigil, "certificate": cert}, expect=200)
+        r.send(f"{role} expire again", twins, role, "/v0/expire", {"sigil": sigil, "certificate": cert}, expect=200)
+
     # ------------------------------------------------------------ the run
 
     def test_every_endpoint_matches(self):
@@ -264,7 +299,8 @@ class WireCompatTests(unittest.TestCase):
         for path, fields in (("/v0/spend", ["request"]), ("/v0/release", ["sigil", "proof"]),
                              ("/v0/status", ["sigil"]),
                              ("/v0/heartbeat", ["challenge"]), ("/v0/gossip", ["charters", "proofs", "forks"]),
-                             ("/v0/settle", ["settlement"])):
+                             ("/v0/settle", ["settlement"]), ("/v0/unheld", ["request"]),
+                             ("/v0/expire", ["sigil", "certificate"])):
             r.generic(P, W, path, fields)
         for path, fields in (("/v0/freeze", ["charter"]), ("/v0/adopt", ["constellation", "version", "snapshots"]),
                              ("/v0/settled", [])):
@@ -273,7 +309,8 @@ class WireCompatTests(unittest.TestCase):
         r.generic(P, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
         r.generic(ST, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
         for path, fields in (("/v0/mirror", ["request"]), ("/v0/note_release", ["sigil", "entry"]),
-                             ("/v0/status", ["sigil"]), ("/v0/gossip", ["charters", "proofs", "forks"])):
+                             ("/v0/status", ["sigil"]), ("/v0/gossip", ["charters", "proofs", "forks"]),
+                             ("/v0/unheld", ["request"]), ("/v0/expire", ["sigil", "certificate"])):
             r.generic(SB, S, path, fields)
         for path, fields in (("/v0/standby", ["constellation", "version", "snapshots"]),
                              ("/v0/succeed", ["charter", "sigs"]), ("/v0/probe", ["urls"]), ("/v0/settled", [])):
@@ -438,6 +475,9 @@ class WireCompatTests(unittest.TestCase):
         r.send("gossip unsigned v1", P, W, "/v0/gossip", {"charters": {cid: chain0 + [{"body": v1, "sigs": {}}]}})
         r.send("charters after gossip", P, W, "/v0/charters")
         r.send("proofs after gossip", P, W, "/v0/proofs")
+        # --- release certificates
+        pc, sc = self.parcel("06" * 16)
+        self.release_cases(P, W, cid, self.wkeys, (), s0, dict(good, version=0), pc, sc)
         # --- FREEZE (last for the plain twins: irreversible)
         bad_prev = charter_body(cur["name"], 1, ["aa" * 32], "00" * 32)
         r.send("freeze wrong predecessor", P, W, "/v0/freeze", {"charter": bad_prev}, headers=tok)
@@ -516,6 +556,8 @@ class WireCompatTests(unittest.TestCase):
             r.send(f"standby status with gen {bad!r:.12}", SB, S, "/v0/status", {"sigil": sh, "gen": bad}, expect=400)
         for v in TYPE_FUZZ:
             r.send(f"standby status sigil {v!r:.20}", SB, S, "/v0/status", {"sigil": v})
+        pc, sc = self.parcel("07" * 16, cid=hc)
+        self.release_cases(SB, S, hc, self.skeys, self.ckeys[:3], sh, mreq, pc, sc)
         # probe: no URLs, a dead URL, the heir witnesses (alive).
         r.send("probe no urls", SB, S, "/v0/probe", {"urls": []}, headers=tok, expect=200)
         r.send("probe urls not strings", SB, S, "/v0/probe", {"urls": [5]}, headers=tok)

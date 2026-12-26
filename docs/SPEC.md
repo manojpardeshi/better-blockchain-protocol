@@ -340,7 +340,8 @@ A released pledge (§4 rule 3) says a payment failed. Without more, a faulty mem
 3. *A seal outranks it*, so a certificate can never hide a sealed payment.
 4. *It is carried.* Every honest member of the version stored it before the pledge was forgotten, so any freezing quorum or fenced committee quorum hands it over, and every honest member of the next version keeps it. Machine-checked: `formal/SigilLateRotAll.tla` (`CertNeverSealed`, `CertNoHonestVote`, `CertNeverComplete`).
 5. *Cost.* A member that refuses, or does not answer, holds the release. That is the power it already had (rule 3 needs every member to answer, and a report of the binding holds the pledge).
-6. *Not covered:* a release that left no certificate (an older wallet; a home with *f*+1 older members); a member of a later version that runs an older build drops certificates it is handed, so the protection of a version needs its honest members upgraded; a handover taken by older daemons.
+6. *Storage.* UNHELD and EXPIRE take no stamp. One client can make records for sigils it invents, at the rate limit (§5.6), each needing the statement of every member and holding one certificate; a home that sells stamps to bound its storage does not bound this.
+7. *Not covered:* a release that left no certificate (an older wallet; a home with *f*+1 older members); a member of a later version that runs an older build drops certificates it is handed, so the protection of a version needs its honest members upgraded; a handover taken by older daemons.
 
 ## 6. Holder validation
 
