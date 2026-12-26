@@ -7,7 +7,8 @@
 use std::panic;
 
 const ALPHABET: [u8; 20] = [
-    b'"', b'\\', b'u', b'0', b'1', b'a', b'[', b']', b'{', b'}', b':', b',', b'-', b'n', b' ', b'.', 0xc3, 0xa9, 0xe2, 0x82,
+    b'"', b'\\', b'u', b'0', b'1', b'a', b'[', b']', b'{', b'}', b':', b',', b'-', b'n', b' ',
+    b'.', 0xc3, 0xa9, 0xe2, 0x82,
 ];
 
 fn panics(input: &[u8]) -> bool {
@@ -69,6 +70,80 @@ fn parse_never_panics_after_unicode_escape() {
         }
     });
     panic::set_hook(hook);
-    eprintln!("RESULT: {n} inputs, {} panics, e.g. {:?}", bad.len(), &bad[..bad.len().min(3)]);
+    eprintln!(
+        "RESULT: {n} inputs, {} panics, e.g. {:?}",
+        bad.len(),
+        &bad[..bad.len().min(3)]
+    );
     assert!(bad.is_empty(), "{} of {n} inputs panic", bad.len());
+}
+
+/// Exactly the statement of the Kani harness `parse_no_panic_4`, which does not finish: the real
+/// `json::parse` does not panic on any valid-UTF-8 input of up to 4 bytes (`.`, `e`, `E`
+/// included here). Input that is not UTF-8 is refused by `from_utf8` before the parser sees it.
+#[test]
+fn parse_never_panics_on_any_utf8_of_4_bytes() {
+    let chars: [Vec<char>; 4] = std::array::from_fn(|w| {
+        ('\0'..=char::MAX)
+            .filter(|c| c.len_utf8() == w + 1)
+            .collect()
+    });
+    fn go(chars: &[Vec<char>; 4], buf: &mut [u8; 4], len: usize, n: &mut u64) {
+        std::hint::black_box(sigil_witness::json::parse(&buf[..len])).ok();
+        *n += 1;
+        for of_width in chars.iter().take(4 - len) {
+            for &c in of_width {
+                let w = c.encode_utf8(&mut buf[len..]).len();
+                go(chars, buf, len + w, n);
+            }
+        }
+    }
+    // Four threads, each taking every fourth first char of every width.
+    let total: u64 = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|part| {
+                let chars = &chars;
+                scope.spawn(move || {
+                    let mut n = 0u64;
+                    let mut buf = [0u8; 4];
+                    for of_width in chars {
+                        for &c in of_width.iter().skip(part).step_by(4) {
+                            let w = c.encode_utf8(&mut buf).len();
+                            go(chars, &mut buf, w, &mut n);
+                        }
+                    }
+                    n
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("panicked"))
+            .sum()
+    });
+    eprintln!("RESULT: {} inputs of <= 4 bytes of valid UTF-8", total + 1);
+    assert!(sigil_witness::json::parse(b"").is_err());
+}
+
+/// The shape of the Kani harness `parse_unicode_escape_finds_bug_1` (`"\u` and up to 5 more
+/// bytes of UTF-8), over characters of every width and every class `hex4` and `string` tell apart.
+#[test]
+fn parse_never_panics_after_unicode_escape_any_width() {
+    const CHARS: [&str; 16] = [
+        "0", "9", "a", "f", "g", "D", "8", "u", "\"", "\\", " ", "\0", "é", "€", "\u{ffff}", "𝄞",
+    ];
+    fn go(buf: &mut Vec<u8>, left: usize, n: &mut u64) {
+        std::hint::black_box(sigil_witness::json::parse(buf)).ok();
+        *n += 1;
+        for c in CHARS {
+            if c.len() <= left {
+                buf.extend_from_slice(c.as_bytes());
+                go(buf, left - c.len(), n);
+                buf.truncate(buf.len() - c.len());
+            }
+        }
+    }
+    let mut n = 0;
+    go(&mut b"\"\\u".to_vec(), 5, &mut n);
+    eprintln!("RESULT: {n} inputs");
 }

@@ -15,25 +15,38 @@ Rotation (SPEC §5.4) is exposed as ``POST /v0/freeze`` and ``POST /v0/adopt``.
 Freezing is irreversible, so both are operator calls: they need
 ``Authorization: Bearer <admin token>`` and are disabled on a witness
 started without one. ``RemoteNetwork.rotate`` drives a rotation over them.
+
+Transport security (docs/WIRE.md "Transport security"): the servers take a TLS
+certificate and key (HTTPS, TLS 1.2 minimum) and an optional second, operator-only
+listener; the clients verify server certificates (system trust, or ``cafile``) and
+have no option to skip that.
 """
 
+import ipaddress
 import hmac
 import http.client
 import json
+import os
+import secrets
 import socket
+import ssl
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .charter import Registry, charter_body, charter_hash, checkpoint_hash, quorum, successor_clause
+from .advert import (FRESH_ADVERT_TTL, NONCE, check_advert, check_fresh, declares_fresh, sign_advert,
+                     sign_fresh)
+from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quorum, serves_evidence,
+                      successor_clause)
 from .crypto import verify
 from .encoding import ADMIN_DEPTH, MAX_DEPTH, portable
 from .gossip import GossipStore
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
-                        ConnectionLimiter, RateLimiter, client_key, is_loopback)
+                        STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
+                        ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
 from .network import plan_checkpoint, settled_answers
 from .stamps import parse_hex
-from .witness import Conflict, Rejected, Witness
+from .witness import MAX_STATUS_AUTHS, Conflict, Rejected, Unsupported, Witness
 
 MAX_BODY = 1 << 20
 MAX_ADMIN_BODY = 256 << 20  # ADOPT carries every predecessor's evidence; read only once authorised
@@ -41,25 +54,153 @@ MAX_RESPONSE = 16 << 20   # largest gossip snapshot a client reads from one witn
 # Protocol features a daemon announces in /v0/info. "checkpoint": it understands charter
 # checkpoints (SPEC §5.7); a driver puts a checkpoint in a charter only if every member that
 # must adopt or stand by for it announces this, since an older version would ignore the set.
-FEATURES = ["checkpoint"]
-ADMIN_METHODS = ("freeze", "adopt", "settled")
+FEATURES = ["checkpoint", "evidence"]
+# ``sell_stamp`` is an operator call too (docs/WIRE.md "Stamps are sold through a desk"): it is
+# the only one a scoped ``stamp_token`` authorises, so the stamp desk never holds a token that
+# can also freeze or adopt.
+ADMIN_METHODS = ("freeze", "adopt", "settled", "sell_stamp")
+SCOPED_METHODS = ("sell_stamp",)
+MAX_BONDS_FILE = 4 << 20  # GET /v0/bonds: the largest bonds document served or read (docs/design/BONDS.md 3.2)
+
+
+# --------------------------------------------------------------------- TLS
+
+def tls_server_context(cert: str, key: str) -> ssl.SSLContext:
+    """A server-side context for ``cert`` (PEM chain) and ``key``: TLS 1.2 at the least."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(cert, key)
+    return ctx
+
+
+_client_contexts: dict = {}
+
+
+def tls_client_context(cafile: str | None = None) -> ssl.SSLContext:
+    """The context a client verifies servers with: certificate chain and hostname both checked.
+
+    ``cafile`` is the path of a CA bundle or PEM text itself (it then replaces the system
+    trust roots); ``None`` is system trust. There is no way to turn verification off.
+    """
+    ctx = _client_contexts.get(cafile)
+    if ctx is None:
+        if cafile is None:
+            ctx = ssl.create_default_context()
+        elif "-----BEGIN" in cafile:
+            ctx = ssl.create_default_context(cadata=cafile)
+        else:
+            ctx = ssl.create_default_context(cafile=cafile)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        # The host name must be in a subjectAltName: the legacy fallback to the subject's common
+        # name (a certificate with no SAN) is off, as it is in the Rust prober (rustls/webpki).
+        ctx.hostname_checks_common_name = False
+        # Python 3.13 changed two defaults of ssl.create_default_context(); fix both so that every
+        # supported Python behaves alike (and like rustls): X.509 strict checks on, and a certificate
+        # in the CA file is an anchor only if it is a root, never a lone leaf (no partial chains).
+        ctx.verify_flags |= getattr(ssl, "VERIFY_X509_STRICT", 0)
+        ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+        _client_contexts[cafile] = ctx
+    return ctx
+
+
+def tls_server_name(host: str) -> str:
+    """The name a client's TLS handshake verifies for URL host ``host`` (text, no brackets).
+
+    One rule, the same in the Rust prober (``client::tls_server_name``), pinned by
+    ``tests/tls_name_cases.json``:
+
+    * **A-labels only.** A host with a non-ASCII character is refused. RFC 6125 / 9525 compare
+      A-labels; mapping a U-label to one is IDNA, and the two stacks' tables differ (Python's built-in
+      codec is IDNA 2003, which turns ``stra\u00dfe`` into ``strasse``), so a mapping would let one stack
+      accept a name the other refuses. A Sigil URL is machine configuration: write ``xn--...``.
+    * **One trailing dot is the root label** (RFC 1034 3.1) and is dropped, so ``good.example.`` is
+      verified as ``good.example`` (what browsers do). Two dots, or a dot alone, are refused; a
+      dotted-quad IPv4 with a trailing dot is refused rather than read as an address.
+    * A certificate name with a trailing dot never matches (unchanged).
+
+    Raises ``ValueError``."""
+    if not host.isascii():
+        raise ValueError(f"host is not ASCII (write internationalised names as xn-- A-labels): {host!r}")
+    if host.endswith("."):
+        host = host[:-1]
+        if not host or host.endswith(".") or _is_ipv4(host):
+            raise ValueError(f"malformed absolute host name: {host + '.'!r}")
+    return host
+
+
+def _is_ipv4(host: str) -> bool:
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def split_member_url(url: str):
+    """``urlsplit`` of a witness, standby or desk URL, refusing every spelling on which parsers differ.
+
+    The host a client connects to, the name its certificate must carry and the host a human reads in a
+    directory file must be the same thing. So: ``http`` or ``https`` only; no user information (the
+    ``http://good.example@evil.example`` family), no backslash, whitespace, control character, query or
+    fragment; a bracketed IPv6 host without a zone id (``%``); a numeric port from 1 to 65535 or none.
+    Raises ``ValueError``."""
+    if not isinstance(url, str) or any(c <= " " or c == "\x7f" or c == "\\" for c in url):
+        raise ValueError(f"not a plain http(s) URL: {url!r}")
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ("http", "https") or not u.hostname or u.query or u.fragment or "?" in url or "#" in url:
+        raise ValueError(f"not an http(s) URL: {url!r}")
+    if "@" in u.netloc or "%" in u.netloc or u.netloc.endswith(":"):
+        raise ValueError(f"URL with user information, a zone id or an empty port: {url!r}")
+    tls_server_name(u.hostname)   # raises ValueError for a non-ASCII or malformed absolute host
+    if u.port == 0:
+        raise ValueError(f"URL with port 0: {url!r}")   # ``.port`` itself raises for 65536 and non-numbers
+    return u
+
+
+def require_secure_exposure(listeners: list, tls: bool, insecure_http: bool = False) -> None:
+    """Refuse (``ValueError``) a non-loopback listener without TLS unless ``insecure_http``.
+
+    ``listeners`` are ``(name, host)`` pairs, e.g. ``("--host", "0.0.0.0")``.
+    """
+    if tls or insecure_http:
+        return
+    for name, host in listeners:
+        if not is_loopback(host):
+            raise ValueError(f"{name} {host} is not a loopback address and TLS is not configured: refusing to "
+                             "serve plain HTTP (give --tls-cert and --tls-key, or --insecure-http if TLS "
+                             "terminates in front of this daemon)")
 
 
 # ------------------------------------------------------------------ server
 
 class _HTTPServer(ThreadingHTTPServer):
-    """A threading HTTP server that refuses connections over its caps (closed unread)."""
+    """A threading HTTP server that refuses connections over its caps (closed unread).
+
+    With ``tls`` (an ``ssl.SSLContext``) accepted connections are wrapped without handshaking;
+    the handshake runs in the connection's own thread, under its idle timeout, so a client that
+    stalls it holds neither the accept loop nor more than its share of the connection caps.
+    """
 
     daemon_threads = True
     request_queue_size = 128  # the default of 5 drops bursts of connects (clients retry after 1 s)
 
-    def __init__(self, addr, handler, conns: ConnectionLimiter):
+    def __init__(self, addr, handler, conns: ConnectionLimiter, tls: ssl.SSLContext | None = None,
+                 admin: bool = False, proxies: TrustedProxies | None = None):
         self.conns = conns
+        self.proxies = proxies or TrustedProxies()
+        self.tls = tls
+        self.is_admin = admin  # the operator-only listener
         super().__init__(addr, handler)
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        if self.tls is not None:
+            sock = self.tls.wrap_socket(sock, server_side=True, do_handshake_on_connect=False)
+        return sock, addr
 
     def process_request(self, request, client_address):
         key = client_key(client_address[0])
-        if not self.conns.acquire(key):
+        if not self.conns.acquire(key, capped=not self.proxies.is_proxy(client_address[0])):
             self.shutdown_request(request)
             return
         try:
@@ -78,26 +219,50 @@ class _HTTPServer(ThreadingHTTPServer):
 class WitnessServer:
     """Serves one ``Witness`` over HTTP. Calls are serialised per witness.
 
-    ``admin_token`` enables the rotation calls (``freeze``, ``adopt``) for
-    requests carrying ``Authorization: Bearer <admin_token>``.
+    ``admin_token`` enables the operator calls (``freeze``, ``adopt``, ``settled``,
+    ``sell_stamp``) for requests carrying ``Authorization: Bearer <admin_token>``.
+    ``stamp_token`` authorises ``sell_stamp`` alone (the stamp desk's token, PAID_STAMPS.md); it
+    never opens ``freeze`` or ``adopt``. ``desk`` is the advertisement ``/v0/info`` carries.
 
     ``rate_limit`` is the admission control of docs/WIRE.md: requests per
     second per client (``sigil.ratelimit``), with bursts of ``rate_burst``.
     ``None`` (the default) means ``DEFAULT_RATE`` on a non-loopback ``host``
     and no limit on loopback; ``0`` means no limit. Rotation calls are never
     limited (they are refused before their body is read without the token).
+
+    ``tls_cert`` and ``tls_key`` (PEM files) make the listener speak HTTPS. ``admin_port``
+    (with ``admin_host``) opens a second listener, with the same TLS settings, that serves the
+    operator calls and ``GET /v0/info`` only; the main listener then refuses the operator calls
+    even with a valid token (docs/WIRE.md "Transport security"). ``admin_port=0`` picks a free
+    port; ``None`` keeps the operator calls on the main listener.
     """
 
     admin_methods = ADMIN_METHODS
+    serves_bonds = True
 
     def __init__(self, witness: Witness, host: str = "127.0.0.1", port: int = 0, *,
                  admin_token: str | None = None, rate_limit: float | None = None,
-                 rate_burst: int = DEFAULT_BURST):
+                 rate_burst: int = DEFAULT_BURST, tls_cert: str | None = None, tls_key: str | None = None,
+                 admin_host: str = "127.0.0.1", admin_port: int | None = None, bonds_file: str | None = None,
+                 trusted_proxies=(),
+                 stamp_token: str | None = None, desk: dict | None = None):
+        if (tls_cert is None) != (tls_key is None):
+            raise ValueError("tls_cert and tls_key go together")
+        if admin_port is not None and admin_token is None:
+            raise ValueError("an admin listener needs an admin token")
+        self.bonds_file = bonds_file  # the signed bonds document served at GET /v0/bonds (re-read per request)
         self.witness = witness
         self.admin_token = admin_token
+        self.stamp_token = stamp_token
+        self.desk = desk
+        tls = tls_server_context(tls_cert, tls_key) if tls_cert is not None else None
         if rate_limit is None:
             rate_limit = 0 if is_loopback(host) else DEFAULT_RATE
         self.limiter = RateLimiter(rate_limit, rate_burst) if rate_limit > 0 else None
+        self.stampless_limiter = (RateLimiter(STAMPLESS_CLIENT_RATE, STAMPLESS_CLIENT_BURST)
+                                  if self.limiter is not None else None)
+        self.proxies = TrustedProxies(trusted_proxies)  # --trusted-proxy: whose X-Forwarded-For is believed
+        self._caller = threading.local()   # the client of the unstamped seal request this thread serves
         self._lock = threading.Lock()
         self._closing = threading.Event()
         # Gossip shares the witness's registry: a verified rotation learned
@@ -115,7 +280,8 @@ class WitnessServer:
                 """Charge the client one token; answer 429 if it has none left."""
                 if server.limiter is None or method in server.admin_methods:
                     return True
-                wait = server.limiter.admit(client_key(self.client_address[0]))
+                wait = server.limiter.admit(client_key(server.proxies.client(
+                    self.client_address[0], self.headers.get_all(FORWARDED_HEADER, []))))
                 if not wait:
                     return True
                 if body:  # read (and drop) what was sent, so the client reliably gets the answer
@@ -133,12 +299,42 @@ class WitnessServer:
                             {"Retry-After": str(wait)})
                 return False
 
+            def _admitted_unstamped(self, req) -> bool:
+                """A SPEND without a stamp that asks a stamped witness to verify a seal (SPEC §5.1 step 4b) is
+                also charged to its client's much smaller budget for those, and the witness is told who asks
+                (it charges the client again for work that ends in a refusal)."""
+                server._caller.client = None
+                if (server.stampless_limiter is None or getattr(server.witness, "stamps", None) is None
+                        or not isinstance(req, dict) or req.get("stamp") is not None or req.get("seal") is None):
+                    return True
+                key = client_key(server.proxies.client(
+                    self.client_address[0], self.headers.get_all(FORWARDED_HEADER, [])))
+                wait = server.stampless_limiter.admit(key)
+                if not wait:
+                    server._caller.client = key
+                    return True
+                self._reply(429, {"error": "rejected", "message": "rate limited", "vote": None},
+                            {"Retry-After": str(wait)})
+                return False
+
+            def handle(self):
+                if isinstance(self.connection, ssl.SSLSocket):
+                    try:  # under the idle timeout set by setup()
+                        self.connection.do_handshake()
+                    except (OSError, ssl.SSLError):  # includes timeouts and non-TLS clients
+                        return
+                super().handle()
+
             def do_GET(self):
                 if not self._admitted(self.path.removeprefix("/v0/"), False):
                     return
                 path = self.path.split("?", 1)[0]  # a query is ignored, as by the Rust witness
+                if self.server.is_admin and path != "/v0/info":
+                    return self._reply(404, {"error": "bad_request", "message": "unknown path", "vote": None})
                 if path == "/v0/info":
-                    return self._reply(200, {"ok": server.info()})
+                    query = self.path.partition("?")[2].split("&")      # taken as sent: no percent-decoding
+                    nonce = next((q[6:] for q in query if q.startswith("nonce=")), None)
+                    return self._reply(200, {"ok": server.info(nonce) if nonce is not None else server.info()})
                 if path == "/v0/charters":
                     reg = server.witness.registry
                     return self._reply(200, {"ok": {cid: reg.chain(cid) for cid in reg.ids()}})
@@ -147,6 +343,8 @@ class WitnessServer:
                     # One constellation's chain ([] if unknown): what a client needs, however
                     # many other chains gossip has handed this witness. One path segment.
                     return self._reply(200, {"ok": server.witness.registry.chain(urllib.parse.unquote(cid))})
+                if path == "/v0/bonds" and server.serves_bonds:
+                    return self._reply_bytes(200, server.bonds_reply())
                 if path == "/v0/proofs":
                     with server._lock:
                         snap = {"proofs": list(server.gossip.proofs.values()),
@@ -160,10 +358,17 @@ class WitnessServer:
                 try:
                     method = self.path.removeprefix("/v0/")
                     admin = method in server.admin_methods
+                    if server.admin_listener is not None and admin != self.server.is_admin:
+                        if admin:  # an operator call on the public listener, token or not
+                            raise Rejected("operator calls are served on the admin listener only")
+                        return self._reply(404, {"error": "bad_request", "message": "unknown path",
+                                                 "vote": None})
                     if admin:  # before reading the (large) body
-                        server.check_admin(self.headers.get("Authorization"))
+                        server.check_admin(self.headers.get("Authorization"), method)
+                    # sell_stamp carries one number: even authorised, it is never read at admin size.
+                    big = admin and method not in SCOPED_METHODS
                     n = int(self.headers.get("Content-Length", "0"))
-                    if not 0 <= n <= (MAX_ADMIN_BODY if admin else MAX_BODY):
+                    if not 0 <= n <= (MAX_ADMIN_BODY if big else MAX_BODY):
                         raise ValueError("body too large")
                     try:
                         body = json.loads(self.rfile.read(n) or b"{}")
@@ -173,8 +378,10 @@ class WitnessServer:
                         raise ValueError("body must be an object")
                     # Only what the Rust witness can represent too (WIRE.md "Portable JSON"):
                     # neither kind ever stores what the other could not read in a handover.
-                    if not portable(body, ADMIN_DEPTH if admin else MAX_DEPTH):
+                    if not portable(body, ADMIN_DEPTH if big else MAX_DEPTH):
                         raise ValueError("invalid JSON: not portable (WIRE.md)")
+                    if method == "spend" and not self._admitted_unstamped(body.get("request")):
+                        return
                     result = server.dispatch(method, body)
                     self._reply(200, {"ok": result})
                 except Conflict as e:
@@ -187,7 +394,9 @@ class WitnessServer:
                     self._reply(500, {"error": "internal", "message": "internal error", "vote": None})
 
             def _reply(self, code, obj, headers=None):
-                data = json.dumps(obj).encode()
+                self._reply_bytes(code, json.dumps(obj).encode(), headers)
+
+            def _reply_bytes(self, code, data, headers=None):
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
@@ -200,25 +409,74 @@ class WitnessServer:
                     pass
 
         conns = ConnectionLimiter(MAX_CONNECTIONS, MAX_CLIENT_CONNECTIONS if self.limiter is not None else None)
-        self.httpd = _HTTPServer((host, port), Handler, conns)
+        self.httpd = _HTTPServer((host, port), Handler, conns, tls, proxies=self.proxies)
+        self.admin_listener = None
+        if admin_port is not None:
+            try:
+                self.admin_listener = _HTTPServer((admin_host, admin_port), Handler,
+                                                  ConnectionLimiter(MAX_CONNECTIONS, None), tls, admin=True)
+            except BaseException:
+                self.httpd.server_close()
+                raise
         self._thread = None
+        self._admin_thread = None
 
     @property
     def url(self) -> str:
         host, port = self.httpd.server_address[:2]
-        return f"http://{host}:{port}"
+        return f"{'https' if self.httpd.tls is not None else 'http'}://{host}:{port}"
 
-    def info(self) -> dict:
+    @property
+    def admin_url(self) -> str | None:
+        if self.admin_listener is None:
+            return None
+        host, port = self.admin_listener.server_address[:2]
+        return f"{'https' if self.admin_listener.tls is not None else 'http'}://{host}:{port}"
+
+    def info(self, nonce: str | None = None) -> dict:
         w = self.witness
-        return {"pk": w.pk, "constellation": w.cid, "version": w.version, "frozen": w.frozen,
-                "stamps": _pub_out(w.stamps.public) if w.stamps is not None else None, "features": FEATURES}
+        stamps = _pub_out(w.stamps.public) if w.stamps is not None else None
+        # The advertisement is signed afresh on every call (docs/WIRE.md "Stamp desk", sigil/advert.py).
+        # (the normalised form a client reads: ``_desk_advert``).
+        desk = _desk_advert(self.desk)
+        auth = (sign_advert(w.kp, w.cid, w.version, stamps, desk, int(w.clock()), FRESH_ADVERT_TTL)
+                if desk is not None else None)
+        out = {"pk": w.pk, "constellation": w.cid, "version": w.version, "frozen": w.frozen,
+               "stamps": stamps, "features": FEATURES, "desk": self.desk, "desk_auth": auth}
+        if auth is not None and nonce is not None and NONCE.fullmatch(nonce):   # a buyer's challenge
+            out["desk_fresh"] = sign_fresh(w.kp, w.cid, w.version, stamps, desk, auth, nonce)
+        return out
 
-    def check_admin(self, header) -> None:
-        """Refuse a rotation call unless it carries this server's admin token."""
-        if self.admin_token is None:
-            raise Rejected("rotation calls are disabled on this witness (no admin token)")
-        want = f"Bearer {self.admin_token}".encode()
-        if not isinstance(header, str) or not hmac.compare_digest(header.encode(), want):
+    def bonds_reply(self) -> bytes:
+        """The body of ``GET /v0/bonds``: ``{"ok": <the bonds file>}``, byte for byte as the file
+        holds it (surrounding whitespace trimmed), or ``{"ok": null}`` if there is no usable file
+        (none set, missing, over ``MAX_BONDS_FILE``, or not JSON). The witness neither parses nor
+        trusts the document: whoever reads it verifies it (docs/design/BONDS.md 3.2)."""
+        try:
+            with open(self.bonds_file, "rb") as f:
+                raw = f.read(MAX_BONDS_FILE + 1).strip(b" \t\n\r\x0c")
+            if len(raw) <= MAX_BONDS_FILE and isinstance(json.loads(raw), dict):
+                return b'{"ok":' + raw + b"}"
+        except (OSError, TypeError, ValueError, RecursionError):
+            pass
+        return b'{"ok":null}'
+
+    def check_admin(self, header, method: str = "") -> None:
+        """Refuse an operator call unless it carries a token that authorises ``method``.
+
+        The admin token authorises every operator call; the stamp token only ``sell_stamp``.
+        """
+        tokens = [self.admin_token]
+        if method in SCOPED_METHODS:
+            tokens.append(self.stamp_token)
+        tokens = [t for t in tokens if t is not None]
+        if not tokens:
+            raise Rejected("admin calls are disabled on this witness (no admin token)")
+        got = header.encode() if isinstance(header, str) else b""
+        ok = False
+        for t in tokens:  # every token is compared, whatever the first said
+            ok |= hmac.compare_digest(got, f"Bearer {t}".encode())
+        if not ok:
             raise Rejected("bad admin token")
 
     def dispatch(self, method: str, body: dict):
@@ -232,17 +490,29 @@ class WitnessServer:
             if method in ADMIN_METHODS:
                 return self._admin(method, body)
             if method == "spend":
-                return w.spend(body["request"])
+                client = getattr(self._caller, "client", None)
+                if client is None:
+                    return w.spend(body["request"])
+                w.stampless_client = client
+                try:
+                    return w.spend(body["request"])
+                finally:
+                    w.stampless_client = None
             if method == "release":
                 return w.release(body["sigil"], body["proof"])
+            if method == "unheld":
+                return w.unheld(body["request"])
+            if method == "expire":
+                return w.expire(body["sigil"], body["certificate"])
             if method == "status":
-                return w.status(body["sigil"])
+                # Without ``gen`` exactly the call of before (a witness object that takes none still serves).
+                if body.get("gen") is None:
+                    return w.status(body["sigil"])
+                return w.status(body["sigil"], body["gen"])
             if method == "settle":
                 return w.settle(body["settlement"])
             if method == "heartbeat":
                 return w.heartbeat(body["challenge"])
-            if method == "sell_stamp":
-                return format(w.sell_stamp(parse_hex(body["blinded"])), "x")
             if method == "gossip":
                 out = self.gossip.merge(body)
                 w.remember_charters()  # a restart must not forget a version learned here
@@ -250,8 +520,10 @@ class WitnessServer:
         raise ValueError(f"unknown method {method!r}")
 
     def _admin(self, method: str, body: dict):
-        """Rotation calls (the caller holds the lock and has checked the admin token)."""
+        """Operator calls (the caller holds the lock and has checked the token)."""
         w = self.witness
+        if method == "sell_stamp":
+            return format(w.sell_stamp(parse_hex(body["blinded"])), "x")
         if method == "freeze":
             sig, snapshot = w.freeze(body["charter"], body.get("checkpoint"))
             return {"sig": sig, "snapshot": snapshot}
@@ -271,13 +543,23 @@ class WitnessServer:
     def start(self) -> "WitnessServer":
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self._thread.start()
+        if self.admin_listener is not None:
+            self._admin_thread = threading.Thread(target=self.admin_listener.serve_forever, daemon=True)
+            self._admin_thread.start()
         return self
 
     def serve_forever(self) -> None:
+        if self.admin_listener is not None and self._admin_thread is None:
+            self._admin_thread = threading.Thread(target=self.admin_listener.serve_forever, daemon=True)
+            self._admin_thread.start()
         self.httpd.serve_forever()
 
     def stop(self) -> None:
         self._closing.set()
+        if self.admin_listener is not None:
+            if self._admin_thread is not None:
+                self.admin_listener.shutdown()
+            self.admin_listener.server_close()
         self.httpd.shutdown()
         self.httpd.server_close()
 
@@ -298,18 +580,24 @@ class StandbyServer(WitnessServer):
     """
 
     admin_methods = STANDBY_ADMIN_METHODS
+    serves_bonds = False  # a standby member publishes no bonds document (as the Rust standby router)
 
     def __init__(self, standby, host: str = "127.0.0.1", port: int = 0, *, admin_token: str | None = None,
                  members: list | None = None, probe_every: float | None = None,
-                 rate_limit: float | None = None, rate_burst: int = DEFAULT_BURST):
+                 rate_limit: float | None = None, rate_burst: int = DEFAULT_BURST,
+                 tls_cert: str | None = None, tls_key: str | None = None,
+                 admin_host: str = "127.0.0.1", admin_port: int | None = None,
+                 cafile: str | None = None, trusted_proxies=()):
         super().__init__(standby, host, port, admin_token=admin_token, rate_limit=rate_limit,
-                         rate_burst=rate_burst)
+                         rate_burst=rate_burst, tls_cert=tls_cert, tls_key=tls_key,
+                         admin_host=admin_host, admin_port=admin_port, trusted_proxies=trusted_proxies)
+        self.cafile = cafile  # trust roots for probing ``https://`` members
         self.standby = standby
         self.members = list(members or [])
         self.probe_every = probe_every
         self._stopping = threading.Event()
 
-    def info(self) -> dict:
+    def info(self, nonce: str | None = None) -> dict:    # no desk, so nothing to sign for a nonce
         return dict(self.standby.info(), frozen=False, stamps=None, features=FEATURES)
 
     def probe(self, urls: list) -> int:
@@ -326,7 +614,7 @@ class StandbyServer(WitnessServer):
                 return
             challenge = secrets.token_hex(16)
             try:
-                hb = RemoteWitness(url, 5.0).heartbeat(challenge)
+                hb = RemoteWitness(url, 5.0, cafile=self.cafile).heartbeat(challenge)
             except Rejected:
                 return
             with self._lock:
@@ -357,8 +645,14 @@ class StandbyServer(WitnessServer):
                 return s.mirror_bind(body["request"])
             if method == "note_release":
                 return s.note_release(body["sigil"], body["entry"])
+            if method == "unheld":
+                return s.unheld(body["request"])
+            if method == "expire":
+                return s.expire(body["sigil"], body["certificate"])
             if method == "status":
-                return s.status(body["sigil"])
+                if body.get("gen") is None:
+                    return s.status(body["sigil"])
+                return s.status(body["sigil"], body["gen"])
             if method == "gossip":
                 out = self.gossip.merge(body)
                 s.remember_charters()
@@ -431,6 +725,13 @@ def _vote_shaped(v) -> bool:
             and all(isinstance(v.get(k), str) for k in ("constellation", "witness", "sigil", "tid", "sig")))
 
 
+def _auth_shaped(a) -> bool:
+    """One entry of a STATUS ``auths``: ``{gen, tid, auth}`` with an object ``auth``. Whether the
+    authorisation is any good is the wallet's to check (``verify_status_auth``)."""
+    return (isinstance(a, dict) and _is_int(a.get("gen")) and isinstance(a.get("tid"), str)
+            and isinstance(a.get("auth"), dict))
+
+
 def _info_shaped(i) -> bool:
     """An INFO reply: ``pk`` a string, ``constellation`` a string or null, ``version`` an int or null."""
     return (isinstance(i, dict) and isinstance(i.get("pk"), str)
@@ -450,6 +751,21 @@ def _stamp_key(pub) -> dict | None:
     if not (3 <= n and n.bit_length() <= MAX_STAMP_BITS and 3 <= e < n):
         return None
     return {"n": n, "e": e}
+
+
+def _desk_advert(d) -> dict | None:
+    """The stamp desk a witness advertises in ``/v0/info``, or None if it is not a well-formed
+    advertisement (``url`` an http(s) URL, ``pk`` 64 lowercase hex characters, ``asset`` a string, ``amount`` a positive int,
+    ``max_batch`` an int in 1..1024). A malformed one counts as no desk, never as an error."""
+    if not isinstance(d, dict):
+        return None
+    url, pk, asset = d.get("url"), d.get("pk"), d.get("asset")
+    amount, batch = d.get("amount"), d.get("max_batch")
+    if not (isinstance(url, str) and url.startswith(("http://", "https://")) and isinstance(pk, str)
+            and len(pk) == 64 and all(c in "0123456789abcdef" for c in pk) and isinstance(asset, str) and asset and _is_int(amount) and amount > 0
+            and _is_int(batch) and 1 <= batch <= 1024):
+        return None
+    return {"url": url.rstrip("/"), "pk": pk, "asset": asset, "amount": amount, "max_batch": batch}
 
 
 # Limits on what a client reads from one witness (docs/WIRE.md "Nothing a witness sends is
@@ -535,10 +851,13 @@ class RemoteWitness:
     admin_methods = ADMIN_METHODS
     max_response = MAX_RESPONSE  # the largest reply read (operator calls: MAX_ADMIN_BODY)
 
-    def __init__(self, url: str, timeout: float = 5.0, *, admin_token: str | None = None):
+    def __init__(self, url: str, timeout: float = 5.0, *, admin_token: str | None = None,
+                 cafile: str | None = None, admin_url: str | None = None):
         self.url = url.rstrip("/")
         self.timeout = timeout
         self.admin_token = admin_token  # sent with the rotation calls only
+        self.cafile = cafile  # CA bundle (path or PEM) for ``https://``; None: system trust
+        self.admin_url = admin_url.rstrip("/") if admin_url else None  # where the operator calls go
         info = self._info()
         self.pk, self.cid, self.version = info["pk"], info.get("constellation"), info.get("version")
         stamps = info.get("stamps")
@@ -548,7 +867,90 @@ class RemoteWitness:
             if key is None:
                 raise self._malformed("info")
             self.stamps = _RemoteStamps(key)
+        self._read_desk(info)
         self.features = info.get("features") if isinstance(info.get("features"), list) else []
+
+    def _read_desk(self, info: dict) -> None:
+        self.desk = _desk_advert(info.get("desk"))  # the stamp desk it advertises (None: none)
+        auth = info.get("desk_auth")
+        # Anything but null is "signed" and must verify: a malformed value is never read as "unsigned".
+        self.desk_auth = auth if self.desk is not None and auth is not None else None
+        self.info_cid, self.info_version = info.get("constellation"), info.get("version")
+
+    def challenge_desk(self) -> str | None:
+        """Ask ``/v0/info`` for the advertisement with a fresh nonce (``sigil.advert``). ``None``: the reply
+        answers it and is now held. ``"unanswered"``: the reply (now held) carries no answer (an older witness, or
+        somebody removed it). Anything else says what is wrong with the answer, and the reply is discarded."""
+        nonce = secrets.token_hex(32)
+        info = self._info(f"info?nonce={nonce}")
+        if info.get("pk") != self.pk:
+            raise Unreachable(f"{self.url}: the witness key changed")
+        fresh = info.get("desk_fresh")
+        if fresh is not None:
+            desk, pub = _desk_advert(info.get("desk")), _stamp_key(info.get("stamps"))
+            why = check_fresh(self.pk, info.get("constellation"), info.get("version"),
+                              _pub_out(pub) if pub is not None else None, desk, info.get("desk_auth"), fresh, nonce)
+            if why is not None:
+                return why
+        self._take_info(info)
+        return "unanswered" if fresh is None else None
+
+    def declares_fresh(self) -> bool:
+        """Does the advertisement held say its witness answers nonces (``sigil.advert``)?"""
+        return self.desk_auth is not None and declares_fresh(self.desk_auth)
+
+    def refresh_desk(self) -> None:
+        """Ask ``/v0/info`` afresh for the desk advertisement and its signature (a client kept for a
+        long time would otherwise show a signature past its expiry). The witness key must not change."""
+        info = self._info()
+        if info.get("pk") != self.pk:
+            raise Unreachable(f"{self.url}: the witness key changed")
+        self._take_info(info)
+
+    def _take_info(self, info: dict) -> None:
+        stamps = info.get("stamps")
+        if stamps is not None:
+            key = _stamp_key(stamps)
+            if key is None:
+                raise self._malformed("info")
+            self.stamps = _RemoteStamps(key)
+        self._read_desk(info)
+
+    def advert_needs_refresh(self, now: int, margin: int = 60) -> bool:
+        """Does the signature held expire within ``margin`` seconds (or is it unusable)? An unsigned
+        advertisement never expires, so it is never read again: a buyer must not depend on this endpoint
+        answering more often than it has to (an order already paid must stay resumable)."""
+        a = self.desk_auth
+        if self.desk is None or a is None:
+            return False
+        return not (isinstance(a, dict) and _is_int(a.get("expires")) and a["expires"] - now > margin)
+
+    def advert_record(self) -> dict | None:
+        """The signed advertisement held, as one object (kept with a stamp order as evidence), or None."""
+        if self.desk is None or not isinstance(self.desk_auth, dict):
+            return None
+        return {"witness": self.pk, "constellation": self.info_cid, "version": self.info_version,
+                "stamps": _pub_out(self.stamps.public) if self.stamps is not None else None,
+                "desk": self.desk, **self.desk_auth}
+
+    def desk_problem(self, now: int) -> str | None:
+        """Why the advertisement this client holds cannot be trusted, or ``None``. See
+        ``sigil.advert``: a signature must verify under the witness key (a bad one is never excused),
+        and an unsigned advertisement is taken only over https or on loopback, or if the operator says so
+        through ``allow_unsigned_desk`` of the buyer (checked by the caller via ``unsigned_ok``)."""
+        if self.desk is None:
+            return None
+        if self.desk_auth is None:
+            return "unsigned"
+        stamps = _pub_out(self.stamps.public) if self.stamps is not None else None
+        return check_advert(self.pk, self.info_cid, self.info_version, stamps, self.desk, self.desk_auth, now)
+
+    @property
+    def unsigned_ok(self) -> bool:
+        """Is an unsigned advertisement as authentic as the connection that carried it (https with a
+        verified certificate, or a loopback address no network attacker is on the path of)?"""
+        u = split_member_url(self.url)
+        return u.scheme == "https" or is_loopback(u.hostname)
 
     def __repr__(self):
         return f"RemoteWitness({self.url}, {self.pk[:8]})"
@@ -556,14 +958,14 @@ class RemoteWitness:
     def _malformed(self, what: str) -> "Unreachable":
         return Unreachable(f"{self.url}: malformed {what} reply")
 
-    def _info(self) -> dict:
-        info = self._get("info")
+    def _info(self, path: str = "info") -> dict:
+        info = self._get(path)
         if not _info_shaped(info):
             raise self._malformed("info")
         return info
 
     def _exchange(self, method: str, path: str, data: bytes | None, headers: dict, cap: int,
-                  budget: float) -> bytes:
+                  budget: float, base: str | None = None) -> bytes:
         """One HTTP exchange, all of it within ``budget`` seconds; the body of a 200 reply.
 
         A watchdog shuts the socket down when the budget runs out, which ends any read in
@@ -571,12 +973,16 @@ class RemoteWitness:
         Redirects are never followed. Raises ``_Error`` for any other status, ``OSError`` /
         ``HTTPException`` / ``ValueError`` for anything else that went wrong.
         """
-        u = urllib.parse.urlsplit(self.url)
-        if u.scheme not in ("http", "https") or not u.hostname:
-            raise ValueError(f"not an http(s) URL: {self.url!r}")
-        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-        conn = cls(u.hostname, u.port, timeout=self.timeout)
+        u = split_member_url(base or self.url)
+        if u.scheme == "https":
+            # Certificate chain and hostname are always verified (``cafile``, else system trust).
+            conn = http.client.HTTPSConnection(u.hostname, u.port, timeout=self.timeout,
+                                               context=tls_client_context(self.cafile))
+        else:
+            conn = http.client.HTTPConnection(u.hostname, u.port, timeout=self.timeout)
         expired, held = threading.Event(), []
+        dups = []
+        r = None  # closed below: an open response keeps the socket alive after conn.close()
 
         def expire():
             expired.set()
@@ -591,7 +997,15 @@ class RemoteWitness:
         timer.daemon = True
         timer.start()
         try:
-            conn.connect()
+            if u.scheme == "https":
+                # Connect and handshake by hand so the watchdog also ends a handshake that is
+                # trickled: wrapping detaches the raw socket, so the watchdog holds a duplicate.
+                raw = socket.create_connection((u.hostname, u.port or 443), self.timeout)
+                dups.append(raw.dup())
+                held.append(dups[0])
+                conn.sock = tls_client_context(self.cafile).wrap_socket(raw, server_hostname=tls_server_name(u.hostname))
+            else:
+                conn.connect()
             held.append(conn.sock)
             if expired.is_set():
                 raise TimeoutError("no connection in time")
@@ -620,16 +1034,20 @@ class RemoteWitness:
             raise
         finally:
             timer.cancel()
+            if r is not None:
+                r.close()
             conn.close()
+            for d in dups:
+                d.close()
         if r.status != 200:
             raise _Error(r.status, body)
         return body
 
     def _request(self, method: str, path: str, data: bytes | None, headers: dict, what: str, cap: int,
-                 budget: float):
+                 budget: float, base: str | None = None):
         """The ``ok`` result of a call, else the error its reply means (``Unreachable`` if malformed)."""
         try:
-            reply = _parse(self._exchange(method, path, data, headers, cap, budget))
+            reply = _parse(self._exchange(method, path, data, headers, cap, budget, base))
         except _Error as e:
             self._error(e, get=method == "GET")
         except (OSError, http.client.HTTPException, *_MALFORMED_JSON) as e:
@@ -651,7 +1069,8 @@ class RemoteWitness:
             headers["Authorization"] = f"Bearer {self.admin_token}"
         cap = MAX_ADMIN_BODY if admin else min(MAX_REPLY, self.max_response)
         budget = (ADMIN_DEADLINE if admin else REPLY_DEADLINE) * self.timeout
-        return self._request("POST", f"/v0/{method}", json.dumps(body).encode(), headers, method, cap, budget)
+        return self._request("POST", f"/v0/{method}", json.dumps(body).encode(), headers, method, cap, budget,
+                             self.admin_url if admin else None)
 
     def _error(self, e: _Error, get: bool = False):
         """Raise what an error reply means: ``Conflict``, ``Rejected``, or ``Unreachable`` if malformed.
@@ -666,6 +1085,8 @@ class RemoteWitness:
             raise Unreachable(f"{self.url}: HTTP {e.status}") from e
         msg = err.get("message")
         msg = msg if isinstance(msg, str) else "rejected"
+        if not get and msg.startswith(("unknown method", "unknown path")):
+            raise Unsupported(msg) from e
         if get:
             raise Unreachable(f"{self.url}: HTTP {e.status}: {msg}") from e
         if err.get("error") == "conflict":
@@ -687,16 +1108,56 @@ class RemoteWitness:
             raise self._malformed("RELEASE")
         return gen
 
-    def status(self, sigil: str) -> dict:
+    def unheld(self, req: dict) -> dict:
+        """A release statement ``{witness, sig}`` (SPEC §5.8); the caller verifies the signature."""
+        st = self._call("unheld", {"request": req})
+        if not (isinstance(st, dict) and isinstance(st.get("witness"), str) and isinstance(st.get("sig"), str)):
+            raise self._malformed("unheld")
+        return st
+
+    def expire(self, sigil: str, cert: dict) -> bool:
+        if self._call("expire", {"sigil": sigil, "certificate": cert}) is not True:
+            raise self._malformed("expire")
+        return True
+
+    def status(self, sigil: str, gen: int | None = None) -> dict:
         # A reply of the wrong shape counts as no answer, and votes that are not well-formed vote
-        # objects are dropped (the rest are still verified by whoever uses them).
-        st = self._call("status", {"sigil": sigil})
+        # objects are dropped (the rest are still verified by whoever uses them). With ``gen`` the
+        # witness also returns the owner authorisations behind what it reports (SPEC §5.3,
+        # ``auths``); an older witness ignores ``gen`` and sends none, and a malformed ``auths``
+        # is dropped like a malformed vote: either way the report simply has no evidence.
+        body = {"sigil": sigil} if gen is None else {"sigil": sigil, "gen": gen}
+        st = self._call("status", body)
         if not (isinstance(st, dict) and _is_int(st.get("gen")) and st["gen"] >= 0
                 and (st.get("tid") is None or isinstance(st.get("tid"), str))
                 and isinstance(st.get("votes"), list)):
             raise self._malformed("STATUS")
         votes = [v for v in st["votes"][:MAX_STATUS_VOTES] if _vote_shaped(v)]
-        return dict(st, votes=votes)
+        st = dict(st, votes=votes)
+        if gen is None:
+            st.pop("auths", None)
+        elif isinstance(st.get("auths"), list):
+            st["auths"] = [a for a in st["auths"][:MAX_STATUS_AUTHS] if _auth_shaped(a)]
+        else:
+            st.pop("auths", None)
+        return st
+
+    def membership(self) -> tuple[str | None, int | None]:
+        """The ``(constellation, version)`` the member says it serves (``/v0/info``, asked afresh; standby
+        members answer the same keys). ``(None, None)`` before it joined, adopted or entered standby."""
+        info = self._info()
+        cid, version = info.get("constellation"), info.get("version")
+        if not (cid is None and version is None or isinstance(cid, str) and _is_int(version)):
+            raise self._malformed("info")
+        return cid, version
+
+    def retired(self) -> bool:
+        """Does the witness say (``/v0/info``, asked afresh) it has frozen for a successor? A reply
+        without a boolean ``frozen`` is malformed: the caller treats it as no answer."""
+        frozen = self._info().get("frozen")
+        if not isinstance(frozen, bool):
+            raise self._malformed("info")
+        return frozen
 
     def heartbeat(self, challenge: str) -> dict:
         hb = self._call("heartbeat", {"challenge": challenge})
@@ -781,6 +1242,15 @@ class RemoteWitness:
     # Gossip (docs/WIRE.md "Gossip"). Nothing pulled is trusted: the caller
     # admits it through a ``GossipStore``, which verifies every item.
 
+    def bonds(self) -> dict | None:
+        """The witness's signed bonds document, or None if it publishes none. Nothing in it is
+        trusted: ``bonds.verify_manifest`` checks it (docs/design/BONDS.md 3)."""
+        doc = self._get("bonds", MAX_BONDS_FILE + 1024)
+        if doc is not None and not (isinstance(doc, dict) and isinstance(doc.get("manifest"), dict)
+                                    and isinstance(doc.get("sig"), str)):
+            raise self._malformed("bonds")
+        return doc
+
     def proofs(self) -> dict:
         """The ``{proofs, forks}`` the witness holds (each item verified by the caller)."""
         out = self._get("proofs")
@@ -818,13 +1288,17 @@ class RemoteStandby(RemoteWitness):
 
     admin_methods = STANDBY_ADMIN_METHODS
 
-    def __init__(self, url: str, timeout: float = 5.0, *, admin_token: str | None = None):
+    def __init__(self, url: str, timeout: float = 5.0, *, admin_token: str | None = None,
+                 cafile: str | None = None, admin_url: str | None = None):
         self.url = url.rstrip("/")
         self.timeout = timeout
         self.admin_token = admin_token
+        self.cafile = cafile
+        self.admin_url = admin_url.rstrip("/") if admin_url else None
         info = self._info()
         self.pk, self.cid, self.version = info["pk"], info.get("constellation"), info.get("version")
         self.stamps = None
+        self.desk = None
         self.features = info.get("features") if isinstance(info.get("features"), list) else []
 
     def __repr__(self):
@@ -863,17 +1337,49 @@ class RemoteStandby(RemoteWitness):
             raise self._malformed("probe")
         return out["answered"]
 
-    def status(self, sigil: str) -> dict:
-        """The ``{bindings: [[gen, tid], ...]}`` of ``sigil`` in the member's mirror log."""
-        st = self._call("status", {"sigil": sigil})
+    def status(self, sigil: str, gen: int | None = None) -> dict:
+        """The ``{bindings: [[gen, tid], ...]}`` of ``sigil`` in the member's mirror log. With ``gen`` the
+        member also returns the owner authorisations behind its bindings at ``gen`` (SPEC §5.3,
+        ``auths``); an older member ignores ``gen`` and sends none, and a malformed ``auths`` is
+        dropped, as for a witness: the binding then simply has no evidence."""
+        st = self._call("status", {"sigil": sigil} if gen is None else {"sigil": sigil, "gen": gen})
         if not (isinstance(st, dict) and isinstance(st.get("bindings"), list)
                 and all(isinstance(b, list) and len(b) == 2 and _is_int(b[0]) and isinstance(b[1], str)
                         for b in st["bindings"])):
             raise self._malformed("STATUS")
+        if gen is None:
+            st.pop("auths", None)
+        elif isinstance(st.get("auths"), list):
+            st["auths"] = [a for a in st["auths"][:MAX_STATUS_AUTHS] if _auth_shaped(a)]
+        else:
+            st.pop("auths", None)
         return st
 
     def info(self) -> dict:
         return self._info()
+
+    def retired(self) -> bool:
+        """Does the standby member say (``/v0/info``, asked afresh) it has fenced for a successor?"""
+        fenced = self._info().get("fenced")
+        if not isinstance(fenced, bool):
+            raise self._malformed("info")
+        return fenced
+
+
+def _gate_evidence(cur: dict, evidence: bool | None, joining: list):
+    """The ``evidence`` flag of the next charter (SPEC §3.7): ``True`` declares that every member serves
+    STATUS evidence, so a wallet sets aside evidence-less reports of the home by default (§4 rule 3b).
+    ``evidence=None`` carries the current charter's flag over; ``False`` drops it; ``True`` sets it. A
+    flag is put in only if every member that will adopt or stand by announces the ``evidence`` feature
+    (``/v0/info``): an older daemon cannot serve evidence, and its honest live binding would then be set
+    aside. The announcement is the daemon's own claim, as for ``checkpoint``."""
+    want = serves_evidence(cur) if evidence is None else evidence
+    if not want:
+        return None
+    if all("evidence" in getattr(m, "features", []) for m in joining):
+        return True
+    raise RuntimeError("a new member or standby member does not announce the evidence feature (SPEC §3.7); "
+                       "a charter must not declare evidence of a home with a member that cannot serve it")
 
 
 def _gate_checkpoint(ck: list, cur: dict, joining: list) -> list:
@@ -898,10 +1404,15 @@ class RemoteNetwork:
     members (SPEC §5.5).
     """
 
+    cafile: str | None = None            # class defaults: plain-HTTP, no operator listeners
+    admin_urls: dict = {}
+
     def __init__(self, directory: dict, *, timeout: float = 5.0, registry: Registry | None = None,
-                 committees: dict | None = None):
+                 committees: dict | None = None, cafile: str | None = None, admin_urls: dict | None = None):
         self.registry = registry or Registry()
         self.timeout = timeout
+        self.cafile = cafile  # CA bundle (path or PEM) every ``https://`` witness is verified with
+        self.admin_urls: dict[str, str] = dict(admin_urls or {})  # witness URL -> its admin listener
         self.urls: dict[str, list] = {cid: list(urls) for cid, urls in directory.items()}
         self.committees: dict[str, list] = {cid: list(urls) for cid, urls in (committees or {}).items()}
         self._clients: dict[str, RemoteWitness] = {}
@@ -914,11 +1425,67 @@ class RemoteNetwork:
         for cid in self.urls:
             self.refresh_charters(cid)
 
+    def _tls(self, url: str) -> dict:
+        """The transport settings of a client for ``url``: CA bundle and operator listener."""
+        out = {}
+        if self.cafile is not None:
+            out["cafile"] = self.cafile
+        if url.rstrip("/") in self.admin_urls:
+            out["admin_url"] = self.admin_urls[url.rstrip("/")]
+        return out
+
+    @classmethod
+    def from_directory(cls, d: dict, *, base: str | None = None, **kw) -> "RemoteNetwork":
+        """A network from a parsed directory file (docs/WIRE.md "Files"): the flat
+        ``{cid: [url]}`` form or ``{"constellations": ..., "committees": ...}``, with the optional
+        ``"ca"`` (path, relative to ``base``, or PEM text) and ``"admin"`` entries."""
+        d = dict(d)
+        ca, admin = d.pop("ca", None), d.pop("admin", None)
+        if ca is not None:
+            if not isinstance(ca, str) or not ca:
+                raise ValueError('directory "ca" must be a path or PEM text')
+            if "-----BEGIN" not in ca:
+                ca = ca if os.path.isabs(ca) or base is None else os.path.join(base, ca)
+                if not os.path.isfile(ca):
+                    raise ValueError(f'directory "ca": no such file: {ca}')
+        if ca is not None:
+            try:  # a bundle that cannot be loaded is a configuration error, not "every member is down"
+                tls_client_context(ca)
+            except (ssl.SSLError, OSError, ValueError) as e:
+                raise ValueError(f'directory "ca": not a usable CA bundle ({getattr(e, "reason", None) or e})') from None
+        if admin is not None and not (isinstance(admin, dict) and all(
+                isinstance(k, str) and isinstance(v, str) for k, v in admin.items())):
+            raise ValueError('directory "admin" must map witness URLs to admin URLs')
+        admin_urls: dict[str, str] = {}
+        for k, v in (admin or {}).items():
+            try:
+                public, private = split_member_url(k), split_member_url(v)
+            except ValueError as e:
+                raise ValueError(f'directory "admin": {e}') from None
+            if k.rstrip("/") in admin_urls:
+                raise ValueError(f'directory "admin": {k!r} is listed twice')
+            if public.scheme == "https" and private.scheme != "https":
+                # The operator token would cross the network in the clear for a member whose public
+                # endpoint is TLS (the admin listener uses the same TLS settings, WIRE.md).
+                raise ValueError(f'directory "admin": {k!r} is https but its admin URL {v!r} is not')
+            admin_urls[k.rstrip("/")] = v
+        listed = {u.rstrip("/") for part in ((d.get("constellations") or {}), (d.get("committees") or {}), d)
+                  for urls in (part.values() if isinstance(part, dict) else ()) if isinstance(urls, list)
+                  for u in urls if isinstance(u, str)}
+        for k in admin_urls:
+            if k not in listed:  # it would silently never apply (the lookup is by exact URL)
+                raise ValueError(f'directory "admin": {k!r} is not a URL listed in the directory')
+        kw.setdefault("cafile", ca)
+        kw.setdefault("admin_urls", admin_urls)
+        if "constellations" in d:
+            return cls(d["constellations"], committees=d.get("committees"), **kw)
+        return cls(d, **kw)
+
     def _standby_client(self, url: str) -> RemoteStandby | None:
         c = self._standbys.get(url)
         if c is None:
             try:
-                c = self._standbys[url] = RemoteStandby(url, self.timeout)
+                c = self._standbys[url] = RemoteStandby(url, self.timeout, **self._tls(url))
             except Rejected:  # unreachable, refused (e.g. rate limited) or a malformed reply
                 return None
         return c
@@ -932,7 +1499,7 @@ class RemoteNetwork:
         c = self._clients.get(url)
         if c is None:
             try:
-                c = self._clients[url] = RemoteWitness(url, self.timeout)
+                c = self._clients[url] = RemoteWitness(url, self.timeout, **self._tls(url))
             except Rejected:  # unreachable, refused (e.g. rate limited) or a malformed reply
                 return None
         return c
@@ -975,19 +1542,22 @@ class RemoteNetwork:
         return [w for w in self.all_witnesses(cid) if w.pk not in self.down]
 
     def rotate(self, cid: str, new_urls: list, admin_token, *, committee_urls: list | None = None,
-               dead_man: int | None = None, compact: bool = True) -> int:
+               dead_man: int | None = None, compact: bool = True, evidence: bool | None = None) -> int:
         """Rotate ``cid`` to the witnesses serving at ``new_urls``; returns the new version.
+
+        ``evidence`` (SPEC §3.7): ``None`` carries the current charter's ``evidence`` flag over (refusing if a
+        new member does not announce the feature), ``True`` sets it, ``False`` drops it.
 
         As ``Network.rotate``: every reachable current member freezes for the
         next charter and signs it, and every new member adopts the union of the
         evidence handed over by the members that signed. New members must be
-        running and not yet joined (``witnessd run --adopt``). ``admin_token``
+        running and not yet joined (store created with ``init-store --adopt``). ``admin_token``
         is one token for every witness, or a dict ``{url: token}``.
 
         If the current version has a successor committee, its standby members get
         the members' signatures as the request and must sign too (SPEC §5.5); their
         mirror logs join the evidence. ``committee_urls`` (standby members started
-        with ``witnessd standby --wait``) and ``dead_man`` give the new version a
+        with a store from ``init-store --standby --wait``) and ``dead_man`` give the new version a
         committee, which enters standby with the same evidence.
 
         With ``compact`` (SPEC §5.7) and SETTLED replies from every distinct
@@ -1006,16 +1576,16 @@ class RemoteNetwork:
         """
         token = admin_token.get if isinstance(admin_token, dict) else (lambda _url: admin_token)
         chain, cur = self._current(cid)
-        new = [RemoteWitness(u, self.timeout, admin_token=token(u)) for u in new_urls]
+        new = [RemoteWitness(u, self.timeout, admin_token=token(u), **self._tls(u)) for u in new_urls]
         standbys, succ = self._new_committee(committee_urls, dead_man, token)
         olds = []
         for url in self.urls.get(cid, []):
             try:
-                olds.append(RemoteWitness(url, self.timeout, admin_token=token(url)))
+                olds.append(RemoteWitness(url, self.timeout, admin_token=token(url), **self._tls(url)))
             except Rejected:
                 continue
         plan_key = (cid, charter_hash(cur), tuple(w.pk for w in new), tuple(m.pk for m in standbys),
-                    dead_man, compact)
+                    dead_man, compact, evidence)
         plans = getattr(self, "_rotation_plans", None)
         if plans is None:
             plans = self._rotation_plans = {}
@@ -1034,7 +1604,7 @@ class RemoteNetwork:
             ck = plan_checkpoint(cur, answers, compact and all_answered)
             ck = _gate_checkpoint(ck, cur, new + standbys)
             nxt = charter_body(cur["name"], cur["version"] + 1, [w.pk for w in new], charter_hash(cur), succ,
-                               checkpoint_hash(ck) if ck else None)
+                               checkpoint_hash(ck) if ck else None, _gate_evidence(cur, evidence, new + standbys))
             plans[plan_key] = (ck, nxt)
         sigs, snapshots = {}, []
         for w in olds:
@@ -1061,7 +1631,7 @@ class RemoteNetwork:
             plans.pop(plan_key, None)
 
     def succeed(self, cid: str, new_urls: list, admin_token, *, committee_urls: list | None = None,
-                dead_man: int | None = None) -> int:
+                dead_man: int | None = None, evidence: bool | None = None) -> int:
         """Dead-man takeover of ``cid`` (SPEC §5.5); returns the new version.
 
         The current version's standby members sign the next charter alone, each
@@ -1072,18 +1642,18 @@ class RemoteNetwork:
         chain, cur = self._current(cid)
         if cur.get("successor") is None:
             raise ValueError("this version names no successor committee")
-        new = [RemoteWitness(u, self.timeout, admin_token=token(u)) for u in new_urls]
+        new = [RemoteWitness(u, self.timeout, admin_token=token(u), **self._tls(u)) for u in new_urls]
         standbys, succ = self._new_committee(committee_urls, dead_man, token)
         # Alone, the committee carries exactly the version's checkpoint (SPEC §5.7).
         members = []
         for url in self.committees.get(cid, []):
             try:
-                members.append(RemoteStandby(url, self.timeout, admin_token=token(url)))
+                members.append(RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url)))
             except Rejected:
                 continue
         ck = _gate_checkpoint(plan_checkpoint(cur, settled_answers(members), compact=False), cur, new + standbys)
         nxt = charter_body(cur["name"], cur["version"] + 1, [w.pk for w in new], charter_hash(cur), succ,
-                           checkpoint_hash(ck) if ck else None)
+                           checkpoint_hash(ck) if ck else None, _gate_evidence(cur, evidence, new + standbys))
         # Two phases: a member that signs fences at once (SPEC §5.5), so asking members one by
         # one could fence a minority and leave a live home unable to collect an ack quorum.
         # First ask each (read-only) whether it considers the version dead; send SUCCEED only
@@ -1093,7 +1663,7 @@ class RemoteNetwork:
         agree = set()
         for url in self.committees.get(cid, []):
             try:
-                m = RemoteStandby(url, self.timeout)
+                m = RemoteStandby(url, self.timeout, **self._tls(url))
                 info = m.info()
             except Rejected:
                 continue
@@ -1105,6 +1675,13 @@ class RemoteNetwork:
         snapshots: list = []
         sigs = self._committee_sign(cid, cur, nxt, {}, snapshots, token, ck)
         if len(sigs) < quorum(len(committee)):
+            if sigs:
+                # Those members signed and fenced: they never acknowledge anything for this version again,
+                # so a home without a quorum of acknowledgements cannot vote until this successor exists.
+                raise RuntimeError(f"only {len(sigs)} of {quorum(len(committee))} standby members needed signed "
+                                   "this successor and are now fenced; the home cannot vote until this same "
+                                   "successor (same new members and committee) is completed, by a retry or "
+                                   "cooperatively by a rotation to them; never abandon it (SPEC §5.5)")
             raise RuntimeError("not enough standby members agree the version is dead")
         return self._install(cid, chain, cur, nxt, sigs, snapshots, new, set(), standbys,
                              list(new_urls), list(committee_urls or []), ck)
@@ -1114,7 +1691,7 @@ class RemoteNetwork:
         token = admin_token.get if isinstance(admin_token, dict) else (lambda _url: admin_token)
         n = 0
         for url in self.committees.get(cid, []):
-            n += RemoteStandby(url, self.timeout, admin_token=token(url)).probe(self.urls.get(cid, []))
+            n += RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url)).probe(self.urls.get(cid, []))
         return n
 
     def _current(self, cid: str) -> tuple[list, dict]:
@@ -1129,7 +1706,7 @@ class RemoteNetwork:
             return [], None
         if dead_man is None:
             raise ValueError("a new committee needs a dead_man period")
-        standbys = [RemoteStandby(u, self.timeout, admin_token=token(u)) for u in urls]
+        standbys = [RemoteStandby(u, self.timeout, admin_token=token(u), **self._tls(u)) for u in urls]
         return standbys, successor_clause([m.pk for m in standbys], dead_man)
 
     def _committee_sign(self, cid, cur, nxt, member_sigs, snapshots, token, ck=None) -> dict:
@@ -1137,7 +1714,7 @@ class RemoteNetwork:
         committee = cur["successor"]["committee"]
         for url in self.committees.get(cid, []):
             try:
-                m = RemoteStandby(url, self.timeout, admin_token=token(url))
+                m = RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url))
                 sig, snap = m.succeed(nxt, member_sigs, ck)
             except Rejected:  # includes Unreachable
                 continue
@@ -1161,7 +1738,7 @@ class RemoteNetwork:
         for url in dict.fromkeys(everyone):
             for chains in batches:
                 try:
-                    RemoteWitness(url, self.timeout).gossip({"charters": chains})
+                    RemoteWitness(url, self.timeout, **self._tls(url)).gossip({"charters": chains})
                 except Rejected:
                     pass
         pending = []

@@ -5,8 +5,11 @@
 #   formal/check.sh MC.cfg ...      run only the given TLC configs (no TLAPS)
 #   SIGIL_SKIP_TLAPS=1 formal/check.sh      skip the TLAPS proof
 #   SIGIL_TLC_EXTRA="MC_proofs.cfg" formal/check.sh   add slow opt-in configs
+#     (late bind: MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg
+#      MC_lrotp_2t.cfg)
 #   SIGIL_ROT_PROOF=1 formal/check.sh       + the rotation proof and its TLC instances
 #   SIGIL_SUCC_PROOF=1 formal/check.sh      + the succession proof and its TLC instances
+#   SIGIL_WALLET_PROOF=1 formal/check.sh    + the wallet-guard proof and its TLC instances
 #
 # Two tools:
 #   * TLAPS (tlapm) machine-checks formal/SigilProofs.tla: an UNBOUNDED proof
@@ -15,16 +18,29 @@
 #     constellations. This is the real safety result. SigilRotProofs.tla
 #     (SIGIL_ROT_PROOF=1) proves it under charter rotation, and
 #     SigilSuccProofs.tla (SIGIL_SUCC_PROOF=1) under rotation and constellation
-#     succession (dead-man takeover, SPEC 5.5).
+#     succession (dead-man takeover, SPEC 5.5). SigilWalletProofs.tla
+#     (SIGIL_WALLET_PROOF=1) proves, for arbitrary n and f, the wallet guard of
+#     SPEC 4 rules 3a/3b (GuardSound, GuardNoLive, UnpledgeSound).
+#     SigilLateRotProofs.tla (run by default, about a minute) proves the late
+#     bind of SPEC 5.1 step 4a under rotation and succession on top of
+#     SigilSuccProofs.tla, whose own obligations only SIGIL_SUCC_PROOF=1 checks.
+#     SigilLateRotAll.tla (run by default, about three minutes) proves, for every
+#     number of versions, that a pledge released by expiry is never sealed by
+#     any version (under the guards its header lists).
 #   * TLC exhaustively checks the bounded models (the original witness model,
 #     the proof's own non-vacuity instance, charter rotation, owner-signed
 #     expiry, deep confirmation and the wallet state machine) on small
 #     instances, with mutation tests.
 #
 # Module per config:
+#   MC_late*   -> MC_late.tla (SigilLate: late bind on a seal, SPEC 5.1 step 4a)
+#   MC_lrotp_witness* -> MC_lrotpw.tla   MC_lrotp* -> MC_lrotp.tla
+#              (SigilLateRotAll: the proved restricted machine, three versions)
+#   MC_lrot*   -> SigilLateRot.tla (the late bind with rotation and succession)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
 #   MC_deep*   -> SigilDeep.tla     MC_wallet* -> MC_wallet.tla (SigilWallet)
+#   MC_walletp* -> MC_walletp.tla (SigilWalletProofs, needs TLAPS libs)
 #   MC_rotp_witness* -> MC_rotpw.tla   MC_rotp* -> MC_rotp.tla (SigilRotProofs)
 #   MC_ckpt*   -> MC_ckpt.tla (compaction on SigilRotProofs, three versions)
 #   MC_succ_witness* -> MC_succw.tla   MC_succ_c* -> MC_succ3.tla
@@ -124,11 +140,16 @@ prove() {   # machine-check one TLAPS proof module
 if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
     if [[ "$(uname -s)-$(uname -m)" == "Linux-x86_64" ]] && ensure_tlapm; then
         prove SigilProofs.tla
+        prove SigilLateRotProofs.tla
+        prove SigilLateRotAll.tla
         if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
             prove SigilRotProofs.tla
         fi
         if [[ "${SIGIL_SUCC_PROOF:-0}" == "1" ]]; then
             prove SigilSuccProofs.tla
+        fi
+        if [[ "${SIGIL_WALLET_PROOF:-0}" == "1" ]]; then
+            prove SigilWalletProofs.tla
         fi
     elif [[ "$(uname -s)-$(uname -m)" == "Linux-x86_64" ]]; then
         # On the platform tlapm supports, a missing prover is a failure, never
@@ -144,14 +165,16 @@ fi
 # ----------------------------------------------------------------- TLC configs
 if [[ $# -gt 0 ]]; then
     CONFIGS=("$@")
-elif [[ "${SIGIL_ROT_PROOF:-0}" == "1" || "${SIGIL_SUCC_PROOF:-0}" == "1" ]]; then
+elif [[ "${SIGIL_ROT_PROOF:-0}" == "1" || "${SIGIL_SUCC_PROOF:-0}" == "1" || "${SIGIL_WALLET_PROOF:-0}" == "1" ]]; then
     CONFIGS=()
     if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
         # The rotation proof's TLC instances (slow; CI job rotation-proof).
         CONFIGS+=(MC_rotp.cfg MC_rotp_noown_mutant.cfg MC_rotp_resolve_mutant.cfg
                   MC_rotp_sibling_mutant.cfg MC_rotp_top_mutant.cfg
                   MC_rotp_witness.cfg MC_rotp_witness_abstain.cfg MC_rotp_witness_crel.cfg
-                  MC_rotp_witness_lone.cfg MC_rotp_witness_resolve.cfg)
+                  MC_rotp_witness_lone.cfg MC_rotp_witness_lonesurv.cfg
+                  MC_rotp_witness_resolve.cfg MC_rotp_lone_notop_mutant.cfg
+                  MC_rotp_lone_samegen_mutant.cfg MC_rotp_lone_noown_mutant.cfg)
     fi
     if [[ "${SIGIL_SUCC_PROOF:-0}" == "1" ]]; then
         # The succession proof's TLC instances (CI job succession-proof): the proved
@@ -164,6 +187,16 @@ elif [[ "${SIGIL_ROT_PROOF:-0}" == "1" || "${SIGIL_SUCC_PROOF:-0}" == "1" ]]; th
                   MC_succ_witness_lone.cfg MC_succ_witness_contested.cfg MC_succ_witness_late.cfg
                   MC_succ_witness_seal.cfg MC_succ_witness_recovery.cfg)
     fi
+    if [[ "${SIGIL_WALLET_PROOF:-0}" == "1" ]]; then
+        # The wallet-guard proof's TLC instances (CI job wallet-proof): the proved machine on n = 4 with the
+        # guard theorems as properties of every guarded signing, with ADOPT, one mutant per guard clause, and
+        # reachability probes.
+        CONFIGS+=(MC_walletp.cfg MC_walletp_rot.cfg
+                  MC_walletp_margin_mutant.cfg MC_walletp_silent_mutant.cfg
+                  MC_walletp_released_mutant.cfg MC_walletp_counted_mutant.cfg
+                  MC_walletp_late_byz_mutant.cfg MC_walletp_late_any_mutant.cfg
+                  MC_walletp_witness.cfg MC_walletp_witness2.cfg)
+    fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
 else
     CONFIGS=(MC.cfg MC_all.cfg MC_lazy.cfg MC_mutant.cfg
@@ -173,12 +206,33 @@ else
              MC_ckpt.cfg MC_ckpt_forget_mutant.cfg MC_ckpt_noextend_mutant.cfg MC_ckpt_nocheck_mutant.cfg
              MC_ckpt_settleany_mutant.cfg MC_ckpt_settlerewind_mutant.cfg MC_ckpt_settleforeign_mutant.cfg
              MC_ckpt_reuse.cfg MC_ckpt_witness.cfg MC_ckpt_witness2.cfg
-             MC_expiry.cfg MC_expiry_mutant.cfg MC_expiry_skew_mutant.cfg
+             MC_expiry.cfg MC_expiry_mutant.cfg MC_expiry_skew_mutant.cfg MC_expiry_late_mutant.cfg
+             MC_late.cfg MC_late_big.cfg MC_late_fplus1.cfg MC_late_nolate.cfg
+             MC_late_thin_mutant.cfg MC_late_noguard_mutant.cfg MC_late_anytid_mutant.cfg
+             MC_late_witness.cfg MC_late_witness_stuck.cfg
+             MC_lrot.cfg MC_lrot_older.cfg MC_lrot_succ.cfg
+             MC_lrot_thin_mutant.cfg MC_lrot_noguard_mutant.cfg MC_lrot_anytid_mutant.cfg
+             MC_lrot_newer_mutant.cfg MC_lrot_stale_mutant.cfg
+             MC_lrot_witness_late.cfg MC_lrot_witness_rotation.cfg MC_lrot_witness_standby.cfg
+             MC_lrot_witness_release.cfg MC_lrot_witness_rival.cfg
+             MC_lrot_replay.cfg MC_lrot_mirror_mutant.cfg MC_lrot_mirror_thin_mutant.cfg
+             MC_lrot_witness_expired.cfg MC_lrot_witness_mirror.cfg
+             MC_lrotp.cfg MC_lrotp_succ.cfg MC_lrotp_standby_mutant.cfg MC_lrotp_gate_mutant.cfg
+             MC_lrotp_code.cfg MC_lrotp_code_mutant.cfg
+             MC_lrotp_forge_mutant.cfg MC_lrotp_witness_late_standby.cfg
+             MC_lrotp_cert.cfg MC_lrotp_cert_strip_mutant.cfg MC_lrotp_cert_carry_mutant.cfg
+             MC_lrotp_witness_v2_after_release_in_v1.cfg MC_lrotp_witness_v1_after_release_in_v0.cfg
              MC_deep.cfg MC_deep_mutant.cfg
              MC_wallet.cfg MC_wallet_live.cfg MC_wallet_code.cfg
              MC_wallet_gen_mutant.cfg MC_wallet_pending_mutant.cfg MC_wallet_abort_mutant.cfg
              MC_wallet_crash_mutant.cfg MC_wallet_expiry_mutant.cfg MC_wallet_status_mutant.cfg
              MC_wallet_noproof_mutant.cfg MC_wallet_witness.cfg MC_wallet_witness2.cfg
+             MC_wallet_guard.cfg MC_wallet_guard_cli.cfg MC_wallet_guard_swap.cfg
+             MC_wallet_guard_margin_mutant.cfg MC_wallet_guard_silent_mutant.cfg MC_wallet_guard_norecord_mutant.cfg MC_wallet_guard_nocheck_mutant.cfg
+             MC_wallet_guard_stale_witness.cfg MC_wallet_guard_pass_witness.cfg
+             MC_wallet_evid.cfg MC_wallet_evid_transition.cfg MC_wallet_evid_residual_witness.cfg
+             MC_wallet_evid_noverify_mutant.cfg MC_wallet_evid_legacy_mutant.cfg MC_wallet_evid_nocount_mutant.cfg
+             MC_wallet_evid_pass_witness.cfg
              ${SIGIL_TLC_EXTRA:-})
 fi
 
@@ -194,7 +248,12 @@ module_for() {   # map a config name to its TLA module
         MC_succ*)   echo MC_succ.tla ;;
         MC_rot*)    echo MC_rot.tla ;;
         MC_expiry*) echo SigilExpiry.tla ;;
+        MC_late*)   echo MC_late.tla ;;
+        MC_lrotp_witness*) echo MC_lrotpw.tla ;;
+        MC_lrotp*)  echo MC_lrotp.tla ;;
+        MC_lrot*)   echo SigilLateRot.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;
+        MC_walletp*) echo MC_walletp.tla ;;
         MC_wallet*) echo MC_wallet.tla ;;
         *)          echo MC.tla ;;
     esac
@@ -204,9 +263,9 @@ for cfg in "${CONFIGS[@]}"; do
     name="$(basename "$cfg" .cfg)"
     case "$cfg" in /*) cfgpath="$cfg" ;; *) cfgpath="$HERE/$cfg" ;; esac
     module="$(module_for "$name")"
-    # MC_proofs*, MC_rotp*, MC_ckpt* and MC_succ* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
+    # MC_proofs*, MC_rotp*, MC_ckpt*, MC_succ* and MC_lrot* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
     libarg=()
-    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* ]]; then
+    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* || "$name" == MC_walletp* || "$name" == MC_lrot* ]]; then
         if [[ -d "$STDLIB" ]] || ensure_tlapm; then
             libarg=("-DTLA-Library=$STDLIB")
         else
@@ -232,7 +291,7 @@ for cfg in "${CONFIGS[@]}"; do
         *mutant*|*witness*)   # expected to find a counterexample
             # An invariant counterexample, or (for *_live / liveness mutants) a
             # temporal-property counterexample.
-            if [[ $rc -ne 0 ]] && grep -qE "Invariant .* is violated|Temporal properties were violated" "$log"; then
+            if [[ $rc -ne 0 ]] && grep -qE "Invariant .* is violated|Temporal properties were violated|Action property .* is violated" "$log"; then
                 echo ">>> $name: counterexample found as expected (${secs}s)"
             else
                 echo ">>> $name: FAIL - expected a violation, found none (rc=$rc)" >&2

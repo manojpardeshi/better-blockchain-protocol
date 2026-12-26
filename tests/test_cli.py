@@ -81,6 +81,15 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_cli("linked", "init", "--home", self.X, ok=False)["error"], "CliError")
         self.assertEqual(os.listdir(target), [])
 
+    def test_evidence_policy_is_kept_per_constellation(self):
+        self.run_cli("eve", "init", "--home", self.X)
+        self.assertEqual(self.run_cli("eve", "evidence")["evidence_required"], [])
+        self.assertEqual(self.run_cli("eve", "evidence", "--require", self.X)["evidence_required"], [self.X])
+        self.assertEqual(self.run_cli("eve", "evidence")["evidence_required"], [self.X])   # saved
+        w = wallet_store.load(self.path("eve"), Network())
+        self.assertEqual(w.evidence_required, {self.X})
+        self.assertEqual(self.run_cli("eve", "evidence", "--allow-missing", self.X)["evidence_required"], [])
+
     def test_balances_and_asset_names_read_saved_wallet_offline(self):
         self.run_cli("alice", "init", "--home", self.X)
         asset = self.run_cli("alice", "issue", "Pilot", "9")["asset"]
@@ -397,6 +406,24 @@ class CliTests(unittest.TestCase):
                                          "ValueError")
                     self.assertEqual(self.run_cli("alice", "recover-payment", tid, "--out", self.path("out"),
                                                   ok=False)["error"], "ValueError")
+
+    def test_a_stamp_pool_that_ran_low_is_reported_to_the_caller(self):
+        self.run_cli("alice", "init", "--home", self.X)
+        self.assertNotIn("stamp_warnings", self.run_cli("alice", "address"))
+
+        real = cli._balances
+
+        def alarm(w):
+            w._ledger.alerts["ab" * 32] = {"state": "exhausted", "left": 0, "witness": "ab" * 32,
+                                          "message": "stamp pool for witness abababababab is exhausted (0 left)"}
+            return real(w)
+        with mock.patch.object(cli, "_balances", alarm):
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stderr(err):
+                code = cli.main(["--wallet", self.path("alice"), "--directory", self.directory, "balance"], out=out)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["stamp_warnings"][0]["state"], "exhausted")
+        self.assertIn("exhausted", err.getvalue())
 
     def test_failed_mint_retries_the_same_durable_transition(self):
         self.run_cli("alice", "init", "--home", self.X)

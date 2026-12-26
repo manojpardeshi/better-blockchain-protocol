@@ -33,7 +33,6 @@ pub enum Json {
     Obj(Map),
 }
 
-
 /// A JSON object: its members sorted by key (code point order), keys unique.
 ///
 /// A sorted vector instead of a `BTreeMap`: every vote, lock and header a witness keeps is a
@@ -88,7 +87,9 @@ impl Map {
         self.0.is_empty()
     }
 
-    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&String, &Json)> + ExactSizeIterator + Clone {
+    pub fn iter(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (&String, &Json)> + ExactSizeIterator + Clone {
         self.0.iter().map(|(k, v)| (k, v))
     }
 
@@ -127,12 +128,17 @@ impl std::ops::Index<&str> for Map {
 
 impl<'a> IntoIterator for &'a Map {
     type Item = (&'a String, &'a Json);
-    type IntoIter = std::iter::Map<std::slice::Iter<'a, (String, Json)>, fn(&'a (String, Json)) -> (&'a String, &'a Json)>;
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (String, Json)>,
+        fn(&'a (String, Json)) -> (&'a String, &'a Json),
+    >;
     fn into_iter(self) -> Self::IntoIter {
         fn pair(e: &(String, Json)) -> (&String, &Json) {
             (&e.0, &e.1)
         }
-        self.0.iter().map(pair as fn(&'a (String, Json)) -> (&'a String, &'a Json))
+        self.0
+            .iter()
+            .map(pair as fn(&'a (String, Json)) -> (&'a String, &'a Json))
     }
 }
 
@@ -297,7 +303,11 @@ pub fn write_str(s: &str, out: &mut String) {
 pub fn py_float_repr(x: f64) -> String {
     debug_assert!(x.is_finite());
     if x == 0.0 {
-        return if x.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
+        return if x.is_sign_negative() {
+            "-0.0".into()
+        } else {
+            "0.0".into()
+        };
     }
     // Rust's `{:e}` gives the shortest digits that round-trip, e.g. "1.2345e-7".
     let s = format!("{:e}", x);
@@ -349,8 +359,12 @@ pub fn py_float_repr(x: f64) -> String {
 fn round_half_even(x: f64, digits: String, exp: i32) -> (String, i32) {
     // A double's exact decimal expansion has at most 767 significant digits.
     let exact = format!("{:.767e}", x.abs());
-    let Some((mant, e)) = exact.split_once('e') else { return (digits, exp) };
-    let Ok(e) = e.parse::<i32>() else { return (digits, exp) };
+    let Some((mant, e)) = exact.split_once('e') else {
+        return (digits, exp);
+    };
+    let Ok(e) = e.parse::<i32>() else {
+        return (digits, exp);
+    };
     let full: String = mant.chars().filter(|c| *c != '.').collect();
     let full = full.trim_end_matches('0');
     let k = digits.len();
@@ -358,7 +372,7 @@ fn round_half_even(x: f64, digits: String, exp: i32) -> (String, i32) {
         return (digits, exp);
     }
     let low = &full[..k];
-    if low.as_bytes()[k - 1] % 2 == 0 {
+    if low.as_bytes()[k - 1].is_multiple_of(2) {
         return checked(x, low.trim_end_matches('0'), exp).unwrap_or((digits, exp));
     }
     // low + 1 in the last place, carrying; a carry out of the top digit raises the exponent.
@@ -377,7 +391,11 @@ fn round_half_even(x: f64, digits: String, exp: i32) -> (String, i32) {
             break;
         }
     }
-    let (up_exp, up) = if up.len() > k { (exp + 1, &up[..k]) } else { (exp, &up[..]) };
+    let (up_exp, up) = if up.len() > k {
+        (exp + 1, &up[..k])
+    } else {
+        (exp, &up[..])
+    };
     let up = String::from_utf8(up.to_vec()).expect("ASCII digits");
     let up = up.trim_end_matches('0');
     checked(x, up, up_exp).unwrap_or((digits, exp))
@@ -388,7 +406,13 @@ fn checked(x: f64, digits: &str, exp: i32) -> Option<(String, i32)> {
     if digits.is_empty() {
         return None;
     }
-    let text = format!("{}{}.{}0e{}", if x < 0.0 { "-" } else { "" }, &digits[..1], &digits[1..], exp);
+    let text = format!(
+        "{}{}.{}0e{}",
+        if x < 0.0 { "-" } else { "" },
+        &digits[..1],
+        &digits[1..],
+        exp
+    );
     (text.parse::<f64>().ok()? == x).then(|| (digits.to_string(), exp))
 }
 
@@ -413,7 +437,12 @@ pub fn parse(input: &[u8]) -> Result<Json, ParseError> {
 /// a request carried a few levels deeper, and must always load again after a restart.
 pub fn parse_with_depth(input: &[u8], max_depth: usize) -> Result<Json, ParseError> {
     let text = std::str::from_utf8(input).map_err(|_| ParseError("not UTF-8".into()))?;
-    let mut p = Parser { s: text.as_bytes(), src: text, i: 0, max_depth };
+    let mut p = Parser {
+        s: text.as_bytes(),
+        src: text,
+        i: 0,
+        max_depth,
+    };
     p.ws();
     let v = p.value(0)?;
     p.ws();
@@ -427,6 +456,39 @@ pub fn parse_str(input: &str) -> Result<Json, ParseError> {
     parse(input.as_bytes())
 }
 
+// The three pure steps of the string scanner, apart so that Kani can check them (the parser as
+// a whole is out of its reach).
+
+/// Where the run of characters a string holds as written ends: the first `"`, `\` or control
+/// byte at or after `i`, else the end of `s`. Those bytes are ASCII, so in UTF-8 the result is a
+/// character boundary whenever `i` is one.
+pub fn plain_run_end(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && s[i] != b'"' && s[i] != b'\\' && s[i] >= 0x20 {
+        i += 1;
+    }
+    i
+}
+
+/// The value of four hex digits (`b` is the four bytes after `\u`); `None` for anything else.
+pub fn hex_quad(b: &[u8]) -> Option<u32> {
+    let mut n = 0;
+    for &c in b {
+        match (c as char).to_digit(16) {
+            Some(d) if c.is_ascii() => n = n * 16 + d,
+            _ => return None,
+        }
+    }
+    Some(n)
+}
+
+/// The code point of a surrogate pair whose first unit `hi` is a high surrogate; `None` unless
+/// `lo` is a low one.
+pub fn surrogate_pair(hi: u32, lo: u32) -> Option<u32> {
+    (0xdc00..0xe000)
+        .contains(&lo)
+        .then(|| 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))
+}
+
 struct Parser<'a> {
     s: &'a [u8],
     src: &'a str,
@@ -436,6 +498,12 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn err(&self, what: &str) -> ParseError {
+        // Under Kani the position is left out of the message: `format!` pulls the whole
+        // formatting machinery into the model, which CBMC cannot finish the parser proofs with
+        // (proofs/src/kani_proofs.rs). No control flow depends on the message.
+        #[cfg(kani)]
+        return ParseError(what.to_string());
+        #[cfg(not(kani))]
         ParseError(format!("{what} at byte {}", self.i))
     }
 
@@ -579,7 +647,9 @@ impl<'a> Parser<'a> {
             }
             Ok(Json::Float(f))
         } else {
-            text.parse::<i128>().map(Json::Int).map_err(|_| self.err("integer out of range"))
+            text.parse::<i128>()
+                .map(Json::Int)
+                .map_err(|_| self.err("integer out of range"))
         }
     }
 
@@ -588,13 +658,9 @@ impl<'a> Parser<'a> {
             return Err(self.err("truncated \\u escape"));
         }
         // Bytes, not `str`: a multi-byte character here must be an error, not a slice panic.
-        let mut n = 0;
-        for &c in &self.s[self.i..self.i + 4] {
-            match (c as char).to_digit(16) {
-                Some(d) if c.is_ascii() => n = n * 16 + d,
-                _ => return Err(self.err("invalid \\u escape")),
-            }
-        }
+        let Some(n) = hex_quad(&self.s[self.i..self.i + 4]) else {
+            return Err(self.err("invalid \\u escape"));
+        };
         self.i += 4;
         Ok(n)
     }
@@ -604,9 +670,7 @@ impl<'a> Parser<'a> {
         let mut out = String::new();
         loop {
             let start = self.i;
-            while self.i < self.s.len() && self.s[self.i] != b'"' && self.s[self.i] != b'\\' && self.s[self.i] >= 0x20 {
-                self.i += 1;
-            }
+            self.i = plain_run_end(self.s, self.i);
             out.push_str(&self.src[start..self.i]);
             match self.peek() {
                 None => return Err(self.err("unterminated string")),
@@ -637,16 +701,15 @@ impl<'a> Parser<'a> {
                                 }
                                 self.i += 2;
                                 let lo = self.hex4()?;
-                                if !(0xdc00..0xe000).contains(&lo) {
-                                    return Err(self.err("lone surrogate"));
-                                }
-                                0x10000 + ((u - 0xd800) << 10) + (lo - 0xdc00)
+                                surrogate_pair(u, lo).ok_or_else(|| self.err("lone surrogate"))?
                             } else if (0xdc00..0xe000).contains(&u) {
                                 return Err(self.err("lone surrogate"));
                             } else {
                                 u
                             };
-                            out.push(char::from_u32(cp).ok_or_else(|| self.err("invalid code point"))?);
+                            out.push(
+                                char::from_u32(cp).ok_or_else(|| self.err("invalid code point"))?,
+                            );
                         }
                         _ => return Err(self.err("invalid escape")),
                     }
@@ -667,8 +730,14 @@ mod tests {
 
     #[test]
     fn basics() {
-        assert_eq!(canon(r#"{"b": [1, 2.5, null, true], "a": "x"}"#), r#"{"a":"x","b":[1,2.5,null,true]}"#);
-        assert_eq!(canon(r#""é😀\u0001\u007f/""#), r#""\u00e9\ud83d\ude00\u0001\u007f/""#);
+        assert_eq!(
+            canon(r#"{"b": [1, 2.5, null, true], "a": "x"}"#),
+            r#"{"a":"x","b":[1,2.5,null,true]}"#
+        );
+        assert_eq!(
+            canon(r#""é😀\u0001\u007f/""#),
+            r#""\u00e9\ud83d\ude00\u0001\u007f/""#
+        );
         assert_eq!(canon("-0"), "0");
         assert_eq!(canon("1E5"), "100000.0");
         assert_eq!(canon("1e16"), "1e+16");
@@ -679,7 +748,16 @@ mod tests {
 
     #[test]
     fn rejects() {
-        for bad in ["NaN", "1e400", "\"\\ud800\"", "01", "1.", "[1,]", "{\"a\" 1}", "\"\u{1}\""] {
+        for bad in [
+            "NaN",
+            "1e400",
+            "\"\\ud800\"",
+            "01",
+            "1.",
+            "[1,]",
+            "{\"a\" 1}",
+            "\"\u{1}\"",
+        ] {
             assert!(parse_str(bad).is_err(), "{bad}");
         }
     }

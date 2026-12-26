@@ -12,7 +12,43 @@ These are the only cryptographic facts the protocol relies on:
 
 from .charter import Registry, quorum
 from .crypto import verify
-from .model import ack_payload, heartbeat_payload, sigil_of, transition_id, vote_payload, votes_of_seal
+from .model import ack_payload, heartbeat_payload, release_payload, sigil_of, transition_id, vote_payload, votes_of_seal
+
+
+# A release certificate (SPEC §5.8): the log entry that keeps a released pledge from coming back.
+RELEASE_WITNESS, RELEASE_STANDBY = "unheld", "unmirrored"   # signing domains of a member's and a standby's statement
+
+
+def release_cert_key(sigil: str, entry, cid: str, registry: Registry) -> tuple | None:
+    """``(gen, tid, expires)`` if ``entry`` is a valid release certificate of ``sigil`` in ``cid``, else None.
+
+    Valid: every member of the charter version it names signed it, and so did a quorum of that version's
+    successor committee if it has one; every listed signature verifies and no other key is listed.
+    """
+    try:
+        version, gen, tid, expires = entry["version"], entry["gen"], entry["tid"], entry["expires"]
+        if entry.get("kind") != "expired" or not isinstance(tid, str) or not all(
+                type(x) is int and 0 <= x < 1 << 62 for x in (version, gen, expires)):
+            return None
+        sigs, standby = entry["sigs"], entry["standby"]
+        charter = registry.charter(cid, version)
+        if charter is None or not isinstance(sigs, dict) or not isinstance(standby, dict):
+            return None
+        members = set(charter["witnesses"])
+        succ = charter.get("successor")
+        committee = set(succ["committee"]) if succ is not None else set()
+        if set(sigs) != members or not set(standby) <= committee:
+            return None
+        if committee and len(standby) < quorum(len(committee)):
+            return None
+        body = release_payload(cid, version, sigil, gen, tid, expires)
+        if not all(verify(pk, RELEASE_WITNESS, body, sig) for pk, sig in sigs.items()):
+            return None
+        if not all(verify(pk, RELEASE_STANDBY, body, sig) for pk, sig in standby.items()):
+            return None
+        return gen, tid, expires
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return None
 
 
 def verify_vote(v: dict) -> bool:
@@ -49,12 +85,29 @@ def verify_seal(seal: dict, registry: Registry, convicted=frozenset()) -> bool:
     return charter is not None and len(counted) >= quorum(len(charter["witnesses"]))
 
 
-def verify_equivocation(proof: dict) -> bool:
-    """Two valid votes by one witness, same sigil and generation, different transitions."""
+def verify_equivocation(proof: dict, registry: Registry | None = None) -> bool:
+    """Two valid votes by one witness, same sigil and generation, different transitions.
+
+    Without ``registry`` only the signatures and the conflict are checked: that is all a lock
+    can check (docs/WIRE.md), and a key holder can sign two votes for an invented
+    constellation. With ``registry`` the proof must also be about a real constellation: each
+    vote's ``(constellation, version)`` names a charter the registry knows that lists the
+    accused witness. Whoever acts on a proof (convicts, pays, signs a claim) passes one.
+    """
     try:
         a, b = proof["a"], proof["b"]
         same = all(a[k] == b[k] for k in ("witness", "constellation", "sigil", "gen"))
-        return same and a["tid"] != b["tid"] and verify_vote(a) and verify_vote(b)
+        if not (same and a["tid"] != b["tid"] and verify_vote(a) and verify_vote(b)):
+            return False
+        if registry is None:
+            return True
+        for v in (a, b):
+            if not isinstance(v["version"], int) or isinstance(v["version"], bool):
+                return False
+            charter = registry.charter(v["constellation"], v["version"])
+            if charter is None or v["witness"] not in charter["witnesses"]:
+                return False
+        return True
     except (KeyError, TypeError, RecursionError):
         return False
 

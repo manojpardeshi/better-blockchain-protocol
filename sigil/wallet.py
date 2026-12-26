@@ -5,19 +5,24 @@ here: building transitions, gathering seals, validating what you receive,
 and recovering parcels from failed multi-party transitions.
 """
 
+import logging
 import secrets
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 
 from . import locks, model
-from .charter import faults, quorum, taken_over
-from .crypto import KeyPair
+from .charter import charter_hash, faults, quorum, serves_evidence, taken_over
+from .crypto import KeyPair, verify
+from .exposure import cap_for, held_at
 from .locks import keys_in, sign_unlock
 from .network import Network
-from .proofs import proves_dead, verify_ack, verify_seal, verify_vote
+from .proofs import (RELEASE_STANDBY, RELEASE_WITNESS, proves_dead, release_cert_key, verify_ack, verify_equivocation,
+                     verify_seal, verify_vote)
 from .stamps import buy_stamp
 from .validate import Dossier, InvalidDossier, TrustPolicy, Verifier, check_transfer_values
-from .witness import CONTESTED, MAX_GEN, Conflict, Rejected
+from .witness import CONTESTED, MAX_GEN, Conflict, Rejected, Unsupported, authorises
+
+log = logging.getLogger(__name__)
 
 
 class SealFailed(Exception):
@@ -38,6 +43,10 @@ def mirror_acks(network: Network, req: dict) -> list:
         return []
     mreq = {k: req[k] for k in ("sigil", "header", "home", "lock", "salt", "unlock")}
     mreq["version"] = body["version"]
+    if "seal" in req:
+        # The evidence of a late bind (SPEC §5.1 step 4a): a standby member that does not hold the
+        # binding yet needs it too, once the authorisation has expired (SPEC §5.5).
+        mreq["seal"] = req["seal"]
     acks = []
     for m in network.committee(req["home"]):
         try:
@@ -49,11 +58,37 @@ def mirror_acks(network: Network, req: dict) -> list:
     return acks
 
 
-def request_seal(network: Network, req: dict, stamp_for=None) -> dict:
+def _stored_vote(status, witness: str, req: dict, tid: str, gen: int, version) -> dict | None:
+    """The vote for exactly ``(sigil, gen, tid)`` of charter ``version`` that a STATUS reply holds, signed by
+    ``witness`` itself, or None."""
+    try:
+        for v in status["votes"]:
+            if (v["witness"] == witness and v["sigil"] == req["sigil"] and v["tid"] == tid and v["gen"] == gen
+                    and v["constellation"] == req["home"] and v["version"] == version and verify_vote(v)):
+                return v
+    except (KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozenset(), ledger=None, *,
+                 again: bool = False, held: dict | None = None) -> dict:
     """Ask every witness of the sigil's home to vote; assemble a seal.
+
+    ``convicted`` are witnesses the caller no longer counts (SPEC §3.6): a seal that only
+    reaches a quorum through their votes is no seal for that caller.
 
     For a home with a successor committee, the committee's mirror acks are
     collected first and carried in the request (SPEC §5.5).
+
+    ``ledger`` (a wallet's ``_StampLedger``) is told what became of each stamp: it may skip a member known to
+    be unreachable (no stamp is spent on it), take a stamp back that provably never left, and records a low or
+    empty pool (PAID_STAMPS section 16).
+
+    A stamp buys a member's attention once, so it is not spent for a vote that already exists (PAID_STAMPS
+    section 17). ``held`` is a seal of this request we hold: its voters are not asked. With ``again`` (this
+    transition has been sent before) a member that requires stamps is first asked STATUS, which is free: a vote
+    it already holds is taken from there, and one that does not answer STATUS is left out, stamp and all.
     """
     tid = model.transition_id(req["header"])
     gen = next(g for s, g in req["header"]["inputs"] if s == req["sigil"])
@@ -62,7 +97,29 @@ def request_seal(network: Network, req: dict, stamp_for=None) -> dict:
         req = dict(req, mirror=acks)
     by_version: dict[int, list] = defaultdict(list)
     conflicts = []
+    latest = (network.registry.latest(req["home"]) or {}).get("version")
+    have = set()
+    if held is not None and held.get("version") == latest:
+        for v in model.votes_of_seal(held):
+            if (v["witness"] not in have and v["sigil"] == req["sigil"] and v["tid"] == tid and v["gen"] == gen
+                    and v["constellation"] == req["home"] and verify_vote(v)):
+                have.add(v["witness"])
+                by_version[latest].append(v)
+    newer = False    # an answer from another version than the held seal's: a rotation we had not heard of
     for w in network.witnesses(req["home"]):
+        if w.pk in have or (ledger is not None and ledger.skip(w)):
+            continue
+        if again and getattr(w, "stamps", None) is not None:
+            try:
+                st = w.status(req["sigil"])
+            except Rejected as e:
+                if ledger is not None:
+                    ledger.outcome(w, None, e)
+                continue
+            v = _stored_vote(st, w.pk, req, tid, gen, latest)
+            if v is not None:
+                by_version[latest].append(v)
+                continue
         r = dict(req)
         stamp = stamp_for(w) if stamp_for else None
         if stamp is not None:
@@ -70,20 +127,109 @@ def request_seal(network: Network, req: dict, stamp_for=None) -> dict:
         try:
             v = w.spend(r)
         except Conflict as e:
+            if ledger is not None:
+                ledger.outcome(w, stamp, e)
             if e.vote is not None:
                 conflicts.append(e.vote)
             continue
-        except Rejected:
+        except Rejected as e:
+            if ledger is not None:
+                ledger.outcome(w, stamp, e)
             continue
+        if ledger is not None:
+            ledger.outcome(w, stamp, None)
         if (verify_vote(v) and v["sigil"] == req["sigil"] and v["tid"] == tid
                 and v["gen"] == gen and v["constellation"] == req["home"]):
+            newer = newer or v["version"] != latest
             by_version[v["version"]].append(v)
     for version in sorted(by_version, reverse=True):
         votes = by_version[version]
         seal = model.seal_from_votes(votes)
-        if verify_seal(seal, network.registry):
+        if verify_seal(seal, network.registry, convicted):
             return seal
+    if have and newer:
+        return request_seal(network, req, stamp_for, convicted, ledger, again=True)
     raise SealFailed(req["sigil"], [v for vs in by_version.values() for v in vs], conflicts)
+
+
+STAMP_LOW = 3          # a pool this small (or smaller) after a spend is reported as low
+BACKOFF_MAX = 8        # requests skipped at most, per member, after repeated failures in one recovery pass
+
+
+class _StampLedger:
+    """What a wallet knows about its stamp pool while sealing (memory only; PAID_STAMPS section 16).
+
+    A stamp-requiring witness burns the stamp a request carries on arrival, whatever it answers, so a request
+    that fails is a stamp gone. Three things follow, none of which changes what a witness accepts:
+
+    * in a recovery pass (``Wallet.release_expired_pledges``) a member that did not answer is not asked, and so
+      no stamp is spent on it, for the next 1, 2, 4, ... (at most ``BACKOFF_MAX``) requests of the pass; the
+      backoff ends with the pass, so the next pass asks again;
+    * a stamp whose request failed with a refused connection (``ConnectionRefusedError``: the TCP connect was
+      refused, so not one byte of the request, stamp included, reached anything) goes back to the pool. Any
+      other failure (timeout, reset, malformed reply) might have arrived and the stamp is treated as spent. A
+      client cannot gain by lying about this: an honest witness redeems a serial once and refuses it ever after;
+    * a pool that runs low or empty is recorded in ``alerts`` for the caller (the CLI prints it).
+    """
+
+    def __init__(self, wallet):
+        self.w = wallet
+        self.depth = 0
+        self.fails: dict[str, int] = {}
+        self.skips: dict[str, int] = {}
+        self.alerts: dict[str, dict] = {}
+
+    def begin(self) -> None:
+        self.depth += 1
+
+    def end(self) -> None:
+        self.depth -= 1
+        if self.depth == 0:
+            self.fails.clear()
+            self.skips.clear()
+
+    def skip(self, witness) -> bool:
+        """Is ``witness`` to be left out of this request (backing off after a failure in this pass)?"""
+        if self.depth == 0 or self.skips.get(witness.pk, 0) <= 0:
+            return False
+        self.skips[witness.pk] -= 1
+        return True
+
+    def took(self, witness) -> None:
+        """A stamp was taken from the pool for ``witness``: note a pool now low."""
+        left = len(self.w.stamps.get(witness.pk, ()))
+        if left <= STAMP_LOW:
+            self._alert(witness, "exhausted" if left == 0 else "low", left)
+
+    def missing(self, witness) -> None:
+        """A request goes out with no stamp to a witness that requires one."""
+        if getattr(witness, "stamps", None) is not None:
+            self._alert(witness, "exhausted", 0)
+
+    def _alert(self, witness, state: str, left: int) -> None:
+        if self.depth == 0 and state == "low":
+            return          # ordinary use: only a recovery pass, or an empty pool, is worth a warning
+        word = "exhausted" if state == "exhausted" else "low"
+        self.alerts[witness.pk] = {
+            "state": state, "left": left, "witness": witness.pk,
+            "message": f"stamp pool for witness {witness.pk[:12]} is {word} ({left} left): payments that need "
+                       "its vote, recovery of pending ones included, will stall until stamps are bought"}
+
+    def outcome(self, witness, stamp, error) -> None:
+        pk = witness.pk
+        if error is None or not _is_unreachable(error):
+            self.fails.pop(pk, None)
+            self.skips.pop(pk, None)
+            return
+        if stamp is not None and isinstance(error.__cause__, ConnectionRefusedError):
+            self.w.stamps[pk].append(stamp)       # never left this machine: still ours, and unseen by the witness
+        n = self.fails[pk] = self.fails.get(pk, 0) + 1
+        if self.depth > 0:
+            self.skips[pk] = min(2 ** (n - 1), BACKOFF_MAX)
+
+
+def _is_unreachable(error) -> bool:
+    return type(error).__name__ == "Unreachable"
 
 
 def find_death_proof(network: Network, header: dict, tid: str, parcels: dict) -> dict | None:
@@ -119,12 +265,35 @@ def find_death_proof(network: Network, header: dict, tid: str, parcels: dict) ->
     return None
 
 
-def _status(w, sigil: str) -> dict | None:
-    """A witness's STATUS for ``sigil``, or None if it could not be asked."""
+def _status(w, sigil: str, gen: int | None = None) -> dict | None:
+    """A witness's STATUS for ``sigil``, or None if it could not be asked. With ``gen`` it asks for
+    the evidence at that generation too (SPEC §5.3); a witness object that takes no ``gen`` (an
+    older implementation, a test stub) is asked the plain question and returns no ``auths``."""
     try:
-        return w.status(sigil)
+        if gen is None:
+            return w.status(sigil)
+        try:
+            return w.status(sigil, gen)
+        except TypeError:
+            return w.status(sigil)
     except Rejected:
         return None
+
+
+def verify_status_auth(sigil: str, gen: int, tid: str, entry) -> bool:
+    """Is ``entry`` (one ``auths`` item of a STATUS reply) a valid owner authorisation of
+    ``(sigil, gen, tid)``? It must be the authorisation a witness would have bound on (SPEC §5.1
+    step 3, checked as a holder re-check, ``now`` null): ``sigil({home, lock, salt}) = sigil``,
+    ``sigil`` occurs once in the header at ``gen``, ``tid`` is the header's, and the unlock satisfies the
+    lock with signatures over ``{sigil, tid, expires}``. No size limit: ADOPT keeps a verified entry of
+    any size (SPEC §5), so an honest member's evidence may exceed what SPEND accepts, and rejecting
+    it would treat an honest report as a forged one; the reply cap bounds what we read."""
+    try:
+        if entry.get("gen") != gen or entry.get("tid") != tid:
+            return False
+        return authorises(sigil, entry["auth"]) == (gen, tid)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
 
 
 class Wallet:
@@ -132,7 +301,11 @@ class Wallet:
     # generation on. From this generation the wallet moves the coin to a fresh address of its
     # own (generation 0) before anything else, leaving room for the move itself to fail and be
     # aborted a few times before the limit.
+    # How many death proofs of spent sigils the wallet keeps (``represent_releases``).
+    ABORTED_KEPT = 256
+    RELEASED_KEPT = 1024   # sigils whose released authorisations are remembered (``_bound_elsewhere``)
     REFRESH_GEN = MAX_GEN - 4
+    VOTE_INDEX_MAX = 100_000  # votes remembered to spot equivocation (oldest dropped first)
 
     def __init__(self, name: str, network: Network, home: str | None = None, *, trusted=None,
                  deep_threshold: int | None = None, clock=None, pledge_ttl: int = 600,
@@ -177,6 +350,9 @@ class Wallet:
         # locked to exactly sig(pk) for one of them is ours (each address had its own key).
         self.legacy_keys: set[str] = set()
         self.spent: set[str] = set()          # sigils we held and consumed: never credited again
+        # seal key -> request of a seal that holds fewer votes than the home has members, kept until
+        # the authorisation expires: ``top_up_seals`` asks the members that missed it (memory only).
+        self._thin_seals: OrderedDict[str, dict] = OrderedDict()
         self.auto_prune = True                # pay() drops history it no longer needs (see prune)
         self.auto_settle = True               # completed transitions are SETTLEd at their homes (SPEC §5.7)
         self.kill_switches: set[str] = set()  # sigils of kill-switch parcels (multi-party transitions)
@@ -184,10 +360,36 @@ class Wallet:
         # any witness that still holds the old binding (it missed the RELEASE, or a
         # successor inherited it because the committee missed it, SPEC §5.5).
         self.aborted: dict[str, dict] = {}
+        # sigil -> {gen: {tid: charter hash}}: authorisations of ours that ``unpledge_if_unbound``
+        # released (SPEC §4 rule 3), with the home's charter at that moment. Only these may be
+        # outvoted by a short report in ``_bound_elsewhere``; forgetting one is the safe direction.
+        self.released: OrderedDict[str, dict] = OrderedDict()
+        # Homes the holder declares evidence-required (SPEC §4 rule 3b), in addition to the homes whose
+        # charter says so (``evidence: true``, SPEC §3.7, which needs no setting here): a report of a
+        # binding or vote that carries none is then set aside under the same count as rule 3a. Off by
+        # default for a charter without the flag: until every member of a home is upgraded, an honest
+        # member may have none.
+        self.evidence_required: set[str] = set()
+        # Reports a member made that its own evidence disproves (bounded, newest last, memory only).
+        self.false_reports: list[dict] = []
         # Called after every authorisation, before any witness sees it: save the
         # wallet here so a crash can never forget a pledge (wallet_store.save).
         self.on_pledge = on_pledge
         self.stamps: dict[str, list] = defaultdict(list)
+        self._ledger = _StampLedger(self)
+        # purchase_id -> order of a stamp purchase from a desk (sigil/stampdesk_client.py): the
+        # serials and blinding factors without which a paid-for signature cannot be unblinded.
+        self.stamp_orders: dict[str, dict] = {}
+        # Witness keys that have answered a desk advertisement challenge (``sigil.advert``): for these an
+        # unanswered one is a replay or a stripped reply, and nothing new is paid on it.
+        self.desk_fresh_seen: set[str] = set()
+        # Equivocation (docs/design/BONDS.md 5.1): the votes we have seen, bounded and oldest
+        # first out, and the first proof we found against each witness.
+        self._votes: OrderedDict[tuple, dict] = OrderedDict()
+        self.proofs: dict[str, dict] = {}
+        # Local exposure cap (BONDS.md 6): home -> {asset: most this wallet will hold there}.
+        self.max_exposure: dict[str, dict[str, int]] = {}
+        self.bond_seqs: dict[str, int] = {}  # witness -> highest bonds-manifest seq seen (never go back)
 
     def __repr__(self):
         return f"Wallet({self.name})"
@@ -239,12 +441,28 @@ class Wallet:
         # A delta dossier (SPEC §6.1) leaves out history we already hold: verify against
         # the union, our own entries winning, so everything below sees the full ancestry.
         try:
-            dossier = Dossier().merge(self.dossier).merge(dossier)
+            incoming, dossier = dossier, Dossier().merge(self.dossier).merge(dossier)
+            stronger = self._stronger_seals(dossier, incoming)
         except (AttributeError, TypeError, KeyError, ValueError) as e:
             raise InvalidDossier(f"malformed dossier: {type(e).__name__}") from e
         # The threshold applies to the whole payment per asset, so splitting
         # one large payment into many small parcels cannot dodge it.
-        parcels = [self.verifier.verify_parcel(dossier, r) for r in refs]
+        try:
+            parcels = [self.verifier.verify_parcel(dossier, r) for r in refs]
+        except InvalidDossier as e:
+            # A seal whose quorum counted a witness convicted since: ask for a fresh one.
+            if "lacks a quorum" not in str(e):
+                raise
+            tids = [r["tx"] for r in refs if isinstance(r, dict) and isinstance(r.get("tx"), str)]
+            try:
+                fixed = self.reinforce_seals(tids, dossier)
+            except (KeyError, TypeError, AttributeError, IndexError, ValueError) as err:
+                raise InvalidDossier(f"malformed dossier: {type(err).__name__}") from err
+            if not fixed:
+                raise
+            stronger |= fixed
+            parcels = [self.verifier.verify_parcel(dossier, r) for r in refs]
+        self.note_seals(dossier.ancestry([r["tx"] for r in refs]).seals.values())
         totals: dict[str, int] = defaultdict(int)
         for p in parcels:
             totals[p["asset"]] += p["amount"]
@@ -255,6 +473,11 @@ class Wallet:
                 self.deep_confirm(dossier, [r["tx"]])
             if not self.policy.trusts(p["home"]):
                 raise InvalidDossier("parcel lives in a constellation we do not trust")
+            # The owner's own cap on what it holds at one home (docs/design/BONDS.md 6): refused
+            # before taking custody, so nothing is taken.
+            cap = cap_for(self, p["home"], p["asset"])
+            if cap is not None and held_at(self, p["home"], p["asset"]) + p["amount"] > cap:
+                raise InvalidDossier(f"would exceed the exposure cap at {p['home'][:12]}")
             s = model.sigil_of(p)
             # Only an address we issued, exactly (home, lock and salt): a lock
             # that merely mentions our key may still be spendable by the payer.
@@ -270,30 +493,264 @@ class Wallet:
             # Fail closed: "at most f report a binding" only means something when a
             # quorum answered; silent witnesses might be the ones holding it.
             # One answer per distinct key of the home's current charter.
-            keys, members = self._members(p["home"])
+            answered, bound, keys = self.confirm_unspent(p)
             if not keys:
                 raise InvalidDossier("the parcel's home has no known charter")
-            answered, bound = set(), set()
-            for pk, ws in members.items():
-                for w in ws:
-                    st = _status(w, s)
-                    if st is None:
-                        continue
-                    answered.add(pk)
-                    if st.get("tid") is not None:
-                        bound.add(pk)
             if len(answered) < quorum(len(keys)):
                 raise InvalidDossier("too few of the parcel's witnesses answered to confirm it is unspent")
             if len(bound) > faults(len(keys)):
                 raise InvalidDossier("parcel's sigil is already consumed")
-            # Only the verified ancestry, and never over entries we already hold.
-            self.dossier.merge(dossier.ancestry([r["tx"]]))
+            # Only the verified ancestry, and never over entries we already hold, except a seal
+            # of ours that lost its quorum (a signer convicted since) for one that verified.
+            anc = dossier.ancestry([r["tx"]])
+            for key in stronger.intersection(anc.seals):
+                self.dossier.seals[key] = anc.seals[key]
+            self.dossier.merge(anc)
             self.holdings[model.parcel_id(r)] = {"ref": r, "parcel": p, "sigil": s, "gen": 0}
             if legacy:
                 self.legacy_keys.discard(p["lock"]["pk"])
                 self.issued.add(s)
             received.append(p)
         return received
+
+    def _stronger_seals(self, merged: Dossier, incoming: Dossier) -> set:
+        """Keys where ``incoming`` carries a seal that has a quorum for us and ours has not.
+
+        ``Dossier.merge`` keeps our own seal for a transition (a hostile copy must not make our
+        history unprovable). A seal of ours that counted the vote of a witness convicted since
+        would then shadow every good seal a payer sends, for good. Only a seal that verifies
+        under our policy (registry, convicted witnesses) replaces it, and only in ``merged``;
+        ``receive`` keeps it in our dossier once the parcel is verified.
+        """
+        out = set()
+        for key, new in incoming.seals.items():
+            cur = merged.seals.get(key)
+            if cur is None or cur is new or cur == new:
+                continue
+            if (verify_seal(new, self.network.registry, self.policy.convicted)
+                    and not verify_seal(cur, self.network.registry, self.policy.convicted)):
+                merged.seals[key] = new
+                out.add(key)
+        return out
+
+    def confirm_unspent(self, parcel: dict) -> tuple[set, set, set]:
+        """Ask every distinct member key of the parcel's home for STATUS of its sigil.
+
+        Returns ``(answered, bound, keys)``: the member keys that answered, those among them
+        that report the sigil bound to a transition, and the keys of the home's current
+        charter (empty if it is unknown). Callers fail closed: they need ``quorum(len(keys))``
+        answers and at most ``faults(len(keys))`` bound.
+        """
+        s = model.sigil_of(parcel)
+        keys, members = self._members(parcel["home"])
+        answered, bound = set(), set()
+        for pk, ws in members.items():
+            for w in ws:
+                st = self._status(w, s)
+                if st is None:
+                    continue
+                answered.add(pk)
+                if st.get("tid") is not None:
+                    bound.add(pk)
+        return answered, bound, keys
+
+    # ----------------------------------------------------- equivocation proofs
+
+    @staticmethod
+    def _retired(w) -> bool | None:
+        """Does member ``w`` say its version is retired (``frozen``, or a standby member's
+        ``fenced``)? None if it cannot say; a stub that has no such question is not asked."""
+        ask = getattr(w, "retired", None)
+        if ask is None:
+            return False
+        try:
+            return bool(ask())
+        except (Rejected, OSError):
+            return None
+
+    def _release_auth(self, h: dict, sigil: str, tid: str, expires: int) -> dict | None:
+        """The SPEND-shaped request behind an expired pledge, as ``unheld`` takes it (SPEC §5.8)."""
+        pending = self.pending.get(tid)
+        if pending is None:
+            return None
+        parcel = h["parcel"]
+        unlock = locks.empty_unlock(expires)
+        for pk in keys_in(parcel["lock"]) & set(self.keys):
+            unlock["sigs"][pk] = sign_unlock(self.keys[pk], sigil, tid, expires)
+        mine = pending.get("mine", {}).get(sigil)
+        if mine is not None and mine.get("expires") == expires:
+            unlock = locks.merge_unlocks(unlock, mine)
+        return {"sigil": sigil, "header": pending["header"], "home": parcel["home"], "lock": parcel["lock"],
+                "salt": parcel["salt"], "unlock": unlock}
+
+    def _certify(self, h: dict, sigil: str, pledge: tuple, charter: dict, members: dict, standby: dict) -> bool:
+        """Leave a release certificate with the home before forgetting a pledge (SPEC §4 rule 3, §5.8), so that
+        nobody can bring the transition back into a later version by handing its authorisation over.
+
+        Needs a statement from every member and a quorum of the successor committee, and every one of them to
+        store the certificate. A home of older daemons (at least f + 1 of the members, or of the committee,
+        do not know the call, which f faulty ones cannot fake) keeps no certificate: the release goes through
+        as it did before, with the replay a faulty member could then make (docs/VERIFICATION.md §1e).
+        """
+        gen, tid, expires = pledge
+        home, version = h["parcel"]["home"], charter["version"]
+        req = self._release_auth(h, sigil, tid, expires)
+        succ = charter.get("successor")
+        committee = {} if succ is None else {pk: [standby[pk]] for pk in succ["committee"]}
+
+        def old(group: dict, unknown: set) -> bool:
+            return bool(group) and len(unknown) >= len(group) - quorum(len(group)) + 1
+
+        def ask(group: dict, call) -> tuple[dict, set]:
+            got, unknown = {}, set()
+            for pk, ws in group.items():
+                for w in ws:
+                    try:
+                        if not hasattr(w, "unheld"):
+                            raise Unsupported("unknown method")
+                        got[pk] = call(pk, w)
+                        break
+                    except Unsupported:
+                        unknown.add(pk)
+                    except (Rejected, OSError, KeyError, TypeError, ValueError):
+                        pass
+            return got, unknown
+
+        body = None if req is None else model.release_payload(home, version, sigil, gen, tid, expires)
+
+        def statement(domain: str):
+            def call(pk: str, w):
+                if req is None:
+                    raise Rejected("no header for this pledge")
+                st = w.unheld(dict(req, version=version))
+                if not verify(pk, domain, body, st["sig"]):
+                    raise Rejected("invalid release statement")
+                return st["sig"]
+            return call
+
+        sigs, old_members = ask(members, statement(RELEASE_WITNESS))
+        standby_sigs, old_committee = ask(committee, statement(RELEASE_STANDBY))
+        if old(members, old_members) or old(committee, old_committee):
+            return True
+        cert = {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
+                "sigs": sigs, "standby": standby_sigs}
+        if release_cert_key(sigil, cert, home, self.network.registry) is None:
+            return False   # a member or too much of the committee gave no statement: keep the pledge
+        for group in (members, committee):
+            stored, _ = ask(group, lambda _pk, w: w.expire(sigil, cert))
+            if set(stored) != set(group):
+                return False
+        return True
+
+    @staticmethod
+    def _serves(w, home: str, version: int) -> bool:
+        """Does member ``w`` say it is a member of, or stands by for, exactly ``(home, version)``? False if it
+        cannot say; a stub that has no such question is not asked."""
+        ask = getattr(w, "membership", None)
+        if ask is None:
+            return True
+        try:
+            return ask() == (home, version)
+        except (Rejected, OSError):
+            return False
+
+    def _status(self, w, sigil: str, gen: int | None = None) -> dict | None:
+        """STATUS of ``sigil`` from ``w`` (None if it could not be asked); its votes are noted.
+        With ``gen`` the reply also carries the evidence at that generation (SPEC §5.3)."""
+        st = _status(w, sigil, gen)
+        if st is not None:
+            self.note_votes(st.get("votes"), sigil=sigil)  # a witness shows votes for what was asked, nothing else
+        return st
+
+    def _indexable(self, v: dict) -> bool:
+        """Could ``v`` ever be half of a proof we would keep? Only a vote of a charter member of a
+        constellation we trust (``add_proof``): any other vote is cheap for anyone to sign by the
+        thousand, and must not push a real one out of the bounded index (BOND-1)."""
+        version = v["version"]
+        if type(version) is not int or not self.policy.trusts(v["constellation"]):
+            return False
+        charter = self.network.registry.charter(v["constellation"], version)
+        return charter is not None and v["witness"] in charter["witnesses"]
+
+    def note_votes(self, votes, sigil: str | None = None) -> list:
+        """Remember votes seen, and keep any equivocation proof they reveal.
+
+        Two valid votes by one witness for different transitions at one
+        ``(constellation, sigil, gen)`` are a proof (SPEC §3.8). Only a proof about a
+        constellation we trust, with a charter that lists the witness, is kept: a key holder
+        can sign two votes for a constellation it invented. Votes that are not valid are
+        ignored, and so are votes no proof could be built from (a constellation we do not
+        trust, a witness its charter does not list) and, with ``sigil``, votes for any other
+        sigil. The index is bounded (``VOTE_INDEX_MAX``). Returns the new proofs.
+        """
+        found = []
+        if not isinstance(votes, list):
+            return found
+        for v in votes:
+            try:
+                key = (v["witness"], v["constellation"], v["sigil"], v["gen"])
+                if not all(isinstance(x, str) for x in key[:3]) or not isinstance(v["tid"], str):
+                    continue
+                if (sigil is not None and v["sigil"] != sigil) or not self._indexable(v):
+                    continue
+                seen = self._votes.get(key)
+                if seen is not None and seen["tid"] == v["tid"]:
+                    self._votes.move_to_end(key)
+                    continue
+                if not verify_vote(v):
+                    continue
+                if seen is None:
+                    self._votes[key] = {**model.vote_payload(v), "sig": v["sig"]}
+                    while len(self._votes) > self.VOTE_INDEX_MAX:
+                        self._votes.popitem(last=False)
+                    continue
+                proof = {"a": seen, "b": {**model.vote_payload(v), "sig": v["sig"]}}
+                if self.add_proof(proof):
+                    found.append(self.proofs[v["witness"]])
+            except (KeyError, TypeError, RecursionError):
+                continue
+        return found
+
+    def scan_votes(self, limit: int = 200) -> int:
+        """Ask the home's witnesses about the input sigils of the history we hold (the newest
+        ``limit``), noting every vote they show: a witness that signed two different transitions
+        for one of them may show both. Returns how many sigils were asked about."""
+        asked = 0
+        for tid in list(self.dossier.transitions)[-limit:]:
+            tx = self.dossier.transitions[tid]
+            for r, (s, _g) in zip(tx["body"]["inputs"], tx["header"]["inputs"]):
+                try:
+                    home = self.dossier.output(r)["home"]
+                except (KeyError, InvalidDossier):
+                    continue
+                asked += 1
+                for w in self.network.witnesses(home):
+                    self._status(w, s)
+        return asked
+
+    def add_proof(self, proof: dict) -> bool:
+        """Keep a proof against a witness of a constellation we trust (first per witness) and
+        convict the witness: its votes stop counting. False if the proof is not acceptable."""
+        try:
+            if not (verify_equivocation(proof, self.policy.registry) and self.policy.trusts(proof["a"]["constellation"])):
+                return False
+            w = proof["a"]["witness"]
+            if w in self.proofs:
+                return False
+            self.proofs[w] = {"a": {**model.vote_payload(proof["a"]), "sig": proof["a"]["sig"]},
+                              "b": {**model.vote_payload(proof["b"]), "sig": proof["b"]["sig"]}}
+            self.policy.convict(self.proofs[w])
+            return True
+        except (KeyError, TypeError, RecursionError):
+            return False
+
+    def note_seals(self, seals) -> None:
+        """Note the votes inside seals (e.g. of a received dossier)."""
+        for seal in seals:
+            try:
+                self.note_votes(model.votes_of_seal(seal))
+            except (KeyError, TypeError, RecursionError):
+                continue
 
     def held_history(self) -> set:
         """The transitions we hold in our dossier: a payer may leave them out of the dossier
@@ -341,7 +798,7 @@ class Wallet:
                     "parcel": {"home": p["home"], "lock": p["lock"], "salt": p["salt"]}}
                 ok = set()  # distinct current members vouching (a key listed twice counts once)
                 for w in (w for ws in self._members(home)[1].values() for w in ws):
-                    st = _status(w, s)
+                    st = self._status(w, s)
                     if st is not None and st["tid"] == CONTESTED and heal is not None:
                         # After a rotation the evidence may not show which sibling
                         # was sealed; the seal we hold settles it (SPEC §5.2).
@@ -349,7 +806,7 @@ class Wallet:
                             w.release(s, heal)
                         except Rejected:
                             pass
-                        st = _status(w, s)
+                        st = self._status(w, s)
                     if st is None:
                         continue
                     if st["gen"] == g and st["tid"] == tid:
@@ -426,7 +883,24 @@ class Wallet:
 
     # --------------------------------------------------------------- spending
 
+    @property
+    def stamp_alerts(self) -> dict:
+        """Witness key -> ``{state: low|exhausted, left, message}``: stamp pools that ran low or empty while
+        sealing, most of all in a recovery pass. Memory only; one is dropped once its pool is refilled."""
+        alerts = self._ledger.alerts
+        for pk in [k for k in alerts if len(self.stamps.get(k, ())) > STAMP_LOW]:
+            del alerts[pk]
+        return alerts
+
     def release_expired_pledges(self) -> list:
+        """``_release_expired_pledges`` as one recovery pass: a member that does not answer is backed off in it."""
+        self._ledger.begin()
+        try:
+            return self._release_expired_pledges()
+        finally:
+            self._ledger.end()
+
+    def _release_expired_pledges(self) -> list:
         """Settle every expired pledge; returns the sigils that are free again.
 
         A pledge that provably bound nothing is dropped (SPEC §4 rule 3).
@@ -436,6 +910,7 @@ class Wallet:
         """
         now = int(self.clock())
         freed, retried = [], set()
+        self.top_up_seals()
         for s, (_g, tid, exp) in list(self.pledged.items()):
             if s not in self.pledged:
                 continue
@@ -482,7 +957,7 @@ class Wallet:
             # The other parties' unlocks of a multi-party transition (cosign) re-seal their
             # inputs: a witness already bound to this tid votes again on them even once expired.
             unlocks = {**p.get("others", {}), **self.authorise(header, body, p.get("extra"))}
-            self.seal(header, body, unlocks)
+            self.seal(header, body, unlocks, again=True)
         except (SealFailed, ValueError):
             return  # still in limbo (or refused for now); a later call tries again
         self.finalise(header, body, unlocks)
@@ -495,7 +970,7 @@ class Wallet:
             return
         unlocks = {**p.get("others", {}), **p.get("mine", {})}
         try:
-            self.seal(p["header"], p["body"], unlocks)
+            self.seal(p["header"], p["body"], unlocks, again=True)
         except (SealFailed, ValueError):
             return
         self.finalise(p["header"], p["body"], unlocks)
@@ -583,6 +1058,30 @@ class Wallet:
             outputs.append(model.parcel(c["home"], asset, total - amount, c["lock"], c["salt"]))
         return refs, outputs
 
+    def payment_outputs_many(self, asset: str, pays: list, *, refs: list | None = None,
+                             change_home: str | None = None) -> tuple[list, list]:
+        """Inputs and outputs of one transition paying several addresses: ``pays`` is a list of
+        ``(address, amount)``. The payments are outputs ``0..len(pays)-1`` in order, followed by at
+        most one change output (at ``change_home``, default our home). ``refs`` names the inputs to
+        use instead of selecting them (they must cover the total)."""
+        if not pays or any(type(a) is not int or a <= 0 for _addr, a in pays):
+            raise ValueError("payment amounts must be positive integers")
+        total = sum(a for _addr, a in pays)
+        if refs is None:
+            refs, held = self.select(asset, total)
+        else:
+            parcels = [self.dossier.output(r) for r in refs]
+            if any(p["asset"] != asset for p in parcels):
+                raise ValueError("inputs must all be of the paid asset")
+            held = sum(p["amount"] for p in parcels)
+            if held < total:
+                raise ValueError(f"{self.name}: insufficient funds")
+        outputs = [model.parcel(addr["home"], asset, a, addr["lock"], addr["salt"]) for addr, a in pays]
+        if held > total:
+            c = self.address(change_home)
+            outputs.append(model.parcel(c["home"], asset, held - total, c["lock"], c["salt"]))
+        return refs, outputs
+
     def pay(self, to: "Wallet", asset: str, amount: int, home: str | None = None) -> str:
         """Pay ``to``; the recipient chooses where the parcel lives (``home``)."""
         if type(amount) is not int or amount <= 0:
@@ -590,6 +1089,7 @@ class Wallet:
         addr = to.address(home)
         refs, outputs = self.payment_outputs(asset, amount, addr)
         tid = self.transact(refs, outputs)
+        self.represent_releases([tid])   # a successor may hold a coin of this history contested
         to.receive(self.dossier.ancestry([tid], have=to.held_history()), [model.ref(tid, 0)])
         if self.auto_prune:
             self.prune()
@@ -628,11 +1128,12 @@ class Wallet:
         return hd, b, model.transition_id(hd)
 
     def authorise(self, header: dict, body: dict, extra: dict | None = None, *,
-                  release_kill: bool = False) -> dict:
+                  release_kill: bool = False, expires: int | None = None) -> dict:
         """Sign for our own inputs. Refuses to ever sign two spends of one sigil.
 
-        Each authorisation expires ``pledge_ttl`` seconds from now: no
-        witness will newly bind the sigil for it after that. Re-authorising
+        Each authorisation expires ``pledge_ttl`` seconds from now (or at ``expires``, when
+        the caller fixed it: a bond claim carries auditor signatures that bind that exact
+        value): no witness will newly bind the sigil for it after that. Re-authorising
         the same transition is allowed and extends the expiry.
 
         We sign only what we have checked: the header commits to ``body``,
@@ -649,7 +1150,10 @@ class Wallet:
                 or header.get("body") != model.body_hash(body)
                 or len(header["inputs"]) != len(body["inputs"])):
             raise ValueError("header does not commit to this body")
-        expires = int(self.clock()) + self.pledge_ttl
+        if expires is None:
+            expires = int(self.clock()) + self.pledge_ttl
+        elif type(expires) is not int or expires <= 0:
+            raise ValueError("expires must be a positive integer time")
         ours = []
         for r, (s, g) in zip(body["inputs"], header["inputs"]):
             h = self.holdings.get(model.parcel_id(r))
@@ -682,6 +1186,7 @@ class Wallet:
             # the pledge lasts until the latest one we ever signed expires.
             keep = prior[2] if prior is not None and prior[:2] == (g, tid) else expires
             self.pledged[s] = (g, tid, max(keep, expires))
+            self._forget_release(s, g, tid)  # signed again: live, no longer a released one
         if ours:
             prev = self.pending.get(tid, {})
             self.pending[tid] = {"header": header, "body": body, "extra": extra,
@@ -693,20 +1198,96 @@ class Wallet:
                 self.on_pledge(self)
         return unlocks
 
+    def _forget_release(self, sigil: str, gen: int, tid: str) -> None:
+        rec = self.released.get(sigil)
+        if rec is not None and tid in rec.get(gen, {}):
+            del rec[gen][tid]
+            if not rec[gen]:
+                del rec[gen]
+            if not rec:
+                del self.released[sigil]
+
+    FALSE_REPORTS_KEPT = 64
+
+    def _note_false_report(self, w, sigil: str, gen: int, tid: str, why: str) -> None:
+        """Keep (and log) a member's report that its own evidence disproves: a proof it is faulty."""
+        rec = {"witness": w.pk, "sigil": sigil, "gen": gen, "tid": tid, "why": why}
+        if rec not in self.false_reports:
+            self.false_reports.append(rec)
+            del self.false_reports[:-self.FALSE_REPORTS_KEPT]
+            log.warning("witness %s reported %s at gen %d for %s with %s", w.pk[:12], sigil[:12], gen, tid[:12], why)
+
     def _bound_elsewhere(self, h: dict, tid: str) -> bool:
-        """Does any member of the home report a binding or vote at our generation for another tid?"""
+        """Is our coin bound, at our generation, to a transition other than ``tid``? (SPEC §4 rule 3)
+
+        Asked when we hold no pledge for it (a pledge lost in a crash, a backup, a release). Every
+        report of a binding or vote for another transition is classified by the evidence the member
+        returns with it (SPEC §4 rule 3b): *valid* (an owner authorisation of exactly that
+        ``(sigil, gen, tid)``: a real authorisation exists, the member may be honest), *invalid* (it
+        names evidence that does not verify: proof the member is faulty, so the report counts for
+        nothing and is kept in ``false_reports``), or *none*. A valid report blocks, and so does one
+        with none unless the home is in ``evidence_required``. Two kinds of report are set aside
+        (rule 3a): one of a transition we released ourselves (``unpledge_if_unbound``: its
+        authorisation had expired with margin and every member answered "not bound") when the home's
+        charter is the one the release was made under, and, for a required home, one with no
+        evidence. Set-aside reports are honoured only when every report is of one of these kinds
+        and the members that made them, plus the members that did not answer, number at most f: no
+        honest member holds a released transition, a sealed one has more than f honest voters that
+        all show it, and an honest member holding any other binding returns its evidence (a valid
+        report, which blocks). A contested record blocks unless it is disproved or, for a required
+        home, has no evidence at all.
+        """
         s, g = h["sigil"], h["gen"]
-        for w in self.network.witnesses(h["parcel"]["home"]):
-            st = _status(w, s)
+        home = h["parcel"]["home"]
+        charter = self.network.registry.latest(home)
+        # Evidence-less reports are set aside (rule 3b) for a home the holder declared evidence-required
+        # and for one whose charter declares that every member serves evidence (SPEC §3.7).
+        required = home in self.evidence_required or (charter is not None and serves_evidence(charter))
+        # A release made under this charter or any earlier version of the same constellation (rule 3a):
+        # what the successor's members inherited by ADOPT shows up in their own reports and is counted.
+        lineage = {charter_hash(c["body"]) for c in self.network.registry.chain(home)}
+        released = self.released.get(s, {}).get(g, {})
+        answered: set = set()
+        set_aside: set = set()
+        for w in self.network.all_witnesses(home):
+            st = None if w.pk in self.network.down else self._status(w, s, g)
             if st is None:
                 continue
-            if (st["gen"] == g and st["tid"] not in (None, tid)) or any(
-                    v["gen"] == g and v["tid"] != tid for v in st["votes"]):
-                return True
-        return False
+            answered.add(w.pk)
+            claims = [a for a in (st.get("auths") or []) if isinstance(a, dict)]
+            seen = []
+            if st["gen"] == g and st["tid"] not in (None, tid):
+                seen.append(st["tid"])
+            seen += [v["tid"] for v in st["votes"] if v["gen"] == g and v["tid"] != tid and v["tid"] not in seen]
+            for x in seen:
+                if x == CONTESTED:   # candidates, of any generation, each with its own evidence
+                    mine = [a for a in claims if a.get("tid") != CONTESTED]
+                    ok = any(verify_status_auth(s, a.get("gen"), a.get("tid"), a) for a in mine)
+                    if mine and not ok:
+                        self._note_false_report(w, s, g, x, "no valid authorisation for any candidate")
+                        continue
+                else:
+                    mine = [a for a in claims if a.get("tid") == x and a.get("gen") == g]
+                    ok = any(verify_status_auth(s, g, x, a) for a in mine)
+                    if mine and not ok:
+                        self._note_false_report(w, s, g, x, "an authorisation that does not verify")
+                        continue
+                if charter is None:
+                    return True
+                if x != CONTESTED and released.get(x) in lineage:
+                    set_aside.add(w.pk)           # rule 3a: a released transition
+                elif ok or not required:
+                    return True                   # a real authorisation, or no evidence where it is not required
+                else:
+                    set_aside.add(w.pk)           # rule 3b: no evidence where it is required
+        if not set_aside:
+            return False
+        silent = set(charter["witnesses"]) - answered
+        return len(set_aside) + len(silent) > faults(len(charter["witnesses"]))
 
-    def seal(self, header: dict, body: dict, unlocks: dict, only=None) -> list:
-        """Seal the inputs of a transition (all of them, or the sigils in ``only``)."""
+    def seal(self, header: dict, body: dict, unlocks: dict, only=None, *, again: bool = False) -> list:
+        """Seal the inputs of a transition (all of them, or the sigils in ``only``). ``again``: it has been sent
+        before, so members that require stamps are asked for the votes they already hold (``request_seal``)."""
         seals, failed = [], None
         # Only a multi-party transition goes on past a failed input (see below); a transition of
         # ours alone stops at once, binding nothing more to a tid that may never complete.
@@ -720,8 +1301,12 @@ class Wallet:
             req = {"sigil": s, "header": header, "home": p["home"], "lock": p["lock"],
                    "salt": p["salt"], "unlock": unlocks.get(s, locks.empty_unlock())}
             try:
-                seals.append(request_seal(self.network, req, self._stamp_for))
+                seals.append(request_seal(self.network, req, self._stamp_for, self.policy.convicted, self._ledger,
+                                          again=again))
+                self.note_seals(seals[-1:])
+                self._note_thin(seals[-1], req)
             except SealFailed as e:
+                self.note_votes(e.votes + e.conflicts)
                 # Go on with the other inputs, and fail at the end: binding the inputs we can
                 # unlock lets a counter-party finish the transition (e.g. a swap whose other
                 # party lost our kill switch's unlock in a crash), instead of both waiting.
@@ -734,6 +1319,151 @@ class Wallet:
         for seal in seals:
             self.dossier.add_seal(seal)
         return seals
+
+    THIN_KEPT = 64   # seals ``top_up_seals`` keeps track of
+
+    def _note_thin(self, seal: dict, req: dict) -> None:
+        """Remember a seal that some member of its version did not vote for yet."""
+        ch = self.network.registry.charter(seal["constellation"], seal["version"])
+        if ch is None or len(seal["votes"]) >= len(ch["witnesses"]):
+            return
+        self._thin_seals[model.seal_key(seal["sigil"], seal["tid"])] = req
+        while len(self._thin_seals) > self.THIN_KEPT:
+            self._thin_seals.popitem(last=False)
+
+    def top_up_seals(self) -> int:
+        """Ask the members that missed a seal of ours to vote while their authorisation is live.
+
+        A seal is valid with a quorum, but a quorum that needed a member's vote later convicted
+        of equivocation (SPEC §3.6) is no seal for a holder that knows the proof, and a member that
+        missed the vote cannot bind on the authorisation once it expired (SPEC §5.1). A member that
+        was only restarting is back within the authorisation's life, so the missing votes are
+        collected here, member by member, never replacing a vote already in the seal. For a home
+        with a successor committee the request carries fresh mirror acks, as when sealing (SPEC
+        §5.5): without them a member that missed the vote cannot create one. This only
+        narrows the window: after the expiry a holder repairs a short seal with the seal itself as
+        evidence of a late bind (SPEC §5.1 step 4a, ``reinforce_seals``).
+        Returns the number of votes added. Best effort, bounded, memory only.
+        """
+        added, now = 0, int(self.clock())
+        for key, req in list(self._thin_seals.items()):
+            seal = self.dossier.seals.get(key)
+            pledge = self.pledged.get(req["sigil"])
+            # Only for a transition we still stand behind: completed, or our live pledge. One we
+            # aborted (a death proof moved the coin on a generation) must never gain a binding.
+            live = seal is not None and (seal["tid"] in self.dossier.transitions
+                                         or (pledge is not None and pledge[:2] == (seal["gen"], seal["tid"])))
+            # Strictly inside the authorisation's life on our own clock (no skew margin): a request
+            # sent now is then no later than the original one could have been, so the sweep of
+            # ``unpledge_if_unbound`` (which waits for ``expires + max_skew``) always sees its
+            # binding, and the pledge is held for as long as one could still be made.
+            life = req["unlock"].get("expires", 0)
+            if seal is not None and pledge is not None and pledge[:2] == (seal["gen"], seal["tid"]):
+                life = min(life, pledge[2])
+            if not live or now > life:
+                del self._thin_seals[key]
+                continue
+            have = {v["witness"] for v in seal["votes"]}
+            new = []
+            acks = None   # the home's mirror acks, collected for the first member we have to send a SPEND
+            for w in self.network.witnesses(req["home"]):
+                if w.pk in have or self._ledger.skip(w):
+                    continue
+                v = None
+                if getattr(w, "stamps", None) is not None:
+                    # It may have voted and the answer been lost: STATUS costs no stamp (PAID_STAMPS 17).
+                    try:
+                        v = _stored_vote(w.status(seal["sigil"]), w.pk, req, seal["tid"], seal["gen"], seal["version"])
+                    except Rejected as e:
+                        self._ledger.outcome(w, None, e)
+                        continue
+                if v is None:
+                    if acks is None:
+                        # A member of a home with a successor committee creates a vote only with them (SPEC §5.5).
+                        acks = mirror_acks(self.network, req)
+                    r = dict(req, mirror=acks) if acks else dict(req)
+                    stamp = self._stamp_for(w)
+                    if stamp is not None:
+                        r["stamp"] = stamp
+                    try:
+                        v = w.spend(r)
+                    except Rejected as e:
+                        self._ledger.outcome(w, stamp, e)
+                        continue
+                    self._ledger.outcome(w, stamp, None)
+                if (verify_vote(v) and v["sigil"] == seal["sigil"] and v["tid"] == seal["tid"]
+                        and v["gen"] == seal["gen"] and v["constellation"] == seal["constellation"]
+                        and v["version"] == seal["version"]):
+                    new.append(v)
+            if new:
+                fuller = dict(seal, votes=seal["votes"] + [{"witness": v["witness"], "time": v["time"],
+                                                           "sig": v["sig"]} for v in new])
+                if verify_seal(fuller, self.network.registry):
+                    self.dossier.seals[key] = fuller
+                    added += len(new)
+                    self.note_seals([fuller])
+            ch = self.network.registry.charter(seal["constellation"], seal["version"])
+            if ch is None or len(have) + len(new) >= len(ch["witnesses"]):
+                del self._thin_seals[key]
+        return added
+
+    # The most seals one receipt may ask the home's witnesses to vote for again.
+    REINFORCE_MAX = 32
+
+    def reinforce_seals(self, tids, dossier: Dossier | None = None) -> set:
+        """Replace seals in the ancestry of ``tids`` that lost their quorum by fresh ones.
+
+        Returns the keys (``model.seal_key``) of the seals replaced in ``dossier`` (default:
+        our own). A seal counts the votes of witnesses not convicted (SPEC §3.6). One that
+        reached its quorum with the vote of a witness convicted since (a Byzantine member
+        that equivocated for someone else) is no seal for a holder that knows the proof, and
+        never recovers by itself: the payment is refused for good. The remedy is a fresh seal:
+        the members of the home's current version vote again for the binding they hold, a
+        member of a successor version too (it adopted the binding, SPEC §5.4) and after the
+        authorisation's expiry (SPEC §4.2); a member that never bound the transition binds it
+        now, on the evidence of the short seal itself (SPEC §5.1 step 4a). Anyone holding the
+        dossier can ask: the spend request is the payer's own, from the dossier's unlocks. Only a seal that has its
+        quorum when no witness is excluded is retried (a forged seal costs nobody a request),
+        at most ``REINFORCE_MAX`` of them, and a fresh seal is kept only if it verifies under
+        our own policy, so nothing we would not accept is ever stored. One that cannot be
+        strengthened now (too few members hold the binding, a member is away) stays: call
+        again later.
+
+        Only the members whose votes the held seal lacks are asked, and a stamped member that holds its vote
+        already is read with STATUS, so no stamp goes on a vote that exists (PAID_STAMPS section 17). A wallet
+        with no stamp sends the request without one; a member that never bound may take it on the seal
+        (SPEC §5.1 step 4b).
+        """
+        dossier = self.dossier if dossier is None else dossier
+        fixed: set = set()
+        reg, convicted = self.network.registry, self.policy.convicted
+        for tid, tx in dossier.ancestry(tids).transitions.items():
+            for r, (s, _g) in zip(tx["body"]["inputs"], tx["header"]["inputs"]):
+                key = model.seal_key(s, tid)
+                seal = dossier.seals.get(key)
+                if seal is None or not verify_seal(seal, reg) or verify_seal(seal, reg, convicted):
+                    continue
+                if len(fixed) >= self.REINFORCE_MAX:
+                    return fixed
+                try:
+                    p = dossier.output(r)
+                    # ``seal`` is the evidence of a late bind (SPEC §5.1 step 4a): a member that never
+                    # bound the transition may bind it after the authorisation expired, because a
+                    # quorum already did (it is the very seal that lost its quorum with the conviction).
+                    req = {"sigil": s, "header": tx["header"], "home": p["home"], "lock": p["lock"],
+                           "salt": p["salt"], "unlock": tx["unlocks"][s], "seal": seal}
+                    # The votes it holds stand: only the other members are asked (PAID_STAMPS 17).
+                    fresh = request_seal(self.network, req, self._stamp_for, convicted, self._ledger,
+                                         again=True, held=seal)
+                except SealFailed as e:
+                    self.note_votes(e.votes + e.conflicts)
+                    continue
+                except (KeyError, TypeError, AttributeError, IndexError, ValueError, InvalidDossier):
+                    continue
+                dossier.add_seal(fresh)
+                self.note_seals([fresh])
+                fixed.add(key)
+        return fixed
 
     def accept_completed(self, dossier: Dossier, tid: str) -> str:
         """Finish a pending transition from a counter-party's dossier holding it complete.
@@ -774,7 +1504,13 @@ class Wallet:
         tid = self.dossier.add_transition(header, body, unlocks)
         self.pending.pop(tid, None)
         for s, _g in header["inputs"]:
-            self.aborted.pop(s, None)
+            if s in self.aborted:
+                # Kept, as a spent sigil's: the payment's history may still be refused by a payee
+                # (a successor found the record contested) until the proof is shown again.
+                self.aborted[s]["spent"] = True
+        spent = [s for s, a in self.aborted.items() if a.get("spent")]
+        for s in spent[:max(0, len(spent) - self.ABORTED_KEPT)]:
+            del self.aborted[s]
         homes = {o["home"] for o in body["outputs"]} | {self.dossier.output(r)["home"] for r in body["inputs"]}
         self.dossier.add_charters(self.network.registry, homes)
         # A kill switch we spend comes back as a unit of the same asset: that unit is the kill
@@ -790,6 +1526,7 @@ class Wallet:
             # A consumed sigil can never be signed for again (it is no longer held, and
             # ``spent`` keeps it from being credited): its pledge has nothing left to guard.
             self.pledged.pop(s, None)
+            self.released.pop(s, None)
         for i, o in enumerate(body["outputs"]):
             if model.sigil_of(o) in self.issued:
                 r = model.ref(tid, i)
@@ -842,6 +1579,7 @@ class Wallet:
         # Witnesses attest only sigils and a body hash. Validate what that hash
         # commits to before any owner signature or irreversible binding leaves.
         check_transfer_values(self.dossier, refs, outputs)
+        self.top_up_seals()   # members that missed an earlier seal of ours are back by now, perhaps
         header, body, _ = self.prepare(refs, outputs, memo)
         unlocks = self.authorise(header, body, extra_unlocks)
         try:
@@ -859,7 +1597,10 @@ class Wallet:
         skew (``now > expires + max_skew``), so no delayed request can still
         newly bind the sigil; and every member of the home answered and
         none holds a binding or vote for it, nor (with a successor committee)
-        does any standby member hold it in its mirror log.
+        does any standby member hold it in its mirror log. The wallet then leaves a release
+        certificate with all of them (``_certify``). Each of them must also
+        say that it serves the home's current version (asked before its STATUS): one
+        that has not adopted or entered standby yet may still be handed the binding.
 
         "Every member" means one answer from each distinct key of the home's
         *current* charter: an entry for a retired key, or a second entry for one
@@ -873,6 +1614,16 @@ class Wallet:
         if int(self.clock()) <= expires + self.max_skew:
             return False  # a request still in flight could bind it
         home = h["parcel"]["home"]
+        # A wallet that missed a rotation would ask the retired members, which answer "nothing
+        # bound" for what the current ones voted: learn the newest charter before the sweep.
+        # A refresh that fails changes nothing here: the sweep below also refuses while any
+        # member answers that its version is retired, whatever the registry says.
+        refresh = getattr(self.network, "refresh_charters", None)
+        if refresh is not None:
+            try:
+                refresh(home)
+            except (Rejected, OSError):
+                pass
         charter = self.network.registry.latest(home)
         if charter is None:
             return False
@@ -885,38 +1636,78 @@ class Wallet:
         for w in self.network.all_witnesses(home):
             if w.pk in keys or w.pk in self.network.down:
                 continue
-            st = _status(w, sigil)
+            st = self._status(w, sigil)
             if st is not None and ((st["gen"] == gen and st["tid"] == tid) or any(
                     v["gen"] == gen and v["tid"] == tid for v in st["votes"])):
                 return False
         for ws in members.values():
             for w in ws:  # every entry claiming the key must answer, and none may hold it
-                st = None if w.pk in self.network.down else _status(w, sigil)
+                if w.pk in self.network.down or not self._serves(w, home, charter["version"]):
+                    return False  # unreachable, or not (yet) a member of this version: ADOPT may still hand it the binding
+                st = self._status(w, sigil)
                 if st is None:
                     return False  # unreachable: it might hold a vote
+                if st["tid"] == CONTESTED:
+                    return False  # it holds the binding as a candidate (SPEC §5.4), not shown here
                 if (st["gen"] == gen and st["tid"] == tid) or any(
                         v["gen"] == gen and v["tid"] == tid for v in st["votes"]):
                     return False
         # A binding the successor committee mirrored is inherited by the members of a
         # successor if the home is taken over (SPEC §5.4/§5.5): it is not dead either.
         committee = charter.get("successor")
+        committee_members: dict = {}
         if committee is not None:
-            members = {m.pk: m for m in self.network.committee(home)}
+            committee_members = {m.pk: m for m in self.network.committee(home)}
             for pk in committee["committee"]:
-                m = members.get(pk)
-                try:
-                    st = m.status(sigil) if m is not None else None
-                except Rejected:
-                    st = None
+                m = committee_members.get(pk)
+                if m is None or not self._serves(m, home, charter["version"]):
+                    return False  # a late STANDBY may still hand it the binding (SPEC §5.5)
+                st = self._status(m, sigil, gen)
                 if st is None:
                     return False  # unreachable: it might hold the binding
                 if [gen, tid] in st["bindings"]:
+                    # SPEC §5.3: a member returns the authorisation behind a binding it mirrors. One
+                    # that names this very binding with an authorisation that does not verify is
+                    # faulty (an honest member keeps only what it verified), so its claim counts for
+                    # nothing; a claim with valid evidence or with none (an older member) holds.
+                    mine = [a for a in (st.get("auths") or []) if isinstance(a, dict)
+                            and a.get("gen") == gen and a.get("tid") == tid]
+                    if mine and not any(verify_status_auth(sigil, gen, tid, a) for a in mine):
+                        self._note_false_report(m, sigil, gen, tid, "a mirrored binding whose authorisation does not verify")
+                        continue
                     return False
+        # Nothing holds it. Say so durably, at every member, before we forget it: otherwise a faulty member
+        # could hand the authorisation to a later version, which would adopt it and seal it.
+        if not self._certify(h, sigil, pledge, charter, members, committee_members):
+            return False
+        # Every answer above came from the version we believe is current. If a member says its
+        # version is retired (frozen for a successor, or a standby member fenced for one), a
+        # successor exists that we may not know: its members can hold a vote that these answers
+        # cannot show, and a member that cannot say is treated the same way. A completed rotation
+        # or succession leaves at least f + 1 honest members frozen or fenced, and every member
+        # answered, so one of them tells us whatever our registry holds (SPEC §4 rule 3).
+        asked = [w for ws in members.values() for w in ws] + list(committee_members.values())
+        if any(self._retired(w) is not False for w in asked):
+            return False
         # If the local registry advanced while gathering replies, the new charter
         # needs its own complete STATUS sweep before this pledge may be released.
         if self.network.registry.latest(home) != charter:
             return False
+        # The pledge the sweep was about must still be the one standing: authorising the same
+        # transition again during the sweep (a second thread, a re-entrant call) extended it, and
+        # its new unlocks may already be on the wire, which the answers above cannot show.
+        if self.pledged.get(sigil) != pledge:
+            return False
         del self.pledged[sigil]
+        # Remember what was released and under which charter: the members answered "no binding" and
+        # none can newly bind it (expiry + skew), so a later report of it by a few members is not
+        # evidence of an honest binding (``_bound_elsewhere``). It survives a rotation or succession: the
+        # members that inherited a binding by ADOPT report it, and are counted there.
+        rec = self.released.setdefault(sigil, {})
+        rec.setdefault(gen, {})[tid] = charter_hash(charter)
+        self.released.move_to_end(sigil)
+        while len(self.released) > self.RELEASED_KEPT:
+            self.released.popitem(last=False)
         return True
 
     # -------------------------------------------------------------- recovery
@@ -950,7 +1741,7 @@ class Wallet:
             # keep the pledge and the pending transition so abort can be retried.
             keys, members = self._members(home)
             free = {pk for pk, ws in members.items() for w in ws
-                    if (st := _status(w, s)) is not None and st["tid"] is None and st["gen"] <= pledge[0] + 1}
+                    if (st := self._status(w, s)) is not None and st["tid"] is None and st["gen"] <= pledge[0] + 1}
             if not keys or len(free) < quorum(len(keys)):
                 continue
             # Best effort: tell the home's successor committee too, so a successor
@@ -962,6 +1753,8 @@ class Wallet:
                                        "proof": proof})
                 except Rejected:
                     pass
+            if self.pledged.get(s) != pledge:
+                continue  # changed while we asked the members: judge it again next time
             h["gen"] = pledge[0] + 1
             del self.pledged[s]
             self.aborted[s] = {"gen": pledge[0], "tid": tid, "proof": proof}
@@ -975,19 +1768,47 @@ class Wallet:
 
     def _represent_release(self, sigil: str, home: str, gen: int) -> None:
         """Before spending ``sigil`` at ``gen``, release it again at every witness that
-        still holds the binding we aborted below ``gen``."""
+        still holds the binding we aborted below ``gen``: bound below ``gen``, or contested
+        (a successor that never saw the release found the record so, SPEC §5.4)."""
         a = self.aborted.get(sigil)
         if a is None or a["gen"] >= gen:
             return
         for w in self.network.witnesses(home):
-            st = _status(w, sigil)
-            if st is None or st["tid"] is None or st["gen"] >= gen:
+            st = self._status(w, sigil)
+            if st is None or st["tid"] is None or (st["gen"] >= gen and st["tid"] != CONTESTED):
                 continue
             self._share_charters(w, a["proof"])
             try:
                 w.release(sigil, a["proof"])
             except Rejected:
                 pass
+
+    def represent_releases(self, tids, dossier: Dossier | None = None) -> int:
+        """Show the death proofs we kept (``abort``) to the witnesses that still hold, or lost,
+        the binding they killed, for every input in the ancestry of ``tids``; returns the
+        sigils whose members were asked.
+
+        Releases the home's standby members never saw leave a successor with the record
+        *contested* (SPEC §5.4, §5.5), and a payee that deep-confirms (SPEC §9) such a payment
+        is refused for good until someone presents the proof: only the payer holds it. Call it
+        before handing a payment over (``pay`` does), or when a payee reports a failed deep
+        confirmation. ``dossier`` is the history to look through (default ours, which may have been
+        pruned once the payment left). A witness releases only for a valid proof: this is harmless.
+        """
+        shown = 0
+        try:
+            anc = (self.dossier if dossier is None else dossier).ancestry(tids)
+        except (KeyError, TypeError, AttributeError, InvalidDossier):
+            return 0
+        for tx in anc.transitions.values():
+            for r, (s, g) in zip(tx["body"]["inputs"], tx["header"]["inputs"]):
+                if s in self.aborted:
+                    try:
+                        self._represent_release(s, anc.output(r)["home"], g)
+                    except (KeyError, TypeError, AttributeError):
+                        continue
+                    shown += 1
+        return shown
 
     def _share_charters(self, w, proof: dict) -> None:
         """Hand a witness the charter chains a death proof's evidence comes from (gossip)."""
@@ -1077,8 +1898,15 @@ class Wallet:
                 except (Rejected, ValueError):  # ValueError: an invalid blind signature
                     break
                 got = sold[w.pk] = got + 1
+            if got:
+                self._ledger.alerts.pop(w.pk, None)
         return sold
 
     def _stamp_for(self, w):
         pool = self.stamps.get(w.pk)
-        return pool.pop() if pool else None
+        if not pool:
+            self._ledger.missing(w)
+            return None
+        stamp = pool.pop()
+        self._ledger.took(w)
+        return stamp

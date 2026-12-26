@@ -8,11 +8,17 @@ The real ``sigil.witnessd`` runs with one method of the real ``Witness`` patched
 * ``nopersist``: records are never written to the store (votes and bindings live only in
   memory), so a SIGKILL makes the witness forget what it voted. SPEC §5 durability.
 * ``noexpiry``: SPEND newly binds a sigil on an expired authorisation. SPEC §5.1 step 4.
+* ``lateanyseal``: the late bind (SPEC §5.1 step 4a) accepts any ``seal`` key as evidence, a valid seal or not
+  (S6b must catch it: the harness verifies the seal of every request itself).
+* ``nostampmemory``: a redeemed stamp is forgotten at once, so the same stamp pays for any number of requests
+  (paid-stamp mode, ``mode_stamps.py``).
+* ``noafter``: lock time conditions (``after(T)``) are not enforced when voting, so a witness bond can be taken back
+  at once (bond mode, ``mode_bonds.py``).
 * ``trace`` (not a mutant): print the traceback of every exception a call raises, so an
   ``internal`` (HTTP 500) reply can be diagnosed; ``SIGIL_CHAOS_TRACE=1`` runs every Python
   witness and standby member this way.
 
-``mutate_spend_source`` applies a one-line source mutation to ``Witness.spend`` and checks
+``mutate_spend_source`` applies a one-line source mutation to ``Witness._spend`` and checks
 that it matched exactly once, so a refactor of the product cannot silently disarm a mutant.
 """
 
@@ -23,16 +29,17 @@ import textwrap
 from sigil import witness as witness_mod
 from sigil import witnessd
 
-EXPIRY_CHECK = 'if int(self.clock()) > auth["unlock"]["expires"]:'
+EXPIRY_CHECK = 'expired = int(self.clock()) > auth["unlock"]["expires"]'
 
 
 def mutate_spend_source(old: str, new: str) -> None:
-    src = textwrap.dedent(inspect.getsource(witness_mod.Witness.spend))
+    # the validation body of SPEND is ``_spend`` (``spend`` wraps it with the stamp burn)
+    src = textwrap.dedent(inspect.getsource(witness_mod.Witness._spend))
     if src.count(old) != 1:
-        raise SystemExit(f"mutant: {old!r} occurs {src.count(old)} times in Witness.spend")
+        raise SystemExit(f"mutant: {old!r} occurs {src.count(old)} times in Witness._spend")
     ns: dict = {}
     exec(compile(src.replace(old, new), witness_mod.__file__, "exec"), vars(witness_mod), ns)
-    witness_mod.Witness.spend = ns["spend"]
+    witness_mod.Witness._spend = ns["_spend"]
 
 
 def nopersist() -> None:
@@ -45,7 +52,12 @@ def nopersist() -> None:
 
 
 def noexpiry() -> None:
-    mutate_spend_source(EXPIRY_CHECK, "if False:")
+    mutate_spend_source(EXPIRY_CHECK, "expired = False")
+
+
+def lateanyseal() -> None:
+    """The late bind (SPEC §5.1 step 4a) takes any ``seal`` key as evidence, valid or not."""
+    witness_mod.Witness._sealed_for = lambda self, req, sigil, gen, tid: isinstance(req.get("seal"), dict)
 
 
 def trace() -> None:
@@ -67,7 +79,29 @@ def trace() -> None:
         cls.dispatch = dispatch
 
 
-MUTANTS = {"nopersist": nopersist, "noexpiry": noexpiry, "trace": trace}
+def nostampmemory() -> None:
+    """A stamp is verified but never remembered as redeemed: the same stamp is accepted again (STAMPS-stamp-redeemed-twice)."""
+    from sigil import stamps
+
+    real = stamps.StampMint.redeem
+
+    def redeem(self, stamp):
+        ok = real(self, stamp)
+        if ok:
+            self._redeemed.discard(stamp["serial"])
+        return ok
+
+    stamps.StampMint.redeem = redeem
+
+
+def noafter() -> None:
+    """The witness never checks a time lock (``after(T)``): a bond can be unbonded before its unbond time."""
+    real = witness_mod.evaluate
+    witness_mod.evaluate = lambda lock, unlock, sigil, tid, now: real(lock, unlock, sigil, tid, None)
+
+
+MUTANTS = {"noafter": noafter, "nopersist": nopersist, "noexpiry": noexpiry, "lateanyseal": lateanyseal, "trace": trace,
+           "nostampmemory": nostampmemory}
 
 
 def main(argv: list) -> None:

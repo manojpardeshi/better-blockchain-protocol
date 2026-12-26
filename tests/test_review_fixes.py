@@ -86,5 +86,45 @@ class RuleThreeDuringRotation(unittest.TestCase):
         self.assertFalse(alice.unpledge_if_unbound(s))
 
 
+class RuleThreeWithAStaleCharter(unittest.TestCase):
+    """A wallet that missed a rotation must learn the newest charter before it frees a pledge
+    (chaos seed 3 once released a pledge after asking only the retired members)."""
+
+    def _stale(self, refreshes):
+        net = Network()
+        X = net.create_constellation("orion")
+        alice, bob = Wallet("alice", net, X), Wallet("bob", net, X)
+        usd = alice.issue("USD", 100)
+        refs, outs = alice.payment_outputs(usd, 100, bob.address())
+        header, body, _tid = alice.prepare(refs, outs)
+        unl = alice.authorise(header, body)         # pledged; nothing reached a witness yet
+        (s, _g), = header["inputs"]
+        old = list(net.members[X])
+        chain0 = net.registry.chain(X)
+        net.rotate(X, [KeyPair.generate() for _ in range(4)])
+        p = alice.dossier.output(refs[0])
+        request_seal(net, {"sigil": s, "header": header, "home": X, "lock": p["lock"],
+                           "salt": p["salt"], "unlock": unl[s]})    # the new members vote
+        fresh, chain1 = list(net.members[X]), net.registry.chain(X)
+
+        def refresh(cid):
+            refreshes.append(cid)
+            net.registry._chains[cid] = chain1
+            net.members[cid] = fresh
+
+        net.registry._chains[X] = chain0            # the wallet's view: before the rotation
+        net.members[X] = old
+        net.clock.advance(alice.pledge_ttl + alice.max_skew + 5)
+        return net, alice, s, refresh
+
+    def test_the_newest_charter_is_learned_first(self):
+        calls = []
+        net, alice, s, refresh = self._stale(calls)
+        net.refresh_charters = refresh
+        self.assertFalse(alice.unpledge_if_unbound(s))
+        self.assertEqual(len(calls), 1)
+        self.assertIn(s, alice.pledged)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ The honest conclusion first:
 
 > **What rests on mathematics, a smarter attacker cannot beat.** Quorum
 > intersection, signature unforgeability, hash collision-resistance and the
-> machine-checked safety theorem (TLAPS, [VERIFICATION §1](VERIFICATION.md#1))
+> machine-checked safety theorem (TLAPS, [VERIFICATION §1](VERIFICATION.md#1-what-is-proven-with-no-size-bounds-tlaps))
 > hold no matter how capable the adversary is. A super-human attacker gets
 > *nothing* extra against the core double-spend theorem.
 >
@@ -24,7 +24,8 @@ The honest conclusion first:
 > phishing operators, finding the one implementation bug, and racing timing
 > windows. The residual risk is almost entirely here.
 
-This review found **six defects**, summarised in [§3](#3-findings). After the
+The original review found **six defects** and a later resource pass a seventh (BUG-7);
+all seven are listed in [§3](#3-findings) and all are **fixed** on `main`. After the
 review, BUG-1 (critical: a counterfeit through the holder's verifier cache),
 BUG-3 and BUG-4 were fixed, along with the `sig`/`multi` CPU amplification
 (`MAX_KEYS`); their tests are now regression tests in
@@ -32,7 +33,7 @@ BUG-3 and BUG-4 were fixed, along with the `sig`/`multi` CPU amplification
 parallel and is now a regression test. Three more attack hypotheses tested here
 (dossier merge poisoning, the default trust policy accepting a payer's rogue home,
 and shared-control locks accepted as payment) were also fixed by that wallet work.
-Per the task, nothing in `sigil/` was changed here.
+The original review itself changed nothing in `sigil/`; the fixes came afterwards.
 
 A later pass closed the denial-of-service gaps of [§2.6](#26-resource-exhaustion-t5)
 in both witnesses: admission control by default on open listeners, bounds on what
@@ -55,15 +56,15 @@ records which paths are covered by models and which are not.
 
 | Guarantee | Rests on | Can a super-human attacker beat it? |
 |---|---|---|
-| No sigil consumed by two complete transitions (SPEC §8 Theorem) | Quorum intersection + Ed25519 unforgeability + `≤ f` Byzantine per home | **No**, given the assumptions. TLAPS-proved for all sizes, single version ([VERIFICATION §1](VERIFICATION.md#1)) |
+| No sigil consumed by two complete transitions (SPEC §8 Theorem) | Quorum intersection + Ed25519 unforgeability + `≤ f` Byzantine per home | **No**, given the assumptions. TLAPS-proved for all sizes, single version ([VERIFICATION §1](VERIFICATION.md#1-what-is-proven-with-no-size-bounds-tlaps)) |
 | At most one seal per `(sigil, gen)` (Lemma 1) | Quorum intersection | **No** (proved) |
 | Death proofs are sound (Lemma 2) | Quorum intersection, home-bound evidence (§3.9) | **No** (proved) |
 | Honest witness never equivocates (`HonestNoEquiv`) | Local record + durable store | **No** (proved; store inspected by hand) |
 | Witnesses cannot steal (SPEC §8) | Holder re-checks the owner's unlock (validate §6.4) | **No**: even an all-Byzantine quorum cannot forge the owner's signature |
 | Witnesses cannot inflate | Holder checks conservation (validate §6.5) | **Conditional on correct holder code**: BUG-1 was a cache defect that broke this property and is now fixed ([§3](#3-findings)) |
 | Fees cannot censor; witness cannot discriminate | Blind RSA-FDH stamps | Only by breaking RSA-FDH or the blinding |
-| Safety holds across rotation and succession | ADOPT + evidence logs; mirror before vote + fence; `≤ f_k` Byzantine per committee | **No** (TLAPS-proved for all sizes on abstract models, [VERIFICATION §1b, §1c](VERIFICATION.md#1b-safety-under-charter-rotation-unbounded-formalsigilrotproofstla)); see [§2.11](#211-rotation-and-succession) |
-| Liveness / recovery / deep confirmation | **Honest-majority of current operators, honest STATUS answers, cooperative counter-parties** | **Yes, at the assumption**: BUG-2, BUG-4 and BUG-5 are fixed, but the remaining timing and counter-party limits are described in [§2.5](#25-timing-partitions-and-gossip-withholding) and [§2.8](#28-multi-party-swaps-and-counter-party-attacks) |
+| Safety holds across rotation and succession | ADOPT + evidence logs; mirror before vote + fence; `≤ f_k` Byzantine per committee | **No** (TLAPS-proved for all sizes on abstract models, [VERIFICATION §1b, §1c](VERIFICATION.md#1b-safety-under-charter-rotation-unbounded-formalsigilrotproofstla)); see [§2.11](#211-rotation-and-succession-t3t4-at-the-seam) |
+| Liveness / recovery / deep confirmation | **Honest-majority of current operators, honest STATUS answers, cooperative counter-parties** | **Yes, at the assumption**: BUG-2, BUG-4 and BUG-5 are fixed, but the remaining timing and counter-party limits are described in [§2.5](#25-timing-partitions-and-gossip-withholding-t4) and [§2.8](#28-multi-party-swaps-and-counter-party-attacks-t10) |
 | Slashing deters a corrupt quorum | Bond economics + independent auditors on the equivocation branch | **Not established**: BUG-6's self-claim path is fixed, while bond sizing and enforcement remain unspecified ([§2.9](#29-economic-attacks-stamp-pricing-bond-sizing-griefing-t9)) |
 
 The rest of this document walks each AI-relevant capability, cites the existing
@@ -86,12 +87,16 @@ column is the rank.
 | 2 (T2) | **Key theft via agent subversion** (prompt injection) | no theft | key secrecy | **High** for AI-held wallets | **P0** |
 | 3 (T9) | **Economic attacks** (stamp pricing, bond sizing) | slashing economics, availability | lock design + unspecified params | **High**: BUG-6's self-claim path is fixed; economic parameters remain unspecified | **P1** |
 | 4 (T3) | **Operator compromise ≥ f per constellation** (phish / bribe / Sybil) | double-spend safety of that home | `≤ f` honest operators | **High**; AI scales phishing and Sybil | **P1** |
-| 5 (T10) | **Protocol-level attacks** on recovery / swaps | liveness, atomicity | cooperative counter-party | **Medium–High**: BUG-5's indefinite hostage is fixed; fair exchange and pathological splits remain open ([§2.8](#28-multi-party-swaps-and-counter-party-attacks)) | **P1** |
+| 5 (T10) | **Protocol-level attacks** on recovery / swaps | liveness, atomicity | cooperative counter-party | **Medium–High**: BUG-5's indefinite hostage is fixed; fair exchange and pathological splits remain open ([§2.8](#28-multi-party-swaps-and-counter-party-attacks-t10)) | **P1** |
 | 6 (T5) | **Resource exhaustion** (CPU / memory / storage amplification) | availability | per-client rate limit (default off loopback), stamps, size caps | **Low–Medium**: bounded per request and per address; many-address floods remain ([§2.6](#26-resource-exhaustion-t5)) | **P2** |
 | 7 (T6) | **Long-range forgery** by retired keys | safety of old history | long unbonding + deep confirmation | **Medium**: BUG-4's per-parcel bypass is fixed; deep confirmation remains optional and bond policy unspecified | **P1** |
 | 8 (T7) | **Deanonymisation from dossiers** | privacy | nothing today (ancestry is in the clear) | **High** for privacy, no loss of funds | **P2/P3** |
 | 9 (T4) | **Griefing via lying STATUS / partitions** | liveness | honest STATUS, honest majority | **Low–Medium** (BUG-2 fixed; induced owner equivocation remains) | **P2** |
 | 10 (T8) | **Quantum / cryptanalysis** | everything | unbroken Ed25519 / RSA-2048 | **Low now, catastrophic later** | **P2 plan, P3 implementation** |
+
+Every `BUG-n` named in the table above is fixed on `main` and has a regression test
+([§3](#3-findings)). The residual-risk column describes what remains after those fixes,
+not open exploits.
 
 ---
 
@@ -101,10 +106,10 @@ column is the rank.
 theorem that is otherwise airtight — the math is only as good as its transcription.
 
 **What defends it, and why.** This is Sigil's strongest area *on paper*: the core
-theorem is TLAPS-proved for all sizes ([VERIFICATION §1](VERIFICATION.md#1), 842
+theorem is TLAPS-proved for all sizes ([VERIFICATION §1](VERIFICATION.md#1-what-is-proven-with-no-size-bounds-tlaps), 842
 obligations); rotation, expiry and deep confirmation are TLC-model-checked with
-mutation tests ([§2](VERIFICATION.md#2)); the real Python witness is conformance-
-tested against the proved model ([§3](VERIFICATION.md#3)); and the Rust witness is
+mutation tests ([§2](VERIFICATION.md#2-what-is-model-checked-exhaustively-tlc)); the real Python witness is conformance-
+tested against the proved model ([§3](VERIFICATION.md#3-code-to-model-conformance-the-real-python-witness)); and the Rust witness is
 Kani-proved, exhaustively bounded-checked, fuzzed (65 M execs) and differentially
 tested, finding six bugs now fixed ([VERIFY_RUST.md](VERIFY_RUST.md)). An AI
 adversary that is good at finding bugs is exactly what this machinery is built to
@@ -113,7 +118,7 @@ pre-empt.
 **Residual risk — High.** The verification is scoped to the **witness protocol
 under idealised crypto**. It explicitly does **not** cover the **wallet**, the
 **holder-side validator**, persistence, networking, the server, or liveness
-([VERIFICATION §5](VERIFICATION.md#5)). That is where the value actually is to a
+([VERIFICATION §5](VERIFICATION.md#5-what-is-not-verified-the-honest-gaps)). That is where the value actually is to a
 holder — and it is where this review found **BUG-1**, a critical counterfeit in
 `sigil/validate.py`'s verifier cache (see [§3](#3-findings)). The validator is the
 party "with a real incentive to check" (whitepaper §3); a bug there breaks
@@ -152,8 +157,9 @@ charter registry.
 
 **Residual risk — Medium.**
 * **Stamps are opt-in (rate limit fixed).** Stamps still default to off in
-  `Network`, `sigil.witnessd` and `sigil-witness`, and `/v0/sell_stamp` still
-  blind-signs for anyone who asks (payment is outside the protocol). But a witness
+  `Network`, `sigil.witnessd` and `sigil-witness`, and `/v0/sell_stamp` is an
+  operator call that only the stamp desk (which takes a Sigil payment first) or the
+  operator can use. But a witness
   listening on a non-loopback address now limits each client (IPv4 address or
   IPv6 /64) to 20 requests/s, bursts of 100, in both daemons (SPEC §5.6, WIRE.md
   "Admission control"); a refused request is HTTP 429 `rejected` and never reaches
@@ -169,7 +175,7 @@ charter registry.
   register is 64 KiB (`gossip_store_growth`).
 * Sybil *trust* is a social problem: an AI that manufactures plausible
   constellation reputations could get a holder to trust a home it controls → then
-  [§2.3](#23-corrupting-a-constellation-t3) applies directly.
+  [§2.3](#23-corrupting-a-constellation-collusion--bribery--f-t3) applies directly.
 
 **Fixed on main (relevant here).** Wallets no longer trust every constellation they
 hear about: by default a wallet trusts only the constellations known when it was
@@ -182,7 +188,7 @@ attack now fails with "untrusted constellation".
 **Mitigation:**
 * ~~**P1:** make stamps (or an equivalent proof-of-work / rate limit) the default for
   any witness exposed to the open network~~ **done** (per-client rate limit by
-  default); still open: gate `/v0/sell_stamp` behind payment in deployments.
+  default); `/v0/sell_stamp` is now operator-only and sold through the stamp desk (PAID_STAMPS.md); a deployment still has to run the desk and set a price.
 * **P2:** bound gossip by *total bytes and total witnesses*, not just item counts.
   Per charter: **done**. Per store: still open (10 000 constellations × 1024
   versions × 64 KiB is a bound, not a small one); the rate limit bounds how fast it
@@ -229,7 +235,7 @@ luck.
   equivocation proofs it necessarily emits) exceeds its gain — see
   [§2.9](#29-economic-attacks-stamp-pricing-bond-sizing-griefing-t9).
 * **P2:** deep confirmation against the current charter for high value (already in
-  the wallet) narrows the window for a *retired* corrupt quorum ([§2.7](#27-long-range-forgery-t6)).
+  the wallet) narrows the window for a *retired* corrupt quorum ([§2.7](#27-long-range-forgery-with-retired-keys-t6)).
 
 ---
 
@@ -264,13 +270,17 @@ keys, but can **destroy** the holder's money by deleting the only copy (the doss
 *is* the money; README, `wallet_store.py`).
 
 **Mitigation:**
-* **P0 for AI-held wallets:** the agent-policy locks of [§5](#5-protecting-ai-agents-that-hold-wallets)
+* **P0 for AI-held wallets:** the agent-policy locks of [§5](#5-protecting-ai-agents-that-hold-wallets-t2)
   (`sigil/agent_policy.py`): co-signing, a delay that requires owner consent for
   early agent spends, and a separately predeclared owner-only claw-back path.
   Choose the lock before delegation; a delay alone does not give the owner a
   recovery path.
-* **P1:** hardware-key and threshold-signing guidance for high-value holders;
-  encrypted, redundant dossier backup (the format already supports it).
+* **P1:** hardware-key and threshold-signing guidance for high-value holders.
+  **Partly done:** wallet keys are encrypted at rest (scrypt and ChaCha20-Poly1305,
+  README "Wallet safety"), a replaced `keys.json` is refused (WAL-5), and `cli backup`
+  and `restore` archive the wallet with digests. Not done: redundant off-site backup
+  is the operator's job, decrypted seeds still live in process memory, and
+  restoring an old backup can make a wallet sign a conflicting transition.
 * **P2:** operator key hygiene, HSM-backed witness keys, and short witness terms
   with long bond unbonding so a compromised operator key ages out quickly.
 
@@ -286,7 +296,7 @@ can delay but not reorder or double-seal (SPEC §7 "network attacker"), because
 there is no ordering to attack and seals are monotone. Recovery from a stuck
 multi-party transition uses **death proofs** (SPEC §5.2), which are timeless facts.
 The **expiry + clock-skew** rule (SPEC §4 rule 3, model-checked `MC_expiry`) stops a
-delayed in-flight request from binding a coin after the owner has given up. Gossip
+delayed in-flight request from binding a coin after the owner has given up; its one exception, a **late bind on the evidence of a seal** (SPEC §5.1 step 4a: an unbound member binds an expired authorisation only when the request carries a valid seal of exactly that `(sigil, gen, tid)` from its own charter version), cannot help an adversary: the seal is a fact about votes already cast, a second transition at the generation cannot have one (Lemma 1), and a pledge the owner released had no honest holder, so a seal of it cannot exist (TLAPS `SigilWalletProofs.tla` with the `LateBind` action; TLC `SigilLate.tla` refutes evidence weaker than a quorum or taken from another transition). The exception removes a liveness trap that a faulty member inside *f* could set (seal short by its later-convicted vote, honest members that never bound, authorisation expired: the payee refused for good); what it adds to the attack surface is up to 128 signature checks per request to an unbound member with an expired authorisation, behind admission control (SPEC §5.6, 64 KiB cap). Gossip
 **withholding** is tolerated as long as one honest relay path exists; every item
 self-verifies ([WIRE.md Threats](WIRE.md)).
 
@@ -312,6 +322,13 @@ timing maximises how often this happens.
 **Mitigation:**
 * **Done on main:** seal settlement of CONTESTED records (the BUG-2 fix proposed
   here and landed independently in `91269ff`/`eca6edd`, Python and Rust).
+* **Done (SPEC §4 rules 3a and 3b):** the wallet no longer takes a STATUS *report* of a binding or vote at face value.
+  A witness returns the owner-signed authorisation behind what it shows (`STATUS {sigil, gen}` adds `auths`), the wallet
+  verifies its own signature, a fabricated report cannot carry valid evidence and is dropped (and kept as
+  `Wallet.false_reports`), and a report of a transition the wallet released itself is set aside under a count of at most
+  *f*. This answers a lying STATUS that *invents* a binding. It does not make STATUS authoritative about what is *not* bound
+  (the release check of rule 3 still needs every member), and at the default posture a faulty member that claims "no
+  evidence" still blocks a coin until the owner requires evidence of that home (`cli evidence --require`).
 * **P2:** do not treat STATUS as authoritative for liveness decisions. For rule 3,
   prefer re-authorising the *same* tid over signing a new one, and keep the pledge
   unless the owner holds signed evidence (a death proof).
@@ -358,7 +375,7 @@ verdicts from the golden vectors):
   thousands of addresses still gets thousands of buckets: CPU (≤ 64 signature checks
   per SPEND, a few thousand per gossip message) and storage (≤ ~70 KB per accepted
   SPEND, new sigils are free) scale with the addresses it controls. Pricing that out
-  needs stamps with real payment (`sell_stamp` gated by the deployment) or network
+  needs stamps with real payment (the stamp desk: `sell_stamp` is operator-only) or network
   filtering; it is an economic parameter (ROADMAP Phase 4), not code.
 * **Total state.** No witness bounds its total storage: sigils are free to create,
   so the per-request bounds and the rate limit bound the *rate* of growth, not the
@@ -474,9 +491,11 @@ Auditor independence, availability, and actual bond value still need an operator
 policy. Arbitrary proof-only equivocation locks would retain the old flaw.
 
 Second, the **parameters are unspecified** (ROADMAP Phase 4:
-"Stamp pricing and bond sizing"). Nothing today says how large a bond must be
-relative to the value a constellation homes, or how stamps are priced against
-spam cost. An AI adversary optimises against whatever numbers are chosen:
+"Stamp pricing and bond sizing"). The mechanisms now exist (the stamp desk;
+bond publication, verification, the auditor service and `claim-bond`; a holder-side
+exposure estimate), but nothing says how large a bond must be relative to the
+value a constellation homes, or how stamps are priced against spam cost, and none
+of it has been measured or drilled with outside parties. An AI adversary optimises against whatever numbers are chosen:
 under-priced stamps → spam; under-sized bonds → profitable double-spend where
 gain > slashed bonds; griefing where the attacker burns others' stamps / forces
 recovery work for little cost.
@@ -528,7 +547,7 @@ holders — no cryptographic break needed, just graph analysis at scale.
 successors verify without trusting the handler; a lying predecessor can omit but not
 invent (SPEC §5.4). The implemented sibling-contested ADOPT is TLC-checked
 (`MC_rot_sibling*`), and the two rotation bugs found earlier are fixed and held as
-regression tests ([VERIFICATION §4](VERIFICATION.md#4)). FREEZE now binds to one
+regression tests ([VERIFICATION §4](VERIFICATION.md#4-bugs-found)). FREEZE now binds to one
 successor (no charter fork).
 
 **Residual risk — Medium.** Rotation and succession safety are now TLAPS-proved
@@ -585,6 +604,72 @@ the recipient only had to have previously verified a public shared ancestor.
 The fix re-checks hash identity for every cached id before using the cache. The
 regression test preserves this attack case because a future cache change could
 again break holder-side conservation.
+
+### 3.1 Second pass: stamp desk, bonds, listeners, wallet, limits
+
+A red-team pass over the features added after the first review. Each finding below has a regression test that was checked to fail without the fix. Tests live in `tests/redteam/test_desk_redteam.py`, `tests/redteam/test_bonds_redteam.py`, `tests/redteam/test_wallet_redteam.py`, `tests/integration/test_listener_redteam.py` and `rust/sigil-witness/tests/listener_paths.rs`.
+
+| # | Severity | Status | Where | Attack | Test |
+|---|---|---|---|---|---|
+| DESK-8 | **High** (buyer's money stuck) | **fixed** (client checks the whole ancestry against the desk's advertised trusted set before paying; no wire change) | `stampdesk_client.py` `_pay` | A coin whose history passed through a constellation the desk does not trust was paid, then refused by the desk (990 != 1000 observed). | `Desk8BuyerPaysThenRefused` |
+| DESK-9 | Medium (money stuck) | **fixed** (`PAY_MARGIN` of 60 s; the buyer drops a quote that is about to expire). A desk-side grace (`pay_grace`, 12 h) was added later (PAID_STAMPS section 5); the buyer's margin stays for desks of another build. | `stampdesk_client.py` `advance` | A quote with seconds left was paid, then refused as expired. | `Desk9QuoteMargin` |
+| BOND-3 | Medium-High (slashing void) | **fixed** | `bonds.py` `verify_bond` | A bond homed at a clone constellation over the same witness keys (new id, same operators) verified as independent. Now refused when the witness is a member of the home or the home shares more than `faults(n)` members. | `Bond3SameOperatorsOtherId` |
+| BOND-1 | Medium (slashing blocked) | **fixed** (only votes for the sigil under check, from a witness in a trusted charter, are indexed) | `wallet.py` `note_votes`, `_indexable` | The 100,000-entry vote index evicts oldest first; junk votes pushed out the first of two conflicting votes so no proof formed. | `Bond1VoteIndexEviction` |
+| BOND-4 | **High** (economic) | **fixed** (auditor `signed` rows carry `expires`; test no longer `expectedFailure`) | `auditor.py` `_sign` | An auditor signs one transition per bond for ever. An equivocator that collects k signatures for a claim and never submits it leaves fewer than k auditors able to sign any other claim until the operator unbonds at T. Fix: `signed` stores `expires` with the tid; a different tid is signed once `now > prev_expires + max_skew` (120 s, the wallet's skew; the bond is already confirmed unspent by `verify_bond`); the same tid with a new `expires` stays allowed; rows from before the fix have no expiry and keep blocking. Safety: a witness refuses a spend after `expires`, so after `expires + skew` the first claim is unsealable at any witness whose clock lags by at most the skew; a larger lag only makes the second claim unsealable (liveness), never a double pay, because witnesses bind a sigil/generation to one transition. | `Bond4WithheldClaim` |
+| DESK-3 | Medium (availability) | **fixed** (only charters of trusted cids are learned) | `desk.py` `_take_payment` | Each purchase taught the desk's long-lived registry up to 64 stranger constellations. | `Desk3RegistryGrowth` |
+| DESK-4 | Medium (availability) | **fixed** (unpaid quote keys and issued sigils are pruned with the rows, wallet saved first) | `desk.py` `_forget_stale_quotes` | Unpaid quotes left keys in the desk wallet for ever (about 136 B and 10 ms each). | `Desk4QuoteKeyGrowth` |
+| DESK-6 | Medium (availability) | **fixed** (64 MiB byte budget across in-flight purchase bodies; 503 retryable) | `desk.py` `DeskServer` | 16 MiB bodies were read before the purchase was known to exist. | `Desk6BodyBudget` |
+| DESK-1 | Low-Medium | **fixed** (`_quote_lock`) | `desk.py` | Concurrent quotes from one client exceeded the open-quote cap (21 against 4). | `Desk1QuoteCapRace` |
+| DESK-5 | Low-Medium | **fixed** (the desk uses the wallet policy `Limits`) | `desk.py` `_within_limits` | The desk's own bounds were looser than and different from the validator's. | `Desk5LimitsReconciled` |
+| TLS-1 | Medium (defence in depth) | **fixed** (Rust: a POST path containing `%` is a 404) | `server.rs` `plain_method_path` | `/v0/%73ettled` passed the public listener's operator-method gate, because the gate reads the raw path and the extractor decodes. | `RustListenerRedTeam`, `listener_paths.rs` |
+| WAL-5 | Medium-High (keys) | **fixed** (`state.json` records `key_ids` and `keys_encrypted`; load refuses a swapped plaintext or stale `keys.json`) | `wallet_store.py` | A replaced `keys.json` was loaded silently. | `Wal5KeysSwap` |
+| WAL-1 | Low-Medium | **fixed** (sparse members, members over 1 GiB and total claims over the cap are refused) | `cli.py` `_read_archive` | A sparse tar member in `restore` caused an uncaught `MemoryError`. | `Wal1HugeArchiveMember` |
+| WAL-6 | Low | **fixed** | `cli.py` `_read_secret_file` | A non-UTF-8 passphrase file leaked a byte and its position. | `Wal6PassphraseHygiene` |
+| DOS-1 | Low-Medium | **fixed** (`_load_entry` applies the policy `Limits`) | `cli.py` | `claim-bond --bond` parsed a stranger's dossier with no size or shape limits. | `Dos1BondFileLimits` |
+
+**Checked, holds** (tests kept as regressions): concurrent purchases on one paid quote, one wins and the payment is taken once (`Desk2ConcurrentPurchase`); starter-allowance identity for IPv6 /64 and IPv4-mapped addresses, forwarding headers ignored, allowance cannot be split (`Desk6StarterIdentity`); a payment to a lock the desk cannot spend, and a payment cannot buy two batches (`Desk7PaymentBinding`); the scoped stamp token reaches only `sell_stamp` under 20 path spellings on both daemons, with and without an admin listener, and duplicate Authorization headers (`PythonListenerRedTeam`, `RustListenerRedTeam`, `PythonNoAdmin`, `RustNoAdmin`); archive entry kinds, names and duplicates (`Wal2ArchiveEntries`); lock-file aliases (`Wal3LockAliases`); read-only commands write nothing (`Wal4ReadOnlyCommands`); proof shapes (same tid twice, other sigil, generation or constellation, moved signature, bool/float/str versions) are not equivocation proofs (`Bond2ProofShapes`); bond lock shapes (second unbonder, dropped or inverted time condition, bad k, deep nesting, 1-of-1 auditors) (`Bond3LockShapes`).
+
+**Residual and not reached:** (the desk-side expiry grace now exists, `pay_grace`); behind a reverse proxy all clients shared one starter allowance (now `--trusted-proxy`, section 3.2); the scrypt cost floor is accepted as is; a claim with `claimer_bps` of 10000 is unsignable; the bonds manifest `dossier` is unsigned (the receiver now bounds it, DOS-1); `deep_confirm` runs under the desk's wallet lock and is heavy for a long history. Super-linear dossier shapes were probed and are bounded by the 50,000 signature-check budget; no super-linear path was found, but this was not exhaustive. TLS name-verification edge cases, directory `ca` handling and mixed-scheme directories were reached in section 3.2.
+
+### 3.2 Third pass: transport clients, directories, the desk's buyer, proxies, dossier cost, mutation check
+
+Internal red team over what 3.1 did not reach. Tests live in `tests/test_tls_names.py` (with `tests/tls_forge.py` and the shared table `tests/tls_name_cases.json`), `rust/sigil-witness/tests/tls_names.rs` and `client_urls.rs`, `tests/redteam/test_transport_redteam.py`, `tests/redteam/test_desk_client_redteam.py`, `tests/test_trusted_proxy.py`, `tests/integration/test_trusted_proxy.py`, `tests/integration/test_tls_interop.py`, `tests/test_dossier_cost.py`, and `tests/mutants.py` with `tests/test_mutants.py`.
+
+| # | Severity | Status | Where | Attack | Test |
+|---|---|---|---|---|---|
+| DESK-10 | Medium (stamps stolen or stuck) | **fixed** (a resumed order is delivered only to a desk whose key signed the order's quote) | `stampdesk_client.py` `advance` | A paid order was resumed against whatever desk the witness advertised. A swapped advert (plain-http path, or a compromised witness) received the paid coin and the blinded values. | `Desk10ResumeToAnotherDesk` (fails without the fix) |
+| TLS-2 | Medium (Python clients) | **fixed** (`hostname_checks_common_name = False`) | `server.py` `tls_client_context` | A certificate with no SAN and a matching subject CN was accepted by every Python client; the Rust prober refused it. | `NameTable` case `cn_only` |
+| NET-1 | Low-Medium | **fixed**, both stacks (`split_member_url`; Rust `validate_probe_url`) | `server.py`, `preflight.py`, `probe_url.rs` | `http://good@evil/`, backslash and whitespace hosts, empty or zero port, query and fragment, and (Rust) a `%25` zone id were accepted and read differently by different parsers. | `Net1UrlConfusion`, `client_urls.rs`, `probe_url` unit tests |
+| NET-2 | Low-Medium | **fixed** | `server.py` `from_directory` | An `https` member could be given a plain-http admin URL (operator token in clear); an admin entry matching no member was ignored (token sent to the public URL); duplicate keys differing by `/` silently took the last. | `Net4DirectoryAdmin` |
+| NET-3 | Low | **fixed** (refused at load) | `server.py` `from_directory` | A garbage, key-only or empty `ca` was accepted, so every member then looked unreachable. | `Net3DirectoryCa` |
+| PROXY-1 | Low-Medium (availability) | **implemented** (`--trusted-proxy CIDR`; WIRE.md) | `ratelimit.py`, `ratelimit.rs`, `server.py`, `server.rs`, `desk.py`, `deskd.py`, `witnessd.py`, `main.rs` | Behind a reverse proxy every client shared one bucket and one starter allowance. | `test_trusted_proxy.py` (unit and both daemons) |
+
+**Checked, holds** (tests kept): redirects (301, 302, 303, 307, 308, `Location` of any scheme) and `Alt-Svc` are not followed by the Python clients, the desk client or the Rust prober; proxy environment variables are ignored by both; a hostile http member cannot affect a verified https member (`Net2`, `Net5`); garbage, directory, device and 512 MiB CA files are bounded, a relative `ca` resolves against the directory file, a PEM bundle carrying a private key uses only the certificates (`Net3`); hostile certificates (wrong name, expired, not yet valid, wrong or missing SAN, IP SAN against DNS host and the reverse, wildcard in the wrong place or over two labels, embedded NUL, intermediate that is not a CA or has pathlen 0, expired intermediate, self-signed, unknown CA, RSA-1024) are refused by every client in both stacks; TLS 1.0 and 1.1 are refused in both directions by Python and Rust and by both daemons (`ProtocolVersions`, `tls_names.rs`, `test_tls_interop.py`); session resumption across names does not skip verification (`ResumptionAcrossNames`); a malicious stamp desk cannot make the buyer pay the wrong terms (other key, tampered asset, amount, count, purchase id or expiry, untrusted payment home, foreign-key or replayed blind signatures), redirect it, stall it past `REPLY_DEADLINE`, or exhaust it with oversize or deeply nested replies (peak under 200 MiB), and the stamp key comes from the witness, not the desk (`Desk11` to `Desk13`).
+
+**Python and Rust TLS parity (57 cases, one table, plus a name-normalisation table).** Both stacks now give the same verdict on every case. The two that differed (`idn_unicode_host`: Python accepted the IDNA form, Rust refused; `trailing_dot_host`: Python refused, Rust accepted) were resolved by one rule in both (WIRE.md "Client verification"): the URL host must be ASCII (A-labels; no IDNA mapping, because the tables differ between stacks and Python's codec is IDNA 2003), and one trailing dot is the root label and is dropped. New rows cover a trailing dot on an IP, two dots, a wildcard and a wrong name with a trailing dot, the sharp s and the ideographic full stop. A second table (`server_names`) pins the normalisation function itself in `tests/test_tls_names.py` and `rust/sigil-witness/tests/tls_names.rs`. `leaf_trusted_directly` (a leaf alone in the CA file) was a third, caused by Python 3.13 turning on `VERIFY_X509_PARTIAL_CHAIN` by default, so behaviour depended on the interpreter (CI found it on 3.12); the client context now clears that flag and sets `VERIFY_X509_STRICT` explicitly, so both stacks refuse on Python 3.10 to 3.13. `cn_only` was a real disagreement and is fixed (both refuse). Both refuse a leaf with only `anyExtendedKeyUsage`; both accept a self-signed end-entity listed as the sole anchor (a pin). SHA-1 and MD5 certificates could not be built with the library used, so weak hashes were not tested; weak RSA was (1024 refused).
+
+**Dossier cost** (`SIGIL_COST_REPORT=1 python3 -m unittest tests.test_dossier_cost`): generator-driven shapes under the default `Limits`, wall clock and `tracemalloc` peak above the built dossier. Worst case: a charter chain of 560 links over 128-member committees, 48,074 signature checks, 6.3 s (about 130 microseconds a check, the body is canonicalised per check), accepted. Next: 400 hops with 125 duplicate bad votes per seal, 4.5 s, refused by the 50,000-check budget at 49,923 checks; 263 inputs of 62 equivocation proofs, 3.3 s (not charged by the budget but bounded by the byte limit); lattice 8 by 40, 1.3 s; 1,500-hop chain, 0.8 s; fan-out 256, 0.1 s. Every peak was under 1 MiB above the dossier. No shape came near 10 s or 1 GiB, so no limit was changed.
+
+**Mutation check of the 3.1 fixes** (`tests/mutants.py`, run by `tests/test_mutants.py`: each fix switched off in memory, the named test must fail). Result before and after strengthening:
+
+| Finding | Mutation | Test | Fails without fix |
+|---|---|---|---|
+| DESK-1 | no `_quote_lock` | `Desk1QuoteCapRace` | yes |
+| DESK-3 | learn every charter | `Desk3RegistryGrowth` | yes |
+| DESK-4 | keep unpaid keys | `Desk4QuoteKeyGrowth` | yes |
+| DESK-5 | `_within_limits` always true | `Desk5LimitsReconciled` | yes |
+| DESK-5 | charter-chain count unbounded | `Desk5LimitsReconciled` | no, now yes (chain-count test added) |
+| DESK-6 | no body budget | `Desk6BodyBudget` | yes |
+| WAL-1 | no sparse or size check | `Wal1HugeArchiveMember` | yes (as a `MemoryError`) |
+| WAL-5 | plaintext keys accepted | `Wal5KeysSwap` | no, now yes (plaintext-copy test added) |
+| WAL-5 | stale keys accepted | `Wal5KeysSwap` | yes |
+| WAL-6 | leak the decode error | `Wal6PassphraseHygiene` | yes |
+| DOS-1 | no file-size check | `Dos1BondFileLimits` | no, now yes (size judged before read) |
+| DOS-1 | no limits in `from_json` | `Dos1BondFileLimits` | no, now yes (reserialised-size test added) |
+| BOND-4 | expiry branch off | `Bond4WithheldClaim` | yes |
+| TLS-1 | `%` path 404 removed in `plain_method_path` (Rust, hand edit, reverted) | `listener_paths.rs`, `RustListenerRedTeam` | yes (not in the permanent check: it needs a rebuild) |
+
+**Residual and not covered by 3.2:** the desk advert in `/v0/info` is now signed by the witness key (PAID_STAMPS section 15.1; `tests/test_desk_advert.py`), so a path attacker can no longer swap the desk, its key, its price or the stamp key; what remains is a replay, for at most 300 s, of an advert captured from a witness that does not yet mark its adverts as answering nonces (PAID_STAMPS 15.1), an unsigned advert from an older witness over https or loopback (or by flag), and a dishonest operator (T5); a payment to a dead or dishonest desk cannot be recovered, but a live desk refunds a paid, undelivered purchase exactly once (`refund-stamps`, section 15.2, `tests/test_desk_refund.py`); a payment now commits to the blinded values of its orders (memo, PAID_STAMPS 15.5; `tests/test_desk_commit.py`), so a purchase seen on a plain-http wire can no longer be sold again with other values, but a buyer from before this change still can be front-run; a refund is signed by a key the payment commits to (PAID_STAMPS 15.6, `tests/redteam/test_desk_refund_auth.py`), so it cannot be redirected; the free starter allowance can still be taken by whoever is on the path; `testnet/launcher.py`, `drills.py` and some test helpers use `urllib.request`, which honours proxy variables (local test infrastructure, not changed); SHA-1 and MD5 certificates, revocation, OCSP and certificate transparency are not tested or implemented; `X-Forwarded-For` trust is only as good as the operator's proxy configuration; the dossier benchmark is generator-driven over the listed shapes, not exhaustive; the Rust half of the mutation check is manual.
 
 ---
 
@@ -790,7 +875,7 @@ Being honest about the ceiling:
 
 1. **Compromise of your own keys / agent subversion.** If an AI phishes or injects
    the holder's (or its agent's) signing key, it *is* the owner to every witness and
-   recipient. The agent-policy locks ([§5](#5-protecting-ai-agents-that-hold-wallets))
+   recipient. The agent-policy locks ([§5](#5-protecting-ai-agents-that-hold-wallets-t2))
    raise the bar (co-sign, delay, claw-back) but cannot help if *every* required key
    is compromised. No value system can.
 2. **`≥ f` corruption of a home you trust.** Quorum intersection is a theorem *given*

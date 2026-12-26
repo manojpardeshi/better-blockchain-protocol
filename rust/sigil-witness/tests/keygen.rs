@@ -13,7 +13,10 @@ fn existing_key_and_public_file_are_never_replaced() {
     let d = std::env::temp_dir().join(format!(
         "sigil-keygen-{}-{}",
         std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
     ));
     std::fs::create_dir(&d).unwrap();
     let key = d.join("w.json");

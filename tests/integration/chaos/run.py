@@ -1,6 +1,7 @@
 """One seeded chaos run: a multi-process constellation, wallets at work, faults everywhere.
 
     python -m tests.integration.chaos.run --seeds 1-20 [--ops 60] [--minutes 60] [--out stats.json]
+    ... [--tls] [--stamps] [--bonds]      opt-in modes (combinable, default off; see modes.py and mode_*.py)
 
 A run (``ChaosRun``):
 
@@ -34,7 +35,6 @@ import json
 import os
 import random
 import shutil
-import signal
 import sys
 import tempfile
 import threading
@@ -45,24 +45,88 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 
-from sigil import Wallet, locks, model
-from sigil.charter import Registry, charter_hash, faults, quorum
+from sigil import Wallet, locks, model, wallet_store
+from sigil.charter import Registry, charter_hash, faults, quorum, serves_evidence
+from sigil.proofs import verify_vote
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
 from sigil.swap import _pays, propose_swap
-from sigil.validate import InvalidDossier, TrustPolicy, Verifier
+from sigil.validate import Dossier, InvalidDossier, TrustPolicy, Verifier
 from sigil.wallet import SealFailed, mirror_acks
-from sigil.witness import Conflict, Rejected
+from sigil.witness import Rejected
 
-from . import invariants
+from . import gaveup, invariants, modes
 from .payment_recovery import RecoverySealTrace
 from .status_trace import ReleaseTraceNetwork
 from .cluster import RUST_BIN, TOKEN, ChaosCluster, build_skew_shim, tmpfs_available
+
+# A store on its own tmpfs (full-disk faults) must have room for the whole run's data: the filler,
+# not the workload, has to be what fills it. 2 MiB held a Python witness's log for only ~40 payments.
+STORE_VOLUME_KIB = 8192
+STORE_VOLUME_MIN_FREE = 256 * 1024
 
 EXPECTED = (SealFailed, ValueError, InvalidDossier, Rejected, RotationIncomplete, RuntimeError)
 
 
 def rust_available() -> bool:
     return os.path.exists(RUST_BIN) and os.access(RUST_BIN, os.X_OK)
+
+
+SEAL_SHORT_NO_BINDER = "known:seal-short-no-binder"
+
+
+def classify_undelivered(last_error: str | None, seals: list, faulty: set | None = None) -> str:
+    """``SEAL_SHORT_NO_BINDER`` for the one unavoidable remainder of a short seal, else ``payment-undelivered``.
+
+    A seal that reached its quorum with the vote of a member the payee has since convicted used to be the
+    residual ``known:seal-short-by-conviction`` (VERIFICATION §4c): the members that never bound the transition
+    could not do so once the authorisation expired. Since SPEC §5.1 step 4a they bind on the evidence of the short
+    seal itself, ``Wallet.reinforce_seals`` asks them, and the same refusal is a **failure**: it means that the
+    repair did not run or did not work. What stays unavoidable is a seal that fewer than a quorum of non-convicted
+    members can still carry: too many of them are bound to another transition at that generation or past it, which
+    only an owner that authorised another transition (SPEC §4 rules 1 and 2) can cause, and no member can vote for
+    the transition any more. The class applies only when every part holds, from ``_seal_view`` rows, else the entry
+    stays a plain, failing ``payment-undelivered``:
+
+    * the payee's refusal is exactly ``seal lacks a quorum of valid votes``;
+    * there is at least one seal short for the payee, and each short seal had a raw quorum
+      (``valid_members >= quorum``) that the conviction alone removed (``convicted_among >= 1``,
+      ``valid_members - convicted_among < quorum``), so a seal short for any other reason (too few
+      votes, an unknown charter, a forged vote) is never absorbed;
+    * no row of another kind (a deep-confirmation row, an error string) is present;
+    * every member of the home answered STATUS for each short seal (``silent == 0``): a member that did not answer
+      might be able to vote, and a failed diagnosis is no excuse;
+    * for at least one short seal fewer non-convicted members than the quorum can still carry the transition
+      (``carry`` counts those bound to it and those unbound at a generation not above its own: ``reinforce_seals``
+      could otherwise get a fresh seal for each, and the refusal would be a real failure); other short seals may be
+      repairable, they do not rescue a payment with one that is not;
+    * ``faulty`` (the first six hex digits of the Byzantine members' keys, when the caller knows them): every
+      convicted member that counted in a short seal is one of them. A conviction of a member the harness runs
+      honestly is not this residual but an honest member that equivocated, and stays a failing entry.
+    """
+    if not last_error or "seal lacks a quorum of valid votes" not in last_error:
+        return "payment-undelivered"
+    short = doomed = 0
+    for row in seals:
+        if not isinstance(row, dict) or "deep" in row:
+            return "payment-undelivered"
+        sh = row.get("short")
+        if sh is None:
+            continue
+        q = sh["quorum"]
+        if not (row["valid_members"] >= q and row["convicted_among"] >= 1
+                and row["valid_members"] - row["convicted_among"] < q):
+            return "payment-undelivered"
+        if faulty is not None and not set(sh["convicted"]) <= faulty:
+            return "payment-undelivered"
+        if sh.get("silent") != 0:
+            return "payment-undelivered"
+        carry = sum(1 for m in sh["now"] if m[0] not in sh["convicted"]
+                    and ((m[2] == sh["tid"] and m[1] == sh["gen"]) or (not m[2] and m[1] <= sh["gen"])))
+        short += 1
+        # A short seal that a quorum of non-convicted members can still carry is one ``reinforce_seals`` repairs; it
+        # does not save a payment with another seal that cannot be repaired (the dossier still fails on that one).
+        doomed += carry < q
+    return SEAL_SHORT_NO_BINDER if short and doomed else "payment-undelivered"
 
 
 @dataclass
@@ -73,11 +137,13 @@ class Config:
     sizes: list = field(default_factory=lambda: [4, 4])   # witnesses per constellation
     kinds: str = "mixed"            # mixed | rust | python
     byz: int = 0                    # Byzantine witnesses in constellation 0
-    byz_modes: str = "equivocate,lie,withhold,garbage"
+    byz_modes: str = "equivocate,lie,withhold,garbage,fabricate,fabricate_bad"
     byz_other: int = 0              # Byzantine witnesses in each other constellation (<= f)
     byz_standby: int = 0            # Byzantine standby members in constellation 0's committee
     byz_standby_modes: str = "ackonly,lie,signany,junksnap,norelease"
     committee: bool = True          # constellation 0 has a successor committee
+    evidence_required: bool = True  # wallets list every constellation in Wallet.evidence_required (SPEC §4 rule 3b):
+                                    # the cluster is all current software, and a Byzantine ``fabricate`` member needs it
     dead_man: int = 4
     probe_every: float = 0.5
     rotation: bool = True
@@ -97,8 +163,20 @@ class Config:
     max_skew: int = 3
     client_timeout: float = 1.5
     liveness_bound: float = 150.0
+    settle_extra: float = 60.0      # base budget of a settle step's second window (gaveup.py), times the load factor
     deep_threshold: int = 200
     chaos_rate: float = 1.0         # scales how often the chaos thread acts
+    # Opt-in modes (never drawn by Config.random, so the seeds of a plain run keep their meaning):
+    evidence_charter: bool = False  # every constellation's genesis charter carries ``evidence: true`` (SPEC §3.7); the wallets
+                                    # then do NOT use the holder-side ``evidence_required`` knob (``--evidence``, ``check_evidence_charter``)
+    tls: bool = False               # mode_tls.py: HTTPS everywhere, admin listeners, a rogue-CA witness
+    stamps: bool = False            # mode_stamps.py: a stamped constellation, stamp desks, purchases
+    refunds: bool = False           # mode_stamps.py (needs ``stamps``): buyers that ask the desks for refunds (``--refunds``)
+    bonds: bool = False             # mode_bonds.py: bonded witnesses, auditors, an equivocator, claims
+    manual: bool = False            # tests only: the modes start no driver threads of their own (the test drives them)
+    stamps_mutant: str | None = None   # desk_mutant.py name: every stamp desk runs this mutant (non-vacuity tests)
+    stamps_witness_mutant: str | None = None   # mutant.py name: the stamped constellation's Python members run it
+    bonds_mutant: str | None = None    # auditor_mutant.py name: every auditor runs this mutant (non-vacuity tests)
 
     @classmethod
     def random(cls, seed: int, **over) -> "Config":
@@ -108,7 +186,7 @@ class Config:
         cfg = cls(seed=seed, sizes=sizes, kinds=r.choice(["mixed", "mixed", "mixed", "rust", "python"]),
                   # Every Byzantine witness may also answer garbage (still drawn, so the other
                   # choices of a seed stay what they were when garbage was a third of the runs).
-                  byz_modes=r.choice(["equivocate,lie,withhold,garbage"] * 3),
+                  byz_modes=r.choice(["equivocate,lie,withhold,garbage,fabricate,fabricate_bad"] * 3),
                   committee=r.random() < 0.7, rotation=r.random() < 0.6, succession=r.random() < 0.5,
                   skew=r.choice(["none", "within", "within", "beyond_f"]),
                   byz=r.choice([0, 0, 1]), byz_other=r.choice([0, 0, 1]),
@@ -134,9 +212,15 @@ class ChaosRun:
         self.tmp = workdir or tempfile.mkdtemp(prefix=f"sigil-chaos-{cfg.seed}-")
         self.log_fn = log
         self.obs = invariants.Observer()
-        self.skew_so = build_skew_shim(self.tmp) if cfg.skew != "none" else None
+        # The bonds mode moves the auditors' and claimers' clocks past an unfinished claim (BOND-4), which
+        # needs the shim even when the run draws no clock faults (``skew="none"``: every offset stays 0).
+        self.skew_so = build_skew_shim(self.tmp) if cfg.skew != "none" or cfg.bonds else None
         self.c = ChaosCluster(os.path.join(self.tmp, "cluster"), self.obs, cfg.seed, skew_so=self.skew_so,
                               client_timeout=cfg.client_timeout + 0.5)
+        self.no_rotate: set = set()      # constellations the modes keep out of rotations (their processes are not replaceable)
+        self.extra_ops: dict = {}         # op name -> fn(random.Random) -> outcome, added by the modes
+        self.modes: list = []             # modes.Mode objects (--tls, --stamps, --bonds), in that order
+        modes.attach(self)
         self.stop = threading.Event()
         self.ops = Counter()
         self.faults = Counter()
@@ -151,12 +235,15 @@ class ChaosRun:
         self.payee_of: dict = {}          # tid -> (payer, payee, [ref])
         self.recovery_seals = RecoverySealTrace()
         self.undelivered: list = []       # (payer, payee, tid, refs)
+        self.kept: dict = {}              # tid -> the payment's dossier, kept by a mode before a client call prunes the wallet
+        self.why_undelivered: dict = {}   # tid -> why the last delivery attempt failed
         self.swaps: list = []             # (a, b, header, body, tid)
         self.wallet_locks: dict = {}
         self.op_lock = threading.Lock()   # operator: one rotation/succession at a time
         # A failed FREEZE cannot be rolled back: keep the exact proposal and operator
         # client so it can be completed once the injected faults have healed.
         self.deferred_rotations: list[tuple[str, list[str], RemoteNetwork, RotationIncomplete | None]] = []
+        self.deferred_successions: list = []   # (cid, new_urls, new_committee_urls, net, new indices)
         self.dir_lock = threading.Lock()
         self.directory: dict = {}
         self.committees: dict = {}
@@ -166,6 +253,16 @@ class ChaosRun:
         self.restart_timers: list = []
         self.started = time.monotonic()
         self.result: dict = {}
+
+    def _tls_kw(self, url: str | None = None, admin: bool = False) -> dict:
+        """Client settings for ``RemoteWitness`` / ``RemoteStandby``: the CA (TLS mode) and, for an operator call
+        to the member at ``url``, its operator listener."""
+        if getattr(self, "c", None) is None or self.c.tls is None:   # (a bare ChaosRun built by a unit test has no cluster)
+            return {}
+        kw = {"cafile": self.c.tls.ca_file}
+        if admin and url is not None and self.c.admin_url_of(url):
+            kw["admin_url"] = self.c.admin_url_of(url)
+        return kw
 
     # ------------------------------------------------------------ logging
 
@@ -226,7 +323,8 @@ class ChaosRun:
             if committee:
                 for j in range(cfg.byz_standby):
                     committee[1 + j] = "byzk:" + cfg.byz_standby_modes
-            cid = c.create(names[ci], kinds, committee=committee, dead_man=cfg.dead_man if committee else None)
+            cid = c.create(names[ci], kinds, committee=committee, dead_man=cfg.dead_man if committee else None,
+                           evidence=cfg.evidence_charter)
             self.cids.append(cid)
             for i in c.indices(cid):
                 if c.witnesses[i]["kind"].startswith("byz:"):
@@ -235,14 +333,18 @@ class ChaosRun:
                 members = [c.probe_url(i) for i in c.indices(cid)]
                 for i in c.indices(cid, role="standby"):
                     c.witnesses[i]["args"] += ["--members", *members, "--probe-every", str(cfg.probe_every)]
+        for m in self.modes:
+            m.configure()
         if cfg.disk and tmpfs_available(os.path.join(self.tmp, "probe-mnt")):
             for i in self._honest_witnesses():
                 if self.rng.random() < 0.3:
-                    if c.put_on_tmpfs(i, 2048):
+                    if c.put_on_tmpfs(i, STORE_VOLUME_KIB):
                         self.faults["tmpfs-store"] += 1
         for i in range(len(c.witnesses)):
             self._register_pk(i)
-        c.start_all()
+        c.start_all(only=[i for i, w in enumerate(c.witnesses) if not w.get("deferred")])
+        for m in self.modes:
+            m.started()
         for cid in self.cids:
             self.directory[cid] = [c.url(i) for i in c.indices(cid)]
             ks = c.indices(cid, role="standby")
@@ -264,6 +366,8 @@ class ChaosRun:
         self._safe("setup", self._split_mallory)
         self.log(f"setup: sizes={cfg.sizes} kinds={[w['kind'] for w in c.witnesses]} "
                  f"committee={bool(self.committees)} byz={len(self.byz_idx)}")
+        for m in self.modes:
+            m.setup()
 
     def _register_pk(self, i: int) -> None:
         w = self.c.witnesses[i]
@@ -274,17 +378,23 @@ class ChaosRun:
         self.obs.pk_of[self.c.proxies[i].name] = pk
         if i in self.c.probes:
             self.obs.pk_of[self.c.probes[i].name] = pk
+        if i in self.c.admin_proxies:
+            self.obs.pk_of[self.c.admin_proxies[i].name] = pk
 
     def _honest_witnesses(self, cid=None) -> list:
         return [i for i, w in enumerate(self.c.witnesses)
-                if w.get("role") != "standby" and i not in self.byz_idx and (cid is None or w["cid"] == cid)]
+                if w.get("role") not in ("standby", "desk", "auditor") and i not in self.byz_idx
+                and (cid is None or w["cid"] == cid)]
 
     def _wallet(self, name: str, home: str, honest: bool = True) -> Wallet:
         network_type = ReleaseTraceNetwork if honest else RemoteNetwork
-        net = network_type(dict(self.directory), committees=dict(self.committees), timeout=self.cfg.client_timeout)
+        net = network_type(dict(self.directory), committees=dict(self.committees), timeout=self.cfg.client_timeout,
+                           **self._tls_kw())
         w = Wallet(name, net, home, pledge_ttl=self.cfg.pledge_ttl, max_skew=self.cfg.max_skew,
                    deep_threshold=self.cfg.deep_threshold if honest else None)
         self.wallet_locks[name] = threading.Lock()
+        if getattr(self.cfg, "evidence_required", False) and not getattr(self.cfg, "evidence_charter", False):
+            w.evidence_required |= set(self.directory)
         if honest:
             def pledged(_wallet):
                 for sigil, (gen, tid, _expires) in _wallet.pledged.items():
@@ -319,7 +429,7 @@ class ChaosRun:
                             reply["in_release_roster"] = reply["client_pk"] in expected[reply["role"]]
                     self.released.append(invariants.ReleasedPledge(
                         sigil, pledge[0], pledge[1], cur["version"] if cur else 0,
-                        began, ended, began_clock, ended_clock, _w.max_skew,
+                        began, ended, began_clock, ended_clock, _w.max_skew, expires=pledge[2],
                         status_sweep=sweep))
                     self.faults["pledges-released"] += 1
                     hook = getattr(_w, "_chaos_on_release", None)
@@ -395,7 +505,21 @@ class ChaosRun:
 
     def _deliver(self, payer: Wallet, payee: Wallet, tid: str, refs: list) -> bool:
         try:
-            payee.receive(payer.dossier.ancestry([tid]), refs)
+            try:
+                payee.receive(self.kept.get(tid) or payer.dossier.ancestry([tid]), refs)
+            except InvalidDossier as e:
+                if "deep confirmation failed" not in str(e):
+                    raise
+                # Only the payer holds the death proofs of coins it aborted: show them again.
+                self.ops["releases-represented"] += payer.represent_releases([tid])
+                # A coin of this history may have been aborted by an earlier payer (a payment passed
+                # on): only that wallet holds the proof, and ``represent_releases`` reads (never
+                # writes) the wallet, against the dossier the payee refused.
+                history = self.kept.get(tid) or payer.dossier.ancestry([tid])
+                for other in list(self.wallets.values()):
+                    if other is not payer and other.aborted:
+                        self.ops["releases-represented-by-earlier-payer"] += other.represent_releases([tid], history)
+                payee.receive(self.kept.get(tid) or payer.dossier.ancestry([tid]), refs)
             return True
         except (TypeError, KeyError, AttributeError, IndexError) as e:
             self.anomaly("receive", e)
@@ -406,13 +530,17 @@ class ChaosRun:
                 return True
             self.undelivered.append((payer.name, payee.name, tid, refs))
             self.ops["receive-deferred"] += 1
+            self.why_undelivered[tid] = f"InvalidDossier: {e}"[:300]
             return False
-        except Rejected:
+        except Rejected as e:
             self.undelivered.append((payer.name, payee.name, tid, refs))
+            self.why_undelivered[tid] = f"Rejected: {e}"[:300]
             self.ops["receive-deferred"] += 1
             return False
 
     def _transact(self, payer: Wallet, refs: list, outputs: list, payee: Wallet | None):
+        for m in self.modes:
+            m.before_spend(payer)
         header, body, tid = payer.prepare(refs, outputs)
         if payee is not None:
             self.payee_of[tid] = (payer.name, payee.name, [model.ref(tid, 0)])
@@ -460,6 +588,9 @@ class ChaosRun:
                 return "no-funds"
             x, y = r.choice(sorted(aa)), r.choice(sorted(ba))
             ax, by = r.randint(1, min(aa[x], 30)), r.randint(1, min(ba[y], 30))
+            for m in self.modes:
+                m.before_spend(a)
+                m.before_spend(b)
             header, body, terms = propose_swap(a, x, ax, b, y, by)
             tid = model.transition_id(header)
             self.swaps.append((a_name, b_name, header, body, tid))
@@ -527,6 +658,8 @@ class ChaosRun:
                 reqs.append(req)
                 hdrs.append((header, body, {h["sigil"]: u}, tid))
             ws = net.witnesses(h["parcel"]["home"])
+            if not ws:   # no member answered (a partition, a loaded machine): nothing to race
+                return "no-witnesses"
             byz_pks = {self.c.witnesses[i]["pk"] for i in self.byz_idx}
             if r.random() < self.cfg.mallory_targeted:
                 honest = [w for w in ws if w.pk not in byz_pks]
@@ -650,7 +783,7 @@ class ChaosRun:
             if i in self.c.retired or not self.c.alive(i):
                 continue
             try:
-                RemoteWitness(self.c.real_url(i), 5).gossip({"charters": chains})
+                RemoteWitness(self.c.real_url(i), 5, **self._tls_kw()).gossip({"charters": chains})
             except Rejected:
                 pass
 
@@ -685,7 +818,7 @@ class ChaosRun:
 
     def op_rotate(self, r: random.Random) -> str:
         with self.op_lock:
-            plain = [cid for cid in self.cids if cid not in self.committees]
+            plain = [cid for cid in self.cids if cid not in self.committees and cid not in self.no_rotate]
             if not plain:
                 return "no-target"
             cid = r.choice(plain)
@@ -707,7 +840,7 @@ class ChaosRun:
             registry = Registry()
             registry.add_chain(cid, chain)
             net = RemoteNetwork({cid: list(self.directory[cid])}, timeout=self.cfg.client_timeout + 2,
-                                registry=registry)
+                                registry=registry, **self.c.net_kwargs())
             for attempt in range(12):
                 try:
                     v = net.rotate(cid, new_urls, TOKEN)
@@ -778,14 +911,14 @@ class ChaosRun:
             snaps, still = [], []
             for url in self.directory[cid]:
                 try:
-                    sig, snap = RemoteWitness(url, 5, admin_token=TOKEN).freeze(nxt, checkpoint)
+                    sig, snap = RemoteWitness(url, 5, admin_token=TOKEN, **self._tls_kw(url, True)).freeze(nxt, checkpoint)
                 except Rejected:
                     continue
                 snaps.append(snap)
             for url in pending:
                 try:
-                    RemoteWitness(url, 5).gossip({"charters": {cid: chain}})
-                    w = RemoteWitness(url, 5, admin_token=TOKEN)
+                    RemoteWitness(url, 5, **self._tls_kw()).gossip({"charters": {cid: chain}})
+                    w = RemoteWitness(url, 5, admin_token=TOKEN, **self._tls_kw(url, True))
                     if w.cid is None:
                         w.adopt(cid, nxt["version"], snaps, checkpoint)
                 except Rejected:
@@ -823,9 +956,15 @@ class ChaosRun:
                 for i in r.sample(new_idx, r.randint(0, 1)):
                     self._arm(i, "adopt", r)
             time.sleep(self.cfg.dead_man + 1.5)
+            # As op_rotate: a partition can hide every home member during the operator's first charter
+            # fetch ("unknown constellation"); the cluster's registry file already holds the verified chain.
+            with open(self.c.registry) as f:
+                local = json.load(f)[cid]
+            registry = Registry()
+            registry.add_chain(cid, local)
             net = RemoteNetwork({cid: list(self.directory[cid])}, committees={cid: list(self.committees[cid])},
-                                timeout=self.cfg.client_timeout + 2)
-            v = None
+                                timeout=self.cfg.client_timeout + 2, registry=registry, **self.c.net_kwargs())
+            v, keep = None, False
             try:
                 for attempt in range(15):
                     try:
@@ -839,35 +978,86 @@ class ChaosRun:
                         self.log(f"succession attempt {attempt}: {e}")
                         self._restart_down(range(len(self.c.witnesses)))
                         time.sleep(1)
+                if v is None:
+                    states = self._standby_states(cid)
+                    if any(s is not False for s in states):
+                        # A member may have signed (and fenced for) this successor: the home can no longer
+                        # collect an ack quorum (test_chaos.Findings). The only way out is to complete this
+                        # very successor cooperatively: rotate to the same members and committee.
+                        self.log("succession failed with fenced or unreachable standby members; "
+                                 "completing it by rotation")
+                        if any(states):
+                            self.faults["failed-succession-fenced"] += 1
+                        v = self._recover_fenced_succession(net, cid, new_urls, new_k)
+                        if v is not None:
+                            self.faults["failed-succession-recovered"] += 1
+                        else:
+                            # SPEC §5.5: a successor body some member signed must be completed, never
+                            # abandoned. Keep its new members; finish it once the faults have healed.
+                            self.deferred_successions.append((cid, new_urls, new_k, net, new_idx + nk))
+                            keep = True
+                            return "deferred"
+                if v is None:
+                    return "failed"
+                chain = net.registry.chain(cid)
+                self.c.write_chain(cid, chain)
+                self._publish(cid, new_urls, new_k)
+                self.log(f"succession of {cid[:8]} to v{v}")
+                return "ok"
             finally:
                 for i in home:
                     self.c.probes[i].faults.partition = None
+                if v is None and not keep:
+                    # No member signed anything (every standby member answered, none fenced): the new
+                    # processes belong to no constellation. Retire them before anything can revive them.
+                    self._retire(new_idx + nk)
+
+    def _standby_states(self, cid: str) -> list:
+        """Per standby member of ``cid``: True if fenced, False if it answered and is not, None if unknown."""
+        out = []
+        for u in self.committees[cid]:
+            try:
+                out.append(bool(RemoteStandby(u, 5, **self._tls_kw()).info().get("fenced")))
+            except Rejected:
+                out.append(None)
+        return out
+
+    def _retire(self, idx) -> None:
+        """Take processes out of the cluster for good. Marked first, and ``ChaosCluster.restart`` refuses a
+        retired index under the cluster lock, so no timer, disk-full episode or heal can revive one in between."""
+        idx = list(idx)
+        with self.c.lock:
+            self.c.retired.update(idx)
+            for i in idx:
+                self.c.kill(i)
+
+    def _complete_deferred_successions(self) -> None:
+        """Finish a succession some standby member signed, once the faults are cleared (SPEC §5.5).
+
+        Abandoned only if every standby member answers and none is fenced; a successor that cannot be
+        completed is a liveness finding (the home can never vote again)."""
+        for cid, new_urls, new_k, net, idx in self.deferred_successions:
+            v = None
+            for _ in range(4):
+                if all(s is False for s in self._standby_states(cid)):
+                    break
+                v = self._recover_fenced_succession(net, cid, new_urls, new_k)
+                if v is not None:
+                    break
+                self._restart_down(range(len(self.c.witnesses)))
             if v is None:
-                fenced = []
-                for u in self.committees[cid]:
-                    try:
-                        fenced.append(RemoteStandby(u, 5).info().get("fenced"))
-                    except Rejected:
-                        pass
-                if any(fenced):
-                    # A member signed (and fenced for) this successor: the home can no longer
-                    # collect an ack quorum (test_chaos.Findings). The only way out is to complete
-                    # this very successor cooperatively: rotate to the same members and committee.
-                    self.log("succession failed with fenced standby members; completing it by rotation")
-                    self.faults["failed-succession-fenced"] += 1
-                    v = self._recover_fenced_succession(net, cid, new_urls, new_k)
-                    if v is not None:
-                        self.faults["failed-succession-recovered"] += 1
-            if v is None:
-                for i in new_idx + nk:
-                    self.c.kill(i)
-                    self.c.retired.add(i)
-                return "failed"
-            chain = net.registry.chain(cid)
-            self.c.write_chain(cid, chain)
+                if all(s is False for s in self._standby_states(cid)):
+                    self.log(f"deferred succession of {cid[:8]}: no member signed it, abandoned")
+                    self._retire(idx)
+                else:
+                    self.liveness.append({"kind": "succession-unfinished", "constellation": cid,
+                                          "new_members": new_urls, "standby_states": self._standby_states(cid)})
+                continue
+            self.c.write_chain(cid, net.registry.chain(cid))
             self._publish(cid, new_urls, new_k)
-            self.log(f"succession of {cid[:8]} to v{v}")
-            return "ok"
+            self.log(f"completed deferred succession of {cid[:8]} to v{v}")
+            self.faults["failed-succession-recovered"] += 1
+        self.deferred_successions.clear()
 
     def _recover_fenced_succession(self, net, cid: str, new_urls: list, new_k: list) -> int | None:
         # A standalone SUCCEED can only carry the current checkpoint. A standby that
@@ -893,25 +1083,25 @@ class ChaosRun:
             snaps, still = [], []
             for url in self.committees[cid]:
                 try:
-                    sig, snap = RemoteStandby(url, 5, admin_token=TOKEN).succeed(nxt, checkpoint=checkpoint)
+                    sig, snap = RemoteStandby(url, 5, admin_token=TOKEN, **self._tls_kw(url, True)).succeed(nxt, checkpoint=checkpoint)
                 except Rejected:
                     continue
                 snaps.append(snap)
             for url in self.directory[cid]:   # a cooperative completion also hands over the members' evidence
                 try:
-                    snaps.append(RemoteWitness(url, 5, admin_token=TOKEN).freeze(nxt, checkpoint)[1])
+                    snaps.append(RemoteWitness(url, 5, admin_token=TOKEN, **self._tls_kw(url, True)).freeze(nxt, checkpoint)[1])
                 except Rejected:
                     continue
             for url in pending:
                 try:
-                    RemoteWitness(url, 5).gossip({"charters": {cid: chain}})
-                    info = RemoteStandby(url, 5).info()
+                    RemoteWitness(url, 5, **self._tls_kw()).gossip({"charters": {cid: chain}})
+                    info = RemoteStandby(url, 5, **self._tls_kw()).info()
                     if info.get("role") == "standby":
-                        m = RemoteStandby(url, 5, admin_token=TOKEN)
+                        m = RemoteStandby(url, 5, admin_token=TOKEN, **self._tls_kw(url, True))
                         if m.version != nxt["version"]:
                             m.enter(cid, nxt["version"], snaps, checkpoint)
                     else:
-                        w = RemoteWitness(url, 5, admin_token=TOKEN)
+                        w = RemoteWitness(url, 5, admin_token=TOKEN, **self._tls_kw(url, True))
                         if w.cid is None:
                             w.adopt(cid, nxt["version"], snaps, checkpoint)
                 except Rejected:
@@ -965,6 +1155,8 @@ class ChaosRun:
 
         self.c._ensure_proxies(i)
         self.c.proxies[i].kill_hook = hook
+        if i in self.c.admin_proxies:   # TLS mode: the operator calls (freeze, adopt, succeed, standby) arrive here
+            self.c.admin_proxies[i].kill_hook = hook
 
     def chaos_loop(self) -> None:
         cfg, c = self.cfg, self.c
@@ -981,9 +1173,15 @@ class ChaosRun:
                     e[1]()
                 except Exception as ex:  # noqa: BLE001
                     self.log(f"undo failed: {ex!r}")
+            for m in self.modes:
+                try:
+                    m.chaos_tick(now)
+                except Exception as ex:  # noqa: BLE001 - a broken fault injector invalidates the run
+                    self.anomaly(f"{m.name}-chaos", ex)
             with c.lock:
                 procs = [i for i in range(len(c.witnesses))
-                         if i not in c.retired and not c.witnesses[i].get("pending")]
+                         if i not in c.retired and not c.witnesses[i].get("pending")
+                         and c.witnesses[i].get("role") not in ("desk", "auditor")]   # a mode's own processes: the mode faults them
             if not procs:
                 continue
             roll = r.random()
@@ -1036,7 +1234,8 @@ class ChaosRun:
                 how = c.fill_disk(i)
                 if how:
                     self.faults[f"disk-full-{how}"] += 1
-                    self.log(f"disk full ({how}) on {c.witnesses[i]['name']} pid {c.procs[i].pid}")
+                    p = c.procs.get(i)   # a killed witness has no process until it is restarted
+                    self.log(f"disk full ({how}) on {c.witnesses[i]['name']} pid {p.pid if p else 'down'}")
 
                     def free(i=i):
                         c.free_disk(i)
@@ -1059,7 +1258,7 @@ class ChaosRun:
         for op in plan:
             if self.stop.is_set():
                 return
-            fn = getattr(self, "op_" + op)
+            fn = getattr(self, "op_" + op, None) or self.extra_ops[op]
             try:
                 outcome = fn(r)
                 self.ops[f"{op}:{outcome}"] += 1
@@ -1084,6 +1283,10 @@ class ChaosRun:
             specials.append("succession")
         for s in specials:
             ops.insert(r.randrange(len(ops) + 1), s)
+        for m in self.modes:   # a mode's own operations, placed with the mode's own RNG
+            for op, n in m.ops().items():
+                for _ in range(n):
+                    ops.insert(m.rng.randrange(len(ops) + 1), op)
         per = [[] for _ in range(max(1, cfg.workers))]
         for j, op in enumerate(ops):
             per[j % len(per)].append(op)
@@ -1125,11 +1328,20 @@ class ChaosRun:
         c = self.c
         for t in self.restart_timers:
             t.cancel()
+        for m in self.modes:
+            m.heal_begin()
         for p in c.all_proxies():
             p.faults.clear()
             p.kill_hook = None
         for i in list(c.disk_full):
             c.free_disk(i)
+        for i, w in enumerate(c.witnesses):
+            if w.get("tmpfs"):   # a store that outgrew its volume can never vote again: not a fault to heal
+                st = os.statvfs(w["tmpfs"])
+                free = st.f_bavail * st.f_frsize
+                if free < STORE_VOLUME_MIN_FREE:
+                    self.log(f"store volume of {w['name']} has {free} bytes free after the disk was freed")
+                    self.liveness.append({"kind": "store-volume-exhausted", "process": w["name"], "free": free})
         for i, pid, lim in c.fsize_limited():
             self.log(f"LEAKED file size limit {lim} on {c.witnesses[i]['name']} pid {pid}")
             self.faults["fsize-limit-leaked"] += 1
@@ -1150,6 +1362,9 @@ class ChaosRun:
         self.faults["held-delivered-at-heal"] += n
         self._gossip_registry()
         self._complete_deferred_rotations()
+        self._complete_deferred_successions()
+        for m in self.modes:
+            m.heal_end()
         self.log("healed")
 
     def settle(self) -> None:
@@ -1158,12 +1373,50 @@ class ChaosRun:
                 if hasattr(wallet, "seal"):
                     observers.enter_context(self.recovery_seals.observe_wallet(wallet, self.payee_of))
             deadline = self._settle_pledges()
-        self._check_final_payments(deadline)
+            self._check_final_payments(deadline)   # observed too: a final payment that fails shows the re-seals it saw
+        for m in self.modes:
+            m.settle(deadline)
 
-    def _settle_pledges(self) -> float:
-        deadline = time.monotonic() + self.cfg.liveness_bound
-        # Undelivered payments first (the parcel is the payee's).
-        while time.monotonic() < deadline:
+    # -- the second, patient window (gaveup.py)
+
+    def extra_time(self) -> float:
+        """Make every wallet's client patient (the faults are over, the machine may be slow) and give the budget
+        of the second window in seconds."""
+        for w in list(getattr(self, "wallets", {}).values()):
+            net = getattr(w, "network", None)
+            if net is not None and getattr(net, "timeout", None) is not None:
+                net.timeout = max(net.timeout, gaveup.PATIENT_TIMEOUT)
+                for cache in ("_clients", "_standbys"):
+                    getattr(net, cache, {}).clear()
+        return self.cfg.settle_extra * gaveup.load_factor()
+
+    def gave_up(self, would_be: str, began: float, **detail) -> None:
+        """The harness's own time ran out, the second window finished the job."""
+        entry = {"kind": gaveup.GAVE_UP, "would_be": would_be, "extra_seconds": round(time.monotonic() - began, 1),
+                 **gaveup.machine_load(), **detail}
+        self.liveness.append(entry)
+        self.log(f"SETTLE GAVE UP: {would_be} only after {entry['extra_seconds']}s more "
+                 f"(load {entry['loadavg']}, overloaded={entry['overloaded']})")
+
+    def _excused_pledge(self, w, sigil: str, tid: str) -> bool:
+        # An interrupted swap whose kill switches were already released can never be
+        # finished or aborted by the wallet (test_chaos.Findings): known, reported apart.
+        # The same root cause strands the transaction ``abort`` uses to spend a kill switch
+        # elsewhere (``_pull_kill_switch``) when only some witnesses bound it.
+        return any(t == tid for *_, t in self.swaps) or sigil in w.kill_switches
+
+    def _outstanding(self) -> set:
+        """What the settle phase would report now, the known classes of pledges left out."""
+        out = {("pledge-unsettled", name, s, g, tid) for name, w in self.wallets.items()
+               for s, (g, tid, _exp) in self._live_pledges(w).items() if not self._excused_pledge(w, s, tid)}
+        return out | {("payment-undelivered", payer, payee, tid) for payer, payee, tid, _refs in self.undelivered}
+
+    def _pledge_passes(self, deadline: float, patient: bool = False) -> int:
+        """Passes over the wallets until nothing is busy or the time is up; returns how many. The second window
+        (``patient``) stops as soon as only known classes are left, and makes ``MIN_EXTRA_PASSES`` passes at least."""
+        passes = 0
+        while time.monotonic() < deadline or (patient and passes < gaveup.MIN_EXTRA_PASSES):
+            passes += 1
             busy = False
             for name, w in self.wallets.items():
                 self._safe("settle", w.release_expired_pledges)
@@ -1175,21 +1428,32 @@ class ChaosRun:
                 if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
                     busy = True
             self._safe("settle-swaps", self._settle_swaps)
-            if not busy:
+            if not busy or (patient and not self._outstanding()):
                 break
+            for m in self.modes:
+                m.settle_tick()
             time.sleep(1.0)
+        return passes
+
+    def _settle_pledges(self) -> float:
+        deadline = time.monotonic() + self.cfg.liveness_bound
+        # Undelivered payments first (the parcel is the payee's).
+        passes = self._pledge_passes(deadline)
+        late, extra = self._outstanding(), 0
+        if late:
+            began = time.monotonic()
+            extra = self._pledge_passes(began + self.extra_time(), patient=True)
+            for item in sorted(late - self._outstanding(), key=repr):
+                self.gave_up(item[0], began, item=list(item[1:]), passes=passes, extra_passes=extra)
+        settle = {"passes": passes, "extra_passes": extra, **gaveup.machine_load()}
         for name, w in self.wallets.items():
             for s, (g, tid, exp) in self._live_pledges(w).items():
-                # An interrupted swap whose kill switches were already released can never be
-                # finished or aborted by the wallet (test_chaos.Findings): known, reported apart.
-                # The same root cause strands the transaction ``abort`` uses to spend a kill switch
-                # elsewhere (``_pull_kill_switch``) when only some witnesses bound it.
-                swap = any(t == tid for *_, t in self.swaps) or s in w.kill_switches
-                kind = "known:swap-unfinishable" if swap else "pledge-unsettled"
+                kind = "known:swap-unfinishable" if self._excused_pledge(w, s, tid) else "pledge-unsettled"
                 self.liveness.append({"kind": kind, "wallet": name, "sigil": s, "gen": g, "tid": tid,
-                                      **self._diagnose(w, s, g, tid)})
+                                      **self._diagnose(w, s, g, tid),
+                                      **({"settle": settle} if kind == "pledge-unsettled" else {})})
         for payer, payee, tid, refs in self.undelivered:
-            self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid})
+            self.liveness.append(self._undelivered_entry(payer, payee, tid))
         return deadline
 
     def _check_final_payments(self, deadline: float) -> None:
@@ -1202,34 +1466,170 @@ class ChaosRun:
                 continue
             asset = sorted(assets)[0]
             ok, err = False, None
+            errs: Counter = Counter()   # what the attempts said: the last alone ("insufficient funds") hides why
             mine = max(deadline, time.monotonic()) + 30
-            while time.monotonic() < mine and not ok:
+            attempts, began = 0, None
+            while not ok:
+                if time.monotonic() >= mine and (began is None or attempts >= gaveup.MIN_EXTRA_PASSES):
+                    if began is not None:
+                        break
+                    began, attempts = time.monotonic(), 0      # the second window (gaveup.py)
+                    mine = began + min(30.0, self.extra_time())
+                attempts += 1
                 try:
                     refs, outputs = w.payment_outputs(asset, 1, to.address())
                     tid = self._transact(w, refs, outputs, to)
-                    ok = self._deliver(w, to, tid, [model.ref(tid, 0)])
+                    # The wallet paid: that is what this checks. A delivery the payee refuses is its own entry
+                    # (``payment-undelivered`` or its known class, ``_check_final_payments`` below) and must not
+                    # make the wallet pay again until it has no funds left (seen: "insufficient funds" after
+                    # refusals of every final payment).
+                    self._deliver(w, to, tid, [model.ref(tid, 0)])
+                    ok = True
                 except EXPECTED as e:
                     err = repr(e)
+                    errs[repr(e)[:90]] += 1
                     self._safe("final-payment", w.release_expired_pledges)
+                    for m in self.modes:
+                        m.settle_tick()
                     time.sleep(1)
                 except Exception as e:  # noqa: BLE001
                     err = repr(e)
                     self.anomaly("final-payment", e)
                     self._safe("final-payment", w.release_expired_pledges)
                     time.sleep(1)
+            if ok and began is not None:
+                self.gave_up("final-payment-failed", began, wallet=name, attempts=attempts, attempt_errors=dict(errs))
             self.ops["final-payment:" + ("ok" if ok else "failed")] += 1
             if not ok and self._resurrected(w):
                 self.liveness.append({"kind": "known:released-pledge-resurrected", "wallet": name, "error": err,
                                       "coins": self._resurrected(w)})
             elif not ok:
                 self.liveness.append({"kind": "final-payment-failed", "wallet": name, "error": err,
+                                      "attempt_errors": dict(errs),
+                                      "holdings": self._holding_view(w),
                                       "pledges": [{"sigil": s, "gen": g, "tid": t, **self._diagnose(w, s, g, t)}
                                                   for s, (g, t, _e) in self._live_pledges(w).items()]})
         # deliveries of the final payments
         todo, self.undelivered = self.undelivered, []
-        for payer, payee, tid, refs in todo:
-            if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
-                self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid})
+        began = None
+        for attempt in range(gaveup.MIN_EXTRA_PASSES):
+            left = []
+            for item in todo:
+                payer, payee, tid, refs = item
+                if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
+                    left.append(item)
+                elif began is not None:
+                    self.gave_up("payment-undelivered", began, item=[payer, payee, tid], attempts=attempt + 1)
+            todo, self.undelivered = left, []
+            if not todo:
+                break
+            if began is None:
+                began = time.monotonic()
+                self.extra_time()
+            time.sleep(1)
+        for payer, payee, tid, _refs in todo:
+            self.liveness.append(self._undelivered_entry(payer, payee, tid))
+
+    def _undelivered_entry(self, payer: str, payee: str, tid: str) -> dict:
+        """The liveness entry of a payment that could not be delivered: the documented residual of a seal
+        whose quorum counted a since-convicted member has its own class (``classify_undelivered``)."""
+        last_error, seals = self.why_undelivered.get(tid), self._seal_view(payer, payee, tid)
+        faulty = {self.c.witnesses[i]["pk"][:6] for i in self.byz_idx if self.c.witnesses[i].get("pk")}
+        return {"kind": classify_undelivered(last_error, seals, faulty), "payer": payer, "payee": payee, "tid": tid,
+                "last_error": last_error, "registry": self._registry_view(payer, payee), "seals": seals}
+
+    def _registry_view(self, *names: str) -> dict:
+        """Charter-chain lengths per wallet against the operator's registry file (diagnosis)."""
+        with open(self.c.registry) as f:
+            ops = {cid[:8]: len(ch) for cid, ch in json.load(f).items()}
+        return {"operator": ops, **{n: {cid[:8]: len(self.wallets[n].network.registry.chain(cid))
+                                        for cid in self.wallets[n].network.registry.ids()} for n in names}}
+
+    @staticmethod
+    def _safe_status(w, sigil: str) -> bool:
+        try:
+            w.status(sigil)
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _holding_view(self, w: Wallet) -> list:
+        """Per coin of ``w``: what each member of its home holds of the sigil (diagnosis of a refused spend)."""
+        out = []
+        for h in list(w.holdings.values()):
+            said = []
+            try:
+                for m in w.network.all_witnesses(h["parcel"]["home"]):
+                    try:
+                        st = m.status(h["sigil"])
+                        said.append([m.pk[:6], st.get("gen"), (st.get("tid") or "")[:8],
+                                     sorted({(v["gen"], v["tid"][:8]) for v in st.get("votes", ())})])
+                    except Exception as e:  # noqa: BLE001
+                        said.append([m.pk[:6], repr(e)[:40]])
+            except Exception as e:  # noqa: BLE001
+                said.append(repr(e)[:60])
+            out.append({"sigil": h["sigil"][:8], "gen": h["gen"], "pledged": (w.pledged.get(h["sigil"]) or ("",))[:2],
+                        "aborted": h["sigil"] in w.aborted, "members": said})
+        return out
+
+    def _seal_view(self, payer: str, payee: str, tid: str) -> list:
+        """Per seal of the payment's ancestry: how many votes the payee's policy counts (diagnosis)."""
+        out = []
+        pw, rw = self.wallets[payer], self.wallets[payee]
+        reg, conv = rw.network.registry, rw.policy.convicted
+        try:
+            # What ``Wallet.receive`` verifies: the union, the payee's own entries winning.
+            # What the harness delivered (``kept``): a stamp client prunes a spent payment's history from the wallet.
+            sent = self.kept.get(tid) or pw.dossier.ancestry([tid])
+            merged = Dossier().merge(rw.dossier).merge(sent)
+            seals = [sl for k, sl in merged.seals.items() if k in sent.seals]
+            ours = {k for k, sl in merged.seals.items() if sl is rw.dossier.seals.get(k)}
+        except Exception as e:  # noqa: BLE001
+            return [repr(e)]
+        # The deep-confirmation view: what the home's current members say of every consumed input.
+        try:
+            anc = sent
+            for t, tx in anc.transitions.items():
+                for r, (sg, g) in zip(tx["body"]["inputs"], tx["header"]["inputs"]):
+                    home = anc.output(r)["home"]
+                    said = []
+                    for w in rw.network.all_witnesses(home):
+                        try:
+                            st = w.status(sg)
+                            said.append([w.pk[:6], st.get("gen"), (st.get("tid") or "")[:6], w.pk in
+                                         set((rw.network.registry.latest(home) or {}).get("witnesses", ()))])
+                        except Exception as e:  # noqa: BLE001
+                            said.append([w.pk[:6], repr(e)[:50]])
+                    ok = sum(1 for x in said if len(x) == 4 and x[1] == g and x[2] == t[:6] and x[3])
+                    if ok <= faults(len(rw.network.registry.latest(home)["witnesses"])):
+                        out.append({"deep": sg[:8], "tx": t[:8], "home": home[:8], "gen": g, "said": said,
+                                    "confirmed": (sg, g, t) in rw._confirmed,
+                                    "taken_over": rw.sealed_by_succeeded_version(anc, [t])})
+        except Exception as e:  # noqa: BLE001
+            out.append(repr(e))
+        for seal in seals:
+            votes = model.votes_of_seal(seal)
+            ch = reg.charter(seal["constellation"], seal["version"])
+            members = set(ch["witnesses"]) if ch else set()
+            good = {v["witness"] for v in votes if v["witness"] in members and verify_vote(v)}
+            row = {"payee_own": model.seal_key(seal["sigil"], seal["tid"]) in ours,
+                   "cid": seal["constellation"][:8], "version": seal["version"], "votes": len(votes),
+                   "valid_members": len(good), "convicted_among": len(good & set(conv)),
+                   "members": len(members), "known_charter": ch is not None}
+            if ch is not None and len(good - set(conv)) < quorum(len(members)):
+                # Short of a quorum for the payee: what the home's current members hold of it.
+                nows, silent = [], 0
+                for w in rw.network.all_witnesses(seal["constellation"]):
+                    try:  # one read per member: a Byzantine one may answer differently the second time
+                        st = w.status(seal["sigil"])
+                        nows.append([w.pk[:6], st.get("gen"), (st.get("tid") or "")[:8]])
+                    except Exception:  # noqa: BLE001 - diagnosis only
+                        silent += 1
+                row["short"] = {"sigil": seal["sigil"][:8], "gen": seal["gen"], "tid": seal["tid"][:8],
+                                "now": nows, "silent": silent, "quorum": quorum(len(members)),
+                                "convicted": sorted(pk[:6] for pk in good & set(conv))}
+            out.append(row)
+        return out
 
     def _resurrected(self, w: Wallet) -> list:
         """Coins of ``w`` whose released pledge the home's current members are bound to again
@@ -1269,6 +1669,8 @@ class ChaosRun:
             out["recovery_seals"] = self.recovery_seals.report(w.name, tid)
         if tid in w.pending:
             out["settling"] = bool(w.pending[tid].get("settling"))
+        if getattr(w, "stamps", None):   # a stamped home: a wallet without stamps for a member cannot get its vote
+            out["stamps_left"] = {pk[:6]: len(v) for pk, v in w.stamps.items()}
         if h is not None:
             sts = []
             for rw in w.network.all_witnesses(h["parcel"]["home"]):
@@ -1317,7 +1719,7 @@ class ChaosRun:
             name = self.c.proxies[i].name
             res = {}
             try:
-                rw = RemoteWitness(self.c.real_url(i), 10)
+                rw = RemoteWitness(self.c.real_url(i), 10, **self._tls_kw())
                 for s in sigils:
                     st = rw.status(s)
                     res[s] = st
@@ -1327,7 +1729,8 @@ class ChaosRun:
                 return name, None, repr(e)
             return name, res, None
 
-        idx = [i for i in self._honest_witnesses() if self.c.alive(i)]
+        # Only processes the protocol expects to answer: a retired process belongs to no constellation.
+        idx = [i for i in self._honest_witnesses() if self.c.alive(i) and i not in self.c.retired]
         with ThreadPoolExecutor(8) as ex:
             for name, res, err in ex.map(sweep, idx):
                 if res is not None:
@@ -1359,34 +1762,79 @@ class ChaosRun:
                                             released=self.released, final_status=final,
                                             extra_seals=extra_seals, extra_headers=extra_headers,
                                             uncertain=self.uncertain)
+        self.ops["late-binds"] += getattr(self.obs, "late_binds", 0)
         self._check_wallets(registry)
+        self.violations += self.check_evidence_charter(registry)
+        for m in self.modes:
+            self.violations += m.check()
+
+    def check_evidence_charter(self, registry) -> list:
+        """``--evidence``: the variant must be what it says. Every home's current charter declares ``evidence: true``
+        (SPEC §3.7) and no wallet carries the holder-side ``evidence_required`` knob, else a green run would
+        only show the older posture working (a run whose flag was lost is vacuous, not clean). Also records, per
+        run, how many fabricated reports the wallets set aside under rule 3b (``Wallet.false_reports``)."""
+        if not self.cfg.evidence_charter:
+            return []
+        out = []
+        for cid in registry.ids():
+            if cid in self.directory and not serves_evidence(registry.chain(cid)[-1]["body"]):
+                out.append({"kind": "EVIDENCE-charter-flag-missing", "constellation": cid[:12]})
+        for name, w in list(self.wallets.items()) + [("mallory", self.mallory)]:
+            if w.evidence_required:
+                out.append({"kind": "EVIDENCE-wallet-knob-set", "wallet": name,
+                            "homes": sorted(h[:12] for h in w.evidence_required)})
+        self.ops["evidence-false-reports"] += sum(len(getattr(w, "false_reports", ()) or ())
+                                                   for w in self.wallets.values())
+        return out
+
+    @staticmethod
+    def supply_view(wallets: dict, assets, consumed: dict, done: set):
+        """``(held, stale, unheld)`` per honest asset, for S3.
+
+        ``held``: the honest assets in the wallets' holdings, except ``stale`` ones: a holding the witnesses have
+        consumed (a transition that every input of which was sealed) and that its wallet still keeps pledged to a
+        transition of its own in ``pending``: a swap complete at the witnesses that this wallet never finalised
+        (the ``known:swap-unfinishable`` finding, ``Findings.test_swap_interrupted_after_kill_switches_never_settles``).
+        Counting it while a counterparty that did finalise holds and spends the swap's outputs counts the
+        exchanged value twice (chaos ``--tls`` seed 2: 957 stale beside 17 gained, 1017 against a supply of 1000).
+        ``unheld``: the honest-owned outputs of such completed pending transitions that no wallet holds and no
+        sealed transition has consumed: value in transit, owed to a wallet that never finalised. An asset's
+        ``held + unheld`` is then what the witnesses' own ledger says exists. Any holding that is not consumed,
+        any holding of an unpledged wallet and any output that no pending transition accounts for still counts
+        as before, so a wallet that credits a coin twice or out of nothing is still caught.
+        """
+        held, stale, unheld = Counter(), Counter(), Counter()
+        mine = set()
+        refs_held = set()
+        for w in wallets.values():
+            mine |= set(w.keys)
+            for h in w.holdings.values():
+                refs_held.add((h["ref"]["tx"], h["ref"]["i"]))
+        for w in wallets.values():
+            for h in w.holdings.values():
+                p = h["parcel"]
+                if p["asset"] in assets and locks.keys_in(p["lock"]) & set(w.keys):
+                    if h["sigil"] in consumed and h["sigil"] in w.pledged and w.pledged[h["sigil"]][1] in w.pending \
+                            and w.pledged[h["sigil"]][1] in done:
+                        stale[p["asset"]] += p["amount"]
+                    else:
+                        held[p["asset"]] += p["amount"]
+        counted = set()
+        for w in wallets.values():
+            for tid, pend in w.pending.items():
+                if tid not in done:
+                    continue
+                for i, o in enumerate(pend["body"]["outputs"]):
+                    ref = (tid, i)
+                    if (ref in refs_held or ref in counted or o["asset"] not in assets
+                            or not locks.keys_in(o["lock"]) & mine or model.sigil_of(o) in consumed):
+                        continue
+                    counted.add(ref)
+                    unheld[o["asset"]] += o["amount"]
+        return held, stale, unheld
 
     def _check_wallets(self, registry) -> None:
-        # S3: supply conserved per honest asset; nothing credited twice.
-        totals = Counter()
-        seen: dict = {}
-        for name, w in self.wallets.items():
-            for pid, h in w.holdings.items():
-                p = h["parcel"]
-                if p["asset"] in self.assets and locks.keys_in(p["lock"]) & set(w.keys):
-                    totals[p["asset"]] += p["amount"]
-                if h["sigil"] in seen and seen[h["sigil"]] != name:
-                    self.violations.append({"kind": "S3-parcel-held-twice", "sigil": h["sigil"],
-                                            "wallets": [seen[h["sigil"]], name]})
-                seen[h["sigil"]] = name
-        in_transit = Counter()
-        for payer, payee, tid, refs in self.undelivered:
-            for r in refs:
-                p = self.wallets[payer].dossier.output(r)
-                in_transit[p["asset"]] += p["amount"]
-        for asset, supply in self.assets.items():
-            got = totals[asset] + in_transit[asset]
-            if got > supply:
-                self.violations.append({"kind": "S3-inflation", "asset": asset, "supply": supply, "held": got})
-            elif got < supply:
-                self.liveness.append({"kind": "S3-value-not-accounted", "asset": asset, "supply": supply,
-                                      "held": totals[asset], "in_transit": in_transit[asset]})
-        # S4: every honest holding verifies with a fresh verifier, and is not consumed.
+        # What the witnesses completed: the transitions every input of which was sealed (also used by S4).
         sealed = self.obs.seals(registry, [s for w in self.wallets.values() for s in w.dossier.seals.values()])
         consumed = {}
         headers = dict(self.obs.headers)
@@ -1394,10 +1842,37 @@ class ChaosRun:
             for tid, tx in w.dossier.transitions.items():
                 headers[tid] = tx["header"]
         sealed_set = {(s, g, t) for (s, g), ts in sealed.items() for t in ts}
+        done = set()
         for t, h in headers.items():
             if h.get("inputs") and all((s, g, t) in sealed_set for s, g in h["inputs"]):
+                done.add(t)
                 for s, _g in h["inputs"]:
                     consumed[s] = t
+        # S3: supply conserved per honest asset; nothing credited twice.
+        seen: dict = {}
+        for name, w in self.wallets.items():
+            for pid, h in w.holdings.items():
+                if h["sigil"] in seen and seen[h["sigil"]] != name:
+                    self.violations.append({"kind": "S3-parcel-held-twice", "sigil": h["sigil"],
+                                            "wallets": [seen[h["sigil"]], name]})
+                seen[h["sigil"]] = name
+        totals, stale, unheld = self.supply_view(self.wallets, self.assets, consumed, done)
+        in_transit = Counter()
+        for payer, payee, tid, refs in self.undelivered:
+            for r in refs:
+                p = (self.kept.get(tid) or self.wallets[payer].dossier).output(r)
+                in_transit[p["asset"]] += p["amount"]
+        for asset, supply in self.assets.items():
+            got = totals[asset] + in_transit[asset] + unheld[asset]
+            if got > supply:
+                self.violations.append({"kind": "S3-inflation", "asset": asset, "supply": supply, "held": got})
+            elif got < supply:
+                self.liveness.append({"kind": "S3-value-not-accounted", "asset": asset, "supply": supply,
+                                      "held": totals[asset], "in_transit": in_transit[asset],
+                                      "unfinalised_swap_outputs": unheld[asset]})
+            if stale[asset]:
+                self.ops["s3-stale-pending-input-value"] += stale[asset]
+        # S4: every honest holding verifies with a fresh verifier, and is not consumed.
         policy = TrustPolicy(registry, set(registry.ids()))
         for name, w in self.wallets.items():
             fresh = Verifier(policy)
@@ -1412,6 +1887,11 @@ class ChaosRun:
                                             "sigil": h["sigil"], "by": consumed[h["sigil"]]})
 
     def finish(self) -> None:
+        for m in self.modes:
+            try:
+                m.finish()
+            except Exception as e:  # noqa: BLE001
+                self.log(f"{m.name} finish: {e!r}")
         stats: Counter = Counter()
         for p in self.c.all_proxies():
             stats.update(p.stats)
@@ -1423,8 +1903,10 @@ class ChaosRun:
             "faults": dict(self.faults),
             "proxy": dict(stats),
             "kills": self.c.kills,
+            "moved_ports": self.c.moved_ports,
             "votes_observed": len(self.obs.votes),
             "transitions_observed": len(self.obs.headers),
+            "modes": {m.name: m.summary() for m in self.modes},
             "violations": self.violations,
             "uncertain": self.uncertain,
             "liveness": self.liveness,
@@ -1438,13 +1920,58 @@ class ChaosRun:
             self.result["diagnostic_notes"] = [line[:300] for line in self.notes[-40:]]
             if len(self.notes) > 40:
                 self.result["diagnostic_notes_omitted"] = len(self.notes) - 40
+        # A safety finding must never lose its evidence, whatever flags the run had: the whole run
+        # directory (witness stores, logs) is kept, and the observer's ledger and the wallets' files are
+        # written into it first.
+        safety = bool(self.violations or self.uncertain)
+        # A liveness or anomaly finding the run keeps (``SIGIL_CHAOS_KEEP_FAILED``) keeps the wallets' files too: the
+        # stores alone cannot show why a payee refused a payment (the dossier lives in the wallet).
+        unknown = [x for x in self.liveness if not x["kind"].startswith("known:")]
+        if safety or ((self.anomalies or unknown) and os.environ.get("SIGIL_CHAOS_KEEP_FAILED")):
+            self.result["kept_dir"] = self.tmp
+            self.result["evidence"] = self._write_evidence()
+            print(f"SAFETY EVIDENCE KEPT: seed {self.cfg.seed}: {self.tmp}", file=sys.stderr, flush=True)
         try:
             self.c.teardown()
         finally:
             failed = self.violations or self.anomalies or [x for x in self.liveness
                                                           if not x["kind"].startswith("known:")]
-            if not self.keep and not (failed and os.environ.get("SIGIL_CHAOS_KEEP_FAILED")):
+            if not safety and not self.keep and not (failed and os.environ.get("SIGIL_CHAOS_KEEP_FAILED")):
                 shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _write_evidence(self) -> dict:
+        """Dump the observer's ledger and every wallet into ``<run dir>/evidence``; returns what was written."""
+        out = os.path.join(self.tmp, "evidence")
+        written: dict = {"dir": out}
+        try:
+            os.makedirs(out, exist_ok=True)
+            obs = self.obs
+            with obs.lock:
+                ledger = {
+                    "released": [asdict(r) for r in self.released],
+                    "violations": self.violations, "uncertain": self.uncertain,
+                    "votes": [{"seen_order": obs.vote_seen.get(k), "existed_by_order": obs.vote_window.get(k), **v}
+                              for k, v in list(obs.votes.items())],
+                    "status_log": [{"pk": k[0], "sigil": k[1], "in": a, "out": b, "held": sorted(map(list, h))}
+                                   for k, rows in list(obs.status_log.items()) for a, b, h in list(rows)],
+                    "requests": [{"pk": k[0], "sigil": k[1], "tid": k[2], "in": a, "out": b, "expires": e, "status": st}
+                                 for k, rows in list(obs.req_log.items()) for a, b, e, st in list(rows)],
+                    "order_ns": obs.order_ns, "notes": obs.notes[-200:],
+                }
+            with open(os.path.join(out, "ledger.json"), "w") as f:
+                json.dump(ledger, f, indent=1, default=str)
+            written["ledger"] = "ledger.json"
+        except Exception as e:  # noqa: BLE001 - evidence collection must not hide the finding
+            written["ledger_error"] = repr(e)
+        wallets = {}
+        for name, w in list(getattr(self, "wallets", {}).items()):
+            try:
+                wallet_store.save(w, os.path.join(out, "wallets", name))
+                wallets[name] = "saved"
+            except Exception as e:  # noqa: BLE001
+                wallets[name] = f"not saved: {e!r}"
+        written["wallets"] = wallets
+        return written
 
 
 def summarize(results: list) -> dict:
@@ -1498,6 +2025,13 @@ def main(argv=None) -> int:
     ap.add_argument("--out", default=None)
     ap.add_argument("--keep", action="store_true")
     ap.add_argument("--set", action="append", default=[], help="config override key=json")
+    ap.add_argument("--tls", action="store_true", help="HTTPS everywhere, admin listeners, a rogue-CA witness (mode_tls.py)")
+    ap.add_argument("--stamps", action="store_true", help="a stamped constellation, stamp desks, purchases (mode_stamps.py)")
+    ap.add_argument("--refunds", action="store_true",
+                    help="--stamps plus buyers that ask the desks to refund paid orders, desks killed around it (mode_stamps.py)")
+    ap.add_argument("--evidence", action="store_true",
+                    help="charters carry evidence:true and wallets do not use evidence_required (rule 3b by the charter)")
+    ap.add_argument("--bonds", action="store_true", help="bonded witnesses, auditors, an equivocator, claims (mode_bonds.py)")
     ap.add_argument("-v", action="store_true")
     a = ap.parse_args(argv)
     if not rust_available():
@@ -1509,6 +2043,14 @@ def main(argv=None) -> int:
         over[k] = json.loads(v)
     if a.ops is not None:
         over["ops"] = a.ops
+    for mode in ("tls", "stamps", "bonds"):
+        if getattr(a, mode):
+            over[mode] = True
+    if a.evidence:
+        over["evidence_charter"] = True
+        over["byz"] = 1                  # a Byzantine member in the first constellation in every run (its modes fabricate)
+    if a.refunds:
+        over["stamps"] = over["refunds"] = True
     seeds = _seeds(a.seeds)
     t0 = time.monotonic()
     results = []
@@ -1534,7 +2076,7 @@ def main(argv=None) -> int:
                 json.dump({"summary": summarize(results), "runs": results}, f, indent=1, default=str)
     print(json.dumps(summarize(results), indent=1, default=str))
     return 1 if any(r["violations"] or r["anomalies"] or
-                    any(not x["kind"].startswith("known:") for x in r["liveness"])
+                    any(gaveup.fails(x) for x in r["liveness"])
                     for r in results) else 0
 
 

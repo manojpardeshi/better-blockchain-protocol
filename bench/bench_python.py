@@ -99,12 +99,28 @@ def bench_seal(args):
     return {"bench": "python_seal", "rows": rows}
 
 
+def _rss_kib():
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    return 0
+
+
 def bench_dossier(args):
-    """A coin passed back and forth L times: verify the received parcel from scratch."""
+    """A coin passed back and forth L times: verify the received parcel from scratch.
+
+    Per history length: cold verification time (median of a few runs, no tracing), peak Python
+    allocation during one verification (``tracemalloc``, above what the dossier already holds), the
+    process's resident set before and after, and the size of the *next* SPEND request, which does
+    not grow with the history (a witness is never shown the dossier).
+    """
+    import tracemalloc
+    from common import manual_spend
     W = Wallet
     lengths = sorted(args.lengths)
     net = Network()
-    X = net.create_constellation("orion", n=4)
+    X = net.create_constellation("orion", n=args.witnesses)
     alice, bob = W("alice", net, X), W("bob", net, X)
     usd = alice.issue("USD", 100)
     wallets, hops, rows = (alice, bob), 0, []
@@ -119,13 +135,30 @@ def bench_dossier(args):
         d = holder.dossier.ancestry([tid])
         ref = model.ref(tid, 0)
         size = len(d.to_json())
-        reps = max(1, 50 // L)
-        t0 = time.perf_counter()
+        reps = max(3, min(15, 400 // L))
+        samples = []
         for _ in range(reps):
+            t0 = time.perf_counter()
             Verifier(TrustPolicy(net.registry)).verify_parcel(d, ref)   # cold: nothing cached
-        cold = (time.perf_counter() - t0) / reps
+            samples.append((time.perf_counter() - t0) * 1e3)
+        cold = statistics.median(samples) / 1e3
+        rss_before = _rss_kib()
+        tracemalloc.start()
+        base = tracemalloc.get_traced_memory()[0]
+        Verifier(TrustPolicy(net.registry)).verify_parcel(d, ref)
+        peak = tracemalloc.get_traced_memory()[1] - base
+        tracemalloc.stop()
+        # the next payment's SPEND request, as a witness would receive it (the holder pays the coin on)
+        src2, dst2 = wallets[hops % 2], wallets[(hops + 1) % 2]
+        refs2, outs2 = src2.payment_outputs(usd, 100, dst2.address())
+        _h, _b, _u, reqs = manual_spend(src2, refs2, outs2)
         rows.append({"history": L, "transitions": len(d), "seals": len(d.seals), "dossier_bytes": size,
-                     "verify_ms": cold * 1e3, "per_transition_us": cold * 1e6 / len(d)})
+                     "votes_per_seal": len(next(iter(d.seals.values()))["votes"]) if d.seals else 0,
+                     "verify_ms": cold * 1e3, "verify_ms_samples": [round(x, 3) for x in samples],
+                     "verify_ms_min": min(samples), "verify_ms_max": max(samples),
+                     "per_transition_us": cold * 1e6 / len(d), "peak_alloc_bytes": peak,
+                     "rss_kib_before": rss_before, "rss_kib_after": _rss_kib(),
+                     "spend_request_bytes": len(json.dumps(reqs[0]))})
     # Warm: a holder that already verified the history checks one more hop.
     src, dst = wallets[hops % 2], wallets[(hops + 1) % 2]
     v = Verifier(TrustPolicy(net.registry))
@@ -134,7 +167,7 @@ def bench_dossier(args):
     t0 = time.perf_counter()
     v.verify_parcel(dst.dossier.ancestry([tid2]), model.ref(tid2, 0))
     warm = time.perf_counter() - t0
-    return {"bench": "python_dossier", "rows": rows, "warm_one_hop_ms": warm * 1e3,
+    return {"bench": "python_dossier", "witnesses": args.witnesses, "rows": rows, "warm_one_hop_ms": warm * 1e3,
             "build_seconds": time.perf_counter() - t_build}
 
 
@@ -198,6 +231,7 @@ def main():
     p.add_argument("--sizes", type=positive_ints, default="4,7,10,31,100")
     p = sub.add_parser("dossier")
     p.add_argument("--lengths", type=positive_ints, default="1,10,100,1000")
+    p.add_argument("--witnesses", type=positive_int, default=4)
     p = sub.add_parser("latency")
     p.add_argument("--kind", choices=["rust", "python"], default="rust")
     p.add_argument("--n", type=positive_int, default=200)

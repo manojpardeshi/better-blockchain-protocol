@@ -89,6 +89,12 @@ def unlock_message(sigil: str, tid: str, expires) -> dict:
 VOTE_FIELDS = ("constellation", "version", "witness", "sigil", "gen", "tid", "time")
 
 
+def release_payload(cid: str, version: int, sigil: str, gen: int, tid: str, expires: int) -> dict:
+    """What a member of ``cid``'s charter ``version`` signs for a release certificate (SPEC §5.8): it holds
+    nothing of ``(sigil, gen, tid)`` and authorisations of it up to ``expires`` are over by its clock."""
+    return {"constellation": cid, "version": version, "sigil": sigil, "gen": gen, "tid": tid, "expires": expires}
+
+
 def vote_payload(v: dict) -> dict:
     return {k: v[k] for k in VOTE_FIELDS}
 

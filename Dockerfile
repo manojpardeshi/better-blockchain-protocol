@@ -3,8 +3,8 @@ FROM python:3.12-slim
 
 RUN pip install --no-cache-dir "cryptography>=41" \
  && useradd --create-home --uid 10001 sigil \
- && mkdir -p /net /data \
- && chown sigil:sigil /net /data
+ && mkdir -p /net /data /stores/w1 /stores/w2 /stores/w3 /stores/w4 \
+ && chown -R sigil:sigil /net /data /stores
 
 WORKDIR /app
 COPY sigil/ sigil/

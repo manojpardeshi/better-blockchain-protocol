@@ -90,16 +90,18 @@ class Network:
 
     def create_constellation(self, name: str, n: int = 4, *, witness_cls=Witness,
                              byzantine: dict | None = None, stamps: bool = False,
-                             stamp_bits: int = 1024, successor: dict | None = None) -> str:
+                             stamp_bits: int = 1024, successor: dict | None = None,
+                             evidence: bool | None = None) -> str:
         """Create a constellation of ``n`` witnesses.
 
         ``byzantine`` maps witness index -> Witness subclass to use instead.
         ``successor`` = ``{"n": k, "dead_man": seconds}`` (or ``"keys": [KeyPair]``
         instead of ``n``) gives version 0 a successor committee of standby members.
+        ``evidence=True`` declares that every member serves STATUS evidence (SPEC §3.7).
         """
         keys = [KeyPair.generate() for _ in range(n)]
         ckeys, succ = self._committee_keys(successor)
-        body = charter_body(name, 0, [k.pk for k in keys], None, succ)
+        body = charter_body(name, 0, [k.pk for k in keys], None, succ, None, evidence)
         cid = constellation_id(body)
         self.registry.add_chain(cid, [{"body": body, "sigs": {}}])
         ws = []
@@ -147,7 +149,7 @@ class Network:
             m.probe(self.witnesses(cid))
 
     def rotate(self, cid: str, new_keys: list[KeyPair], witness_cls=Witness, *,
-               successor: dict | None = None, compact: bool = True) -> int:
+               successor: dict | None = None, compact: bool = True, evidence: bool | None = None) -> int:
         """Replace a constellation's membership; returns the new version.
 
         Old members freeze and sign the new charter; new members adopt the
@@ -171,7 +173,8 @@ class Network:
         all_answered = len(members) == len(cur["witnesses"]) and len(answers) == len(members)
         ck = plan_checkpoint(cur, answers, compact and all_answered)
         nxt = charter_body(cur["name"], cur["version"] + 1, [k.pk for k in new_keys], charter_hash(cur), succ,
-                           checkpoint_hash(ck) if ck else None)
+                           checkpoint_hash(ck) if ck else None,
+                           (True if (cur.get("evidence") is True if evidence is None else evidence) else None))
         sigs, snapshots = {}, []
         for w in self.witnesses(cid):
             try:
@@ -191,7 +194,7 @@ class Network:
         return self._install(cid, chain, nxt, sigs, snapshots, new_keys, ckeys, witness_cls, frozen, ck)
 
     def succeed(self, cid: str, new_keys: list[KeyPair], witness_cls=Witness, *,
-                successor: dict | None = None) -> int:
+                successor: dict | None = None, evidence: bool | None = None) -> int:
         """Dead-man takeover (SPEC §5.5): the committee signs the next version alone.
 
         Each reachable standby member signs only if the dead-man condition holds for
@@ -206,13 +209,17 @@ class Network:
         # Alone, the committee carries exactly the version's checkpoint (SPEC §5.7).
         ck = plan_checkpoint(cur, settled_answers(self.committee(cid)), compact=False)
         nxt = charter_body(cur["name"], cur["version"] + 1, [k.pk for k in new_keys], charter_hash(cur), succ,
-                           checkpoint_hash(ck) if ck else None)
+                           checkpoint_hash(ck) if ck else None,
+                           (True if (cur.get("evidence") is True if evidence is None else evidence) else None))
         # Two phases (as RemoteNetwork.succeed): ask first, so a minority never fences alone.
         if sum(1 for m in self.committee(cid) if m.dead()) < quorum(len(cur["successor"]["committee"])):
             raise RuntimeError("not enough standby members agree the version is dead")
         snapshots: list = []
         sigs = self._committee_signatures(cid, nxt, {}, snapshots, ck)
         if len(sigs) < quorum(len(cur["successor"]["committee"])):
+            if sigs:  # as RemoteNetwork.succeed: those members signed and fenced
+                raise RuntimeError(f"only {len(sigs)} standby members signed this successor and are now fenced; "
+                                   "complete this same successor, never abandon it (SPEC §5.5)")
             raise RuntimeError("not enough standby members agree the version is dead")
         return self._install(cid, chain, nxt, sigs, snapshots, new_keys, ckeys, witness_cls, (), ck)
 

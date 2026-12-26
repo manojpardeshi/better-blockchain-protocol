@@ -12,8 +12,11 @@ standby members' mirror logs, so they inherit every binding behind every vote
 the old version ever cast, even if that version was only partitioned and comes
 back.
 
-Safety needs no clock: the dead-man period only decides when an honest standby
-member is willing to sign without the version's cooperation.
+Safety against a second seal needs no clock: the dead-man period only decides when
+an honest standby member is willing to sign without the version's cooperation. One
+clock check is there for the owner: a standby member stores a new binding only while
+its authorisation is live, or on a seal of it (``mirror_bind``), so a payment the
+owner released as failed does not come back.
 
 With a ``store`` every state change is durable before the member answers, and a
 restarted member reloads it. A restart also starts a new observation window, so a
@@ -35,11 +38,12 @@ from .charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, c
                       signers, valid_checkpoint_set)
 from .crypto import KeyPair
 from .encoding import canonical
-from .model import ack_payload, transition_id
-from .proofs import proves_dead, verify_heartbeat
+from .model import ack_payload, release_payload, transition_id
+from .proofs import RELEASE_STANDBY, proves_dead, release_cert_key, verify_heartbeat
 from .store import WitnessStore, charter_entries, restore_charters
-from .witness import (MAX_AUTH_BYTES, MAX_GEN, MAX_PROOF_BYTES, Rejected, _encoding, _too_big, authorises,
-                      classify_evidence)
+from .witness import (MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_RELEASE_CERTS,
+                      MAX_STATUS_AUTHS, MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises, certs_of,
+                      classify_evidence, covered, release_request, seals_binding)
 
 # Distinct transitions a member mirrors per (sigil, generation). An honest owner binds
 # one transition per generation, and re-pledges another only after the first expired
@@ -51,7 +55,7 @@ MAX_MIRROR_TIDS = 4
 class StandbyStore(WitnessStore):
     """A standby member's durable state, in the witness store's append-only log.
 
-    Kinds: ``pk``; ``standby`` (``{constellation, version, since}``); ``fenced``
+    Kinds: ``pk``; ``init`` (the ``init-store`` marker, see ``store``); ``standby`` (``{constellation, version, since}``); ``fenced``
     (``{constellation, version, charter}``: the successor it signed); ``mirror``
     (key ``"<version>|<sigil>"``, value the mirror log of that sigil); ``checkpoint``
     (key ``"<version>"``, value that version's checkpoint set, SPEC §5.7); ``charter``
@@ -59,7 +63,8 @@ class StandbyStore(WitnessStore):
     """
 
     def load(self) -> dict:
-        state = {"pk": None, "standby": None, "fenced": None, "mirror": {}, "checkpoint": {}, "charters": {}}
+        state = {"pk": None, "standby": None, "fenced": None, "mirror": {}, "checkpoint": {}, "charters": {},
+                 "init": None}
         for kind, key, value in self.db.execute("SELECT kind, key, value FROM log ORDER BY seq"):
             v = json.loads(value)
             if kind == "mirror":
@@ -68,7 +73,7 @@ class StandbyStore(WitnessStore):
                 state["checkpoint"][key] = v
             elif kind == "charter":
                 state["charters"][key] = v
-            elif kind in ("pk", "standby", "fenced"):
+            elif kind in ("pk", "standby", "fenced", "init"):
                 state[kind] = v
         return state
 
@@ -258,8 +263,15 @@ class Standby:
         """MIRROR: store an owner-authorised binding and answer a signed mirror ack.
 
         ``req`` is a SPEND request (``sigil, header, home, lock, salt, unlock``)
-        plus the ``version`` it is for. The ack attests that the binding is in our
-        mirror log, durably, before it leaves.
+        plus the ``version`` it is for, and optionally ``seal``. The ack attests that
+        the binding is in our mirror log, durably, before it leaves.
+
+        A binding we do not hold yet is stored only while its authorisation is live by
+        our clock, or on a seal of exactly this binding by the version we stand by for
+        (the evidence of SPEC §5.1 step 4a). Without this, anyone holding an expired
+        authorisation that no one had seen could push it to us after its owner released
+        the pledge (SPEC §4 rule 3), and a successor would adopt it and seal it. A
+        binding we hold is acknowledged again whatever the time.
         """
         self._active()
         if not isinstance(req, dict):
@@ -281,6 +293,11 @@ class Standby:
                 raise Rejected("generation limit reached for this sigil")
             if self._tids.get((sigil, gen), 0) >= MAX_MIRROR_TIDS:
                 raise Rejected("too many transitions mirrored at this generation")
+            # The clock is read in the same critical section that stores (as every call is,
+            # server.py), so a STATUS answered before never misses a binding stored after.
+            if (int(self.clock()) > auth["unlock"]["expires"]
+                    and not seals_binding(req.get("seal"), self.registry, self.cid, self.version, sigil, gen, tid)):
+                raise Rejected("authorisation expired")
             log = self.mirror.get(sigil, []) + [{"kind": "bind", "gen": gen, "auth": auth}]
             self._persist(("mirror", f"{self.version}|{sigil}", log))  # durable before the ack leaves
             self.mirror[sigil] = log
@@ -319,6 +336,37 @@ class Standby:
         # Releases kept from a handover that we could not verify give way to one that verifies.
         log = [e for e in log if not (e.get("kind") == "release" and e.get("tid") == t)]
         log = log + [{"kind": "release", "gen": entry["gen"], "tid": t, "header": h, "proof": proof}]
+        self._persist(("mirror", f"{self.version}|{sigil}", log))
+        self.mirror[sigil] = log
+        return True
+
+    # ------------------------------------------------------- release by expiry
+
+    def unheld(self, req: dict) -> dict:
+        """Our statement for a release certificate (SPEC §5.8): the authorisation has expired by our clock and
+        our mirror log holds no binding of its transition. See ``Witness.unheld``."""
+        self._active()
+        sigil, gen, tid, expires = release_request(req, self.cid, self.version, self.clock)
+        if (sigil, gen, tid) in self.mirrored:
+            raise Rejected("this member holds the binding")
+        body = release_payload(self.cid, self.version, sigil, gen, tid, expires)
+        return {"witness": self.pk, "sig": self.kp.sign(RELEASE_STANDBY, body)}
+
+    def expire(self, sigil: str, cert: dict) -> bool:
+        """Keep a release certificate of our version in ``sigil``'s mirror log (see ``Witness.expire``)."""
+        self._active()
+        big = _too_big(cert, MAX_CERT_BYTES)
+        if big is not False:
+            raise Rejected("release certificate too large" if big else "invalid release certificate")
+        key = release_cert_key(sigil, cert, self.cid, self.registry) if isinstance(sigil, str) else None
+        if key is None or cert["version"] != self.version:
+            raise Rejected("invalid release certificate")
+        log = self.mirror.get(sigil, [])
+        if covered(log, *key):
+            return True
+        if certs_of(log) >= MAX_RELEASE_CERTS:
+            raise Rejected("too many release certificates for this sigil")
+        log = log + [cert]
         self._persist(("mirror", f"{self.version}|{sigil}", log))
         self.mirror[sigil] = log
         return True
@@ -383,7 +431,8 @@ class Standby:
         try:
             well_formed = (next_charter == charter_body(next_charter["name"], next_charter["version"],
                                                         next_charter["witnesses"], next_charter["prev"],
-                                                        next_charter.get("successor"), next_charter.get("checkpoint"))
+                                                        next_charter.get("successor"), next_charter.get("checkpoint"),
+                                                        next_charter.get("evidence"))
                            and all(isinstance(k, str) for k in next_charter["witnesses"]))
         except (KeyError, TypeError, ValueError, AttributeError):
             well_formed = False
@@ -421,15 +470,40 @@ class Standby:
 
     # ----------------------------------------------------------------- query
 
-    def status(self, sigil) -> dict:
+    def status(self, sigil, gen=None) -> dict:
         """STATUS: the ``[gen, tid]`` of every binding of ``sigil`` in our mirror log.
 
         A holder asks before it concludes an expired pledge bound nothing (SPEC §4 rule 3):
-        a binding we mirrored is inherited by a successor if the home is taken over.
+        a binding we mirrored is inherited by a successor if the home is taken over. With ``gen``
+        the reply also carries ``auths`` (SPEC §5.3): for each binding at ``gen`` (at most
+        MAX_STATUS_AUTHS, among the first MAX_STATUS_SCAN ``bind`` entries of the sigil's log)
+        the entry ``{gen, tid, auth}`` with the owner authorisation from the mirror log.
         """
         if isinstance(sigil, (list, dict)):
             raise TypeError("unhashable sigil")
-        return {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ()))}
+        if gen is not None and not (_is_int(gen) and 0 <= gen < MAX_GEN_VALUE):
+            raise TypeError("gen must be an integer below 2**62")
+        # As ``Witness.status``: before STANDBY we know nothing yet, and "no binding" from us would read as
+        # an answer about the version (SPEC §4 rule 3); the handover may still bring one.
+        if self.cid is None:
+            raise Rejected("not standing by")
+        out = {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ()))}
+        if gen is not None:
+            wanted = [(g, t) for g, t in sorted(self._by_sigil.get(sigil, ())) if g == gen]
+            found: dict = {}
+            scanned = 0
+            for e in self.mirror.get(sigil, ()):
+                if scanned >= MAX_STATUS_SCAN or len(found) >= len(wanted):
+                    break
+                if not isinstance(e, dict) or e.get("kind") != "bind":
+                    continue
+                scanned += 1
+                k = _bind_key(sigil, e)
+                if k in wanted and k not in found:
+                    found[k] = e["auth"]
+            out["auths"] = [{"gen": g, "tid": t, "auth": found[(g, t)]}
+                            for g, t in wanted if (g, t) in found][:MAX_STATUS_AUTHS]
+        return out
 
     def snapshot(self) -> dict:
         """Our mirror log, in FREEZE snapshot format (SPEC §5.4)."""
@@ -438,6 +512,15 @@ class Standby:
     def settled_records(self) -> dict:
         """SETTLED (SPEC §5.7): a standby member only knows its version's checkpoint."""
         return {"settled": [], "checkpointed": [list(e) for e in self.checkpoint]}
+
+    def membership(self) -> tuple[str | None, int | None]:
+        """The charter version we stand by for, ``(cid, version)``; ``(None, None)`` before STANDBY.
+        See ``Witness.membership``."""
+        return self.cid, self.version
+
+    def retired(self) -> bool:
+        """Has this standby member signed a successor (and so fenced)? See ``Witness.retired``."""
+        return self.fenced_for is not None
 
     def info(self) -> dict:
         return {"pk": self.pk, "role": "standby", "constellation": self.cid, "version": self.version,
