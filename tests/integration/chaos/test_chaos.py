@@ -845,12 +845,36 @@ class NonVacuity(ChaosCase):
         run = self.scenario(kinds="mixed", skew="beyond_q")
         if run.skew_so is None:
             self.skipTest("no C compiler for the clock shim")
+        # A wallet from before release certificates (SPEC §5.8): a current one is refused by the lagging
+        # witnesses and keeps the pledge (the next test), so the late binding would never be observed.
+        run.wallets["alice"]._certify = lambda *a: True
         try:
             run.delayed_expiry("alice", "bob", "carol", random.Random(1))
         except (ValueError, SealFailed):
             pass  # the late binding makes the wallet refuse the second payment (or it fails)
         self.check(run, clock_assumption=False)
         self.assertIn("S6-prior-vote-observed-outside-sweep", kinds_of(run.uncertain))
+
+    def test_clock_skew_beyond_bound_holds_back_a_release_certificate(self):
+        """The same skew against a current wallet: a member whose clock has not passed the expiry signs no
+        release statement (SPEC §5.8), so the pledge stays and the late binding spends nothing twice."""
+        run = self.scenario(kinds="mixed", skew="beyond_q")
+        if run.skew_so is None:
+            self.skipTest("no C compiler for the clock shim")
+        alice, held = run.wallets["alice"], {}
+        release = alice.release_expired_pledges
+
+        def watched():
+            held.update(alice.pledged)   # what was pledged when a release was tried
+            return release()
+
+        alice.release_expired_pledges = watched
+        run.delayed_expiry("alice", "bob", "carol", random.Random(1))
+        self.assertTrue(held, "the payment was not held past its expiry")
+        for sigil, pledge in held.items():   # not released: still pledged, or its own transition completed
+            self.assertTrue(alice.pledged.get(sigil) == pledge or pledge[1] in alice.dossier.transitions,
+                            "the pledge was released")
+        self.assertEqual(self.check(run, clock_assumption=False), [])
 
 
 class Findings(ChaosCase):
