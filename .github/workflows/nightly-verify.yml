@@ -98,8 +98,9 @@ jobs:
 
   kani:
     runs-on: ubuntu-latest
-    # Measured on a 4-core machine: the 24 completing harnesses take about 13 minutes once built
-    # (the longest under 4); installing Kani and downloading its bundle and toolchain adds a few.
+    # Measured on a 4-core machine: the 37 completing harnesses take about 25 minutes once built
+    # (the longest under 8, at most about 7 GB of memory); installing Kani and downloading its bundle
+    # and toolchain adds a few.
     # The limit leaves room for a runner twice as slow.
     timeout-minutes: 60
     steps:
@@ -120,8 +121,8 @@ jobs:
             ~/.cargo/git/db
           key: kani-registry-${{ hashFiles('rust/sigil-witness/proofs/Cargo.lock') }}
           restore-keys: kani-registry-
-      # docs/VERIFY_RUST.md section 2. The votes_of_seal and parser harnesses
-      # do not complete in any bounded time (they are recorded there with what was measured) and
+      # docs/VERIFY_RUST.md section 2. The harnesses over votes_of_seal on Json and over the whole
+      # parser do not complete in any bounded time (they are recorded there with what was measured) and
       # are not run here; kani.sh fails on a failed, errored or timed-out harness (20 min each).
       - name: Kani harnesses
         working-directory: rust/sigil-witness/proofs

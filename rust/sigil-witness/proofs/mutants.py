@@ -9,6 +9,10 @@ sigil-witness/src (the original tree is never touched), and runs one test of the
 crate against it: tests/refinement_bfs.rs (reduced alphabet) unless the mutant names another. A mutant is
 "killed" when the run fails, and the first violation message is reported. Exit status 1 if
 any mutant survives.
+
+A test named `kani:HARNESS` is a Kani harness: killed only when Kani reports a failed check (running
+out of memory is not a kill). These need cargo-kani and minutes each, so they run only when named or
+with --kani.
 """
 
 import argparse
@@ -120,8 +124,8 @@ MUTANTS = {
     ),
     "f3-evidence-missing": (
         "witness.rs",
-        "match_evidence(&wanted, binds, MAX_STATUS_SCAN, MAX_STATUS_AUTHS)",
-        "match_evidence(&wanted, binds, 1, MAX_STATUS_AUTHS)",
+        '.filter(|e| e.get("kind").and_then(Json::as_str) == Some("bind"))\n        .filter_map(',
+        '.filter(|e| e.get("kind").and_then(Json::as_str) == Some("bind"))\n        .take(1)\n        .filter_map(',
         "F3: STATUS reads only the first bind of the log, so later bindings lack evidence",
         "wallet_assumptions",
     ),
@@ -147,6 +151,63 @@ MUTANTS = {
         "a seal of another transition lets an expired authorisation bind",
         "late_bind_guard",
     ),
+    # one per new Kani harness group (docs/VERIFY_RUST.md section 2)
+    "seal-entry-overrides": (
+        "proofs.rs",
+        "    if entry.count() != 3\n",
+        "    if entry.count() < 3\n",
+        "a seal entry with extra keys overrides the seal's own fields",
+        "kani:seal_entry_never_overrides_a_seal_field",
+    ),
+    "tally-counts-without-a-valid-vote": (
+        "proofs.rs",
+        "                .any(|v| prepare(v).is_some_and(&verify_one))",
+        "                .all(|v| prepare(v).is_some_and(&verify_one))",
+        "verify_seal counts a member none of whose signatures verify",
+        "kani:verify_seal_counts_exactly_the_validly_signed",
+    ),
+    "before-leaf-not-monotone": (
+        "locks.rs",
+        "        Node::Before(t) => time_before(now, t),",
+        "        Node::Before(t) => !time_after(now, t),",
+        "a `before` lock fails when the clock is ignored",
+        "kani:lock_eval_monotone_induction_step",
+    ),
+    "vote-of-another-sigil-is-evidence": (
+        "witness.rs",
+        "(e.signer_accepted() && e.names_this_sigil_here() && e.vote_verifies())",
+        "(e.signer_accepted() && e.vote_verifies())",
+        "a handover counts a vote for another sigil or constellation",
+        "kani:classify_entry_needs_every_check",
+    ),
+    "status-lists-twice": (
+        "witness.rs",
+        "        if !wanted.contains(&(g, t)) {",
+        "        if true {",
+        "STATUS reports a transition twice",
+        "kani:status_reported_candidate_1_votes_2",
+    ),
+    "hex-digits-base-ten": (
+        "json.rs",
+        "n = n * 16 + d,",
+        "n = n * 10 + d,",
+        "\\uXXXX escapes decode to the wrong character",
+        "kani:hex_quad_is_four_hex_digits",
+    ),
+    "surrogate-shift": (
+        "json.rs",
+        "<< 10) + (lo - 0xdc00)",
+        "<< 9) + (lo - 0xdc00)",
+        "surrogate pairs decode to the wrong character",
+        "kani:surrogate_pair_is_utf16",
+    ),
+    "run-swallows-control-bytes": (
+        "json.rs",
+        " && s[i] >= 0x20 {",
+        " {",
+        "control characters accepted unescaped in strings",
+        "kani:plain_run_end_stops_at_an_ascii_byte",
+    ),
 }
 
 
@@ -165,8 +226,14 @@ def run(name, work, target_dir, no_model=False):
         return name, "NOT-APPLIED", f"pattern found {src.count(old)} times", 0.0
     open(f, "w").write(src.replace(old, new))
     t = time.time()
+    kani = test[0].removeprefix("kani:") if test and test[0].startswith("kani:") else None
+    command = (
+        ["cargo", "kani", "--harness", f"kani_proofs::{kani}", "--exact"]
+        if kani
+        else ["cargo", "test", "--release", "--test", test[0] if test else "refinement_bfs", "--", "--nocapture"]
+    )
     p = subprocess.run(
-        ["cargo", "test", "--release", "--test", test[0] if test else "refinement_bfs", "--", "--nocapture"],
+        command,
         cwd=os.path.join(dst, "sigil-witness", "proofs"),
         env=dict(os.environ, CARGO_TARGET_DIR=target_dir, **({"SIGIL_NO_MODEL": "1"} if no_model else {})),
         capture_output=True, text=True,
@@ -178,6 +245,13 @@ def run(name, work, target_dir, no_model=False):
                                         "UNBOUND:", "bound late on", "assertion"))), "")
     if "error[" in out:
         return name, "BUILD-ERROR", next(l for l in out.splitlines() if "error[" in l), dt
+    if kani:
+        lines = out.splitlines()
+        failed = next((i for i, l in enumerate(lines) if "Status: FAILURE" in l), None)
+        if failed is None:
+            status = "SURVIVED" if "VERIFICATION:- SUCCESSFUL" in out else "NO-VERDICT"
+            return name, status, what, dt
+        return name, "killed", " ".join(l.strip() for l in lines[failed + 1:failed + 3])[:220], dt
     return name, "killed" if p.returncode != 0 else "SURVIVED", msg[:220] or what, dt
 
 
@@ -185,12 +259,14 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--work", default=os.environ.get("TMPDIR", "/tmp") + "/sigil-mutants")
     ap.add_argument("--no-model", action="store_true", help="turn the transcription checks off (SIGIL_NO_MODEL=1)")
+    ap.add_argument("--kani", action="store_true", help="also run the mutants that a Kani harness kills")
     ap.add_argument("names", nargs="*")
     args = ap.parse_args()
     os.makedirs(args.work, exist_ok=True)
     target_dir = os.path.join(args.work, "target")
     survived = 0
-    for name in args.names or list(MUTANTS):
+    default = [n for n, m in MUTANTS.items() if args.kani or not m[-1].startswith("kani:")]
+    for name in args.names or default:
         name, status, msg, dt = run(name, args.work, target_dir, args.no_model)
         survived += status != "killed" and name not in EQUIVALENT
         print(f"{name:32} {status:12} {dt:6.1f}s  {MUTANTS[name][3]}\n{'':32} -> {msg}", flush=True)

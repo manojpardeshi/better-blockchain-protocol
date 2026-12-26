@@ -7,8 +7,9 @@
 #
 # Exit status is 1 if any harness FAILED (except the bug-1 documentation harness) or errored, or
 # if a harness expected to complete timed out or ran out of memory.
-# The `slow` harnesses (votes_of_seal, parser) did not finish in 400-1200 s when last tried
-# (docs/VERIFY_RUST.md section 2; exhaustive tests stand in for them); `parse_unicode_escape_finds_bug_1` documents
+# The `slow` harnesses (votes_of_seal over `Json`, the whole parser) did not finish in 400-1200 s when
+# last tried (docs/VERIFY_RUST.md section 2; exhaustive tests and harnesses on their pure parts stand
+# in for them); `parse_unicode_escape_finds_bug_1` documents
 # bug 1 (fixed), so a run that finishes is now SUCCESSFUL. Logs go to kani-logs/.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -24,7 +25,13 @@ completing=(quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisf
             select_evidence_is_retention_rule_3 select_evidence_is_retention_rule_4
             lone_choice_is_lone_local release_outcome_chooses seal_names_only_the_exact_binding
             status_evidence_is_of_what_it_names_1
-            status_evidence_is_of_what_it_names_2)
+            status_evidence_is_of_what_it_names_2
+            seal_entry_never_overrides_a_seal_field verify_seal_counts_exactly_the_validly_signed
+            lock_eval_monotone_induction_step classify_entry_needs_every_check
+            status_reported_votes_2 status_reported_binding_vote_1
+            status_reported_candidate_1_votes_2 status_reported_candidate_1_binding_vote_1
+            status_reported_candidates_2_vote_1 status_reported_candidates_2_binding
+            hex_quad_is_four_hex_digits surrogate_pair_is_utf16 plain_run_end_stops_at_an_ascii_byte)
 slow=(votes_of_seal_shapes_own_none votes_of_seal_shapes_own_w votes_of_seal_shapes_own_t
       votes_of_seal_shapes_own_wt votes_of_seal_shapes_own_s votes_of_seal_shapes_own_ws
       votes_of_seal_shapes_own_ts votes_of_seal_shapes_own_wts
