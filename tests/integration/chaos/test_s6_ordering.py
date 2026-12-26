@@ -173,8 +173,15 @@ class MutantWalletReleasesAfterAVote(ChaosCase):
     def test_mutation_a_wallet_that_cannot_see_the_votes_releases_and_is_caught(self):
         run, w, sigil = self.pledged_after_a_vote()
         w._status = lambda *a, **k: {"gen": w.pledged[sigil][0], "tid": None, "votes": []}
+        w._certify = lambda *a: True    # nor asks for a release certificate, which the witnesses would refuse
         self.assertTrue(w.unpledge_if_unbound(sigil))
         self.assertIn("S6-release-despite-prior-vote", kinds_of(self.check(run)))
+
+    def test_the_release_certificate_stops_a_wallet_that_cannot_see_the_votes(self):
+        run, w, sigil = self.pledged_after_a_vote()
+        w._status = lambda *a, **k: {"gen": w.pledged[sigil][0], "tid": None, "votes": []}
+        self.assertFalse(w.unpledge_if_unbound(sigil))    # no member that holds the binding says it does not
+        self.assertIn(sigil, w.pledged)
 
     def test_control_the_honest_wallet_keeps_the_pledge_and_nothing_is_reported(self):
         run, w, sigil = self.pledged_after_a_vote()
