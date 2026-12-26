@@ -474,7 +474,7 @@ python3 -m tests.redteam.runner                                                 
 cd rust/sigil-witness
 cargo run --release --manifest-path proofs/Cargo.toml --bin gen_seeds -- fuzz/corpus
 fuzz/run.sh 120                                                                   # nightly toolchain, cargo-fuzz; eight targets, as nightly-verify.yml
-cd proofs && ./kani.sh --completing                                               # the 13 harnesses nightly-verify.yml runs
+cd proofs && ./kani.sh --completing                                               # the completing harnesses, as nightly-verify.yml runs
 SIGIL_BFS_NO_LATER=1 cargo test --release --test refinement_bfs                   # exhaustive search, the variant CI runs (the nightly job drops the variable)
 ```
 

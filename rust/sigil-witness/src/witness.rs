@@ -2251,87 +2251,25 @@ pub(crate) fn classify_evidence(
     let mut votes = Vec::new();
     let mut findings: Vec<Finding<String>> = Vec::with_capacity(log.len());
     for e in log.iter() {
-        let mut found = Finding::Junk;
-        match e.get("kind").and_then(Json::as_str) {
-            Some("vote") => {
-                let Some(v) = e.get("vote") else {
-                    findings.push(found);
-                    continue;
-                };
-                let is = |k: &str, want: &str| v.get(k).and_then(Json::as_str) == Some(want);
-                // A vote counts only if signed by a member of the version it names (or, for
-                // ADOPT, by our own key): anyone can mint keys and sign votes with them.
-                let signer_ok = match voter {
-                    Some(pk) => is("witness", pk),
-                    None => match (
-                        v.get("version").and_then(Json::as_int),
-                        v.get("witness").and_then(Json::as_str),
-                    ) {
-                        (Some(ver), Some(w)) => {
-                            registry.charter(cid, ver).is_some_and(|c| c.is_member(w))
-                        }
-                        _ => false,
-                    },
-                };
-                if signer_ok
-                    && is("sigil", sigil)
-                    && is("constellation", cid)
-                    && vote_key(v).is_some()
-                    && verify_vote(v)
-                {
-                    votes.push(v.clone());
-                    let signer = v.get("witness").and_then(Json::as_str).unwrap_or("");
-                    found = Finding::Vote {
-                        member: members.contains(signer),
-                    };
-                }
-            }
-            Some("bind") => {
-                let auth = e
-                    .get("auth")
+        let entry = CheckedEntry {
+            e,
+            sigil,
+            sigil_j: &sigil_j,
+            cid,
+            registry,
+            batch,
+            voter,
+            members,
+        };
+        let found = classify_entry(&entry, voter.is_none());
+        match found {
+            Finding::Vote { .. } => votes.push(e.get("vote").expect("a vote").clone()),
+            Finding::Bind(..) => headers.push(
+                e.get("auth")
+                    .and_then(|a| a.get("header"))
                     .cloned()
-                    .unwrap_or(Json::Obj(Default::default()));
-                // A non-object unlock (`Err`) is never bound by an honest witness.
-                if let Ok(Some(b)) = authorises(&sigil_j, &auth, None, batch) {
-                    headers.push(auth.get("header").cloned().unwrap_or(Json::Null));
-                    found = Finding::Bind(b.0, b.1);
-                }
-            }
-            Some("seal") => {
-                let Some(sl) = e.get("seal") else {
-                    findings.push(found);
-                    continue;
-                };
-                if sl.get("sigil").and_then(Json::as_str) == Some(sigil)
-                    && sl.get("constellation").and_then(Json::as_str) == Some(cid)
-                    && verify_seal(sl, registry, &HashSet::new(), batch)
-                {
-                    if let (Some(g), Some(t)) = (
-                        sl.get("gen").and_then(Json::as_int),
-                        sl.get("tid").and_then(Json::as_str),
-                    ) {
-                        found = Finding::Seal(g, t.to_string());
-                    }
-                }
-            }
-            Some("release") => {
-                let null = Json::Null;
-                let h = e.get("header").unwrap_or(&null);
-                let Some(t) = e.get("tid").and_then(Json::as_str) else {
-                    findings.push(found);
-                    continue;
-                };
-                let proof = e.get("proof").unwrap_or(&null);
-                if transition_id(h) == t && proves_dead(h, t, proof, registry, batch) {
-                    found = Finding::Release(t.to_string());
-                } else if voter.is_none()
-                    && transition_id(h) == t
-                    && unverifiable_death(h, t, proof, registry)
-                    && proof.canonical().len() <= MAX_PROOF_BYTES
-                {
-                    found = Finding::Unverifiable(t.to_string());
-                }
-            }
+                    .unwrap_or(Json::Null),
+            ),
             _ => {}
         }
         findings.push(found);
@@ -2366,6 +2304,199 @@ pub(crate) fn classify_evidence(
         votes,
         log: out_log,
         kept,
+    }
+}
+
+/// The kind a log entry says it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Vote,
+    Bind,
+    Seal,
+    Release,
+    Other,
+}
+
+/// The checks [`classify_entry`] can ask of one log entry. Each is run only when asked, so a
+/// signature is verified only for an entry that needs it. [`CheckedEntry`] is the shipped one; the
+/// Kani harness answers with free booleans.
+pub trait EntryChecks<T> {
+    fn kind(&self) -> EntryKind;
+    /// Vote: the signer is the `voter`, or a member of the version the vote names.
+    fn signer_accepted(&self) -> bool;
+    /// Vote or seal: it is for this sigil and constellation.
+    fn names_this_sigil_here(&self) -> bool;
+    /// Vote: it has a generation and tid, and its signature is valid.
+    fn vote_verifies(&self) -> bool;
+    /// Vote: the signer is in the version handed over.
+    fn signer_is_member(&self) -> bool;
+    /// Bind: what its authorisation binds, if it passes §5.1 step 3 with no clock.
+    fn authorised_bind(&self) -> Option<(i128, T)>;
+    /// Seal: a quorum signed it.
+    fn seal_verifies(&self) -> bool;
+    /// Seal: its `(gen, tid)`, if readable.
+    fn seal_transition(&self) -> Option<(i128, T)>;
+    /// Release: the tid it names.
+    fn release_tid(&self) -> Option<T>;
+    /// Release: its header is that transaction.
+    fn header_is_release_tid(&self) -> bool;
+    /// Release: its death proof verifies.
+    fn death_proven(&self) -> bool;
+    /// Release: its death proof passes every charter-free check but names an unknown charter
+    /// version, and is within `MAX_PROOF_BYTES`.
+    fn death_unverifiable(&self) -> bool;
+}
+
+/// The first pass of [`classify_evidence`] on one entry: what its checks establish. `standby`
+/// (no `voter`) also records a release this member cannot check.
+pub fn classify_entry<T>(e: &impl EntryChecks<T>, standby: bool) -> Finding<T> {
+    let found = match e.kind() {
+        EntryKind::Vote => (e.signer_accepted() && e.names_this_sigil_here() && e.vote_verifies())
+            .then(|| Finding::Vote {
+                member: e.signer_is_member(),
+            }),
+        EntryKind::Bind => e.authorised_bind().map(|(g, t)| Finding::Bind(g, t)),
+        EntryKind::Seal if e.names_this_sigil_here() && e.seal_verifies() => {
+            e.seal_transition().map(|(g, t)| Finding::Seal(g, t))
+        }
+        EntryKind::Release => e.release_tid().and_then(|t| {
+            if e.header_is_release_tid() && e.death_proven() {
+                Some(Finding::Release(t))
+            } else if standby && e.header_is_release_tid() && e.death_unverifiable() {
+                Some(Finding::Unverifiable(t))
+            } else {
+                None
+            }
+        }),
+        _ => None,
+    };
+    found.unwrap_or(Finding::Junk)
+}
+
+/// One entry of a handover log and what [`classify_evidence`] checks it against.
+struct CheckedEntry<'a> {
+    e: &'a Json,
+    sigil: &'a str,
+    sigil_j: &'a Json,
+    cid: &'a str,
+    registry: &'a Registry,
+    batch: bool,
+    voter: Option<&'a str>,
+    members: &'a HashSet<String>,
+}
+
+impl CheckedEntry<'_> {
+    /// The vote or seal the entry carries.
+    fn body(&self) -> Option<&Json> {
+        match self.kind() {
+            EntryKind::Vote => self.e.get("vote"),
+            EntryKind::Seal => self.e.get("seal"),
+            _ => None,
+        }
+    }
+
+    fn header(&self) -> &Json {
+        self.e.get("header").unwrap_or(&Json::Null)
+    }
+
+    fn proof(&self) -> &Json {
+        self.e.get("proof").unwrap_or(&Json::Null)
+    }
+}
+
+impl EntryChecks<String> for CheckedEntry<'_> {
+    fn kind(&self) -> EntryKind {
+        match self.e.get("kind").and_then(Json::as_str) {
+            Some("vote") => EntryKind::Vote,
+            Some("bind") => EntryKind::Bind,
+            Some("seal") => EntryKind::Seal,
+            Some("release") => EntryKind::Release,
+            _ => EntryKind::Other,
+        }
+    }
+
+    // A vote counts only if signed by a member of the version it names (or, for ADOPT, by our
+    // own key): anyone can mint keys and sign votes with them.
+    fn signer_accepted(&self) -> bool {
+        let Some(v) = self.body() else { return false };
+        match self.voter {
+            Some(pk) => v.get("witness").and_then(Json::as_str) == Some(pk),
+            None => match (
+                v.get("version").and_then(Json::as_int),
+                v.get("witness").and_then(Json::as_str),
+            ) {
+                (Some(ver), Some(w)) => self
+                    .registry
+                    .charter(self.cid, ver)
+                    .is_some_and(|c| c.is_member(w)),
+                _ => false,
+            },
+        }
+    }
+
+    fn names_this_sigil_here(&self) -> bool {
+        self.body().is_some_and(|v| {
+            v.get("sigil").and_then(Json::as_str) == Some(self.sigil)
+                && v.get("constellation").and_then(Json::as_str) == Some(self.cid)
+        })
+    }
+
+    fn vote_verifies(&self) -> bool {
+        self.body()
+            .is_some_and(|v| vote_key(v).is_some() && verify_vote(v))
+    }
+
+    fn signer_is_member(&self) -> bool {
+        let signer = self.body().and_then(|v| v.get("witness"));
+        self.members
+            .contains(signer.and_then(Json::as_str).unwrap_or(""))
+    }
+
+    fn authorised_bind(&self) -> Option<(i128, String)> {
+        let auth = self
+            .e
+            .get("auth")
+            .cloned()
+            .unwrap_or(Json::Obj(Default::default()));
+        // A non-object unlock (`Err`) is never bound by an honest witness.
+        match authorises(self.sigil_j, &auth, None, self.batch) {
+            Ok(Some(b)) => Some((b.0, b.1)),
+            _ => None,
+        }
+    }
+
+    fn seal_verifies(&self) -> bool {
+        self.body()
+            .is_some_and(|sl| verify_seal(sl, self.registry, &HashSet::new(), self.batch))
+    }
+
+    fn seal_transition(&self) -> Option<(i128, String)> {
+        let sl = self.body()?;
+        Some((
+            sl.get("gen")?.as_int()?,
+            sl.get("tid")?.as_str()?.to_string(),
+        ))
+    }
+
+    fn release_tid(&self) -> Option<String> {
+        self.e.get("tid").and_then(Json::as_str).map(str::to_string)
+    }
+
+    fn header_is_release_tid(&self) -> bool {
+        self.e.get("tid").and_then(Json::as_str) == Some(transition_id(self.header()).as_str())
+    }
+
+    fn death_proven(&self) -> bool {
+        self.release_tid().is_some_and(|t| {
+            proves_dead(self.header(), &t, self.proof(), self.registry, self.batch)
+        })
+    }
+
+    fn death_unverifiable(&self) -> bool {
+        self.release_tid().is_some_and(|t| {
+            unverifiable_death(self.header(), &t, self.proof(), self.registry)
+                && self.proof().canonical().len() <= MAX_PROOF_BYTES
+        })
     }
 }
 
