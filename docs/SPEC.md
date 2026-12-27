@@ -16,7 +16,7 @@ There are no other roles. Witnesses never communicate with each other: a standby
 
 ## 2. Conventions
 
-* **Values** are JSON-native: objects, arrays, strings, integers, booleans, null. Byte strings are lowercase hex.
+* **Values** are JSON-native: objects, arrays, strings, integers, booleans, null. Byte strings are lowercase hex. A vote's `version`, `gen` and `time` are integers and its names strings. On the wire each value has one spelling, and any other is refused (WIRE.md "Canonical forms").
 * **Canonical encoding** `enc(x)`: JSON, keys sorted, separators `,` and `:`, ASCII only, no NaN.
 * **Hash** `H(tag, x)` = BLAKE2b-256(`"sigil/v0/" ‖ tag ‖ 0x00 ‖ enc(x)`), hex. Tags in use: `sigil`, `parcel`, `body`, `transition`, `charter`, `constellation`, `checkpoint`.
 * **Signature** `Sig(sk, tag, x)` = Ed25519 over `"sigil/v0/sig/" ‖ tag ‖ 0x00 ‖ enc(x)`. Tags in use: `unlock`, `vote`, `charter`, `mirror`, `heartbeat`.
@@ -73,7 +73,7 @@ vote = {constellation, version, witness: pk, sigil, gen, tid, time, sig}
        sig = Sig(witness_sk, "vote", vote without sig)
 seal = {constellation, version, sigil, gen, tid, votes: [{witness, time, sig}]}
 ```
-A seal is **valid** for a registry *R* and convicted set *X* if, for charter `R[constellation][version]`, at least `q` distinct members not in *X* have valid votes. Each vote is rebuilt from the seal's own `constellation, version, sigil, gen, tid` plus the entry's `witness, time, sig`. Any other key in an entry is ignored and can never override a seal field.
+A seal is **valid** for a registry *R* and convicted set *X* if, for charter `R[constellation][version]`, at least `q` distinct members not in *X* have valid votes. Each vote is rebuilt from the seal's own `constellation, version, sigil, gen, tid` plus the entry's `witness, time, sig`. An entry holds exactly `witness, time, sig`: a seal with any other entry is not valid.
 
 ### 3.7 Charter
 ```

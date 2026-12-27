@@ -48,6 +48,31 @@ Big integers (RSA stamp values) are lowercase hex strings. Request bodies are ca
 
 **Portable JSON.** Both daemons refuse (`bad_request`) a request body that is not *portable*: every integer in [−2¹²⁷, 2¹²⁷), no `NaN`/`Infinity` and no float out of range, no string or key holding a lone UTF-16 surrogate, and no value nested more than 256 levels under the body (the admin calls: 272). The Rust parser cannot represent anything else, so the reference refuses it too: a witness of either kind never binds, releases or stores what one of the other kind could not read back from a handover. A FREEZE or SUCCEED snapshot from a Byzantine predecessor may still hold such values; the reference client (`RemoteWitness.freeze`, `RemoteStandby.succeed`) drops every entry that would not be portable inside an `/v0/adopt` or `/v0/standby` body (`portable_snapshot`) before relaying it. Such an entry can never verify, and relaying it would make every adopter refuse the whole handover.
 
+### Canonical forms
+
+Each value on the wire has **one spelling**, and both witnesses refuse every other one, so that no request is accepted by one kind of witness and refused by the other, and no key or id goes by two names. Nothing is normalised: a value in another spelling is refused, or counts as the evidence it fails to be.
+
+| Value | Canonical form |
+|---|---|
+| key, hash, id (`pk`, `sigil`, `tid`, `cid`, `h`, `prev`, `checkpoint`) | 64 lowercase hex characters |
+| signature (`sig`, every value of `sigs` and `standby`) | 128 lowercase hex characters |
+| hash-lock preimage | lowercase hex, an even number of characters (empty: no bytes) |
+| stamp `sig`, `blinded`, the blind signature, `n`, `e` | a lowercase hex number without leading zeros (`format(x, "x")`) |
+| stamp `serial`, heartbeat `challenge` | a string (a challenge: 1 to 128 code points) |
+| `gen`, `version`, `time`, `expires`, a time lock's `t`, `k`, `dead_man` | a JSON integer: not `1.0`, `1e3`, `"1"` or `true` |
+| a header input | `[string, integer in [0, 2⁶²)]`, for every input of the header |
+| a seal's vote entry | an object with exactly `witness`, `time`, `sig` |
+| `Content-Length` | ASCII digits |
+
+"Lowercase hex" is `0-9a-f` only: no upper case, no blanks anywhere, no `0x`, sign or underscore. No wire value is base64.
+
+* A key or signature spelled otherwise does not verify. A sigil spelled otherwise is not the sigil of its parcel, so SPEND, MIRROR, UNHELD and SETTLE refuse it. STATUS takes any string as `sigil` and reports nothing bound under one that no parcel can have.
+* A vote counts only if its `version`, `gen` and `time` are integers and its `constellation`, `witness`, `sigil` and `tid` strings, whatever was signed.
+* A release certificate (SPEC §5.8) must name a canonical `sigil` and `tid`.
+* A request body is UTF-8 without a byte order mark. A value overwritten by a repeated key (the last one wins) must still be portable JSON.
+
+The reference has one decoder for each form in `sigil/encoding.py` (`decode_hex`, `parse_hex_int`, `is_int`, `load_wire_json`); the Rust witness's are `crypto::decode_hex` and `stamps::parse_hex`. Files an operator writes (keys, stamp key) are not wire input.
+
 ## Rotation
 
 FREEZE is irreversible, so `/v0/freeze` and `/v0/adopt` are operator calls. They need `Authorization: Bearer <token>`, where the witness reads the token from `--admin-token FILE`. A witness started without one refuses them (`rejected`), and so does a request with a wrong token.

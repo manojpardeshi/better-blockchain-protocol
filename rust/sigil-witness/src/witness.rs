@@ -159,6 +159,11 @@ impl Record {
     }
 }
 
+/// A header input's generation: an integer in `[0, 2**62)`.
+fn input_gen(g: &Json) -> Option<i128> {
+    g.as_int().filter(|g| (0..(1i128 << 62)).contains(g))
+}
+
 /// `holder_signed`: `(gen, tid, expires)` of a release request (SPEC §5.8): shaped as an authorisation
 /// of `sigil`, and signed by at least one key its lock names (or satisfying the lock).
 fn holder_signed(sigil: &str, auth: &Json, batch: bool) -> Option<(i128, String, i128)> {
@@ -174,6 +179,7 @@ fn holder_signed(sigil: &str, auth: &Json, batch: bool) -> Option<(i128, String,
     for inp in inputs {
         let [s, g] = <&[Json; 2]>::try_from(inp.as_arr()?.as_slice()).ok()?;
         let s = s.as_str()?;
+        input_gen(g)?; // every input, as `witness.header_inputs`
         if s == sigil {
             gens.push(g);
         }
@@ -292,6 +298,9 @@ pub fn authorises(
             return Ok(None);
         };
         let Some(s) = s.as_str() else { return Ok(None) };
+        if input_gen(g).is_none() {
+            return Ok(None); // every input, as `witness.header_inputs`
+        }
         if s == sigil {
             gens.push(g);
         }
@@ -303,9 +312,8 @@ pub fn authorises(
     if gens.len() != 1 || sigils.len() != n {
         return Ok(None);
     }
-    let gen = match gens[0] {
-        Json::Int(g) if *g >= 0 && *g < (1i128 << 62) => *g,
-        _ => return Ok(None),
+    let Some(gen) = input_gen(gens[0]) else {
+        return Ok(None);
     };
     let unlock = get("unlock");
     if unlock.as_obj().is_none() {

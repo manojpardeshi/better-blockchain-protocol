@@ -24,6 +24,7 @@ of a fork is seen first; see docs/WIRE.md "Gossip" for the threat notes.
 
 from .charter import Registry, authority, verify_chain
 from .crypto import verify
+from .encoding import canonical
 from .model import vote_payload
 from .proofs import verify_equivocation, verify_vote
 from .witness import Rejected
@@ -55,7 +56,7 @@ def verify_fork(f: dict) -> bool:
     try:
         cid, prefix, a, b = f["constellation"], f["prefix"], f["a"], f["b"]
         return (isinstance(prefix, list) and len(prefix) >= 1 and len(prefix) < MAX_CHAIN
-                and a["body"] != b["body"]
+                and canonical(a["body"]) != canonical(b["body"])
                 and verify_chain(cid, prefix + [a]) and verify_chain(cid, prefix + [b]))
     except _MALFORMED:
         return False
@@ -129,7 +130,7 @@ class GossipStore:
             if not known and len(self.registry.ids()) >= self.max_constellations:
                 return False
             for i in range(min(len(known), len(chain))):
-                if chain[i]["body"] != known[i]["body"]:
+                if canonical(chain[i]["body"]) != canonical(known[i]["body"]):   # ``==``: 1 == 1.0 == True
                     self._note_fork(cid, known, chain, i)
                     return False
             if len(chain) <= len(known):

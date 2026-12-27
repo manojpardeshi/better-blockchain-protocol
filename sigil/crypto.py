@@ -9,7 +9,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PublicKey,
 )
 
-from .encoding import DOMAIN, canonical
+from .encoding import DOMAIN, canonical, decode_hex
 
 
 def signing_message(tag: str, obj) -> bytes:
@@ -44,8 +44,8 @@ class KeyPair:
 
 def verify(pk: str, tag: str, obj, sig: str) -> bool:
     try:
-        Ed25519PublicKey.from_public_bytes(bytes.fromhex(pk)).verify(
-            bytes.fromhex(sig), signing_message(tag, obj)
+        Ed25519PublicKey.from_public_bytes(decode_hex(pk, 32)).verify(
+            decode_hex(sig, 64), signing_message(tag, obj)
         )
         return True
     except (InvalidSignature, ValueError, TypeError, RecursionError):

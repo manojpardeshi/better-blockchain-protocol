@@ -88,6 +88,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from .charter import Registry, charter_body, constellation_id, successor_clause
 from .crypto import KeyPair
 from .durability import fsync_fd, fsync_parent
+from .encoding import decode_hex
 from .ratelimit import DEFAULT_BURST, DEFAULT_RATE
 from .server import StandbyServer, WitnessServer, _desk_advert, require_secure_exposure
 from .stamps import StampMint
@@ -175,7 +176,7 @@ def load_key(path: str) -> KeyPair:
 def read_pk(arg: str) -> str:
     """A public key given as hex, a ``.pub`` file or a key file."""
     if not os.path.exists(arg):
-        bytes.fromhex(arg)
+        decode_hex(arg.lower(), 32)
         return arg.lower()
     with open(arg) as f:
         text = f.read().strip()

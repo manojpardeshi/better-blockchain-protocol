@@ -8,10 +8,9 @@
 //! first use and kept across restarts, so stamps sold before a restart stay valid. Redeemed
 //! serials are part of the witness store (kind `stamp`).
 //!
-//! Hex parsing is stricter than Python's `int(x, 16)`: only `[0-9a-fA-F]+` is accepted (no sign,
-//! `0x` prefix, underscores or whitespace). A stamp or blinded value written by the reference
-//! (`format(x, "x")`) is always accepted; anything else is refused, which only makes the
-//! witness refuse to sell or to vote.
+//! On the wire a stamp or blinded value has one spelling, `format(x, "x")`: lowercase hex with
+//! no sign, prefix, blanks or leading zeros (docs/WIRE.md "Canonical forms"), as in the
+//! reference. The key file, which is not a wire input, may also use upper case.
 
 use num_bigint_dig::{BigUint, ModInverse, RandPrime};
 use num_integer::Integer;
@@ -35,8 +34,19 @@ impl std::fmt::Debug for StampKey {
     }
 }
 
-/// `int(s, 16)` restricted to plain hex digits.
+/// A number on the wire: lowercase hex digits without leading zeros (`sigil.encoding.parse_hex_int`).
 pub fn parse_hex(s: &str) -> Option<BigUint> {
+    let canonical = !s.is_empty()
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && (s == "0" || !s.starts_with('0'));
+    if !canonical {
+        return None;
+    }
+    BigUint::parse_bytes(s.as_bytes(), 16)
+}
+
+/// A number of the key file: hex digits of either case.
+fn parse_key_hex(s: &str) -> Option<BigUint> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -116,7 +126,7 @@ impl StampKey {
         let num = |k: &str| {
             v.get(k)
                 .and_then(Json::as_str)
-                .and_then(parse_hex)
+                .and_then(parse_key_hex)
                 .ok_or_else(|| format!("stamp key: bad {k}"))
         };
         StampKey::from_numbers(num("n")?, num("e")?, num("d")?)
@@ -198,6 +208,20 @@ pub fn load_mint_checked(path: &str, bits: usize, create: bool) -> Result<StampK
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_numbers_have_one_spelling() {
+        for good in ["0", "1", "f", "10", "abcdef0123456789"] {
+            assert_eq!(to_hex(&parse_hex(good).unwrap()), good);
+        }
+        for bad in [
+            "", "00", "01", "A", "aB", "0x1", "+1", "-1", " 1", "1 ", "1_0", "g", "\u{661}",
+        ] {
+            assert!(parse_hex(bad).is_none(), "{bad:?}");
+        }
+        // The key file is not a wire input: either case, as the reference reads it.
+        assert_eq!(parse_key_hex("0AB"), parse_hex("ab"));
+    }
 
     #[test]
     fn blind_sign_unblind_verify() {

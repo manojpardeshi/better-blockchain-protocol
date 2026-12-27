@@ -6,6 +6,17 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Security
+- **The Python and Rust witnesses accept and refuse the same spellings** (WIRE.md "Canonical forms"; wire-visible).
+  They differed, so one request could split a quorum of mixed daemons: the reference accepted blanks inside hex
+  (signatures, keys, preimages), release proofs and votes whose generation or version was `1.0` or `false`,
+  `adopt` retried with such a version, header inputs that were not `[string, integer]`, charter chains with such a
+  version, request bodies in UTF-16/32 or with a byte order mark, an unportable value hidden by a repeated key, and
+  `Content-Length: +5`. Both now also refuse what both took before: upper-case hex (a key spelled two ways could
+  count twice in a `multi` lock or toward a charter quorum), stamp numbers with leading zeros, votes without an
+  integer `time`, header generations outside `[0, 2**62)`, and release certificates whose `sigil` or `tid` is not
+  64 lowercase hex characters; the reference now refuses seal entries with extra keys, as the Rust witness did.
+  The reference wallet, desk and daemons only ever send the canonical forms, so no upgrade order is needed. A value
+  someone locked to an upper-case or blank-padded key or preimage hash cannot be spent.
 - **A faulty member can no longer revive a released payment in a later version** (SPEC §5.8; Python and Rust). It could put the expired
   authorisation back into its FREEZE snapshot or mirror log; the next version then held, and a replay completed, a payment the holder had been told
   failed. A release now leaves a certificate, signed by every member of the home and of its successor committee, at all of them; handovers carry it and

@@ -117,20 +117,30 @@ class Record:
                       self.abstain, list(self.candidates), self.settled)
 
 
+def header_inputs(header) -> list | None:
+    """The ``(sigil, generation)`` pairs of a header, or None unless every input is a list of a string
+    and an integer in ``[0, 2**62)``: the same in both witnesses (WIRE.md "Canonical forms")."""
+    inputs = header["inputs"]
+    if not isinstance(inputs, list) or not all(
+            isinstance(i, list) and len(i) == 2 and isinstance(i[0], str) and _is_int(i[1])
+            and 0 <= i[1] < MAX_GEN_VALUE for i in inputs):
+        return None
+    return [(s, g) for s, g in inputs]
+
+
 def authorises(sigil: str, auth: dict) -> tuple[int, str] | None:
     """Validate an owner authorisation; return the (gen, tid) it binds, or None."""
     try:
         h = auth["header"]
         if sigil_of(auth) != sigil:
             return None
-        gens = [g for s, g in h["inputs"] if s == sigil]
-        sigils = [s for s, _ in h["inputs"]]
-        if len(gens) != 1 or len(set(sigils)) != len(sigils):
+        inputs = header_inputs(h)
+        if inputs is None:
+            return None
+        gens = [g for s, g in inputs if s == sigil]
+        if len(gens) != 1 or len({s for s, _ in inputs}) != len(inputs):
             return None
         gen = gens[0]
-        # Below 2**62, as in the Rust witness: both must accept exactly the same evidence.
-        if not isinstance(gen, int) or isinstance(gen, bool) or not 0 <= gen < MAX_GEN_VALUE:
-            return None
         exp = auth["unlock"].get("expires")
         if not isinstance(exp, int) or isinstance(exp, bool):
             return None
@@ -150,12 +160,14 @@ def holder_signed(sigil: str, auth: dict) -> tuple[int, str, int] | None:
         h, unlock = auth["header"], auth["unlock"]
         if sigil_of(auth) != sigil:
             return None
-        gens = [g for s, g in h["inputs"] if s == sigil]
-        sigils = [s for s, _ in h["inputs"]]
-        if len(gens) != 1 or len(set(sigils)) != len(sigils):
+        inputs = header_inputs(h)
+        if inputs is None:
+            return None
+        gens = [g for s, g in inputs if s == sigil]
+        if len(gens) != 1 or len({s for s, _ in inputs}) != len(inputs):
             return None
         gen, exp = gens[0], unlock.get("expires")
-        if not (_is_int(gen) and 0 <= gen < MAX_GEN_VALUE and _is_int(exp) and 0 <= exp < MAX_GEN_VALUE):
+        if not (_is_int(exp) and 0 <= exp < MAX_GEN_VALUE):
             return None
         tid = transition_id(h)
         if not evaluate(auth["lock"], unlock, sigil, tid, None):
@@ -271,7 +283,7 @@ def bounded_auth(sigil: str, auth: dict) -> dict:
         for h in sorted(atoms["hashes"]):
             try:
                 if isinstance(preimages.get(h), str) and hash_preimage(preimages[h]) == h:
-                    out_pre[h] = bytes.fromhex(preimages[h]).hex()   # fromhex skips blanks
+                    out_pre[h] = preimages[h]
             except ValueError:
                 pass
         proofs = []

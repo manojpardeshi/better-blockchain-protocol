@@ -35,11 +35,14 @@ pub fn constellation_id(genesis_body: &Json) -> String {
 
 /// `charter._is_hash`: a 64-character lowercase hex string.
 pub fn is_hash(v: &Json) -> bool {
-    v.as_str().is_some_and(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    v.as_str().is_some_and(is_hash_str)
+}
+
+/// `encoding.is_hash`: a 32-byte value as 64 lowercase hex characters.
+pub fn is_hash_str(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// `charter.valid_checkpoint_set` (SPEC §3.7, §5.7): a list of `[sigil, gen, tid]` (strings and a

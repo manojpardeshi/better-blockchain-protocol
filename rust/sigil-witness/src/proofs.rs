@@ -17,6 +17,15 @@ use crate::model::{release_payload, sigil_of, vote_payload};
 /// A vote's signature check, if the vote is complete and its key and signature decode.
 fn vote_check(v: &Json, charter: Option<&Charter>) -> Option<SigCheck> {
     let payload = vote_payload(v)?;
+    // A signature over `1.0` or `true` verifies, but it is not the generation 1: numbers are
+    // integers and names are strings (docs/WIRE.md "Canonical forms").
+    let int = |k| v.get(k).and_then(Json::as_int).is_some();
+    let text = |k| v.get(k).and_then(Json::as_str).is_some();
+    if !(["version", "gen", "time"].into_iter().all(int)
+        && ["constellation", "sigil", "tid"].into_iter().all(text))
+    {
+        return None;
+    }
     let pk_str = v.get("witness")?.as_str()?;
     let pk = match charter.and_then(|c| c.keys.get(pk_str)) {
         Some(k) => *k,
@@ -451,11 +460,12 @@ pub fn release_cert_key(
         Some(Json::Int(v)) if (0..(1i128 << 62)).contains(v) => Some(*v),
         _ => None,
     };
-    if entry.get("kind").and_then(Json::as_str) != Some("expired") {
+    let hash = |s: &str| crate::charter::is_hash_str(s);
+    if entry.get("kind").and_then(Json::as_str) != Some("expired") || !hash(sigil) {
         return None;
     }
     let (version, gen, expires) = (int("version")?, int("gen")?, int("expires")?);
-    let tid = entry.get("tid")?.as_str()?;
+    let tid = entry.get("tid")?.as_str().filter(|t| hash(t))?;
     let sigs = entry.get("sigs")?.as_obj()?;
     let standby = entry.get("standby")?.as_obj()?;
     let charter = registry.charter(cid, version)?;
@@ -626,7 +636,11 @@ pub fn parse_settlement(cert: &Json) -> Option<(String, Vec<SettledInput>)> {
         let (s, g) = (s.as_str()?, g.as_int()?);
         let p = e.get("parcel")?;
         let seal = e.get("seal")?;
-        if seen.contains(s) || g < 0 || p.as_obj().is_none() || seal.as_obj().is_none() {
+        if seen.contains(s)
+            || !(0..(1i128 << 62)).contains(&g)
+            || p.as_obj().is_none()
+            || seal.as_obj().is_none()
+        {
             return None;
         }
         let home = p.get("home")?;

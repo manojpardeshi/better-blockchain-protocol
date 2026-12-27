@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from . import locks
 from .charter import Registry, faults, quorum
 from .crypto import KeyPair, verify
+from .encoding import is_hash as _is_pk
 from .validate import Dossier, InvalidDossier
 
 MAX_MANIFEST_BYTES = 4 << 20   # a bonds document larger than this is refused (BONDS.md 3.2)
@@ -29,16 +30,6 @@ class BondError(ValueError):
 
 def _is_int(x) -> bool:
     return isinstance(x, int) and not isinstance(x, bool)
-
-
-def _is_pk(x) -> bool:
-    if not (isinstance(x, str) and len(x) == 64):
-        return False
-    try:
-        bytes.fromhex(x)
-    except ValueError:
-        return False
-    return x == x.lower()
 
 
 # ------------------------------------------------------------- the lock
