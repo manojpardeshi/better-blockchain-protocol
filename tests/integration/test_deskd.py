@@ -48,6 +48,12 @@ class DeskdTests(DeskCase):
                 self.addCleanup(desk.store.close)
                 self.assertIs(desk.require_refund_key, expected)
 
+    def test_deskd_refuses_plain_http_off_loopback(self):
+        """A plain-http desk is for loopback, or behind TLS termination said out loud (PAID_STAMPS 15.7)."""
+        p = self.run_deskd(*self.command(port="0"), "--host", "0.0.0.0")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("refusing to serve plain HTTP", p.stderr)
+
     def test_a_second_desk_on_the_same_wallet_is_refused(self):
         """W6"""
         p = self.run_deskd(*self.command(port="0"))
