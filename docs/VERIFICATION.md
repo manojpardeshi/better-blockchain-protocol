@@ -1707,6 +1707,17 @@ of the harness can produce it (it compares the order of events, not their timing
 
 ---
 
+### 4h. Bounded handover evidence (SPEC §5.3, §5.4; tests, not proofs)
+
+Padding in the unsigned parts of a handed-over authorisation pushed an honest member's STATUS reply past the 256 KiB a
+client reads; a wallet that had lost its pledge then signed a second transition over the live one (shown on Python,
+Rust and mixed daemons before the fix, `tests/integration/test_status_bounds.py`, which also compares the entry both
+implementations keep byte for byte). ADOPT and STANDBY now store one entry per meaning in bounded form.
+`tests/test_evidence_bounds.py` covers the minimal form, the reduction per kind, records stored by an earlier build,
+and pins the two limits that remain (SPEC §4 rule 3b (c), (e)). Golden vectors: a padded handover to ADOPT and STANDBY,
+and the minimal form of a multi-signature, hash and equivocation lock. Not covered: the Kani proofs and the TLA+ models
+say nothing about this reduction (`classify_entry` and `select_evidence` are unchanged and run before it).
+
 ## 5. What is **not** verified (the honest gaps)
 
 The results above concern the **witness protocol and its abstract model** under

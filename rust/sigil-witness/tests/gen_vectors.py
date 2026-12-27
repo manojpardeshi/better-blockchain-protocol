@@ -24,7 +24,7 @@ from sigil.charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_ha
                            successor_clause)
 from sigil.gossip import GossipStore
 from sigil.crypto import KeyPair
-from sigil.encoding import canonical, digest
+from sigil.encoding import canonical, digest, hash_preimage
 from sigil.locks import evaluate, well_formed
 from sigil.proofs import proves_dead, verify_equivocation, verify_seal
 from sigil.succession import MAX_MIRROR_TIDS, Standby
@@ -1224,9 +1224,27 @@ def limits_script():
     # never count, and the generation cap reads the record, so the owner can still spend.
     p3, s3 = mk("fe" * 16)
     junk = [{s3: [{"kind": "bind", "gen": i, "auth": None} for i in range(2 * W.MAX_GEN)]}]
-    sc.run("m0", "adopt", 1700001000, X, 1, snaps + snaps + junk)
-    for x in (s2, k, s, s3):
+    # A padded handover is stored once per meaning and in bounded form; so is the minimal form of a lock that needs every kind of unlock part, each of them padded.
+    pre, holders, accused = "AB" * 32, [kp(1160 + i) for i in range(3)], kp(1163)
+    pre_hash = hash_preimage(pre)
+    lock = locks.all_of(locks.multi(2, [k_.pk for k_ in holders]), locks.hashlock(pre_hash),
+                        locks.equivocation(accused.pk))
+    p4 = {"home": X, "lock": lock, "salt": "min"}
+    s4 = model.sigil_of(p4)
+    h4 = {"inputs": [[s4, 0]], "body": "55" * 32}
+    u = locks.empty_unlock(exp)
+    for k_ in holders:
+        u["sigs"][k_.pk] = locks.sign_unlock(k_, s4, model.transition_id(h4), exp)
+    u["sigs"][holders[2].pk] = "00" * 64
+    u["preimages"] = {pre_hash: pre, "0" * 64: "00" * MAX_AUTH_BYTES}
+    pa, pb = vote(accused, X, "66" * 32, 0, "7" * 64), vote(accused, X, "66" * 32, 0, "8" * 64)
+    u["equivocations"] = [{"a": 5}, {"a": dict(pa, pad="p"), "b": pb, "pad": "p"}, {"a": pa, "b": pb}]
+    a4 = {"home": X, "lock": lock, "salt": "min", "header": h4, "unlock": dict(u, pad="p"), "pad": "p"}
+    padded = [padded_copies(snaps, s), padded_copies(snaps, s2), {s4: [{"kind": "bind", "auth": a4, "pad": 1}]}]
+    sc.run("m0", "adopt", 1700001000, X, 1, padded + snaps + snaps + junk)
+    for x in (s2, k, s, s3, s4):
         sc.run("m0", "record", 1700001001, x)
+    sc.run("m0", "status", 1700001001, s4, 0)
     sc.run("m0", "spend", 1700001002, req({"inputs": [[s3, 0]], "body": "44" * 32}, s3, p3))
 
     # Gossip: charters over MAX_WITNESSES or MAX_CHARTER_BYTES are dropped.
@@ -1245,6 +1263,23 @@ def limits_script():
         c = genesis_chain(many[:4], name="n" * name_len)
         run("gossip", {"charters": {c[0]: c[1]}})
     return sc.done(registries={"v0": {X: chain0}, "v1": {X: reg1.chain(X)}}, cid=X)
+
+
+def padded_copies(snaps, sigil) -> dict:
+    """A handover of ``sigil`` as a faulty predecessor can pad it (SPEC §5.4): copies of every entry
+    under keys nobody reads, one authorisation past the SPEND cap, and votes with extra keys."""
+    out = []
+    for e in (e for snap in snaps for e in snap.get(sigil, [])):
+        out.append(dict(e, pad=1))
+        if e["kind"] == "bind":
+            a = e["auth"]
+            out.insert(0, dict(e, gen=9, auth=dict(a, unlock=dict(a["unlock"], pad="0" * MAX_AUTH_BYTES,
+                                                                sigs=dict(a["unlock"]["sigs"], zz="00")))))
+        elif e["kind"] == "vote":
+            out.append(dict(e, vote=dict(e["vote"], pad="p")))
+        elif e["kind"] == "release":
+            out.append(dict(e, proof=dict(e["proof"], pad="p" * 9)))
+    return {sigil: out}
 
 
 def succession_script():
@@ -1484,6 +1519,15 @@ def succession_script():
     step("c0", "mirror", dict(old, seal=good))
     step("c0", "mirror", old)                                       # stored: acked again, however late
     step("c0", "status", sE, 0)
+    # A padded handover is stored once per meaning and in bounded form, by STANDBY and ADOPT alike.
+    sc.add_standby("c3", Standby(k1s[3], reg1, lambda: clock[0]), 1333, "v1", wait=True)
+    step("c3", "enter", X, 1, [padded_copies(snaps, sA)] + snaps)
+    step("c3", "snapshot")
+    step("c3", "status", sA, 0)
+    sc.add("n1", Witness(new[1], reg1, lambda: clock[0]), 1321, "v1", adopt=True)
+    step("n1", "adopt", X, 1, [padded_copies(snaps, sA)] + snaps)
+    step("n1", "record", sA)
+    step("n1", "status", sA, 0)
     return sc.done(registries={"v0": {X: chain0}, "v1": {X: chain1}}, cid=X)
 
 

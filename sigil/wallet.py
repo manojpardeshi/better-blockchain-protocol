@@ -285,9 +285,10 @@ def verify_status_auth(sigil: str, gen: int, tid: str, entry) -> bool:
     ``(sigil, gen, tid)``? It must be the authorisation a witness would have bound on (SPEC §5.1
     step 3, checked as a holder re-check, ``now`` null): ``sigil({home, lock, salt}) = sigil``,
     ``sigil`` occurs once in the header at ``gen``, ``tid`` is the header's, and the unlock satisfies the
-    lock with signatures over ``{sigil, tid, expires}``. No size limit: ADOPT keeps a verified entry of
-    any size (SPEC §5), so an honest member's evidence may exceed what SPEND accepts, and rejecting
-    it would treat an honest report as a forged one; the reply cap bounds what we read."""
+    lock with signatures over ``{sigil, tid, expires}``. No size limit: a member running an earlier
+    build may hold an adopted entry larger than what SPEND accepts (now stored in minimal form, SPEC
+    §5.4), and rejecting it would treat an honest report as a forged one; the reply cap bounds what
+    we read."""
     try:
         if entry.get("gen") != gen or entry.get("tid") != tid:
             return False
