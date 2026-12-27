@@ -37,6 +37,33 @@ WIRE = os.path.join(ROOT, "docs", "WIRE.md")
 MIB = 1 << 20
 TYPE_FUZZ = [None, 5, "x", [], {}, True, -1]
 
+# Texts at the edges of JSON, each with whether the two witnesses must accept it as a value
+# inside a request. The two parsers are separate code (Python's ``json`` plus ``portable``; the
+# Rust witness's own), so this is what holds them to one language (WIRE.md "Portable JSON").
+NEST = lambda n, leaf=b"": b"[" * n + leaf + b"]" * n  # noqa: E731
+I128_MAX = 2**127 - 1
+JSON_ACCEPTED = [
+    b"null", b"true", b"false", b"0", b"-0", b"-0.0", b"1.5", b"1e5", b"1E+5", b"1e-400", b'""', b"[]", b"{}",
+    b" \t\r\n[ 1 , 2 ] \n", b'{"a":1,"a":2}', b'{"":{"":[]}}',
+    b'"\\" \\\\ \\/ \\b \\f \\n \\r \\t"', b'"\\u0000"', b'"\\u00E9\\uABCD"', b'"\\ud83d\\ude00"',
+    '"\u00e9\U0001f600\u2028"'.encode(), b'"\x7f"',
+    str(I128_MAX).encode(), str(-I128_MAX - 1).encode(), NEST(255), NEST(256), NEST(255, b"1"),
+]
+JSON_REFUSED = [
+    b"", b" ", b"nul", b"nulll", b"True", b"NaN", b"Infinity", b"-Infinity", b"1e400", b"-1e400",
+    b"01", b"-01", b"+1", b".5", b"1.", b"1.e5", b"1e", b"1e+", b"-", b"0x10", b"1_000", b"1 2",
+    str(I128_MAX + 1).encode(), str(-I128_MAX - 2).encode(),
+    b"[1,]", b"[,1]", b"[1", b"[1}", b"]", b"{,}", b'{"a":1,}', b'{"a"}', b'{"a" 1}', b'{"a":}', b"{a:1}", b"{1:2}",
+    b"'a'", b"[1] // c", b"/* c */1", b"{}x",
+    b'"', b'"a', b'"\\', b'"\\x41"', b'"\\U00e9"', b'"\\u"', b'"\\u12"', b'"\\u12g4"', b'"\\u 123"', b'"\\u+123"',
+    '"\\u111\u00e9"'.encode(), '"\\u\U0001f600"'.encode(),
+    b'"\\ud800"', b'"\\udc00"', b'"\\ud800x"', b'"\\ud800\\u0041"', b'"\\ud800\\ud800"', b'"\\ude00\\ud83d"',
+    b'"\x00"', b'"\x1f"', b'"\n"', b'"\t"',
+    b'"\xff"', b'"\x80"', b'"\xc0\xaf"', b'"\xed\xa0\x80"', b'"\xf4\x90\x80\x80"', b'"\xe2\x82"',
+    b"\x0b1", b"\x0c1", b"\xc2\xa01", b"\x001", b"1\x00",
+    NEST(257), NEST(256, b"1"), NEST(5000), b"[" * 5000,
+]
+
 
 def wire_endpoints() -> dict:
     """``{(role, method, path): admin}`` for every endpoint row of the WIRE.md tables."""
@@ -612,6 +639,33 @@ class WireCompatTests(unittest.TestCase):
             self.assertEqual((code, body["message"]), (403, "bad admin token"), d.kind)
             # GET endpoints are charged too.
             self.assertEqual(http(d.url, "/v0/info")[0], 429, d.kind)
+
+    def test_json_parsers_agree_on_malformed_and_edge_texts(self):
+        d = self.plain
+        sigil = b'"' + b"0" * 64 + b'"'
+
+        def both(raw):
+            answers = [http(x.url, "/v0/status", raw=raw, method="POST")[:2] for x in d]
+            return [(code, (body or {}).get("error")) for code, body in answers]
+
+        wrong = []
+        for text, accepted in [(t, True) for t in JSON_ACCEPTED] + [(t, False) for t in JSON_REFUSED]:
+            # As a field the endpoint ignores: 200 exactly when the whole body was accepted.
+            rust, py = both(b'{"sigil":' + sigil + b',"pad":' + text + b"}")
+            if rust != py or (rust[0] == 200) != accepted or rust[0] not in (200, 400):
+                wrong.append((text[:60], "field", {"rust": rust, "python": py, "accept": accepted}))
+            # As the whole body, which is rarely a valid request: the same refusal.
+            rust, py = both(text)
+            if rust != py:
+                wrong.append((text[:60], "body", {"rust": rust, "python": py}))
+        self.assertEqual(wrong, [])
+
+        # The one known difference, the allowed way round (Rust stricter): Python's json.loads
+        # also reads a body with a byte-order mark, or in UTF-16; the Rust witness wants plain UTF-8.
+        request = '{"sigil":"' + "0" * 64 + '"}'
+        for raw in (b"\xef\xbb\xbf" + request.encode(), request.encode("utf-16"), request.encode("utf-16-le")):
+            rust, py = both(raw)
+            self.assertEqual((rust, py), ((400, "bad_request"), (200, None)), raw[:12])
 
     def report(self):
         r = self.rec

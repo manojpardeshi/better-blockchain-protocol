@@ -650,6 +650,21 @@ struct ModelVote {
 #[kani::proof]
 #[kani::unwind(5)]
 fn verify_seal_counts_exactly_the_validly_signed() {
+    check_valid_signers::<3>();
+}
+
+/// The same for 0, 1 and 2 signers (one concrete number at a time: with a symbolic number of
+/// groups CBMC runs out of memory), so that with the harness above every grouping of up to 3
+/// signers that `group_votes` can produce from 3 votes is covered.
+#[kani::proof]
+#[kani::unwind(5)]
+fn valid_signers_counts_exactly_for_fewer_signers() {
+    check_valid_signers::<0>();
+    check_valid_signers::<1>();
+    check_valid_signers::<2>();
+}
+
+fn check_valid_signers<const G: usize>() {
     let votes: [[ModelVote; 3]; 3] = std::array::from_fn(|_| {
         std::array::from_fn(|_| ModelVote {
             complete: kani::any(),
@@ -661,7 +676,7 @@ fn verify_seal_counts_exactly_the_validly_signed() {
         kani::assume(n >= 1 && n <= 3);
         n
     });
-    let groups: [(usize, &[ModelVote]); 3] = std::array::from_fn(|i| (i, &votes[i][..lens[i]]));
+    let groups: [(usize, &[ModelVote]); G] = std::array::from_fn(|i| (i, &votes[i][..lens[i]]));
     let mut counted = [0u8; 3];
     sigil_witness::proofs::valid_signers(
         &groups,
@@ -672,12 +687,314 @@ fn verify_seal_counts_exactly_the_validly_signed() {
     );
     for i in 0..3 {
         let some_valid = (0..lens[i]).any(|j| votes[i][j].complete && votes[i][j].valid);
-        assert_eq!(counted[i], some_valid as u8);
+        assert_eq!(counted[i], (i < G && some_valid) as u8);
     }
     kani::cover!(
-        counted[0] == 1 && !votes[0][0].valid,
+        G == 0 || (counted[0] == 1 && !votes[0][0].valid),
         "counted by a later vote"
     );
+}
+
+// ------------------------------------- verify_seal by composition: the other steps (real)
+//
+// `verify_seal` = `seal_verdict(votes_of_seal(seal), counted_witnesses)`, where `votes_of_seal`
+// is `seal_common`, then `collect_votes` of `seal_entry_vote` over the entries, and
+// `counted_witnesses` is `tally` = `group_votes` over `ballot_of`, then `valid_signers`. Each of
+// those is a shipped function with a harness here or above. They are generic in what CBMC cannot
+// handle (`Json`, `Map`, `String`, `HashMap`, signatures), so a harness over abstract values
+// speaks about the shipped instance too (the generic code cannot look into them).
+
+use sigil_witness::proofs::{
+    ballot_of, collect_votes, group_votes, seal_verdict, tally, Ballot, Groups,
+};
+
+/// The loop of `votes_of_seal`, for any step: up to 4 entries, each abstracted to what the step
+/// makes of it (a vote or a refusal). `Some` exactly if no entry is refused, and then `push` got
+/// every entry's vote, once, in order.
+#[kani::proof]
+#[kani::unwind(6)]
+fn collect_votes_is_every_step_in_order() {
+    let entries: [Option<u8>; 4] = kani::any();
+    let n: usize = kani::any();
+    kani::assume(n <= 4);
+    let mut out = [0u8; 4];
+    let mut len = 0;
+    let got = collect_votes(
+        &entries[..n],
+        |e| *e,
+        |v| {
+            out[len] = v;
+            len += 1;
+        },
+    );
+    assert_eq!(got.is_some(), entries[..n].iter().all(Option::is_some));
+    if got.is_some() {
+        assert_eq!(len, n);
+        for i in 0..n {
+            assert_eq!(Some(out[i]), entries[i]);
+        }
+    }
+    kani::cover!(got.is_some() && n == 4, "four entries accepted");
+}
+
+/// The membership and conviction step: a vote is inconsistent with the set unless it names a
+/// constellation, a version and a signer and the first two are the set's; it is `Of` its signer
+/// exactly if that key is a member and not convicted. Strings are one symbolic letter (only
+/// equality is used), versions any i128.
+#[kani::proof]
+#[kani::unwind(4)]
+fn ballot_needs_membership_and_no_conviction() {
+    let letter = || {
+        let b: &'static [u8; 1] = if kani::any() { b"a" } else { b"b" };
+        unsafe { std::str::from_utf8_unchecked(b) }
+    };
+    let (cid, c, pk) = (letter(), letter(), letter());
+    let (version, v): (i128, i128) = (kani::any(), kani::any());
+    let (has_c, has_v, has_pk): (bool, bool, bool) = (kani::any(), kani::any(), kani::any());
+    let (member, convicted): (bool, bool) = (kani::any(), kani::any());
+    let got = ballot_of(
+        has_c.then_some(c),
+        has_v.then_some(v),
+        has_pk.then_some(pk),
+        (cid, version),
+        |k| {
+            assert_eq!(k, pk);
+            member
+        },
+        |k| {
+            assert_eq!(k, pk);
+            convicted
+        },
+    );
+    if !(has_c && has_v && has_pk && c == cid && v == version) {
+        assert_eq!(got, Ballot::Inconsistent);
+    } else if member && !convicted {
+        assert_eq!(got, Ballot::Of(pk));
+    } else {
+        assert_eq!(got, Ballot::Ineligible);
+    }
+    kani::cover!(matches!(got, Ballot::Of(_)), "an eligible vote");
+}
+
+/// The votes and signers of the grouping and composed harnesses.
+const BALLOTS: usize = 3;
+
+#[derive(Clone, Copy)]
+struct Indices {
+    at: [usize; BALLOTS],
+    len: usize,
+}
+
+impl AsRef<[usize]> for Indices {
+    fn as_ref(&self) -> &[usize] {
+        &self.at[..self.len]
+    }
+}
+
+/// `Groups` over arrays, in place of the shipped `Vec` with a `HashMap` index.
+struct ArrayGroups {
+    of: [(u8, Indices); BALLOTS],
+    len: usize,
+}
+
+impl ArrayGroups {
+    fn new() -> ArrayGroups {
+        let none = Indices {
+            at: [0; BALLOTS],
+            len: 0,
+        };
+        ArrayGroups {
+            of: [(0, none); BALLOTS],
+            len: 0,
+        }
+    }
+}
+
+impl Groups<u8> for ArrayGroups {
+    type Votes = Indices;
+    fn add(&mut self, signer: u8, vote: usize) {
+        let mut i = 0;
+        while i < self.len && self.of[i].0 != signer {
+            i += 1;
+        }
+        if i == self.len {
+            self.of[i].0 = signer;
+            self.len += 1;
+        }
+        let votes = &mut self.of[i].1;
+        votes.at[votes.len] = vote;
+        votes.len += 1;
+    }
+    fn all(&self) -> &[(u8, Indices)] {
+        &self.of[..self.len]
+    }
+}
+
+fn any_ballot() -> Ballot<u8> {
+    let k: u8 = kani::any();
+    kani::assume((k as usize) < BALLOTS);
+    match kani::any::<u8>() % 3 {
+        0 => Ballot::Inconsistent,
+        1 => Ballot::Ineligible,
+        _ => Ballot::Of(k),
+    }
+}
+
+/// The grouping step, for every ballot of up to 3 votes by up to 3 signers: consistent exactly
+/// if no vote is inconsistent, and then the groups are the distinct eligible signers, each with
+/// all of its votes, in order, and no other: what `valid_signers` (and its harness above) takes.
+#[kani::proof]
+#[kani::unwind(5)]
+fn group_votes_groups_eligible_votes_by_signer() {
+    let ballots: [Ballot<u8>; BALLOTS] = std::array::from_fn(|_| any_ballot());
+    let n: usize = kani::any();
+    kani::assume(n <= BALLOTS);
+    let mut groups = ArrayGroups::new();
+    let consistent = group_votes(n, |i| ballots[i], &mut groups);
+    assert_eq!(
+        consistent,
+        ballots[..n].iter().all(|b| *b != Ballot::Inconsistent)
+    );
+    if !consistent {
+        return;
+    }
+    let all = groups.all();
+    for k in 0..BALLOTS as u8 {
+        let mut want = [0usize; BALLOTS];
+        let mut w = 0;
+        for i in 0..n {
+            if ballots[i] == Ballot::Of(k) {
+                want[w] = i;
+                w += 1;
+            }
+        }
+        let mut found = 0;
+        for (signer, votes) in all {
+            if *signer == k {
+                found += 1;
+                assert_eq!(votes.as_ref().len(), w);
+                for j in 0..w {
+                    assert_eq!(votes.as_ref()[j], want[j]);
+                }
+            }
+        }
+        assert_eq!(found, (w > 0) as usize);
+    }
+    kani::cover!(all.len() == 2, "two signers");
+}
+
+/// The threshold step: accepted exactly if there are votes, their tally succeeded, and the
+/// signers counted are a quorum of the members, for every count and every member number.
+#[kani::proof]
+fn seal_verdict_needs_a_quorum() {
+    let votes: Option<()> = kani::any::<bool>().then_some(());
+    let tallied: Option<(usize, usize)> = kani::any();
+    let got = seal_verdict(votes, |()| tallied);
+    let want = votes.is_some()
+        && matches!(tallied, Some((counted, members)) if counted >= quorum(members));
+    assert_eq!(got, want);
+    kani::cover!(got, "a quorum");
+}
+
+/// One run of the shape of `verify_seal` over three entries: `who[i]` is `None` for a vote of no
+/// eligible member, else its signer; `refused` an entry that gives no vote, if any. The signature
+/// outcomes and the member number are free.
+fn check_composition(who: [Option<u8>; BALLOTS], refused: Option<usize>) {
+    let outcomes: [ModelVote; BALLOTS] = std::array::from_fn(|_| ModelVote {
+        complete: kani::any(),
+        valid: kani::any(),
+    });
+    // Entries are indices: the ballots stay concrete for CBMC, the outcomes are looked up.
+    let entries: [Option<usize>; BALLOTS] =
+        std::array::from_fn(|i| (refused != Some(i)).then_some(i));
+    let members: usize = kani::any();
+    let mut votes = [0usize; BALLOTS];
+    let mut len = 0;
+    let collected = collect_votes(
+        &entries,
+        |e| *e,
+        |v| {
+            votes[len] = v;
+            len += 1;
+        },
+    );
+    assert_eq!(collected.is_some(), refused.is_none());
+    let got = seal_verdict(collected, |()| {
+        let mut counted = 0;
+        let consistent = tally(
+            BALLOTS,
+            |i| who[votes[i]].map_or(Ballot::Ineligible, Ballot::Of),
+            &mut ArrayGroups::new(),
+            |i| {
+                let v = outcomes[votes[i]];
+                v.complete.then_some(v.valid)
+            },
+            |checks: &[bool]| checks.to_vec(),
+            |ok| ok,
+            |_| counted += 1,
+        );
+        consistent.then_some((counted, members))
+    });
+    let signers = (0..BALLOTS as u8)
+        .filter(|&k| {
+            (0..BALLOTS).any(|i| who[i] == Some(k) && outcomes[i].complete && outcomes[i].valid)
+        })
+        .count();
+    assert_eq!(got, refused.is_none() && signers >= quorum(members));
+    kani::cover!(got || refused.is_some() || signers == 0, "accepted");
+}
+
+/// The composition itself, run: `seal_verdict` of `collect_votes` of the entries and `tally` of
+/// the votes (real `group_votes`, real `valid_signers`, real `quorum`), the shape of
+/// `verify_seal`, over abstract entries (refused, or a vote with any signature outcome) and any
+/// member number: accepted iff every entry gives a vote and the eligible members with a complete,
+/// verifying vote are a quorum. Three entries, with every way of assigning them to signers
+/// (ineligible, or one of up to three members, named in order of first appearance: the tally only
+/// compares signers), one concrete assignment at a time (with symbolic ones CBMC runs out of
+/// memory), two per harness. An inconsistent vote refuses the whole set: `group_votes_..` above.
+macro_rules! composition_harnesses {
+    ($($name:ident: $($who:tt $refused:expr),+;)*) => {
+        $(
+            #[kani::proof]
+            #[kani::unwind(5)]
+            fn $name() {
+                $(check_composition(who!$who, $refused);)+
+            }
+        )*
+    };
+}
+
+/// `x` for a vote of no eligible member, else its signer.
+macro_rules! who {
+    ($a:tt $b:tt $c:tt) => {
+        [signer!($a), signer!($b), signer!($c)]
+    };
+}
+
+macro_rules! signer {
+    (x) => {
+        None
+    };
+    (a) => {
+        Some(0)
+    };
+    (b) => {
+        Some(1)
+    };
+    (c) => {
+        Some(2)
+    };
+}
+
+composition_harnesses! {
+    verify_seal_composition_1: (a b c) None, (a a a) Some(1);
+    verify_seal_composition_2: (x x x) None, (x x a) None;
+    verify_seal_composition_3: (x a x) None, (a x x) None;
+    verify_seal_composition_4: (x a a) None, (a x a) None;
+    verify_seal_composition_5: (a a x) None, (x a b) None;
+    verify_seal_composition_6: (a x b) None, (a b x) None;
+    verify_seal_composition_7: (a a a) None, (a a b) None;
+    verify_seal_composition_8: (a b a) None, (a b b) None;
 }
 
 // ----------------------------------------------------- lock evaluation monotonicity (real)
@@ -874,6 +1191,204 @@ fn parse_unicode_escape_finds_bug_1() {
     input[..3].copy_from_slice(b"\"\\u");
     input[3..3 + len].copy_from_slice(&tail[..len]);
     let _ = sigil_witness::json::parse(&input[..3 + len]);
+}
+
+// ------------------------------------------------------------ JSON parser, step by step (real)
+//
+// `json::parse` is `drive`, the loop of `step`, into the sink that builds the `Json`. `step` does
+// not recurse and builds nothing itself, so it can be checked from ANY state, and the loop
+// follows by induction (docs/VERIFY_RUST.md states it). Inputs are any bytes in which every
+// UTF-8 continuation byte follows a non-ASCII byte: a superset of valid UTF-8, in which every
+// position that does not hold a continuation byte is where a `str` may be cut.
+
+use sigil_witness::json::{escape, number_end, step, string_body, Expect, Sink};
+
+fn any_text<const N: usize>() -> ([u8; N], usize) {
+    let buf: [u8; N] = kani::any();
+    let len: usize = kani::any();
+    kani::assume(len <= N);
+    for i in 0..N {
+        if buf[i] & 0xc0 == 0x80 {
+            kani::assume(i > 0 && buf[i - 1] >= 0x80);
+        }
+    }
+    (buf, len)
+}
+
+fn text(buf: &[u8]) -> &str {
+    // Only boundary checks of the `str` are used by the code under test (see above).
+    unsafe { std::str::from_utf8_unchecked(buf) }
+}
+
+fn boundary_in(s: &str, lo: usize) -> usize {
+    let i: usize = kani::any();
+    kani::assume(lo <= i && i <= s.len() && s.is_char_boundary(i));
+    i
+}
+
+/// The number scanner: from any position it ends inside the input, having consumed at least one
+/// byte of a number's alphabet (so it ends on a character boundary), or fails inside the input.
+#[kani::proof]
+#[kani::unwind(9)]
+fn json_number_end_stays_in_bounds() {
+    let (buf, len) = any_text::<7>();
+    let s = &buf[..len];
+    let i: usize = kani::any();
+    kani::assume(i <= len);
+    match number_end(s, i) {
+        Ok((j, float)) => {
+            assert!(i < j && j <= len);
+            for k in i..j {
+                assert!(matches!(
+                    s[k],
+                    b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+                ));
+            }
+            kani::cover!(float && j - i >= 5, "a float with an exponent");
+        }
+        Err(f) => {
+            assert!(i <= f.at && f.at <= len)
+        }
+    }
+}
+
+/// The escape step (where bug 1 was): from the byte after any `\`, on any input of up to 11
+/// bytes (a surrogate pair of `\u` escapes), no panic; a character and a later character
+/// boundary, or a failure inside the input.
+#[kani::proof]
+#[kani::unwind(13)]
+fn json_escape_never_panics_or_splits_a_character() {
+    let (buf, len) = any_text::<11>();
+    let s = text(&buf[..len]);
+    let i = boundary_in(s, 0);
+    match escape(s, i) {
+        Ok((c, end)) => {
+            assert!(i < end && end <= len && s.is_char_boundary(end));
+            kani::cover!(c > '\u{ffff}', "a surrogate pair");
+        }
+        Err(f) => {
+            assert!(i <= f.at && f.at <= len)
+        }
+    }
+}
+
+/// A sink that keeps only what `step` reads back: how many containers are open and whether the
+/// innermost is an object. After a `close` the kind of the one outside is unknown, so any.
+struct Depth {
+    depth: usize,
+    object: bool,
+}
+
+impl Sink for Depth {
+    fn depth(&self) -> usize {
+        self.depth
+    }
+    fn in_object(&self) -> bool {
+        assert!(self.depth > 0);
+        self.object
+    }
+    fn open(&mut self, object: bool) {
+        self.depth += 1;
+        self.object = object;
+    }
+    fn close(&mut self) {
+        assert!(self.depth > 0);
+        self.depth -= 1;
+        self.object = kani::any();
+    }
+    fn null_or_bool(&mut self, _v: Option<bool>) {}
+    fn number(&mut self, _text: &str, _float: bool) -> Result<(), &'static str> {
+        if kani::any() {
+            Ok(())
+        } else {
+            Err("out of range")
+        }
+    }
+    fn run(&mut self, _run: &str) {}
+    fn escaped(&mut self, _c: char) {}
+    fn end_string(&mut self, key: bool) {
+        assert!(!key || (self.depth > 0 && self.object));
+    }
+}
+
+/// The string scanner, from just after an opening quote: no panic; it ends just past a `"`, on a
+/// character boundary, or fails inside the input. Inputs of up to 8 bytes.
+#[kani::proof]
+#[kani::unwind(10)]
+fn json_string_body_ends_after_a_quote() {
+    let (buf, len) = any_text::<8>();
+    let s = text(&buf[..len]);
+    let i = boundary_in(s, 0);
+    let mut sink = Depth {
+        depth: 0,
+        object: false,
+    };
+    match string_body(s, i, &mut sink) {
+        Ok(end) => {
+            assert!(i < end && end <= len && s.is_char_boundary(end));
+            assert_eq!(buf[end - 1], b'"');
+            kani::cover!(end - i == 8, "a long string");
+        }
+        Err(f) => {
+            assert!(i <= f.at && f.at <= len)
+        }
+    }
+}
+
+/// What holds between two steps: the states inside a container have one open, of their kind,
+/// and no more than `max_depth + 1` are open.
+fn state_ok(expect: Expect, sink: &Depth, max_depth: usize) -> bool {
+    let inside = match expect {
+        Expect::FirstElement => sink.depth > 0 && !sink.object,
+        Expect::FirstKey | Expect::Key | Expect::Colon => sink.depth > 0 && sink.object,
+        Expect::Value | Expect::AfterValue => true,
+    };
+    inside && sink.depth <= max_depth.saturating_add(1)
+}
+
+fn any_expect() -> Expect {
+    match kani::any::<u8>() % 6 {
+        0 => Expect::Value,
+        1 => Expect::FirstElement,
+        2 => Expect::FirstKey,
+        3 => Expect::Key,
+        4 => Expect::Colon,
+        _ => Expect::AfterValue,
+    }
+}
+
+/// One step of the parser, from ANY state that satisfies the invariant, at any character
+/// boundary of any input of up to 6 bytes, with any depth limit and any number of containers
+/// open: no panic; it fails inside the input, or completes the text at the top level, or moves
+/// strictly forward to a character boundary and keeps the invariant.
+#[kani::proof]
+#[kani::unwind(8)]
+fn json_step_advances_and_keeps_the_invariant() {
+    let (buf, len) = any_text::<6>();
+    let s = text(&buf[..len]);
+    let i = boundary_in(s, 0);
+    let max_depth: usize = kani::any();
+    kani::assume(max_depth < usize::MAX - 1);
+    let mut sink = Depth {
+        depth: kani::any(),
+        object: kani::any(),
+    };
+    let expect = any_expect();
+    kani::assume(state_ok(expect, &sink, max_depth));
+    let before = sink.depth;
+    match step(s, i, expect, max_depth, &mut sink) {
+        Ok(Some((j, next))) => {
+            assert!(i < j && j <= len && s.is_char_boundary(j));
+            assert!(state_ok(next, &sink, max_depth));
+            kani::cover!(sink.depth > before, "a container opened");
+            kani::cover!(sink.depth < before, "a container closed");
+            kani::cover!(next == Expect::Colon, "a key");
+        }
+        Ok(None) => assert!(expect == Expect::AfterValue && before == 0),
+        Err(f) => {
+            assert!(i <= f.at && f.at <= len)
+        }
+    }
 }
 
 // ------------------------------------------- log-entry classification and release choice (real)
