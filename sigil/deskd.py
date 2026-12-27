@@ -6,6 +6,7 @@
                                --witness URL --witness-token FILE [--witness-admin-url URL] \\
                                --public-url URL --price ASSET:AMOUNT [--host H --port P] [--passphrase-file F]
                                [--tls-cert F --tls-key F | --insecure-http] [--ca-file F] [--trusted-proxy CIDR ...]
+                               [--require-refund-key]
 
 ``init`` creates the desk's wallet, its Ed25519 key and its database, and prints the ``desk``
 object the witness advertises (``witnessd run --desk-config``). ``run`` serves quotes and
@@ -85,7 +86,7 @@ def build_desk(args) -> tuple[Desk, str]:
     desk = Desk(wallet, args.wallet, DeskStore(args.db), witness, load_key(args.key), asset=asset, price=amount,
                 payment_home=args.payment_home or wallet.home, public_url=args.public_url, max_batch=args.max_batch,
                 quote_ttl=args.quote_ttl, pay_grace=args.pay_grace, starter_count=args.starter_count,
-                starter_window=args.starter_window)
+                starter_window=args.starter_window, require_refund_key=args.require_refund_key)
     desk.check_witness()
     return desk, args.wallet
 
@@ -157,6 +158,9 @@ def main(argv=None) -> None:
                    help="seconds after a quote expired during which a payment for it is still honoured (default 12 h)")
     r.add_argument("--starter-count", type=int, default=3, help="free stamps per client per window (0: none)")
     r.add_argument("--starter-window", type=int, default=86_400)
+    r.add_argument("--require-refund-key", action="store_true",
+                   help="refuse to refund a payment that does not commit to a refund key (buyers from before it get "
+                        "their stamps but no refund; PAID_STAMPS 15.6)")
     r.add_argument("--host", default="127.0.0.1")
     r.add_argument("--port", type=int, default=7200)
     r.add_argument("--rate-limit", type=_rate, default=None)

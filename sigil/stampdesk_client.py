@@ -14,10 +14,12 @@ the advertised price; a signature that does not make a valid stamp is an error.
 
 import json
 import secrets
+from urllib.parse import urlsplit
 
 from . import model
 from .desk import ORDERS_MEMO, REFUND_MARK, REFUND_TAG, refund_payload, verify_quote
 from .encoding import digest
+from .ratelimit import is_loopback
 from .server import _MALFORMED_JSON, MAX_RESPONSE, REPLY_DEADLINE, RemoteWitness, Unreachable, _parse
 from .stamps import blind, unblind, verify_stamp
 from .validate import Dossier, InvalidDossier
@@ -37,6 +39,12 @@ class DeskRefusal(Exception):
     def __init__(self, status: int, kind: str, message: str, retryable: bool = False, retry_after: int | None = None):
         super().__init__(message)
         self.status, self.kind, self.retryable, self.retry_after = status, kind, retryable, retry_after
+
+
+def cleartext_off_machine(url: str) -> bool:
+    """Does a desk at ``url`` get our requests unencrypted over a network? (plain http, not a loopback host)"""
+    parts = urlsplit(url)
+    return parts.scheme == "http" and not is_loopback(parts.hostname or "")
 
 
 class DeskClient(RemoteWitness):
@@ -99,8 +107,10 @@ class Buyer:
 
     def __init__(self, wallet, save, *, max_price: int | None = None, change_home: str | None = None,
                  exact: bool = False, timeout: float = 10.0, allow_unsigned_desk: bool = False,
-                 require_fresh_desk: bool = False, allow_stale_desk: bool = False):
+                 require_fresh_desk: bool = False, allow_stale_desk: bool = False,
+                 allow_insecure_starter: bool = False):
         self.w, self.save = wallet, save
+        self.allow_insecure_starter = allow_insecure_starter
         self.allow_unsigned_desk = allow_unsigned_desk
         self.require_fresh_desk, self.allow_stale_desk = require_fresh_desk, allow_stale_desk
         self.stale: dict[str, str] = {}     # witness pk -> why nothing new is paid to its desk in this run
@@ -621,6 +631,13 @@ class Buyer:
                           if o.get("witness") == pk and o.get("state") != "done" and "serials" in o and o["starter"]]:
                 if order["state"] == "created":
                     self._drop(order)  # a lost starter reply cannot be told from a refusal: its allowance is gone
+            if not self.allow_insecure_starter and cleartext_off_machine(t.client.url):
+                # Nothing but the connection says whose a starter request is, so anyone on the path could swap in
+                # blinded values of their own and take the stamps (PAID_STAMPS 15.7).
+                self._error(t.witness, "no starter allowance is asked for over plain http from a non-loopback desk "
+                            "(anyone on the path could take it): use an https desk or --allow-insecure-starter",
+                            paid=False)
+                continue
             quota = (t.info.get("starter") or {}).get("count", 0)
             size = min(count, quota)
             while count - served > 0 and size > 0:
@@ -754,7 +771,8 @@ def refund_stamps(wallet, save, cid: str, *, purchase_id: str | None = None, tim
 def buy_stamps(wallet, save, cid: str, count: int, *, max_price: int | None = None, starter: bool = False,
                exact: bool = False, change_home: str | None = None, resume_only: bool = False,
                timeout: float = 10.0, top_up: bool = False, allow_unsigned_desk: bool = False,
-               require_fresh_desk: bool = False, allow_stale_desk: bool = False) -> dict:
+               require_fresh_desk: bool = False, allow_stale_desk: bool = False,
+               allow_insecure_starter: bool = False) -> dict:
     """Buy ``count`` stamps from each stamp-selling witness of ``cid`` through its desk.
 
     All desks are paid with ONE payment transition per asset (one output per desk and batch); ``top_up``
@@ -762,7 +780,7 @@ def buy_stamps(wallet, save, cid: str, count: int, *, max_price: int | None = No
     """
     b = Buyer(wallet, save, max_price=max_price, change_home=change_home, exact=exact, timeout=timeout,
               allow_unsigned_desk=allow_unsigned_desk, require_fresh_desk=require_fresh_desk,
-              allow_stale_desk=allow_stale_desk)
+              allow_stale_desk=allow_stale_desk, allow_insecure_starter=allow_insecure_starter)
     # A resumed run pays quotes it left unpaid, so it confirms the advertisement too; paid orders only need delivery.
     unpaid = any(o.get("quote") is not None and o.get("payment_tid") is None and o.get("state") != "done"
                  for o in wallet.stamp_orders.values())

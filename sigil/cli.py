@@ -389,7 +389,8 @@ def cmd_buy_stamps(args):
     return buy_stamps(w, save, args.cid, args.count, max_price=args.max_price, starter=args.starter,
                       exact=args.exact, change_home=args.change_home, resume_only=args.resume,
                       top_up=args.top_up, allow_unsigned_desk=_unsigned_desk(args),
-                      require_fresh_desk=args.require_fresh_desk, allow_stale_desk=args.allow_stale_desk)
+                      require_fresh_desk=args.require_fresh_desk, allow_stale_desk=args.allow_stale_desk,
+                      allow_insecure_starter=args.allow_insecure_starter)
 
 
 def cmd_refund_stamps(args):
@@ -996,6 +997,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("cid"); s.add_argument("count", type=int)
     s.add_argument("--max-price", type=int, help="most to pay each desk in total (default: advertised price x count)")
     s.add_argument("--starter", action="store_true", help="take only the free starter allowance")
+    s.add_argument("--allow-insecure-starter", action="store_true",
+                   help="with --starter, ask a desk for it over plain http from a non-loopback address (anyone on the "
+                        "path can then take the free stamps; refused otherwise)")
     s.add_argument("--exact", action="store_true", help="pay with a coin of exactly the price")
     s.add_argument("--change-home", help="constellation for the change output of the payment")
     s.add_argument("--resume", action="store_true", help="finish unfinished orders only; buy nothing new")

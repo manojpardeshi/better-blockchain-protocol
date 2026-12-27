@@ -25,7 +25,7 @@ from .encoding import canonical, digest
 from .locks import evaluate, keys_in, unlock_message
 from .model import heartbeat_payload, release_payload, sigil_of, transition_id, vote_payload
 from .proofs import (RELEASE_WITNESS, acked_by, parse_settlement, proves_dead, release_cert_key, unverifiable_death,
-                     verify_seal, verify_settlement, verify_vote)
+                     quorum_signed, verify_seal, verify_settlement, verify_vote)
 from .ratelimit import RateLimiter
 from .stamps import StampMint
 from .store import WitnessStore, charter_entries, restore_charters
@@ -66,10 +66,13 @@ MAX_UNVERIFIED_RELEASES = 4  # per tid, releases a standby member keeps that it 
 MAX_GEN_VALUE = 1 << 62      # no authorisation names a generation at or above this (SPEC §5.1 step 3)
 MAX_STATUS_AUTHS = 4         # authorisations one STATUS reply carries as evidence (SPEC §5.3)
 MAX_STATUS_SCAN = 64         # distinct transitions of a record's log one STATUS reads to find them
-# Seals a stamped witness verifies for requests without a stamp (SPEC §5.1 step 4b), all clients together.
+# Requests without a stamp (SPEC §5.1 step 4b), all clients together, in two budgets. First every candidate's
+# seal and authorisation are checked: a forged seal costs one or a few signature verifications there. Only a
+# request that passes (a quorum really signed, and the owner authorised) draws on the second, for binding it.
+STAMPLESS_CHECK_RATE, STAMPLESS_CHECK_BURST = 32.0, 256
 STAMPLESS_RATE, STAMPLESS_BURST = 4.0, 32
-# Of those, what one client may have refused after the witness did the work (the daemon names the client):
-# a few at once, then one a minute. Using the shared budget up so takes 240 addresses, not 8.
+# What one client may have refused after the witness did the work (the daemon names the client): a few at
+# once, then one a minute. Using the budget for checks up so takes 1920 addresses.
 STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST = 1.0 / 60, 4
 STAMPLESS_REFUSED_KEPT = 4096   # seals (with their authorisation) that failed verification, not verified again
 
@@ -385,6 +388,7 @@ class Witness:
         self.registry = registry
         self.clock = clock
         self.stamps = stamp_mint
+        self.stampless_checks = RateLimiter(STAMPLESS_CHECK_RATE, STAMPLESS_CHECK_BURST)
         self.stampless = RateLimiter(STAMPLESS_RATE, STAMPLESS_BURST)
         self.stampless_failures = RateLimiter(STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST)
         self.stampless_client = None            # who asks, set by a rate-limiting daemon around ``spend``
@@ -536,11 +540,12 @@ class Witness:
         return seals_binding(req.get("seal"), self.registry, self.cid, self.version, sigil, gen, tid)
 
     def _stampless_candidate(self, req: dict) -> bool:
-        """May this unstamped request have its seal verified (SPEC §5.1 step 4b)? Cheapest checks first, and
-        no signature is verified here: the seal must be shaped like a quorum of distinct members of our version
-        sealing exactly the request's transition, the sigil must be unbound here, and the same evidence must not
-        have failed verification before. Only then is a token taken from the client's budget for failures (given
-        back unless the request is refused) and one from the budget all such requests share."""
+        """May this unstamped request be bound (SPEC §5.1 step 4b)? Cheapest checks first. Without any
+        signature: the seal must be shaped like a quorum of distinct members of our version sealing exactly the
+        request's transition, the sigil must be unbound here, and the same evidence must not have failed before.
+        Then, against the client's budget for failures (given back unless the request is refused) and the budget
+        for checks: a quorum of the seal's signatures, then the owner's authorisation. Only a request that
+        passes both takes a token from the budget for binding."""
         seal, sigil = req.get("seal"), req.get("sigil")
         if not (isinstance(seal, dict) and isinstance(sigil, str) and req.get("home") == self.cid):
             return False
@@ -574,10 +579,21 @@ class Witness:
         client = self.stampless_client
         if client is not None and self.stampless_failures.admit(client):
             return False
-        if self.stampless.admit(""):
+        if self.stampless_checks.admit(""):
             self._stampless_refund()      # the shared budget is empty: no work is done for this client
             return False
         self._stampless_key = key
+        # The seal before the authorisation: forging one costs nothing, and the first bad signatures end it,
+        # while an authorisation can name many keys of the sender's own.
+        if not quorum_signed(seal, quorum(len(members))):
+            self._stampless_refuse_evidence()     # the client stays charged
+            return False
+        if not authorises(sigil, auth):
+            self._stampless_refuse_evidence()
+            raise Rejected("malformed request or lock not satisfied")
+        if self.stampless.admit(""):
+            self._stampless_refund()
+            return False
         return True
 
     def _stampless_refund(self) -> None:
