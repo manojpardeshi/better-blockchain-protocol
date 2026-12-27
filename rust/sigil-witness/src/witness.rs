@@ -1854,12 +1854,17 @@ impl Witness {
             Some(r) => obj([
                 ("gen", Json::Int(r.gen)),
                 ("tid", r.tid.clone().into()),
-                (
-                    "votes",
-                    Json::Arr(r.votes.iter().map(minimal_vote).collect()),
-                ),
+                ("votes", Json::Arr(r.votes.clone())),
             ]),
         };
+        // A record stored by an earlier build may hold a vote with extra keys.
+        if let Json::Obj(m) = &mut out {
+            if let Some(Json::Arr(votes)) = m.get_mut("votes") {
+                for v in votes {
+                    *v = minimal_vote(v);
+                }
+            }
+        }
         if let (Some(g), Json::Obj(m)) = (gen, &mut out) {
             let auths = match (rec, sigil.as_str()) {
                 (Some(r), Some(s)) => status_auths(s, r, g),
