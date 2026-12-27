@@ -186,10 +186,27 @@ string at once), is given what it expects next, and reads back from the sink onl
 containers and whether the innermost is an object. It builds nothing itself. The lexing steps
 (`ws_end`, `number_end`, `string_body`, `escape`, `hex_quad`, `surrogate_pair`, `plain_run_end`) are
 pure or write only to the sink. Accepted inputs, values and error messages are those of the recursive
-parser it replaced: a one-off differential run of the two (not kept in the tree) agreed on every
-valid UTF-8 input of ≤ 4 bytes (385,939,457), 199,411,801 strings of up to 6 JSON fragments, all
-strings of up to 7 structural fragments at depth limits 0 to 3, 5,000,000 random nestings and
-nestings of 255 to 300 around the limit.
+parser it replaced, and that is **guarded by tests**, since the harnesses below are about panics and
+positions, not about what is accepted:
+
+* `tests/json_reference/mod.rs` is that parser, copied unchanged from commit `05e9c60`; it is in no
+  build of the witness.
+* `tests/json_differential.rs` compares the two, value and error message, on every `cargo test`
+  (the `rust` job; about 30 s in a release build): every valid UTF-8 input of ≤ 3 bytes, all strings
+  of ≤ 4 JSON fragments, all structures of ≤ 5 tokens at depth limits 0 to 3, 200,000 random
+  nestings, nestings at and around the request limit (256) and the store's (272), and the golden
+  vectors, the other JSON files of the tests and the fuzz regression inputs, with every value inside
+  them and their prefixes and one-byte changes.
+* `cargo test --release --test json_differential -- --ignored --nocapture` is the full corpus, as run
+  when the parser was replaced (about 90 s on 4 cores): every valid UTF-8 input of ≤ 4 bytes
+  (385,939,457), 199,411,801 strings of ≤ 6 fragments, all structures of ≤ 7 tokens at depth limits
+  0 to 3 and 5,000,000 random nestings. It is not part of CI.
+* The fuzz target `json_roundtrip` compares the two on every input (§4.1).
+* Against the Python reference, `tests/integration/test_wire_compat.py`
+  (`test_json_parsers_agree_on_malformed_and_edge_texts`, the `e2e` job) sends a corpus of edge and
+  malformed texts to a Rust and a Python witness over HTTP and requires the same status and error
+  kind. The one difference it records: the reference also reads a body with a byte-order mark or in
+  UTF-16 (`json.loads`), which the Rust witness refuses.
 
 | Harness | Code | Bounds / assumptions | Result | Time |
 |---|---|---|---|---|
@@ -213,8 +230,8 @@ and for longer inputs it is the argument that a step's only length-dependent loo
 (c) `Tree` behaving as the abstract sink (`depth`, `in_object`, `open`, `close`), and building the
 values: `Vec`, `String`, `Map::from_iter` and `str::parse` are std or outside the proofs;
 (d) `from_utf8`. The whole loop as one harness was tried and dropped: over 3 bytes it ran out of
-memory at 9.5 GB, over 4 it did not finish in 580 s. The differential above, `parser_exhaustive` and
-the fuzz targets run the real `parse`.
+memory at 9.5 GB, over 4 it did not finish in 580 s. The differential tests above, `parser_exhaustive`
+and the fuzz targets run the real `parse`.
 
 ### 2.3 Harnesses that do not complete
 
@@ -468,7 +485,7 @@ no evidence (§3).
 
 | Target | What it checks | Execs (40 min) | Edges (cov) | Line coverage of the key file |
 |---|---|---|---|---|
-| `json_roundtrip` | parser never panics; canonical output is ASCII, re-parses to the same value and is a fixpoint | 57,882,230 | 988 | json.rs 81.5 % |
+| `json_roundtrip` | parser never panics; canonical output is ASCII, re-parses to the same value and is a fixpoint (and, since the parser became a state machine, the same value or error message as the recursive parser, §2.2; the runs below predate that) | 57,882,230 | 988 | json.rs 81.5 % |
 | `witness_ops` | structured SPEND/RELEASE/STATUS sequences (≤ 48 ops) and mutated requests/proofs, raw sigils, varying clock; every step checked by `checker.rs` (refinement, transcription, one tid per gen, death-proof soundness) | 482,142 (+95,500 in a 5-min re-run after the one-second-later SPEND was added) | 5,170 | witness.rs 81.5 %, proofs.rs 89.1 % |
 | `witness_http_body` | raw bodies through the server's parse → object → field path, sequences of up to 8 messages, then the same checks | 3,974,073 | 3,401 | json.rs 81.2 %, witness.rs 67.6 % |
 | `locks_eval` | evaluate never panics; batch = single verification; monotone in time; true ⇒ well formed; agreement with a spec oracle on generated locks (shape rules, depth 8, 64 nodes, sig/multi/hash/equivocation/time semantics) | 2,133,942 | 3,405 | locks.rs 99.2 % |
@@ -550,6 +567,7 @@ SPEND/RELEASE/STATUS of a non-contested record.
 **Deliberate strictness** is behaviour where Rust abstains and Python votes or releases.
 It is a liveness difference only, documented in the source.
 * A seal vote entry with keys besides `{witness, time, sig}` is refused (`proofs.rs`).
+* A request body with a byte-order mark, or in UTF-16 or UTF-32, is refused; `json.loads` reads it.
 * JSON outside Rust's value range is refused: integers beyond i128, lone surrogates,
   NaN/Infinity, nesting deeper than 256.
 * Header inputs must be `[string, int]` pairs. Python unpacks any 2-iterable, so a
