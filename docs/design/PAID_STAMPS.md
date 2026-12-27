@@ -215,7 +215,8 @@ Request `{"blinded": ["<hex>", ...]}` (1..`starter.count` values). Response
 `{"ok": {"signatures": [...], "remaining": k}}`. Errors: `403 "starter
 allowance used"` with `"retry_after": seconds`; `400`; `429`. No payment, no
 idempotency: a lost response loses allowance, never grants extra (section 5
-rule S1). The client key is `ratelimit.client_key(peer address)`.
+rule S1). The client key is `ratelimit.client_key(peer address)`. Nothing else
+says whose the request is (section 15.7).
 
 ## 5. Durability and idempotency
 
@@ -1112,7 +1113,10 @@ A buyer refuses silence from a witness that says so (also on a first purchase, a
 quote to pay), or that has answered before (`--allow-stale-desk` overrides after a rollback), and from anyone with
 `--require-fresh-desk`. The mark cannot be stripped or added without breaking the signature. **Residual:** an
 advertisement captured before the witness was upgraded is still accepted for its 300 s, and a witness from before the
-mark is bought from on its signature alone. A proxy in front of a witness that drops the query string now makes
+mark is bought from on its signature alone. That window is measured on the buyer's clock and does not grow: a buyer
+whose clock runs `d` seconds slow sees it end `d` later, and one more than 120 s slow refuses every fresh advertisement
+as dated in the future, so it is at most 420 s of real time. A buyer that has already seen this witness answer a nonce
+refuses the capture at once. A proxy in front of a witness that drops the query string now makes
 purchases fail until it is fixed. A second signature field in `desk_auth` was rejected (older buyers refuse an unknown
 key), as was a new top-level key (it can simply be removed).
 
@@ -1236,7 +1240,7 @@ change: a buyer from before signed adverts believes any advertisement on plain h
 buyer from before the memo is front-runnable as above. **Residual for every buyer:** the desk's own URL may be plain
 `http://` (the desk needs `--insecure-http` to listen that way off loopback). Then someone on the path can read the
 purchase (and, by replaying it first, make the desk deliver, which gives them nothing usable and the payer the same
-signatures on repeating it), or take a starter allowance by swapping the blinded values (15.6). A refund cannot be
+signatures on repeating it), or take a starter allowance (15.7). A refund cannot be
 redirected (15.6). https still protects privacy and availability. Over https the desk and buyer channel is authentic and the attack needs
 the wire. Tests: `tests/test_desk_commit.py` (every variant of the attacker's request is refused, the buyer's goes
 through; mutant `commit1`).
@@ -1271,13 +1275,59 @@ with any other address it needs a new signature. It names the desk and the purch
 the desk may have bound it. The buyer now keeps such addresses (`refund_earlier`) and asks for them again when the
 desk says it is refunding to another one.
 
-**Starter allowance: not fixable this way.** It is free and tied to the client's network address, which whoever is on
-the path controls: they can put their own blinded values in the request, whatever it is signed with, because the desk
-knows no key of the buyer's. They gain at most `starter.count` stamps per window and no money, and the buyer notices
-(its signatures do not verify). Use https, or `--starter-count 0`.
+**Ending the old behaviour (`deskd run --require-refund-key`, off by default).** While it is off, a buyer from before
+the refund key is refunded as before, so whoever knows `purchase_id` and the blinded list can still name the address of
+*that* buyer's refund first, whatever the desk's version. An operator who has waited long enough turns it on: the desk
+then refuses to refund a payment whose commitments hold no refund key (no memo, or blinded digests only), and does not
+take a late one into its wallet. Such a payment still buys its stamps: repeating `purchase` delivers. The cost is real
+and falls on the old buyer: if the desk cannot deliver either, it keeps money that upgrading cannot recover (the
+commitment was not made when the payment was sealed, and a payment the desk never took stays locked to the desk's
+one-time key). Restarting without the flag restores the old refunds, for as long as the desk still holds the quote.
+
+| Buyer | Desk without the flag | Desk with `--require-refund-key` |
+|---|---|---|
+| new | refund on the committed key's signature | the same |
+| older (no refund key in the memo) | refunded as before (unsigned) | purchase delivers; refund refused |
 
 Tests: `tests/redteam/test_desk_refund_auth.py` (rewritten address, a thief's request first, a late payment shown by a
-thief, swapped blinded values, replays, another order's signature, old buyers, a forged 400).
+thief, swapped blinded values, replays, another order's signature, old buyers with and without the flag, a forged 400),
+`tests/integration/test_deskd.py` (the flag reaches the desk).
+
+### 15.7 The starter allowance over plain http
+
+**The gap.** A starter request is `{blinded}` and nothing else. The desk knows the sender only by network address (no
+payment, no key), so whoever is on a plain-http path can replace the blinded values and receive the stamps, and the
+victim's allowance for the window is spent.
+
+**No desk-side or protocol fix exists for it.** What the attacker sends is exactly what a buyer sends, from the same
+address. A buyer's key and signature over the values changes nothing: the desk has never heard of the key, and the
+attacker signs their own values with their own key. Encrypting to the desk's key (which the advertisement
+authenticates) hides the victim's request but does not let the desk tell it from the attacker's own. Binding the reply
+to the request protects a request the attacker did not write, and they wrote the one that was served. Not counting a
+request whose signatures the sender reports as bad would give everyone an unlimited allowance. The pinning test is
+`tests/redteam/test_desk_redteam.py` (`Desk8StarterSwap`).
+
+**What is done: the buyer does not ask.** `python -m sigil.deskd` already refuses to listen in plain http off loopback
+unless `--insecure-http` says that TLS terminates in front of it, so a plain-http desk URL that names another machine
+is not a deployment the desk supports. The buyer now holds itself to the same rule for the one request that nothing
+else protects: `buy-stamps --starter` sends nothing to a desk whose URL is `http://` with a host that is not loopback,
+and says so (`paid: false`), unless `--allow-insecure-starter`. The URL is the advertised one, which the witness
+signs (15.1), so it cannot be turned from https into http on the way. Paid purchases and refunds are not affected:
+they are bound to the payment (15.5, 15.6).
+
+**What it does not prevent.** An attacker on the path between buyer and desk can open their own connection from the
+buyer's address, over http or https, and spend that address's allowance: the desk's limit is per address, not per
+person. So can anyone who shares the address (a NAT, a proxy the desk does not know as `--trusted-proxy`). A plain
+hop between a TLS terminator and the desk is the operator's to protect. With the flag, the swap is as before. The
+attacker gains at most `starter.count` stamps per window and no money.
+
+| Buyer | Desk URL | Starter |
+|---|---|---|
+| new | https, or http on loopback | as before |
+| new | http to another host | not asked for; `--allow-insecure-starter` asks as before |
+| older | any | as before |
+
+No wire change and no desk change: every desk version behaves the same towards both.
 
 ## 16. Stamps spent while a wallet recovers pending payments
 
@@ -1317,22 +1367,46 @@ one request unstamped (SPEC §5.1 step 4b): a full-quorum seal shows the home wa
 | Attempt | Cost to the attacker | Cost to the witness | Bound |
 |---|---|---|---|
 | no seal, short, padded, foreign, another transition | a request | structural checks, no signature | the daemon's rate limit |
-| right shape, forged signatures | a request | authorisation (≤ 64 signatures) + ≤ *n* seal signatures | per client: 4 refused verifications, then one a minute; 4/s in all (burst 32) |
-| the same forged request again, from anywhere | a request | one hash | remembered (the last 4096); no token taken |
-| replaying a real seal (anyone with the dossier and unlocks) | a dossier | one binding and one disk write | once per member; only the sealed transition |
+| right shape, forged signatures | a request | `votes − q + 1` verifications (1 for a seal of exactly a quorum; more only with genuine votes of faulty members in front) | per client: 4 refused, then one a minute; 32 checks/s in all (burst 256) |
+| genuine seal, bad authorisation | a quorum's stamps, once | the seal and ≤ 64 signatures | the same budgets; never the budget for binding |
+| the same refused request again, from anywhere | a request | one hash | remembered (the last 4096); no token taken |
+| replaying a real seal (anyone with the dossier and unlocks) | a dossier | one binding and one disk write | once per member; only the sealed transition; 4/s in all (burst 32) |
 | replaying it at a bound member | a request | structure and a lookup | never served |
-| exhausting the shared budget | about 240 addresses, continuously (before: 8) | — | delays stampless repairs only; a stamp still works |
+| exhausting the budget for checks | about 1920 addresses, continuously (before: 240) | at most 32 failed checks a second | delays stampless repairs only; a stamp still works |
 
-**Fairness.** The daemon's per-client limit of attempts (0.5/s, burst 8) let 8 addresses take all 4 verifications a second.
-Now each client also has a budget for verifications that end refused (`STAMPLESS_FAIL_RATE`, `STAMPLESS_FAIL_BURST`: 4, then
-one a minute), taken before the shared one and given back when the request succeeds or when the shared one is empty, so an
-honest client is not charged for an attack on others. Failed evidence is remembered by digest. Simulated on a fake clock
-(`tests/test_stampless_budget.py`; n = 4, 600 s of steady flood after 60 s): 8 attacking addresses caused 4.0 verifications
-a second before (and the honest repair sent right after them was refused), 0.13 a second after (and it got through);
-60 addresses cause 1.0 a second; 240 reach the 4.0 again. **Residual:** an attacker with 240 addresses (or IPv6 /64s), or
-who re-enters from fresh ones (each brings 4 verifications), still delays stampless repairs. Clients behind one NAT share a
-budget. A daemon without a rate limit (loopback) names no client and keeps only the shared budget and the memory.
-No door was opened: every request costs at most what it did, and a repeat costs less.
+**Two shared budgets.** Until this change one budget (4/s) served both forgeries and genuine seals, so 240 addresses of
+forgeries, each within its own limits, kept every honest stampless repair out. A forgery now costs one failed signature
+check and is charged to a budget of its own; the 4/s are drawn on only by requests whose seal a quorum really signed and
+whose authorisation holds. The seal is checked before the authorisation, which the sender sizes (a lock of up to 64 keys).
+
+**Fairness.** Each client has a budget for verifications that end refused (`STAMPLESS_FAIL_RATE`, `STAMPLESS_FAIL_BURST`:
+4, then one a minute), taken before the shared one and given back when the request succeeds or when a shared one is empty,
+so an honest client is not charged for an attack on others. Failed evidence is remembered by digest.
+
+**Measured** (`tests/test_stampless_budget.py`'s flood on a fake clock; n = 4, q = 3; each address sends a forged seal as
+often as the per-client attempt limit allows; 300 s after 60 s of flood; "admitted": an honest repair sent at a random
+moment of each 2 s round passes the budgets; verifications are all Ed25519 verifications, per second):
+
+| Flood | Before: verifications/s | admitted | After: verifications/s | admitted |
+|---|---:|---:|---:|---:|
+| 8 addresses | 0.7 | 100% | 0.1 | 100% |
+| 60 addresses | 5 | 100% | 1 | 100% |
+| 240 addresses | 20 | 0% | 4 | 100% |
+| 1000 addresses | 20 | 0% | 22 | 61% (the first four refusals of each are still being served) |
+| 2400 addresses | 20 | 0% | 32 | 0.7% |
+| 1 new address/s | 20 | 100% | 4 | 100% |
+| 4 new addresses/s | 20 | 15% | 16 | 100% |
+| 10 new addresses/s | 20 | 5% | 32 | 49% |
+
+**Residual.** An attacker with about 1920 addresses (or IPv6 /64s), or about 8 new ones a second (each brings four checks),
+still delays stampless repairs. The budget for binding can still be used up, but only with genuine seals this member has
+not bound: one per binding, each costing stamps at a quorum of members (or a faulty quorum), or with one such seal whose
+binding this member refuses for a reason of its own state (no mirror acks, a time condition), 4 then one a minute per
+address. A larger constellation makes a failed check dearer when faulty members' genuine votes are put first (at most
+about 2n/3 verifications). Clients behind one NAT share a budget, spent only by refused requests: one of them flooding
+shuts the others out of stampless repair (a stamp still works). A daemon without a rate limit (loopback, or
+`--rate-limit 0`) names no client and has only the shared budgets and the memory: 32 forgeries a second use up the checks.
+A member cannot prefer repairs of transitions it "already knows about": it never saw this one, which is why it is asked.
 
 The stamps were not bought automatically by the wallet instead: that spends a user's money unasked, and fails for exactly
 the payee who has none yet (no coin where the desk is paid, desk down).

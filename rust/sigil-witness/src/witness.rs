@@ -31,7 +31,7 @@ use crate::model::{
     VOTE_FIELDS,
 };
 use crate::proofs::{
-    acked_by, parse_settlement, proves_dead, release_cert_key, unverifiable_death,
+    acked_by, parse_settlement, proves_dead, quorum_signed, release_cert_key, unverifiable_death,
     verify_equivocation, verify_seal, verify_vote, RELEASE_WITNESS,
 };
 use crate::ratelimit::RateLimiter;
@@ -732,11 +732,16 @@ pub fn match_evidence<T: PartialEq + ?Sized, K: std::borrow::Borrow<T>, A: Clone
         .collect()
 }
 
-/// Seals a stamped witness verifies for requests without a stamp (SPEC §5.1 step 4b), all clients
-/// together (`witness.STAMPLESS_RATE`, `STAMPLESS_BURST`).
+/// Requests without a stamp (SPEC §5.1 step 4b), all clients together, in two budgets. First every
+/// candidate's seal and authorisation are checked: a forged seal costs one or a few signature
+/// verifications there (`witness.STAMPLESS_CHECK_RATE`, `STAMPLESS_CHECK_BURST`).
+pub const STAMPLESS_CHECK_RATE: f64 = 32.0;
+pub const STAMPLESS_CHECK_BURST: u32 = 256;
+/// Only a request that passes (a quorum really signed, and the owner authorised) draws on the second,
+/// for binding it (`witness.STAMPLESS_RATE`, `STAMPLESS_BURST`).
 pub const STAMPLESS_RATE: f64 = 4.0;
 pub const STAMPLESS_BURST: u32 = 32;
-/// Of those, what one client may have refused after the witness did the work (the daemon names the
+/// What one client may have refused after the witness did the work (the daemon names the
 /// client): a few at once, then one a minute (`witness.STAMPLESS_FAIL_RATE`, `STAMPLESS_FAIL_BURST`).
 pub const STAMPLESS_FAIL_RATE: f64 = 1.0 / 60.0;
 pub const STAMPLESS_FAIL_BURST: u32 = 4;
@@ -831,8 +836,10 @@ pub struct Witness {
     gossip: Mutex<GossipStore>,
     state: Mutex<State>,
     stamps: Option<StampKey>,
-    /// The budget for seals verified for requests without a stamp (SPEC §5.1 step 4b), all clients
-    /// together ([`STAMPLESS_RATE`], [`STAMPLESS_BURST`]).
+    /// The budget for checking requests without a stamp (SPEC §5.1 step 4b), all clients together
+    /// ([`STAMPLESS_CHECK_RATE`], [`STAMPLESS_CHECK_BURST`]).
+    stampless_checks: RateLimiter,
+    /// The budget for binding those that passed ([`STAMPLESS_RATE`], [`STAMPLESS_BURST`]).
     stampless: RateLimiter,
     /// Each client's budget for such requests that end refused after the work was done.
     stampless_failures: RateLimiter,
@@ -986,6 +993,8 @@ impl Witness {
                 frozen_for: loaded.frozen_for,
             }),
             stamps: None,
+            stampless_checks: RateLimiter::new(STAMPLESS_CHECK_RATE, STAMPLESS_CHECK_BURST)
+                .expect("valid limit"),
             stampless: RateLimiter::new(STAMPLESS_RATE, STAMPLESS_BURST).expect("valid limit"),
             stampless_failures: RateLimiter::new(STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST)
                 .expect("valid limit"),
@@ -1007,7 +1016,13 @@ impl Witness {
         self
     }
 
-    /// Replace the budget for unstamped seal requests (tests).
+    /// Replace the budget for checking unstamped seal requests (tests).
+    pub fn with_stampless_check_limit(mut self, limit: RateLimiter) -> Witness {
+        self.stampless_checks = limit;
+        self
+    }
+
+    /// Replace the budget for binding unstamped seal requests (tests).
     pub fn with_stampless_limit(mut self, limit: RateLimiter) -> Witness {
         self.stampless = limit;
         self
@@ -1153,7 +1168,7 @@ impl Witness {
                     }
                 }
                 None if matches!(req.get("stamp"), None | Some(Json::Null)) => {
-                    stampless = self.stampless_candidate(req, &cid, version, client);
+                    stampless = self.stampless_candidate(req, &cid, version, client)?;
                     if stampless.is_none() {
                         return rejected("missing or spent stamp");
                     }
@@ -1340,22 +1355,30 @@ impl Witness {
         Ok(vote)
     }
 
-    /// May this unstamped request have its seal verified (`Witness._stampless_candidate`)? Cheapest
-    /// checks first and no signature: the seal is shaped like a quorum of distinct members of our
-    /// version sealing exactly the request's transition, the sigil is unbound here, the same
-    /// evidence has not failed before, and only then are tokens taken from the client's budget for
-    /// failures and the shared one. Returns the digest of the evidence.
+    /// May this unstamped request be bound (`Witness._stampless_candidate`)? Cheapest checks first.
+    /// Without any signature: the seal is shaped like a quorum of distinct members of our version
+    /// sealing exactly the request's transition, the sigil is unbound here, and the same evidence has
+    /// not failed before. Then, against the client's budget for failures and the budget for checks: a
+    /// quorum of the seal's signatures, then the owner's authorisation. Only a request that passes
+    /// both takes a token from the budget for binding. Returns the digest of the evidence.
     fn stampless_candidate(
         &self,
         req: &Json,
         cid: &str,
         version: i128,
         client: Option<&str>,
-    ) -> Option<String> {
-        let seal = req.get("seal").filter(|s| matches!(s, Json::Obj(_)))?;
-        let sigil = req.get("sigil").and_then(Json::as_str)?;
+    ) -> Result<Option<String>, Error> {
+        let Some(seal) = req.get("seal").filter(|s| matches!(s, Json::Obj(_))) else {
+            return Ok(None);
+        };
+        let Some(sigil_v) = req.get("sigil") else {
+            return Ok(None);
+        };
+        let Some(sigil) = sigil_v.as_str() else {
+            return Ok(None);
+        };
         if req.get("home").and_then(Json::as_str) != Some(cid) {
-            return None;
+            return Ok(None);
         }
         let registry = self.registry();
         let (Some(charter), Some(votes), Some(gen)) = (
@@ -1363,24 +1386,24 @@ impl Witness {
             seal.get("votes").and_then(Json::as_arr),
             seal.get("gen").and_then(Json::as_int),
         ) else {
-            return None;
+            return Ok(None);
         };
         let n = charter.witnesses.len();
         if votes.len() < quorum(n) || votes.len() > n {
-            return None;
+            return Ok(None);
         }
         let mut names = HashSet::new();
         for v in votes {
             match v.get("witness").and_then(Json::as_str) {
                 Some(pk) if charter.is_member(pk) && names.insert(pk) => {}
-                _ => return None,
+                _ => return Ok(None),
             }
         }
         if seal.get("constellation").and_then(Json::as_str) != Some(cid)
             || seal.get("version").and_then(Json::as_int) != Some(version)
             || seal.get("sigil").and_then(Json::as_str) != Some(sigil)
         {
-            return None;
+            return Ok(None);
         }
         let unbound = self
             .state
@@ -1390,35 +1413,59 @@ impl Witness {
             .get(sigil)
             .is_none_or(|r| r.settled == 0 && r.tid.is_none() && gen >= r.gen);
         if !unbound {
-            return None; // no new binding to make: what we hold is free to read (STATUS)
+            return Ok(None); // no new binding to make: what we hold is free to read (STATUS)
         }
         let auth = obj(["home", "lock", "salt", "unlock", "header"]
             .map(|k| (k, req.get(k).cloned().unwrap_or(Json::Null))));
         if auth.canonical().len() > MAX_AUTH_BYTES {
-            return None;
+            return Ok(None);
         }
         let tid = auth.get("header").map(transition_id);
         if tid.as_deref() != seal.get("tid").and_then(Json::as_str)
             || seal.canonical().len() > MAX_SEAL_BYTES
         {
-            return None;
+            return Ok(None);
         }
-        let key = digest("stampless-evidence", &Json::Arr(vec![auth, seal.clone()]));
+        let key = digest(
+            "stampless-evidence",
+            &Json::Arr(vec![auth.clone(), seal.clone()]),
+        );
         let refused = self.stampless_refused.lock().expect("evidence lock");
         if refused.keys.contains(&key) {
-            return None; // it failed before and always will: a hash, not a verification
+            return Ok(None); // it failed before and always will: a hash, not a verification
         }
         drop(refused);
         if client.is_some_and(|c| self.stampless_failures.admit(c) != 0) {
-            return None;
+            return Ok(None);
         }
-        if self.stampless.admit("") != 0 {
+        let no_work = || {
             if let Some(c) = client {
                 self.stampless_failures.refund(c); // no work is done for this client
             }
-            return None;
+        };
+        if self.stampless_checks.admit("") != 0 {
+            no_work();
+            return Ok(None);
         }
-        Some(key)
+        let refuse = || {
+            let mut refused = self.stampless_refused.lock().expect("evidence lock");
+            refused.insert(key.clone()); // the client stays charged
+        };
+        // The seal before the authorisation: forging one costs nothing, and the first bad signatures
+        // end it, while an authorisation can name many keys of the sender's own.
+        if !quorum_signed(seal, quorum(n)) {
+            refuse();
+            return Ok(None);
+        }
+        if authorises(sigil_v, &auth, None, self.batch_verify)?.is_none() {
+            refuse();
+            return rejected("malformed request or lock not satisfied");
+        }
+        if self.stampless.admit("") != 0 {
+            no_work();
+            return Ok(None);
+        }
+        Ok(Some(key))
     }
 
     /// Does `req.seal` show `(sigil, gen, tid)` sealed by a quorum of our own charter version

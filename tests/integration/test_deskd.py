@@ -32,6 +32,28 @@ class DeskdTests(DeskCase):
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("does not advertise this desk", p.stderr)
 
+    def test_the_require_refund_key_flag_reaches_the_desk(self):
+        import argparse
+        from unittest import mock
+
+        from sigil import deskd
+        self.fleet.kill_desk(self.i)                        # the desk built here becomes the wallet's one writer
+        cmd = self.command(port="0")[1:]
+        for extra, expected in (([], False), (["--require-refund-key"], True)):
+            with self.subTest(extra=extra), mock.patch.object(deskd, "run") as run:
+                deskd.main(["run", *cmd, *extra])
+                (args,), _ = run.call_args
+                self.assertIsInstance(args, argparse.Namespace)
+                desk, _wallet_dir = deskd.build_desk(args)
+                self.addCleanup(desk.store.close)
+                self.assertIs(desk.require_refund_key, expected)
+
+    def test_deskd_refuses_plain_http_off_loopback(self):
+        """A plain-http desk is for loopback, or behind TLS termination said out loud (PAID_STAMPS 15.7)."""
+        p = self.run_deskd(*self.command(port="0"), "--host", "0.0.0.0")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("refusing to serve plain HTTP", p.stderr)
+
     def test_a_second_desk_on_the_same_wallet_is_refused(self):
         """W6"""
         p = self.run_deskd(*self.command(port="0"))

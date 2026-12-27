@@ -199,6 +199,28 @@ pub fn verify_seal(
     }
 }
 
+/// `quorum_signed`: do `need` of this seal's votes verify? Stops as soon as they no longer can, so a seal of
+/// forged signatures costs `votes - need + 1` verifications and no more. A pre-check for a witness that must
+/// ration work (SPEC §5.1 step 4b): the caller has already required distinct charter members, and still judges
+/// the seal with [`verify_seal`].
+pub fn quorum_signed(seal: &Json, need: usize) -> bool {
+    let Some(votes) = votes_of_seal(seal) else {
+        return false;
+    };
+    let Some(mut spare) = votes.len().checked_sub(need) else {
+        return false;
+    };
+    for v in &votes {
+        if !verify_vote(v) {
+            let Some(left) = spare.checked_sub(1) else {
+                return false;
+            };
+            spare = left;
+        }
+    }
+    true
+}
+
 /// `verify_equivocation`: two valid votes by one witness, same constellation, sigil and
 /// generation, different transitions.
 pub fn verify_equivocation(proof: &Json, batch: bool) -> bool {

@@ -269,6 +269,26 @@ class Desk6StarterIdentity(unittest.TestCase):
             w.desk.starter(hexes(blinded_batch(w.public, 1)[2]), "c")
 
 
+class Desk8StarterSwap(unittest.TestCase):
+    """Property (CHECKED, does NOT hold, and no desk-side check can make it): a starter request is nothing but
+    blinded values from a network address. Whoever is on a plain-http path can send that exact kind of request
+    from that address, with values (and any key or signature) of their own, so the desk cannot tell the two
+    apart. The mitigation is the buyer's: none over plain http off loopback (tests/test_stampdesk_client.py)."""
+
+    def test_a_swapped_request_is_served_and_spends_the_victims_allowance(self):
+        from sigil.stamps import unblind, verify_stamp
+        w = DeskWorld(self, starter_count=3)
+        s_victim, r_victim, b_victim = blinded_batch(w.public, 3)
+        s_thief, r_thief, b_thief = blinded_batch(w.public, 3)
+        out = w.desk.starter(hexes(b_thief), "victim-address")["signatures"]        # rewritten on the way
+        self.assertTrue(all(verify_stamp(w.public, {"serial": s, "sig": format(unblind(w.public, int(x, 16), r), "x")})
+                            for s, r, x in zip(s_thief, r_thief, out)))
+        self.assertFalse(any(verify_stamp(w.public, {"serial": s, "sig": format(unblind(w.public, int(x, 16), r), "x")})
+                             for s, r, x in zip(s_victim, r_victim, out)))         # the victim can tell
+        with self.assertRaises(Refused):
+            w.desk.starter(hexes(b_victim), "victim-address")                     # and the allowance is gone
+
+
 class Desk7PaymentBinding(unittest.TestCase):
     """Properties (CHECKED, HOLDS): a payment is bound to the quote's address, the exact amount,
     asset and lock; the same payment cannot be moved to another quote or desk."""
