@@ -175,6 +175,9 @@ with small values speaks about the shipped instance too: the generic code cannot
   not a proof. `tests/votes_of_seal_exhaustive.rs`, the golden vectors and the fuzz target
   `proofs_verify` run the real `verify_seal` end to end.
 
+`proofs::quorum_signed` (the pre-check that rations stampless repairs, SPEC §5.1 step 4b) reads a
+seal through the same `votes_of_seal` but is not part of `verify_seal` and has no harness.
+
 ### 2.2 `json::parse`, step by step
 
 The parser no longer recurses. `parse` checks UTF-8 and then runs `drive`, the loop of `step`, into
