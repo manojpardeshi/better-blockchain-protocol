@@ -115,6 +115,12 @@ def _bindings(mirror: dict) -> set:
     return out
 
 
+def _consumes(header: dict, sigil: str, gen: int) -> bool:
+    """Does the header name the input ``[sigil, gen]``, with an integer generation on both sides?"""
+    return any(isinstance(i, list) and len(i) == 2 and i[0] == sigil and _is_int(i[1]) and i[1] == gen
+               for i in header["inputs"])
+
+
 def _is_int(x) -> bool:
     return isinstance(x, int) and not isinstance(x, bool)
 
@@ -321,7 +327,7 @@ class Standby:
         try:
             h, t, proof = entry["header"], entry["tid"], entry["proof"]
             ok = (isinstance(sigil, str) and entry.get("kind") == "release" and _is_int(entry.get("gen"))
-                  and transition_id(h) == t and [sigil, entry["gen"]] in h["inputs"]
+                  and transition_id(h) == t and _consumes(h, sigil, entry["gen"])
                   and (sigil, entry["gen"], t) in self.mirrored)
             big = _too_big(proof, MAX_PROOF_BYTES) if ok else None
             if big:

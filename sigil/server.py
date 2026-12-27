@@ -39,7 +39,7 @@ from .advert import (FRESH_ADVERT_TTL, NONCE, check_advert, check_fresh, declare
 from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quorum, serves_evidence,
                       successor_clause)
 from .crypto import verify
-from .encoding import ADMIN_DEPTH, MAX_DEPTH, portable
+from .encoding import ADMIN_DEPTH, MAX_DEPTH, is_hash, load_wire_json, portable
 from .gossip import GossipStore
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
                         STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
@@ -367,11 +367,11 @@ class WitnessServer:
                         server.check_admin(self.headers.get("Authorization"), method)
                     # sell_stamp carries one number: even authorised, it is never read at admin size.
                     big = admin and method not in SCOPED_METHODS
-                    n = int(self.headers.get("Content-Length", "0"))
+                    n = _content_length(self.headers)
                     if not 0 <= n <= (MAX_ADMIN_BODY if big else MAX_BODY):
                         raise ValueError("body too large")
                     try:
-                        body = json.loads(self.rfile.read(n) or b"{}")
+                        body = load_wire_json(self.rfile.read(n) or b"{}")
                     except RecursionError:
                         raise ValueError("invalid JSON: nesting too deep") from None
                     if not isinstance(body, dict):
@@ -534,7 +534,7 @@ class WitnessServer:
         if not isinstance(snapshots, list):
             raise ValueError("snapshots must be a list")
         if w.cid is not None:
-            if (w.cid, w.version) == (cid, version):
+            if _is_int(version) and (w.cid, w.version) == (cid, version):
                 return {"constellation": w.cid, "version": w.version}  # a retried ADOPT
             raise Rejected("already a member of a charter version: ADOPT runs once, on a fresh witness")
         w.adopt(cid, version, snapshots, body.get("checkpoint"))
@@ -686,6 +686,16 @@ class StandbyServer(WitnessServer):
         super().stop()
 
 
+def _content_length(headers) -> int:
+    """The request's ``Content-Length``, plain ASCII digits as the Rust witness takes it (``int`` alone
+    also reads ``+5``, ``1_000`` and blanks); two different values are refused."""
+    values = {v.strip(" \t") for v in headers.get_all("Content-Length") or ["0"]}
+    value = values.pop()
+    if values or not (value.isascii() and value.isdigit()):
+        raise ValueError("bad Content-Length")
+    return int(value)
+
+
 def _pub_out(pub: dict) -> dict:
     return {"n": format(pub["n"], "x"), "e": format(pub["e"], "x")}
 
@@ -745,7 +755,7 @@ MAX_STAMP_BITS = 8192  # a larger stamp key is junk: every blinding costs a mode
 def _stamp_key(pub) -> dict | None:
     """A witness's stamp public key ``{n, e}`` from hex, or None if it is not a usable RSA key."""
     try:
-        n, e = int(pub["n"], 16), int(pub["e"], 16)
+        n, e = parse_hex(pub["n"]), parse_hex(pub["e"])
     except (KeyError, TypeError, ValueError):
         return None
     if not (3 <= n and n.bit_length() <= MAX_STAMP_BITS and 3 <= e < n):
@@ -762,7 +772,7 @@ def _desk_advert(d) -> dict | None:
     url, pk, asset = d.get("url"), d.get("pk"), d.get("asset")
     amount, batch = d.get("amount"), d.get("max_batch")
     if not (isinstance(url, str) and url.startswith(("http://", "https://")) and isinstance(pk, str)
-            and len(pk) == 64 and all(c in "0123456789abcdef" for c in pk) and isinstance(asset, str) and asset and _is_int(amount) and amount > 0
+            and is_hash(pk) and isinstance(asset, str) and asset and _is_int(amount) and amount > 0
             and _is_int(batch) and 1 <= batch <= 1024):
         return None
     return {"url": url.rstrip("/"), "pk": pk, "asset": asset, "amount": amount, "max_batch": batch}
@@ -1168,7 +1178,7 @@ class RemoteWitness:
     def sell_stamp(self, blinded: int) -> int:
         sig = self._call("sell_stamp", {"blinded": format(blinded, "x")})
         try:
-            return int(sig, 16)
+            return parse_hex(sig)
         except (TypeError, ValueError):
             raise self._malformed("sell_stamp") from None
 

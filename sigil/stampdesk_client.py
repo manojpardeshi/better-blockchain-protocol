@@ -21,7 +21,7 @@ from .desk import ORDERS_MEMO, REFUND_MARK, REFUND_TAG, refund_payload, verify_q
 from .encoding import digest
 from .ratelimit import is_loopback
 from .server import _MALFORMED_JSON, MAX_RESPONSE, REPLY_DEADLINE, RemoteWitness, Unreachable, _parse
-from .stamps import blind, unblind, verify_stamp
+from .stamps import blind, parse_hex, unblind, verify_stamp
 from .validate import Dossier, InvalidDossier
 from .wallet import SealFailed
 
@@ -240,7 +240,7 @@ class Buyer:
         stamps = []
         for serial, r, sig in zip(order["serials"], order["rs"], sigs):
             try:
-                value = int(sig, 16)
+                value = parse_hex(sig)
             except (TypeError, ValueError):
                 raise ValueError("the desk returned an invalid blind signature") from None
             stamp = {"serial": serial, "sig": format(unblind(public, value, int(r, 16)), "x")}

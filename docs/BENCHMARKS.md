@@ -582,29 +582,11 @@ them with `sigil.server.RemoteNetwork` and `sigil.wallet.Wallet`. It covers:
 
 ### Compatibility notes (deliberate differences)
 
-The rule is that **the Rust witness may refuse what the reference accepts, never the
-reverse** (with one exception, batch verification, below). Refusing only makes a witness
-abstain, which the protocol tolerates.
+Both witnesses take and refuse the same spellings of every value (docs/WIRE.md
+"Canonical forms"). Where they differ, the rule is that **the Rust witness may refuse what
+the reference accepts, never the reverse** (with one exception, batch verification, below).
+Refusing only makes a witness abstain, which the protocol tolerates.
 
-* **Seal vote entries must be exactly `{witness, time, sig}`.** The reference builds votes as
-  `dict(common, **entry)`, so extra keys in an entry *override* the seal's
-  `constellation`/`version`/`sigil`/`gen`/`tid`. As a result, the reference
-  (`sigil/proofs.py` `votes_of_seal`) accepts:
-  * a "death proof" made from the real seal of the very transition it claims is dead. The
-    seal-level `tid` is changed and each entry overrides it back, so any holder of a seal can
-    release a sealed input and the owner can then double-spend.
-  * a seal claiming any `(home, sigil, gen, tid)` made from votes of an attacker-run
-    constellation (entries override `constellation`), which holder validation then accepts.
-
-  Both are demonstrated by vectors (`"python": true, "rust": false`). The Python fix is a
-  one-liner in `votes_of_seal`: reject entries whose keys are not exactly
-  `{"witness", "time", "sig"}`, or build `dict(v, **common)` so the seal's fields win.
-* **Strict typing.** Strings must be strings and integers must be integers, not booleans or
-  floats, wherever the reference would compare across types (`1 == True == 1.0` in Python).
-  Generations must be below 2^62. Header inputs must be `[str, int]` pairs.
-* **JSON the reference accepts but Rust cannot represent:** lone UTF-16 surrogates,
-  `NaN`/`Infinity`, integers beyond i128, nesting deeper than 256, and non-UTF-8 bodies.
-  These are answered `bad_request`.
 * **Batch verification** (death proofs, equivocation proofs):
   * `verify_batch` checks the same cofactorless equation as single verification, with random
     coefficients derived from the inputs.
@@ -625,8 +607,6 @@ abstain, which the protocol tolerates.
     depends on it.
 * **Store format** is redb, not the reference's SQLite log, so stores are not interchangeable
   between implementations. Keys, registries, stamp keys and the wire are.
-* **Hex in stamps** must be plain `[0-9a-fA-F]+`; both witnesses reject signs, `0x` prefixes,
-  underscores and surrounding whitespace in stamp signatures and blinded sale values.
 * **Gossip order within one message**: the reference admits a message's charter chains in the
   order the JSON lists them, Rust in key order. This only matters when the store reaches its
   10 000-constellation cap within one message.

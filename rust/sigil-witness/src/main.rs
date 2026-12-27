@@ -316,8 +316,11 @@ fn pub_path(key: &str) -> String {
 
 fn read_pk(arg: &str) -> Result<String, String> {
     if !std::path::Path::new(arg).exists() {
-        hex::decode(arg).map_err(|_| format!("{arg}: neither a file nor hex"))?;
-        return Ok(arg.to_lowercase());
+        let pk = arg.to_lowercase();
+        if !sigil_witness::charter::is_hash_str(&pk) {
+            return Err(format!("{arg}: neither a file nor hex"));
+        }
+        return Ok(pk);
     }
     let text = std::fs::read_to_string(arg).map_err(|e| e.to_string())?;
     let text = text.trim();

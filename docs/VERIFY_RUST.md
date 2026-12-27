@@ -205,8 +205,8 @@ positions, not about what is accepted:
 * Against the Python reference, `tests/integration/test_wire_compat.py`
   (`test_json_parsers_agree_on_malformed_and_edge_texts`, the `e2e` job) sends a corpus of edge and
   malformed texts to a Rust and a Python witness over HTTP and requires the same status and error
-  kind. The one difference it records: the reference also reads a body with a byte-order mark or in
-  UTF-16 (`json.loads`), which the Rust witness refuses.
+  kind. `tests/integration/test_wire_strict.py` does the same for every other spelling a value could
+  take (docs/WIRE.md "Canonical forms").
 
 | Harness | Code | Bounds / assumptions | Result | Time |
 |---|---|---|---|---|
@@ -564,17 +564,11 @@ SPEND/RELEASE/STATUS of a non-contested record.
 | seed 11, 1,000 episodes, empty charter registered | 34,841 | 4,980 / 2,497 / 861 | **56, all bug 2** | 0 | 0 | as above |
 | canonical, 56,040 texts (incl. 6,040 fuzz-corpus files) | | 39,720 identical encodings | **5 different encodings (bug 5)** | | 0 | 8,080 refused by Rust only (integers beyond i128, lone surrogates); 0 accepted by Rust only |
 
-**Deliberate strictness** is behaviour where Rust abstains and Python votes or releases.
-It is a liveness difference only, documented in the source.
-* A seal vote entry with keys besides `{witness, time, sig}` is refused (`proofs.rs`).
-* A request body with a byte-order mark, or in UTF-16 or UTF-32, is refused; `json.loads` reads it.
-* JSON outside Rust's value range is refused: integers beyond i128, lone surrogates,
-  NaN/Infinity, nesting deeper than 256.
-* Header inputs must be `[string, int]` pairs. Python unpacks any 2-iterable, so a
-  2-character string `"ab"` counts as an input, and it tolerates non-string sigils in
-  other inputs.
-* Header generations must be below 2^62.
-* A death proof's `gen` must be an integer. Python's `==` also accepts `false` and `1.0`.
+**Deliberate strictness.** The runs above also counted behaviour where Rust abstained and Python
+voted or released: extra keys in a seal entry, a body with a byte-order mark or in UTF-16 or UTF-32,
+integers beyond i128 and the rest of what Rust's JSON values cannot hold, loosely typed header inputs
+and death-proof generations. The reference now refuses all of these too (docs/WIRE.md "Canonical
+forms"); batch verification (docs/BENCHMARKS.md) remains the deliberate difference.
 
 **Harness artefacts found and fixed on the way** (not bugs).
 * The first STATE divergence came from the driver mutating objects it shared with the
