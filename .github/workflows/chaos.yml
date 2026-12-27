@@ -18,7 +18,10 @@ on:
 jobs:
   chaos:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    # The fast suite is all of tests/integration (about 54 min on 4 cores, up to ~1.3x that here), then
+    # the long run (60 min by default, plus the seed in progress when the time is up) and the build:
+    # about 135 min, so 200 leaves a third spare.
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
