@@ -291,6 +291,10 @@ class WireCompatTests(unittest.TestCase):
                expect=403)
         r.send(f"{role} expire one signature short", twins, role, "/v0/expire",
                {"sigil": sigil, "certificate": dict(cert, sigs=dict(list(cert["sigs"].items())[1:]))}, expect=403)
+        if committee:   # a quorum of the committee is not every member of it
+            r.send(f"{role} expire one standby signature short", twins, role, "/v0/expire",
+                   {"sigil": sigil, "certificate": dict(cert, standby=dict(list(cert["standby"].items())[1:]))},
+                   expect=403)
         r.send(f"{role} expire of another sigil", twins, role, "/v0/expire",
                {"sigil": held_sigil, "certificate": cert}, expect=403)
         r.send(f"{role} expire too large", twins, role, "/v0/expire",
@@ -584,7 +588,7 @@ class WireCompatTests(unittest.TestCase):
         for v in TYPE_FUZZ:
             r.send(f"standby status sigil {v!r:.20}", SB, S, "/v0/status", {"sigil": v})
         pc, sc = self.parcel("07" * 16, cid=hc)
-        self.release_cases(SB, S, hc, self.skeys, self.ckeys[:3], sh, mreq, pc, sc)
+        self.release_cases(SB, S, hc, self.skeys, self.ckeys, sh, mreq, pc, sc)
         # probe: no URLs, a dead URL, the heir witnesses (alive).
         r.send("probe no urls", SB, S, "/v0/probe", {"urls": []}, headers=tok, expect=200)
         r.send("probe urls not strings", SB, S, "/v0/probe", {"urls": [5]}, headers=tok)
