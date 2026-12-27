@@ -8,8 +8,8 @@
 # Exit status is 1 if any harness FAILED (except the bug-1 documentation harness) or errored, or
 # if a harness expected to complete timed out or ran out of memory.
 # The `slow` harnesses (votes_of_seal over `Json`, the whole parser) did not finish in 400-1200 s when
-# last tried (docs/VERIFY_RUST.md section 2; exhaustive tests and harnesses on their pure parts stand
-# in for them); `parse_unicode_escape_finds_bug_1` documents
+# last tried (docs/VERIFY_RUST.md section 2.3; the compositional harnesses of sections 2.1 and 2.2
+# and exhaustive tests stand in for them); `parse_unicode_escape_finds_bug_1` documents
 # bug 1 (fixed), so a run that finishes is now SUCCESSFUL. Logs go to kani-logs/.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -31,7 +31,15 @@ completing=(quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisf
             status_reported_votes_2 status_reported_binding_vote_1
             status_reported_candidate_1_votes_2 status_reported_candidate_1_binding_vote_1
             status_reported_candidates_2_vote_1 status_reported_candidates_2_binding
-            hex_quad_is_four_hex_digits surrogate_pair_is_utf16 plain_run_end_stops_at_an_ascii_byte)
+            hex_quad_is_four_hex_digits surrogate_pair_is_utf16 plain_run_end_stops_at_an_ascii_byte
+            collect_votes_is_every_step_in_order ballot_needs_membership_and_no_conviction
+            group_votes_groups_eligible_votes_by_signer seal_verdict_needs_a_quorum
+            verify_seal_composition_1 verify_seal_composition_2 verify_seal_composition_3
+            verify_seal_composition_4 verify_seal_composition_5 verify_seal_composition_6
+            verify_seal_composition_7 verify_seal_composition_8
+            valid_signers_counts_exactly_for_fewer_signers
+            json_number_end_stays_in_bounds json_escape_never_panics_or_splits_a_character
+            json_string_body_ends_after_a_quote json_step_advances_and_keeps_the_invariant)
 slow=(votes_of_seal_shapes_own_none votes_of_seal_shapes_own_w votes_of_seal_shapes_own_t
       votes_of_seal_shapes_own_wt votes_of_seal_shapes_own_s votes_of_seal_shapes_own_ws
       votes_of_seal_shapes_own_ts votes_of_seal_shapes_own_wts

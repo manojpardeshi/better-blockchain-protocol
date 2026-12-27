@@ -98,11 +98,11 @@ jobs:
 
   kani:
     runs-on: ubuntu-latest
-    # Measured on a 4-core machine: the 37 completing harnesses take about 25 minutes once built
-    # (the longest under 8, at most about 7 GB of memory); installing Kani and downloading its bundle
+    # Measured on a 4-core machine: the 54 completing harnesses take about 38 minutes once built
+    # (the longest under 7, at most about 7 GB of memory); installing Kani and downloading its bundle
     # and toolchain adds a few.
-    # The limit leaves room for a runner twice as slow.
-    timeout-minutes: 60
+    # The limit leaves room for a slower runner.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

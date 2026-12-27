@@ -1753,9 +1753,15 @@ The results above concern the **witness protocol and its abstract model** under
 * **Networking, the server, concurrency** (`sigil/server.py`, `sigil/gossip.py`,
   `witnessd.py`, the testnet): out of scope. The models deliver messages
   atomically as honest-witness actions.
-* **The Rust witness and standby member** (`rust/`): checked only against the
-  Python reference by golden vectors and interop runs in their own CI job, not
-  against the formal model.
+* **The Rust witness and standby member** (`rust/`): **partly** checked against the
+  formal model, and not proved as a whole ([VERIFY_RUST.md](VERIFY_RUST.md)). Kani proves that
+  a *transcription* of the SPEND and RELEASE record logic refines the TLA+ steps; an exhaustive
+  search of a small world checks that the shipped code behaves like it; harnesses on pure parts of
+  the shipped code check the contested RELEASE and lone-survivor rules against the TLA+ guards,
+  `verify_seal` by composition and the JSON parser step by step (bounded inputs, with stated glue
+  and induction outside). FREEZE, ADOPT, stamps, gossip, the standby member, the server and
+  persistence are checked only by tests: Rust tests, golden vectors and interop runs against the
+  Python reference, and fuzzing of the parsers and record operations.
 * **Liveness / availability**: only *safety* is addressed. Nothing here proves
   the protocol makes progress, resists censorship, or recovers funds in bounded
   time.
