@@ -7,8 +7,9 @@ from sigil.stamps import StampMint, buy_stamp, parse_hex
 
 class StampHexTests(unittest.TestCase):
     def test_sale_value_requires_plain_hex(self):
-        self.assertEqual(parse_hex("aB01"), 0xAB01)
-        for bad in ("", "0x10", "+10", "-10", " 10", "10 ", "1_0", "zz", 16, None):
+        self.assertEqual(parse_hex("ab01"), 0xAB01)
+        # One spelling per number (WIRE.md "Canonical forms"): no upper case, no leading zeros.
+        for bad in ("aB01", "0ab01", "", "0x10", "+10", "-10", " 10", "10 ", "1_0", "zz", 16, None):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 parse_hex(bad)
 
