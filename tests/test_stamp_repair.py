@@ -167,6 +167,7 @@ class StamplessDoorRedTeam(unittest.TestCase):
         """Structure first: junk that fails it must not reach signature checks or the shared budget."""
         w = World()
         w.away.stampless = RateLimiter(0.001, 1)
+        w.away.stampless_checks = RateLimiter(0.001, 1)
         s = w.seal
         with mock.patch("sigil.proofs.verify_vote", side_effect=AssertionError("verified")), \
                 mock.patch("sigil.witness.authorises", side_effect=AssertionError("authorisation checked")):
@@ -178,7 +179,7 @@ class StamplessDoorRedTeam(unittest.TestCase):
 
     def test_forged_seals_are_verified_at_a_bounded_rate(self):
         w = World()
-        w.away.stampless = RateLimiter(0.001, 3)
+        w.away.stampless_checks = RateLimiter(0.001, 3)
         # a different forgery each time: the same one is remembered and costs nothing (test_stampless_budget)
         forgeries = [dict(w.seal, votes=[dict(v, sig=format(i + 1, "0128x")) for v in w.seal["votes"]])
                      for i in range(50)]

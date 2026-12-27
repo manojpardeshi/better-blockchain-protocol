@@ -85,6 +85,23 @@ def verify_seal(seal: dict, registry: Registry, convicted=frozenset()) -> bool:
     return charter is not None and len(counted) >= quorum(len(charter["witnesses"]))
 
 
+def quorum_signed(seal: dict, need: int) -> bool:
+    """Do ``need`` of this seal's votes verify? Stops as soon as they no longer can, so a seal of forged
+    signatures costs ``len(votes) - need + 1`` verifications and no more. A pre-check for a witness that must
+    ration work (SPEC §5.1 step 4b): the caller has already required distinct charter members, and still
+    judges the seal with ``verify_seal``."""
+    try:
+        votes = votes_of_seal(seal)
+        spare = len(votes) - need
+        for v in votes:
+            if spare < 0:
+                break
+            spare -= not verify_vote(v)
+        return spare >= 0
+    except (KeyError, TypeError, RecursionError):
+        return False
+
+
 def verify_equivocation(proof: dict, registry: Registry | None = None) -> bool:
     """Two valid votes by one witness, same sigil and generation, different transitions.
 

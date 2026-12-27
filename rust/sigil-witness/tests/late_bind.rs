@@ -237,11 +237,14 @@ fn a_late_request_that_is_not_late_never_looks_at_the_seal() {
 
 // ---- SPEC §5.1 step 4b: the one request a stamped witness takes without a stamp
 
-fn stamped_world(limit: RateLimiter) -> World {
+/// A stamped witness whose two shared budgets for unstamped requests both have `rate`/`burst`.
+fn stamped_world(rate: f64, burst: u32) -> World {
+    let limit = || RateLimiter::new(rate, burst).unwrap();
     let mut t = world(4, 3);
     t.w =
         t.w.with_stamps(StampKey::generate(512))
-            .with_stampless_limit(limit);
+            .with_stampless_check_limit(limit())
+            .with_stampless_limit(limit());
     t
 }
 
@@ -252,7 +255,7 @@ fn unstamped(r: &Result<Json, Error>) -> bool {
 #[test]
 fn a_full_quorum_seal_binds_without_a_stamp_live_or_expired() {
     for now in [0, 5000] {
-        let t = stamped_world(RateLimiter::new(1.0, 4).unwrap());
+        let t = stamped_world(1.0, 4);
         t.now.store(now, Ordering::SeqCst);
         let (r, s, tid) = t.req(0, "a");
         assert!(unstamped(&t.w.spend(&r).0), "no seal, no free spend");
@@ -265,7 +268,7 @@ fn a_full_quorum_seal_binds_without_a_stamp_live_or_expired() {
 
 #[test]
 fn short_padded_foreign_and_badly_stamped_requests_are_refused() {
-    let t = stamped_world(RateLimiter::new(1.0, 4).unwrap());
+    let t = stamped_world(1.0, 4);
     let (r, s, tid) = t.req(0, "a");
     for bad in [
         t.seal(&[0, 1], &s, 0, &tid),
@@ -304,7 +307,7 @@ fn forge(seal: &Json, n: u32) -> Json {
 
 #[test]
 fn forged_seals_draw_on_a_bounded_budget_that_cheap_junk_does_not_touch() {
-    let t = stamped_world(RateLimiter::new(0.001, 2).unwrap());
+    let t = stamped_world(0.001, 2);
     let (r, s, tid) = t.req(0, "a");
     for _ in 0..20 {
         // short: refused on structure, no token taken
@@ -323,7 +326,7 @@ fn forged_seals_draw_on_a_bounded_budget_that_cheap_junk_does_not_touch() {
 
 #[test]
 fn a_repeated_bad_seal_takes_one_token_however_often_it_is_sent() {
-    let t = stamped_world(RateLimiter::new(0.001, 2).unwrap());
+    let t = stamped_world(0.001, 2);
     let (r, s, tid) = t.req(0, "a");
     let seal = t.seal(&[0, 1, 2], &s, 0, &tid);
     let bad = with(&r, forge(&seal, 1));
@@ -338,7 +341,7 @@ fn a_repeated_bad_seal_takes_one_token_however_often_it_is_sent() {
 #[test]
 fn eight_addresses_cannot_use_up_the_shared_budget() {
     for (per_client, honest_gets_through) in [(1_000_000, false), (4, true)] {
-        let mut t = stamped_world(RateLimiter::new(0.001, 40).unwrap());
+        let mut t = stamped_world(0.001, 40);
         t.w =
             t.w.with_stampless_failure_limit(RateLimiter::new(0.001, per_client).unwrap());
         let (r, s, tid) = t.req(0, "a");
@@ -355,7 +358,7 @@ fn eight_addresses_cannot_use_up_the_shared_budget() {
 
 #[test]
 fn a_client_pays_only_for_work_that_ended_refused() {
-    let mut t = stamped_world(RateLimiter::new(0.001, 100).unwrap());
+    let mut t = stamped_world(0.001, 100);
     t.w =
         t.w.with_stampless_failure_limit(RateLimiter::new(0.001, 2).unwrap());
     let (r, s, tid) = t.req(0, "a");
@@ -368,4 +371,28 @@ fn a_client_pays_only_for_work_that_ended_refused() {
     assert_eq!(s, s2);
     // bound now, so refused on structure: nothing charged
     assert!(unstamped(&t.w.spend_for(&with(&r2, seal2), Some("me")).0));
+}
+
+#[test]
+fn forgeries_and_bad_authorisations_take_nothing_from_the_budget_genuine_seals_use() {
+    let mut t = stamped_world(0.001, 100);
+    t.w =
+        t.w.with_stampless_limit(RateLimiter::new(0.001, 1).unwrap());
+    let (r, s, tid) = t.req(0, "a");
+    let seal = t.seal(&[0, 1, 2], &s, 0, &tid);
+    for n in 1..=20 {
+        assert!(unstamped(&t.w.spend(&with(&r, forge(&seal, n))).0));
+    }
+    // A genuine seal whose authorisation does not satisfy the lock: named as such, and free of it too.
+    let mut bad = with(&r, seal.clone());
+    if let Json::Obj(m) = &mut bad {
+        if let Some(Json::Obj(u)) = m.get_mut("unlock") {
+            u.insert("sigs".into(), Json::Obj(Default::default()));
+        }
+    }
+    for _ in 0..2 {
+        let got = t.w.spend(&bad).0;
+        assert!(got.is_err());
+    }
+    assert!(t.w.spend(&with(&r, seal)).0.is_ok()); // the one token was still there
 }

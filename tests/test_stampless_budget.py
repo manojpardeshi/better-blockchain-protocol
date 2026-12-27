@@ -9,19 +9,23 @@ request still gets through.
 import unittest
 from unittest import mock
 
+import sigil.locks
 import sigil.proofs as proofs
 from sigil.ratelimit import RateLimiter
 from sigil.server import STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE
-from sigil.witness import (STAMPLESS_BURST, STAMPLESS_FAIL_BURST, STAMPLESS_FAIL_RATE, STAMPLESS_RATE, Rejected)
+from sigil.witness import (STAMPLESS_BURST, STAMPLESS_CHECK_BURST, STAMPLESS_CHECK_RATE, STAMPLESS_FAIL_BURST,
+                           STAMPLESS_FAIL_RATE, STAMPLESS_RATE, Rejected)
 from tests.test_stamp_repair import World
 
 
 class Flood:
-    def __init__(self, attackers: int, *, per_client_failures: bool = True):
+    def __init__(self, attackers: int, *, per_client_failures: bool = True, check_limit=None):
         self.w = World()
         self.now = 0.0
         clock = lambda: self.now  # noqa: E731
         self.m = self.w.away
+        self.m.stampless_checks = RateLimiter(*(check_limit or (STAMPLESS_CHECK_RATE, STAMPLESS_CHECK_BURST)),
+                                              clock=clock)
         self.m.stampless = RateLimiter(STAMPLESS_RATE, STAMPLESS_BURST, clock=clock)
         self.m.stampless_failures = (RateLimiter(STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST, clock=clock)
                                      if per_client_failures else RateLimiter(1e9, 10**9, clock=clock))
@@ -64,32 +68,37 @@ class Flood:
 
 class SharedBudget(unittest.TestCase):
     def test_eight_addresses_no_longer_keep_the_honest_repair_out(self):
-        before = Flood(8, per_client_failures=False)
+        old = (STAMPLESS_RATE, STAMPLESS_BURST)   # the one shared budget forgeries drew on before the two were split
+        before = Flood(8, per_client_failures=False, check_limit=old)
         before.run(60)
         steady_before = before.run(600)
         self.assertEqual(before.send("198.51.100.1", before.w.evidence()), "missing or spent stamp")
 
-        after = Flood(8)
+        after = Flood(8, check_limit=old)
         after.run(60)
         steady_after = after.run(600)
         vote = after.send("198.51.100.1", after.w.evidence())
         self.assertEqual(vote["tid"], after.w.tid, vote)
 
-        votes = len(before.w.seal["votes"])
-        # before: the whole budget, 4 verifications a second for as long as they keep sending (8 x 0.5/s)
-        self.assertGreaterEqual(steady_before, int(STAMPLESS_RATE * 600 * 0.95) * votes)
-        # after: each address gets STAMPLESS_FAIL_RATE (one a minute)
-        self.assertLessEqual(steady_after, 8 * (int(600 * STAMPLESS_FAIL_RATE) + 1) * votes)
+        # a forged seal of exactly a quorum costs one verification: the first bad signature ends it
+        # without the per-client budget: all 4 a second for as long as they keep sending (8 x 0.5/s)
+        self.assertGreaterEqual(steady_before, int(STAMPLESS_RATE * 600 * 0.95))
+        # with it: each address gets STAMPLESS_FAIL_RATE (one a minute)
+        self.assertLessEqual(steady_after, 8 * (int(600 * STAMPLESS_FAIL_RATE) + 1))
 
     def test_what_it_now_takes_to_use_the_budget_up(self):
-        """The bound is per address: saturating 4 a second needs 4 / STAMPLESS_FAIL_RATE = 240 of them."""
-        for attackers, saturates in ((60, False), (240, True)):
+        """The bound is per address: saturating 32 checks a second needs 32 / STAMPLESS_FAIL_RATE = 1920."""
+        for attackers, saturates in ((240, False), (2400, True)):
             with self.subTest(attackers=attackers):
                 f = Flood(attackers)
-                f.run(120)
-                steady = f.run(300) / len(f.w.seal["votes"])
-                self.assertLessEqual(steady, STAMPLESS_RATE * 300 + STAMPLESS_BURST)
-                self.assertEqual(steady >= 0.95 * STAMPLESS_RATE * 300, saturates, steady)
+                f.run(90)
+                steady = f.run(60)                 # one verification per forged seal
+                self.assertLessEqual(steady, STAMPLESS_CHECK_RATE * 60 + STAMPLESS_CHECK_BURST)
+                self.assertEqual(steady >= 0.95 * STAMPLESS_CHECK_RATE * 60, saturates, steady)
+                f.now += 2.0
+                for a in range(attackers):         # the honest repair right after a full round of them
+                    f.send(f"10.0.0.{a}", f.forged())
+                self.assertEqual(isinstance(f.send("198.51.100.1", f.w.evidence()), dict), not saturates)
 
     def test_a_repeated_bad_seal_costs_one_verification(self):
         f = Flood(1)
@@ -99,11 +108,13 @@ class SharedBudget(unittest.TestCase):
             self.seen = []
             for i in range(1000):                       # from 1000 addresses: no per-client budget saves it
                 self.assertEqual(f.send(f"c{i}", req), "missing or spent stamp")
-        self.assertEqual(auth.call_count, 1)
-        self.assertLessEqual(len(self.seen), len(f.w.seal["votes"]))
-        # ... and it took one token of the shared budget, not a thousand
-        self.assertEqual([f.m.stampless.admit("") for _ in range(STAMPLESS_BURST - 1)], [0] * (STAMPLESS_BURST - 1))
-        self.assertEqual(f.send("honest", f.w.evidence()), "missing or spent stamp")   # now it is empty
+        self.assertEqual(auth.call_count, 0)            # the seal failed first
+        self.assertEqual(len(self.seen), 1)
+        # ... and it took one token of the budget for checks, not a thousand, and none of the other
+        left = STAMPLESS_CHECK_BURST - 1
+        self.assertEqual([f.m.stampless_checks.admit("") for _ in range(left)], [0] * left)
+        self.assertEqual([f.m.stampless.admit("") for _ in range(STAMPLESS_BURST)], [0] * STAMPLESS_BURST)
+        self.assertEqual(f.send("honest", f.w.evidence()), "missing or spent stamp")   # now both are empty
 
     def test_a_bad_authorisation_is_remembered_too(self):
         f = Flood(1)
@@ -115,11 +126,15 @@ class SharedBudget(unittest.TestCase):
 
     def test_a_client_is_not_charged_for_work_the_witness_did_not_do_or_that_succeeded(self):
         f = Flood(1)
-        f.m.stampless = RateLimiter(0.001, 1, clock=lambda: f.now)
-        f.send("10.9.9.9", f.forged())              # empties the shared budget
-        for _ in range(3):
-            self.assertEqual(f.send("honest", f.w.evidence()), "missing or spent stamp")
-        f.m.stampless = RateLimiter(100, 100, clock=lambda: f.now)
+        for name in ("stampless_checks", "stampless"):   # either shared budget, empty
+            with self.subTest(empty=name):
+                setattr(f.m, name, RateLimiter(0.001, 1, clock=lambda: f.now))
+                getattr(f.m, name).admit("")
+                for _ in range(STAMPLESS_FAIL_BURST + 1):
+                    self.assertEqual(f.send(f"honest-{name}", f.w.evidence()), "missing or spent stamp")
+                self.assertEqual(f.m.stampless_failures.admit(f"honest-{name}"), 0)
+                setattr(f.m, name, RateLimiter(100, 100, clock=lambda: f.now))
+        f.attempts = RateLimiter(1000, 1000, clock=lambda: f.now)
         for _ in range(STAMPLESS_FAIL_BURST - 1):
             f.send("honest", f.forged())
         self.assertEqual(f.send("honest", f.w.evidence())["tid"], f.w.tid)    # refunded: success is free
@@ -132,6 +147,35 @@ class SharedBudget(unittest.TestCase):
             with self.assertRaises(Rejected):
                 f.m.spend(f.forged())
         self.assertEqual(f.m.spend(f.w.evidence())["tid"], f.w.tid)
+
+
+class ForgeriesStayOutOfTheVerifiedBudget(unittest.TestCase):
+    """A forgery anyone can make costs one failed check, and takes nothing from the budget genuine seals use."""
+
+    def test_240_addresses_no_longer_keep_the_honest_repair_out(self):
+        for attackers in (240, 1000):
+            with self.subTest(attackers=attackers):
+                f = Flood(attackers)
+                f.run(240)          # past the four refusals each address starts with
+                vote = f.send("198.51.100.1", f.w.evidence())
+                self.assertIsInstance(vote, dict, vote)
+                self.assertEqual(vote["tid"], f.w.tid)
+
+    def test_a_forged_seal_costs_f_plus_one_votes_and_no_authorisation(self):
+        f = Flood(1)
+        seen = []
+        real = proofs.verify_vote
+        with mock.patch("sigil.proofs.verify_vote", side_effect=lambda v: seen.append(1) or real(v)), \
+                mock.patch("sigil.locks.verify", side_effect=AssertionError("authorisation verified")):
+            self.assertEqual(f.send("a", f.forged()), "missing or spent stamp")
+        self.assertEqual(len(seen), 1)     # three votes, quorum three: the first bad one ends it
+        self.assertEqual([f.m.stampless.admit("") for _ in range(STAMPLESS_BURST)], [0] * STAMPLESS_BURST)
+
+    def test_a_genuine_seal_with_a_bad_authorisation_takes_nothing_from_it_either(self):
+        f = Flood(1)
+        bad = dict(f.w.evidence(), unlock=dict(f.w.req["unlock"], sigs={}))
+        self.assertEqual(f.send("a", bad), "malformed request or lock not satisfied")
+        self.assertEqual([f.m.stampless.admit("") for _ in range(STAMPLESS_BURST)], [0] * STAMPLESS_BURST)
 
 
 class OverHttp(unittest.TestCase):

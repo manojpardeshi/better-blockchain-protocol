@@ -41,6 +41,51 @@ class BuyerCase(unittest.TestCase):
         return len(self.bob.stamps.get(self.w.witness.pk, []))
 
 
+class StarterOverPlainHttp(BuyerCase):
+    """The starter allowance is authenticated by nothing but the connection, so it is not asked for over plain
+    http off loopback (PAID_STAMPS 15.7). ``is_loopback`` is patched: the desk here listens on 127.0.0.1."""
+
+    def starter(self, **kw):
+        calls = []
+        real = self.w.desk.starter
+
+        def spy(blinded, client):
+            calls.append(client)
+            return real(blinded, client)
+        with mock.patch.object(self.w.desk, "starter", spy), \
+                mock.patch("sigil.stampdesk_client.is_loopback", return_value=False, create=True):
+            return self.buy(3, starter=True, **kw), calls
+
+    def test_nothing_is_sent_and_the_report_names_the_remedy(self):
+        out, calls = self.starter()
+        self.assertEqual(calls, [])
+        self.assertEqual(self.bought(), 0)
+        (error,) = out["errors"]
+        self.assertIn("--allow-insecure-starter", error["error"])
+        self.assertFalse(error["paid"])
+        self.assertEqual(self.bob.stamp_orders, {}, "no order is left behind")
+
+    def test_the_operator_of_the_wallet_can_allow_it(self):
+        out, calls = self.starter(allow_insecure_starter=True)
+        self.assertEqual((out["errors"], len(calls), self.bought()), ([], 1, 3))
+
+    def test_paid_purchases_are_not_affected(self):
+        with mock.patch("sigil.stampdesk_client.is_loopback", return_value=False, create=True):
+            out = self.buy(2)
+        self.assertEqual((out["errors"], self.bought()), ([], 2))
+
+
+class StarterUrls(unittest.TestCase):
+    def test_which_desk_urls_are_exposed(self):
+        from sigil.stampdesk_client import cleartext_off_machine
+        for url, exposed in (("http://127.0.0.1:7200", False), ("http://localhost:7200", False),
+                             ("http://[::1]:7200", False), ("https://desk.example", False),
+                             ("http://desk.example", True), ("HTTP://10.0.0.5:7200", True),
+                             ("http://127.0.0.1.example.com", True), ("http://localhost@desk.example", True)):
+            with self.subTest(url=url):
+                self.assertIs(cleartext_off_machine(url), exposed)
+
+
 class BuyTests(BuyerCase):
     def test_buys_and_the_stamps_redeem(self):
         out = self.buy(4)
