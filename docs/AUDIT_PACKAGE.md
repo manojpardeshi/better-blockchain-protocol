@@ -18,7 +18,7 @@ number comes from a document and was not re-measured, it is marked as such.
 | Candidate commit | **Recorded at tagging time.** The release coordinator writes the tag and full commit hash into the audit agreement and into [RELEASE_GATES.md](RELEASE_GATES.md); this file deliberately contains no hash. Reviewers must work from that tag, not from a branch. |
 | Version strings | Python package `sigil-protocol` 0.1.0 (`pyproject.toml`); Rust workspace 0.1.0 (`rust/Cargo.toml`). Wire protocol "v0 (draft)" ([WIRE.md](WIRE.md)); specification "v0 (draft)" ([SPEC.md](SPEC.md)). No v1 specification has been frozen (gate B4). |
 | Change history | [CHANGELOG.md](../CHANGELOG.md), section "Unreleased". |
-| Size (for scoping) | `sigil/*.py` about 10,900 lines; `rust/sigil-witness/src/*.rs` about 7,400 lines; 78 Python test and harness modules under `tests/` and `tests/redteam/`, plus `tests/integration/` and `tests/integration/chaos/`; 19 TLA+ modules and 73 TLC configurations under `formal/`. |
+| Size (for scoping) | `sigil/*.py` about 10,900 lines; `rust/sigil-witness/src/*.rs` about 7,400 lines; 78 Python test and harness modules under `tests/` and `tests/redteam/`, plus `tests/integration/` and `tests/integration/chaos/`; 29 TLA+ modules and 164 TLC configurations under `formal/`. |
 
 ### Toolchain and dependency versions
 
@@ -130,7 +130,7 @@ those documents; reproduce them with the commands in section 7.
 
 | Claim | Evidence | Does **not** establish |
 |---|---|---|
-| **C4.** Safety, expiry, deep confirmation, compaction and the wallet state machine on small instances, each with mutation configurations that must fail. | `formal/MC_*.cfg` through `formal/check.sh`; VERIFICATION §2 lists instances and state counts; 48 configurations named `*mutant*` or `*witness*` are expected to produce a violation (counted from file names). | Anything beyond the stated instance sizes. `MC_ckpt_ks`, `MC_ckpt_sib`, `MC_rot_sibling_top`, `MC_proofs`, `MC_wallet_big` and `MC_rotp_cex` are opt-in and not run by default (`SIGIL_TLC_EXTRA`); two did not finish within their budget. **Compaction** (SPEC §5.7) is covered by TLC and a paper refinement argument only (VERIFICATION §2): "nothing is proved for succession" with checkpoints, and the registry-staleness assumption of SPEC §5.7 is outside the model. The wallet model has one parcel and at most 4 transitions, no rotation, a single global clock. Expiry skew arithmetic is modelled only in `SigilExpiry.tla`. |
+| **C4.** Safety, expiry, deep confirmation, compaction and the wallet state machine on small instances, each with mutation configurations that must fail. | `formal/MC_*.cfg` through `formal/check.sh`; VERIFICATION §2 lists instances and state counts; 111 configurations named `*mutant*` or `*witness*` are expected to produce a violation (counted from file names). | Anything beyond the stated instance sizes. `MC_ckpt_ks`, `MC_ckpt_sib`, `MC_rot_sibling_top`, `MC_proofs`, `MC_wallet_big` and `MC_rotp_cex` are opt-in and not run by default (`SIGIL_TLC_EXTRA`); two did not finish within their budget. **Compaction** (SPEC §5.7) is covered by TLC and a paper refinement argument only (VERIFICATION §2): "nothing is proved for succession" with checkpoints, and the registry-staleness assumption of SPEC §5.7 is outside the model. The wallet model has one parcel and at most 4 transitions, no rotation, a single global clock. Expiry skew arithmetic is modelled only in `SigilExpiry.tla`. |
 
 ### 4.3 Conformance, golden vectors and cross-implementation parity
 
@@ -429,6 +429,8 @@ python3 bench/interop.py                                                        
 formal/check.sh                         # base TLAPS proof, all default TLC configs and mutants (about 8 min)
 SIGIL_ROT_PROOF=1 formal/check.sh       # + rotation proof and its TLC instances (tens of minutes)
 SIGIL_SUCC_PROOF=1 formal/check.sh      # + succession proof (about 20 min)
+SIGIL_WALLET_PROOF=1 formal/check.sh    # + wallet-guard proof (about 10 min)
+SIGIL_LATE_PROOF=1 formal/check.sh      # + late bind under rotation and release certificates (about 20 min)
 SIGIL_TLC_EXTRA=MC_proofs.cfg formal/check.sh           # opt-in instances; also MC_wallet_big.cfg
 SIGIL_SKIP_TLAPS=1 formal/check.sh MC_wallet.cfg MC_wallet_gen_mutant.cfg   # one TLC pair
 python -m unittest tests.test_conformance tests.test_succession_conformance tests.test_wallet_conformance

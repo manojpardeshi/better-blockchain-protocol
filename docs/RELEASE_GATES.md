@@ -69,6 +69,7 @@ formal
 rotation-proof
 succession-proof
 wallet-proof
+late-bind-proof
 rust
 macos
 integration (chaos-core)
@@ -77,8 +78,10 @@ integration (e2e)
 containers
 ```
 
-`formal`, `rotation-proof`, `succession-proof` and `wallet-proof` each check different proofs and TLC
-configs, so all four must be required for a merge to mean the formal models were checked.
+`formal`, `rotation-proof`, `succession-proof`, `wallet-proof` and `late-bind-proof` each check different
+proofs and TLC configs, so all five must be required for a merge to mean the formal models were checked.
+`late-bind-proof` was split out of `formal`: a branch protection rule that lists only the older four no
+longer requires the late-bind proofs until it is added.
 
 Scheduled or started by hand only, so **do not require them** (a pull request would wait for them for ever):
 `chaos` (`chaos.yml`), and `fuzz`, `bfs`, `kani` (`nightly-verify.yml`).
