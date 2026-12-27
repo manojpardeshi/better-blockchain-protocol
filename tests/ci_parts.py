@@ -66,6 +66,7 @@ PARTS = {
         "tests.integration.test_stamp_desk",
         "tests.integration.test_stamp_key_restart",
         "tests.integration.test_stamp_pacing",
+        "tests.integration.test_status_bounds",
         "tests.integration.test_status_truncation",
         "tests.integration.test_store_compat",
         "tests.integration.test_store_init",
@@ -78,6 +79,29 @@ PARTS = {
         "tests.integration.test_wire_compat",
     ],
 }
+
+# Builds of the Rust witness from before a protocol change, which some tests run beside the current one to show
+# that old and new daemons still work together. Each entry is the commit of this repository a binary is built
+# from and the tests that need *that* build. These tests are skipped in the matrix run above (which does not set
+# SIGIL_OLD_WITNESS_BIN); the `e2e` job then builds each pin once and runs its tests with tests/old_witness.py,
+# which fails if any of them is skipped.
+#
+# This is the one place the commits are recorded. A pin is the last build from before the change its tests are
+# about, so it does NOT move forward with main. Change it only when (a) a new protocol change needs a
+# "daemon from just before it" test (add an entry), (b) support for daemons that old is dropped (delete the
+# entry together with its tests), or (c) the pinned source no longer builds with the current stable Rust
+# (move to a later commit that still predates the change). Use full 40-character hashes: CI fetches by hash.
+OLD_WITNESS = {
+    # Before release certificates (SPEC 5.8).
+    "36cfa65bf31d1428d540b7ee03ac44e042ad2e61": [
+        "tests.integration.test_release_certificate_daemons.AHomeOfOlderDaemons",
+    ],
+    # Before the charter's evidence flag.
+    "9bf00b432e90247e98dbe8c286e1f90475c4c666": [
+        "tests.integration.test_evidence_charter.AgainstAnOlderDaemon",
+    ],
+}
+
 
 def modules_on_disk() -> list:
     """Every test module (``test*.py``) under tests/integration, as dotted names."""

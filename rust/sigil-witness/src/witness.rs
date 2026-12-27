@@ -22,16 +22,17 @@ use crate::charter::{
     charter_hash, checkpoint_hash, quorum, short, valid_checkpoint_set, Charter, Registry,
     MAX_CHARTER_BYTES,
 };
-use crate::crypto::{digest, verify, KeyPair};
+use crate::crypto::{decode_hex, digest, hash_preimage, verify, KeyPair};
 use crate::gossip::{check_message, CowRegistry, GossipStore};
 use crate::json::{obj, Json};
 use crate::locks::{evaluate, keys_in};
 use crate::model::{
     heartbeat_payload, release_payload, sigil_of, transition_id, unlock_message, vote_payload,
+    VOTE_FIELDS,
 };
 use crate::proofs::{
-    acked_by, parse_settlement, proves_dead, release_cert_key, unverifiable_death, verify_seal,
-    verify_vote, RELEASE_WITNESS,
+    acked_by, parse_settlement, proves_dead, quorum_signed, release_cert_key, unverifiable_death,
+    verify_equivocation, verify_seal, verify_vote, RELEASE_WITNESS,
 };
 use crate::ratelimit::RateLimiter;
 use crate::stamps::StampKey;
@@ -321,7 +322,7 @@ pub fn authorises(
 }
 
 /// The `(gen, tid)` a `bind` log entry binds, read from its own authorisation (never from the
-/// entry's `gen` key, which ADOPT keeps as it received it), or `None` (`witness._bind_key`).
+/// entry's `gen` key, which an earlier build's ADOPT kept as received), or `None` (`witness._bind_key`).
 /// Entries in a log were verified when they were kept: this derives, it checks no signature.
 pub(crate) fn bind_key(sigil: &str, entry: &Json) -> Option<(i128, String)> {
     if entry.get("kind").and_then(Json::as_str) != Some("bind") {
@@ -341,6 +342,245 @@ pub(crate) fn bind_key(sigil: &str, entry: &Json) -> Option<(i128, String)> {
     }
 }
 
+/// The preimage hashes and the accused witnesses a (well-formed) lock names.
+fn lock_atoms<'a>(lock: &'a Json, hashes: &mut Vec<&'a str>, witnesses: &mut Vec<&'a str>) {
+    match lock.get("op").and_then(Json::as_str) {
+        Some("hash") => hashes.extend(lock.get("h").and_then(Json::as_str)),
+        Some("equivocation") => witnesses.extend(lock.get("witness").and_then(Json::as_str)),
+        Some("all" | "any") => {
+            for x in lock.get("of").and_then(Json::as_arr).into_iter().flatten() {
+                lock_atoms(x, hashes, witnesses);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `v` with only the keys a vote has (SPEC §3.3); the rest is unsigned and anyone's to add.
+pub(crate) fn minimal_vote(v: &Json) -> Json {
+    let wanted = |k: &str| k == "sig" || VOTE_FIELDS.contains(&k);
+    match v.as_obj() {
+        Some(m) if !m.iter().all(|(k, _)| wanted(k)) => Json::Obj(
+            m.iter()
+                .filter(|(k, _)| wanted(k))
+                .map(|(k, x)| (k.clone(), x.clone()))
+                .collect(),
+        ),
+        _ => v.clone(),
+    }
+}
+
+/// A verified owner authorisation, as it is stored and returned (`witness.bounded_auth`): itself
+/// if a SPEND would take it (at most [`MAX_AUTH_BYTES`] encoded, so byte for byte what was
+/// submitted), else its minimal form (SPEC §5.3): `{home, lock, salt, header, unlock}` with, in
+/// `unlock`, only the signatures, preimages and equivocation proofs the lock names and that
+/// verify. Everything dropped is unsigned, so whoever hands an authorisation over can add any
+/// amount of it; what is left satisfies the lock exactly as before.
+pub(crate) fn bounded_auth(sigil: &str, auth: &Json, batch: bool) -> Json {
+    if auth.canonical().len() <= MAX_AUTH_BYTES {
+        return auth.clone();
+    }
+    minimal_auth(sigil, auth, batch).unwrap_or_else(|| auth.clone())
+}
+
+fn minimal_auth(sigil: &str, auth: &Json, batch: bool) -> Option<Json> {
+    let (lock, unlock, header) = (auth.get("lock")?, auth.get("unlock")?, auth.get("header")?);
+    unlock.as_obj()?;
+    let expires = unlock.get("expires").cloned().unwrap_or(Json::Null);
+    let msg = unlock_message(sigil, &transition_id(header), expires.clone());
+    let (mut hashes, mut accused) = (Vec::new(), Vec::new());
+    lock_atoms(lock, &mut hashes, &mut accused);
+    hashes.sort_unstable();
+    hashes.dedup();
+    accused.sort_unstable();
+    accused.dedup();
+    let mut keys: Vec<String> = keys_in(lock).into_iter().collect();
+    keys.sort();
+    let sigs: crate::json::Map = keys
+        .iter()
+        .filter_map(|pk| {
+            let s = unlock.get("sigs")?.get(pk)?.as_str()?;
+            verify(pk, "unlock", &msg, s).then(|| (pk.clone(), Json::str(s)))
+        })
+        .collect();
+    let preimages: crate::json::Map = hashes
+        .iter()
+        .filter_map(|h| {
+            let pre = unlock.get("preimages")?.get(h)?.as_str()?;
+            (hash_preimage(pre).as_deref() == Some(*h))
+                .then(|| decode_hex(pre).map(|b| (h.to_string(), Json::str(hex::encode(b)))))
+                .flatten()
+        })
+        .collect();
+    let proofs: Vec<Json> = accused
+        .iter()
+        .filter_map(|w| {
+            let p = unlock
+                .get("equivocations")
+                .and_then(Json::as_arr)?
+                .iter()
+                .find(|p| {
+                    p.get("a")
+                        .and_then(|a| a.get("witness"))
+                        .and_then(Json::as_str)
+                        == Some(w)
+                        && verify_equivocation(p, batch)
+                })?;
+            let vote = |x: &str| {
+                let v = p.get(x)?;
+                let mut out = vote_payload(v)?;
+                if let Json::Obj(m) = &mut out {
+                    m.insert("sig".to_string(), v.get("sig")?.clone());
+                }
+                Some(out)
+            };
+            Some(obj([("a", vote("a")?), ("b", vote("b")?)]))
+        })
+        .collect();
+    Some(obj([
+        ("home", auth.get("home")?.clone()),
+        ("lock", lock.clone()),
+        ("salt", auth.get("salt")?.clone()),
+        ("header", header.clone()),
+        (
+            "unlock",
+            obj([
+                ("sigs", Json::Obj(sigs)),
+                ("preimages", Json::Obj(preimages)),
+                ("equivocations", Json::Arr(proofs)),
+                ("expires", expires),
+            ]),
+        ),
+    ]))
+}
+
+/// The keys of `e` named in `keys`, those it has.
+fn only(e: &Json, keys: &[&'static str]) -> Json {
+    Json::Obj(
+        keys.iter()
+            .filter_map(|k| e.get(k).map(|v| (k.to_string(), v.clone())))
+            .collect(),
+    )
+}
+
+/// Which charter versions a death proof rests on: a later adopter may know one and not another.
+fn citation(proof: &Json) -> Json {
+    let mut cited: Vec<(&str, i128)> = match proof.get("kind").and_then(Json::as_str) {
+        Some("seal") => proof.get("seal").into_iter().collect::<Vec<_>>(),
+        _ => proof
+            .get("votes")
+            .and_then(Json::as_arr)
+            .into_iter()
+            .flatten()
+            .collect(),
+    }
+    .into_iter()
+    .filter_map(|v| {
+        Some((
+            v.get("constellation")?.as_str()?,
+            v.get("version")?.as_int()?,
+        ))
+    })
+    .collect();
+    cited.sort_unstable();
+    cited.dedup();
+    Json::Arr(vec![
+        proof.get("kind").cloned().unwrap_or(Json::Null),
+        Json::Arr(
+            cited
+                .into_iter()
+                .map(|(c, v)| Json::Arr(vec![Json::str(c), Json::Int(v)]))
+                .collect(),
+        ),
+    ])
+}
+
+/// Verified handover entries, each meaning once and in bounded form (`witness.compact_evidence`,
+/// SPEC §5.4): one `bind` per `(gen, tid)`, the one expiring last (§5.8), then the shortest, as
+/// [`bounded_auth`]; one verified `release` per tid and cited charter versions, one `seal` per
+/// `(gen, tid, version)` and one `vote` per `(witness, version, gen, tid)`, each the shortest.
+/// Each keeps only the keys of its kind, and the place of the first of its meaning. Release
+/// certificates and releases nobody here can verify (`dead` has no such tid) are left as they are.
+pub(crate) fn compact_evidence(
+    sigil: &str,
+    entries: Vec<Json>,
+    dead: &HashSet<String>,
+    batch: bool,
+) -> Vec<Json> {
+    let mut at: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut out: Vec<((i128, usize), Json)> = Vec::new();
+    for e in entries {
+        let null = Json::Null;
+        let part = |v: &Json, k: &str| v.get(k).cloned().unwrap_or(Json::Null);
+        let mut first = 0; // ranks before the length: a bind expiring later stands for the others
+        let (meaning, new) = match e.get("kind").and_then(Json::as_str) {
+            Some("bind") => {
+                let auth = bounded_auth(sigil, e.get("auth").unwrap_or(&null), batch);
+                first = -auth
+                    .get("unlock")
+                    .and_then(|u| u.get("expires"))
+                    .and_then(Json::as_int)
+                    .unwrap_or(0);
+                let new = obj([("kind", "bind".into()), ("auth", auth)]);
+                let (gen, tid) = bind_key(sigil, &new).expect("a verified bind");
+                let mut new = new;
+                if let Json::Obj(m) = &mut new {
+                    m.insert("gen".to_string(), Json::Int(gen));
+                }
+                let meaning = vec!["bind".into(), Json::Int(gen), Json::str(tid)];
+                (Some(meaning), new)
+            }
+            Some("release")
+                if e.get("tid")
+                    .and_then(Json::as_str)
+                    .is_some_and(|t| dead.contains(t)) =>
+            {
+                let proof = e.get("proof").unwrap_or(&null);
+                let meaning = vec!["release".into(), part(&e, "tid"), citation(proof)];
+                (
+                    Some(meaning),
+                    only(&e, &["kind", "gen", "tid", "header", "proof"]),
+                )
+            }
+            Some("seal") => {
+                let sl = e.get("seal").unwrap_or(&null);
+                let meaning = vec![
+                    "seal".into(),
+                    part(sl, "gen"),
+                    part(sl, "tid"),
+                    part(sl, "version"),
+                ];
+                (Some(meaning), only(&e, &["kind", "gen", "tid", "seal"]))
+            }
+            Some("vote") => {
+                let v = minimal_vote(e.get("vote").unwrap_or(&null));
+                let meaning = vec![
+                    "vote".into(),
+                    part(&v, "witness"),
+                    part(&v, "version"),
+                    part(&v, "gen"),
+                    part(&v, "tid"),
+                ];
+                (Some(meaning), obj([("kind", "vote".into()), ("vote", v)]))
+            }
+            _ => (None, e.clone()),
+        };
+        // An entry of no such kind stands for itself (an object never encodes like an array).
+        let len = new.canonical().len();
+        let key = meaning.map_or_else(|| new.canonical(), |m| Json::Arr(m).canonical());
+        let rank = (first, len);
+        match at.get(&key) {
+            Some(&i) if rank < out[i].0 => out[i] = (rank, new),
+            Some(_) => {}
+            None => {
+                at.insert(key, out.len());
+                out.push((rank, new));
+            }
+        }
+    }
+    out.into_iter().map(|(_, e)| e).collect()
+}
+
 /// The evidence a STATUS for generation `gen` returns (`witness.status_auths`, SPEC §5.3): for
 /// the transitions the record reports at `gen` (its binding if it is at `gen`, every candidate if
 /// it is contested, and every vote it cast at `gen`, in that order, each once) the entry
@@ -350,7 +590,7 @@ pub(crate) fn bind_key(sigil: &str, entry: &Json) -> Option<(i128, String)> {
 /// A holder reads a missing entry as "this member has no evidence" (SPEC §4 rule 3b), so neither
 /// cap may be spent on what it did not ask for. The scan counts distinct transitions that consume
 /// `sigil` at one of the reported generations, at most [`MAX_STATUS_SCAN`]: a handover log may
-/// repeat one old authorisation any number of times (ADOPT keeps every verified `bind` entry).
+/// repeat one old authorisation any number of times in a record an earlier build adopted.
 /// And when more than [`MAX_STATUS_AUTHS`] transitions have evidence, those this witness voted
 /// for at `gen` are kept first.
 pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
@@ -405,7 +645,8 @@ pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
             obj([
                 ("gen", Json::Int(g)),
                 ("tid", Json::str(t)),
-                ("auth", a.clone()),
+                // A record stored by an earlier build may hold an entry of any size.
+                ("auth", bounded_auth(sigil, a, false)),
             ])
         })
         .collect()
@@ -491,11 +732,16 @@ pub fn match_evidence<T: PartialEq + ?Sized, K: std::borrow::Borrow<T>, A: Clone
         .collect()
 }
 
-/// Seals a stamped witness verifies for requests without a stamp (SPEC §5.1 step 4b), all clients
-/// together (`witness.STAMPLESS_RATE`, `STAMPLESS_BURST`).
+/// Requests without a stamp (SPEC §5.1 step 4b), all clients together, in two budgets. First every
+/// candidate's seal and authorisation are checked: a forged seal costs one or a few signature
+/// verifications there (`witness.STAMPLESS_CHECK_RATE`, `STAMPLESS_CHECK_BURST`).
+pub const STAMPLESS_CHECK_RATE: f64 = 32.0;
+pub const STAMPLESS_CHECK_BURST: u32 = 256;
+/// Only a request that passes (a quorum really signed, and the owner authorised) draws on the second,
+/// for binding it (`witness.STAMPLESS_RATE`, `STAMPLESS_BURST`).
 pub const STAMPLESS_RATE: f64 = 4.0;
 pub const STAMPLESS_BURST: u32 = 32;
-/// Of those, what one client may have refused after the witness did the work (the daemon names the
+/// What one client may have refused after the witness did the work (the daemon names the
 /// client): a few at once, then one a minute (`witness.STAMPLESS_FAIL_RATE`, `STAMPLESS_FAIL_BURST`).
 pub const STAMPLESS_FAIL_RATE: f64 = 1.0 / 60.0;
 pub const STAMPLESS_FAIL_BURST: u32 = 4;
@@ -590,8 +836,10 @@ pub struct Witness {
     gossip: Mutex<GossipStore>,
     state: Mutex<State>,
     stamps: Option<StampKey>,
-    /// The budget for seals verified for requests without a stamp (SPEC §5.1 step 4b), all clients
-    /// together ([`STAMPLESS_RATE`], [`STAMPLESS_BURST`]).
+    /// The budget for checking requests without a stamp (SPEC §5.1 step 4b), all clients together
+    /// ([`STAMPLESS_CHECK_RATE`], [`STAMPLESS_CHECK_BURST`]).
+    stampless_checks: RateLimiter,
+    /// The budget for binding those that passed ([`STAMPLESS_RATE`], [`STAMPLESS_BURST`]).
     stampless: RateLimiter,
     /// Each client's budget for such requests that end refused after the work was done.
     stampless_failures: RateLimiter,
@@ -745,6 +993,8 @@ impl Witness {
                 frozen_for: loaded.frozen_for,
             }),
             stamps: None,
+            stampless_checks: RateLimiter::new(STAMPLESS_CHECK_RATE, STAMPLESS_CHECK_BURST)
+                .expect("valid limit"),
             stampless: RateLimiter::new(STAMPLESS_RATE, STAMPLESS_BURST).expect("valid limit"),
             stampless_failures: RateLimiter::new(STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST)
                 .expect("valid limit"),
@@ -766,7 +1016,13 @@ impl Witness {
         self
     }
 
-    /// Replace the budget for unstamped seal requests (tests).
+    /// Replace the budget for checking unstamped seal requests (tests).
+    pub fn with_stampless_check_limit(mut self, limit: RateLimiter) -> Witness {
+        self.stampless_checks = limit;
+        self
+    }
+
+    /// Replace the budget for binding unstamped seal requests (tests).
     pub fn with_stampless_limit(mut self, limit: RateLimiter) -> Witness {
         self.stampless = limit;
         self
@@ -912,7 +1168,7 @@ impl Witness {
                     }
                 }
                 None if matches!(req.get("stamp"), None | Some(Json::Null)) => {
-                    stampless = self.stampless_candidate(req, &cid, version, client);
+                    stampless = self.stampless_candidate(req, &cid, version, client)?;
                     if stampless.is_none() {
                         return rejected("missing or spent stamp");
                     }
@@ -1099,22 +1355,30 @@ impl Witness {
         Ok(vote)
     }
 
-    /// May this unstamped request have its seal verified (`Witness._stampless_candidate`)? Cheapest
-    /// checks first and no signature: the seal is shaped like a quorum of distinct members of our
-    /// version sealing exactly the request's transition, the sigil is unbound here, the same
-    /// evidence has not failed before, and only then are tokens taken from the client's budget for
-    /// failures and the shared one. Returns the digest of the evidence.
+    /// May this unstamped request be bound (`Witness._stampless_candidate`)? Cheapest checks first.
+    /// Without any signature: the seal is shaped like a quorum of distinct members of our version
+    /// sealing exactly the request's transition, the sigil is unbound here, and the same evidence has
+    /// not failed before. Then, against the client's budget for failures and the budget for checks: a
+    /// quorum of the seal's signatures, then the owner's authorisation. Only a request that passes
+    /// both takes a token from the budget for binding. Returns the digest of the evidence.
     fn stampless_candidate(
         &self,
         req: &Json,
         cid: &str,
         version: i128,
         client: Option<&str>,
-    ) -> Option<String> {
-        let seal = req.get("seal").filter(|s| matches!(s, Json::Obj(_)))?;
-        let sigil = req.get("sigil").and_then(Json::as_str)?;
+    ) -> Result<Option<String>, Error> {
+        let Some(seal) = req.get("seal").filter(|s| matches!(s, Json::Obj(_))) else {
+            return Ok(None);
+        };
+        let Some(sigil_v) = req.get("sigil") else {
+            return Ok(None);
+        };
+        let Some(sigil) = sigil_v.as_str() else {
+            return Ok(None);
+        };
         if req.get("home").and_then(Json::as_str) != Some(cid) {
-            return None;
+            return Ok(None);
         }
         let registry = self.registry();
         let (Some(charter), Some(votes), Some(gen)) = (
@@ -1122,24 +1386,24 @@ impl Witness {
             seal.get("votes").and_then(Json::as_arr),
             seal.get("gen").and_then(Json::as_int),
         ) else {
-            return None;
+            return Ok(None);
         };
         let n = charter.witnesses.len();
         if votes.len() < quorum(n) || votes.len() > n {
-            return None;
+            return Ok(None);
         }
         let mut names = HashSet::new();
         for v in votes {
             match v.get("witness").and_then(Json::as_str) {
                 Some(pk) if charter.is_member(pk) && names.insert(pk) => {}
-                _ => return None,
+                _ => return Ok(None),
             }
         }
         if seal.get("constellation").and_then(Json::as_str) != Some(cid)
             || seal.get("version").and_then(Json::as_int) != Some(version)
             || seal.get("sigil").and_then(Json::as_str) != Some(sigil)
         {
-            return None;
+            return Ok(None);
         }
         let unbound = self
             .state
@@ -1149,35 +1413,59 @@ impl Witness {
             .get(sigil)
             .is_none_or(|r| r.settled == 0 && r.tid.is_none() && gen >= r.gen);
         if !unbound {
-            return None; // no new binding to make: what we hold is free to read (STATUS)
+            return Ok(None); // no new binding to make: what we hold is free to read (STATUS)
         }
         let auth = obj(["home", "lock", "salt", "unlock", "header"]
             .map(|k| (k, req.get(k).cloned().unwrap_or(Json::Null))));
         if auth.canonical().len() > MAX_AUTH_BYTES {
-            return None;
+            return Ok(None);
         }
         let tid = auth.get("header").map(transition_id);
         if tid.as_deref() != seal.get("tid").and_then(Json::as_str)
             || seal.canonical().len() > MAX_SEAL_BYTES
         {
-            return None;
+            return Ok(None);
         }
-        let key = digest("stampless-evidence", &Json::Arr(vec![auth, seal.clone()]));
+        let key = digest(
+            "stampless-evidence",
+            &Json::Arr(vec![auth.clone(), seal.clone()]),
+        );
         let refused = self.stampless_refused.lock().expect("evidence lock");
         if refused.keys.contains(&key) {
-            return None; // it failed before and always will: a hash, not a verification
+            return Ok(None); // it failed before and always will: a hash, not a verification
         }
         drop(refused);
         if client.is_some_and(|c| self.stampless_failures.admit(c) != 0) {
-            return None;
+            return Ok(None);
         }
-        if self.stampless.admit("") != 0 {
+        let no_work = || {
             if let Some(c) = client {
                 self.stampless_failures.refund(c); // no work is done for this client
             }
-            return None;
+        };
+        if self.stampless_checks.admit("") != 0 {
+            no_work();
+            return Ok(None);
         }
-        Some(key)
+        let refuse = || {
+            let mut refused = self.stampless_refused.lock().expect("evidence lock");
+            refused.insert(key.clone()); // the client stays charged
+        };
+        // The seal before the authorisation: forging one costs nothing, and the first bad signatures
+        // end it, while an authorisation can name many keys of the sender's own.
+        if !quorum_signed(seal, quorum(n)) {
+            refuse();
+            return Ok(None);
+        }
+        if authorises(sigil_v, &auth, None, self.batch_verify)?.is_none() {
+            refuse();
+            return rejected("malformed request or lock not satisfied");
+        }
+        if self.stampless.admit("") != 0 {
+            no_work();
+            return Ok(None);
+        }
+        Ok(Some(key))
     }
 
     /// Does `req.seal` show `(sigil, gen, tid)` sealed by a quorum of our own charter version
@@ -1616,6 +1904,14 @@ impl Witness {
                 ("votes", Json::Arr(r.votes.clone())),
             ]),
         };
+        // A record stored by an earlier build may hold a vote with extra keys.
+        if let Json::Obj(m) = &mut out {
+            if let Some(Json::Arr(votes)) = m.get_mut("votes") {
+                for v in votes {
+                    *v = minimal_vote(v);
+                }
+            }
+        }
         if let (Some(g), Json::Obj(m)) = (gen, &mut out) {
             let auths = match (rec, sigil.as_str()) {
                 (Some(r), Some(s)) => status_auths(s, r, g),
@@ -1935,6 +2231,7 @@ impl Witness {
                     });
                 }
             }
+            let mine = mine.map(|v| minimal_vote(&v));
             let rec = Record {
                 gen: *g,
                 tid: Some(t.clone()),
@@ -2009,8 +2306,8 @@ impl Witness {
                 .collect();
             let mut rec = Record {
                 gen: floor,
-                log,
-                votes: own.items.iter().map(|(_, v)| v.clone()).collect(),
+                log: compact_evidence(&sigil, log, &dead, batch),
+                votes: own.items.iter().map(|(_, v)| minimal_vote(v)).collect(),
                 ..Default::default()
             };
             // Two tids bound at one generation mean the owner equivocated there, and the log
@@ -2410,7 +2707,7 @@ pub(crate) struct Evidence {
     /// `(gen, tid) -> header` of the verified bind entries, in log order.
     binds: OrderedMap<(i128, String), Json>,
     /// Tids whose death proof verified.
-    dead: HashSet<String>,
+    pub(crate) dead: HashSet<String>,
     /// `(gen, tid)` with a verified seal.
     sealed: HashSet<(i128, String)>,
     /// Verified votes of this constellation on the sigil, in log order.

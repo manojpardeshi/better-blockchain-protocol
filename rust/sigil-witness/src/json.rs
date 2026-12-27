@@ -22,8 +22,9 @@ use std::fmt::Write as _;
 /// Deepest nesting the parser accepts (Python's limit is the interpreter recursion limit).
 pub const MAX_DEPTH: usize = 256;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub enum Json {
+    #[default]
     Null,
     Bool(bool),
     Int(i128),
@@ -437,19 +438,9 @@ pub fn parse(input: &[u8]) -> Result<Json, ParseError> {
 /// a request carried a few levels deeper, and must always load again after a restart.
 pub fn parse_with_depth(input: &[u8], max_depth: usize) -> Result<Json, ParseError> {
     let text = std::str::from_utf8(input).map_err(|_| ParseError("not UTF-8".into()))?;
-    let mut p = Parser {
-        s: text.as_bytes(),
-        src: text,
-        i: 0,
-        max_depth,
-    };
-    p.ws();
-    let v = p.value(0)?;
-    p.ws();
-    if p.i != p.s.len() {
-        return Err(p.err("extra data"));
-    }
-    Ok(v)
+    let mut tree = Tree::default();
+    drive(text, max_depth, &mut tree).map_err(|e| error(e.what, e.at))?;
+    Ok(tree.done)
 }
 
 pub fn parse_str(input: &str) -> Result<Json, ParseError> {
@@ -489,233 +480,387 @@ pub fn surrogate_pair(hi: u32, lo: u32) -> Option<u32> {
         .then(|| 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00))
 }
 
-struct Parser<'a> {
-    s: &'a [u8],
-    src: &'a str,
-    i: usize,
-    max_depth: usize,
+/// Why a step of the parser failed, and at which byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fail {
+    pub what: &'static str,
+    pub at: usize,
 }
 
-impl<'a> Parser<'a> {
-    fn err(&self, what: &str) -> ParseError {
-        // Under Kani the position is left out of the message: `format!` pulls the whole
-        // formatting machinery into the model, which CBMC cannot finish the parser proofs with
-        // (proofs/src/kani_proofs.rs). No control flow depends on the message.
-        #[cfg(kani)]
-        return ParseError(what.to_string());
-        #[cfg(not(kani))]
-        ParseError(format!("{what} at byte {}", self.i))
-    }
+fn fail<T>(what: &'static str, at: usize) -> Result<T, Fail> {
+    Err(Fail { what, at })
+}
 
-    fn ws(&mut self) {
-        while self.i < self.s.len() && matches!(self.s[self.i], b' ' | b'\t' | b'\n' | b'\r') {
-            self.i += 1;
+fn error(what: &str, at: usize) -> ParseError {
+    // Under Kani the position is left out of the message: `format!` pulls the whole
+    // formatting machinery into the model, which CBMC cannot finish the parser proofs with
+    // (proofs/src/kani_proofs.rs). No control flow depends on the message.
+    #[cfg(kani)]
+    {
+        let _ = at;
+        ParseError(what.to_string())
+    }
+    #[cfg(not(kani))]
+    ParseError(format!("{what} at byte {at}"))
+}
+
+// The lexing steps. Each takes the input and a position and says where it ends: none of them
+// builds a value or recurses, so Kani checks each on its own.
+
+/// Past the JSON whitespace at `i`.
+pub fn ws_end(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r') {
+        i += 1;
+    }
+    i
+}
+
+/// Past the digits at `i`.
+fn digits_end(s: &[u8], mut i: usize) -> usize {
+    while i < s.len() && s[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+/// The end of the number that starts at `i`, and whether it is a float (has a fraction or an
+/// exponent). Its text is not converted here.
+pub fn number_end(s: &[u8], mut i: usize) -> Result<(usize, bool), Fail> {
+    if s.get(i) == Some(&b'-') {
+        i += 1;
+    }
+    match s.get(i) {
+        Some(b'0') => i += 1,
+        Some(c) if c.is_ascii_digit() => i = digits_end(s, i),
+        _ => return fail("invalid number", i),
+    }
+    let mut float = false;
+    if s.get(i) == Some(&b'.') {
+        let end = digits_end(s, i + 1);
+        if end == i + 1 {
+            // Python's scanner stops before a bare '.', which then fails as extra data.
+            return fail("invalid number", i);
         }
+        (i, float) = (end, true);
     }
-
-    fn peek(&self) -> Option<u8> {
-        self.s.get(self.i).copied()
-    }
-
-    fn lit(&mut self, word: &str, v: Json) -> Result<Json, ParseError> {
-        if self.s[self.i..].starts_with(word.as_bytes()) {
-            self.i += word.len();
-            Ok(v)
-        } else {
-            Err(self.err("unexpected token"))
+    if matches!(s.get(i), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(s.get(i + 1), Some(b'+' | b'-')));
+        let end = digits_end(s, i + 1 + sign);
+        if end == i + 1 + sign {
+            return fail("invalid number", i);
         }
+        (i, float) = (end, true);
     }
+    Ok((i, float))
+}
 
-    fn value(&mut self, depth: usize) -> Result<Json, ParseError> {
-        if depth > self.max_depth {
-            return Err(self.err("nesting too deep"));
-        }
-        match self.peek() {
-            None => Err(self.err("unexpected end")),
-            Some(b'n') => self.lit("null", Json::Null),
-            Some(b't') => self.lit("true", Json::Bool(true)),
-            Some(b'f') => self.lit("false", Json::Bool(false)),
-            Some(b'"') => Ok(Json::Str(self.string()?)),
-            Some(b'[') => {
-                self.i += 1;
-                let mut out = Vec::new();
-                self.ws();
-                if self.peek() == Some(b']') {
-                    self.i += 1;
-                    return Ok(Json::Arr(out));
+/// The four hex digits at `i`: their value and the position after them.
+fn hex4(src: &str, i: usize) -> Result<(u32, usize), Fail> {
+    let s = src.as_bytes();
+    if i + 4 > s.len() {
+        return fail("truncated \\u escape", i);
+    }
+    // Bytes, not `str`: a multi-byte character here must be an error, not a slice panic.
+    let Some(n) = hex_quad(&s[i..i + 4]) else {
+        return fail("invalid \\u escape", i);
+    };
+    Ok((n, i + 4))
+}
+
+/// The escape whose letter is at `i` (just past the `\`): the character and the position after it.
+pub fn escape(src: &str, i: usize) -> Result<(char, usize), Fail> {
+    let s = src.as_bytes();
+    let Some(&c) = s.get(i) else {
+        return fail("unterminated escape", i);
+    };
+    let i = i + 1;
+    let ch = match c {
+        b'"' => '"',
+        b'\\' => '\\',
+        b'/' => '/',
+        b'b' => '\u{8}',
+        b'f' => '\u{c}',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'u' => {
+            let (u, mut i) = hex4(src, i)?;
+            let cp = if (0xd800..0xdc00).contains(&u) {
+                // A high surrogate must be followed by an escaped low surrogate;
+                // Python would keep a lone surrogate, which no Rust string can hold.
+                if !s[i..].starts_with(b"\\u") {
+                    return fail("lone surrogate", i);
                 }
-                loop {
-                    self.ws();
-                    out.push(self.value(depth + 1)?);
-                    self.ws();
-                    match self.peek() {
-                        Some(b',') => self.i += 1,
-                        Some(b']') => {
-                            self.i += 1;
-                            return Ok(Json::Arr(out));
-                        }
-                        _ => return Err(self.err("expected ',' or ']'")),
-                    }
+                let (lo, end) = hex4(src, i + 2)?;
+                i = end;
+                match surrogate_pair(u, lo) {
+                    Some(cp) => cp,
+                    None => return fail("lone surrogate", i),
                 }
+            } else if (0xdc00..0xe000).contains(&u) {
+                return fail("lone surrogate", i);
+            } else {
+                u
+            };
+            let Some(ch) = char::from_u32(cp) else {
+                return fail("invalid code point", i);
+            };
+            return Ok((ch, i));
+        }
+        _ => return fail("invalid escape", i),
+    };
+    Ok((ch, i))
+}
+
+/// Where the parser puts what it reads. [`Tree`] builds the [`Json`]; the Kani harnesses give
+/// [`step`] one that only keeps the nesting depth.
+pub trait Sink {
+    /// How many arrays and objects are open.
+    fn depth(&self) -> usize;
+    /// Whether the innermost of them is an object (asked only when `depth() > 0`).
+    fn in_object(&self) -> bool;
+    fn open(&mut self, object: bool);
+    /// Close the innermost container.
+    fn close(&mut self);
+    fn null_or_bool(&mut self, v: Option<bool>);
+    /// The text of a number; a float has a fraction or an exponent.
+    fn number(&mut self, text: &str, float: bool) -> Result<(), &'static str>;
+    /// A run of characters of the string being read, taken as written.
+    fn run(&mut self, run: &str);
+    /// One character of it, from an escape.
+    fn escaped(&mut self, c: char);
+    /// The string is complete: an object key, or a value.
+    fn end_string(&mut self, key: bool);
+}
+
+/// The string whose opening quote is just before `i`, into `out`; returns the position after
+/// the closing quote. Every turn of the loop takes a run and an escape, or ends.
+pub fn string_body(src: &str, mut i: usize, out: &mut impl Sink) -> Result<usize, Fail> {
+    let s = src.as_bytes();
+    loop {
+        let start = i;
+        i = plain_run_end(s, i);
+        out.run(&src[start..i]);
+        match s.get(i) {
+            None => return fail("unterminated string", i),
+            Some(b'"') => return Ok(i + 1),
+            Some(b'\\') => {
+                let (c, end) = escape(src, i + 1)?;
+                out.escaped(c);
+                i = end;
             }
-            Some(b'{') => {
-                self.i += 1;
-                let mut out: Vec<(String, Json)> = Vec::new();
-                self.ws();
-                if self.peek() == Some(b'}') {
-                    self.i += 1;
-                    return Ok(Json::Obj(Map::new()));
+            Some(_) => return fail("control character in string", i),
+        }
+    }
+}
+
+/// What the parser expects next: the state of the structure, with the sink's open containers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expect {
+    /// A value: the whole text, or what follows `:` or a `,` in an array.
+    Value,
+    /// What follows `[`: a value or `]`.
+    FirstElement,
+    /// What follows `{`: a key or `}`.
+    FirstKey,
+    /// The key that follows a `,` in an object.
+    Key,
+    Colon,
+    /// What follows a value: `,` or the closing bracket, or nothing at the top level.
+    AfterValue,
+}
+
+/// One step of the parser: the whitespace and then one token (with a string, all of it) at `i`.
+/// `Ok(Some((j, next)))` with `j > i`; `Ok(None)` when the text is complete. Nothing here
+/// recurses: the open containers are in `out`, and none opens deeper than `max_depth + 1`.
+pub fn step(
+    src: &str,
+    i: usize,
+    expect: Expect,
+    max_depth: usize,
+    out: &mut impl Sink,
+) -> Result<Option<(usize, Expect)>, Fail> {
+    let s = src.as_bytes();
+    let i = ws_end(s, i);
+    let peek = s.get(i).copied();
+    match expect {
+        Expect::FirstElement if peek == Some(b']') => {
+            out.close();
+            Ok(Some((i + 1, Expect::AfterValue)))
+        }
+        Expect::Value | Expect::FirstElement => {
+            if out.depth() > max_depth {
+                return fail("nesting too deep", i);
+            }
+            let lit: Option<(&[u8], Option<bool>)> = match peek {
+                Some(b'n') => Some((b"null", None)),
+                Some(b't') => Some((b"true", Some(true))),
+                Some(b'f') => Some((b"false", Some(false))),
+                _ => None,
+            };
+            if let Some((word, v)) = lit {
+                if !s[i..].starts_with(word) {
+                    return fail("unexpected token", i);
                 }
-                loop {
-                    self.ws();
-                    if self.peek() != Some(b'"') {
-                        return Err(self.err("expected a string key"));
-                    }
-                    let k = self.string()?;
-                    self.ws();
-                    if self.peek() != Some(b':') {
-                        return Err(self.err("expected ':'"));
-                    }
-                    self.i += 1;
-                    self.ws();
-                    let v = self.value(depth + 1)?;
-                    out.push((k, v)); // the last duplicate wins (Map::from_iter), as in Python
-                    self.ws();
-                    match self.peek() {
-                        Some(b',') => self.i += 1,
-                        Some(b'}') => {
-                            self.i += 1;
-                            return Ok(Json::Obj(out.into_iter().collect()));
-                        }
-                        _ => return Err(self.err("expected ',' or '}'")),
-                    }
-                }
+                out.null_or_bool(v);
+                return Ok(Some((i + word.len(), Expect::AfterValue)));
             }
-            Some(c) if c == b'-' || c.is_ascii_digit() => self.number(),
-            Some(_) => Err(self.err("unexpected character")),
-        }
-    }
-
-    fn digits(&mut self) -> usize {
-        let start = self.i;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.i += 1;
-        }
-        self.i - start
-    }
-
-    fn number(&mut self) -> Result<Json, ParseError> {
-        let start = self.i;
-        if self.peek() == Some(b'-') {
-            self.i += 1;
-        }
-        match self.peek() {
-            Some(b'0') => self.i += 1,
-            Some(c) if c.is_ascii_digit() => {
-                self.digits();
-            }
-            _ => return Err(self.err("invalid number")),
-        }
-        let mut float = false;
-        if self.peek() == Some(b'.') {
-            let save = self.i;
-            self.i += 1;
-            if self.digits() == 0 {
-                // Python's scanner stops before a bare '.', which then fails as extra data.
-                self.i = save;
-                return Err(self.err("invalid number"));
-            }
-            float = true;
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            let save = self.i;
-            self.i += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.i += 1;
-            }
-            if self.digits() == 0 {
-                self.i = save;
-                return Err(self.err("invalid number"));
-            }
-            float = true;
-        }
-        let text = &self.src[start..self.i];
-        if float {
-            let f: f64 = text.parse().map_err(|_| self.err("invalid float"))?;
-            if !f.is_finite() {
-                return Err(self.err("float out of range"));
-            }
-            Ok(Json::Float(f))
-        } else {
-            text.parse::<i128>()
-                .map(Json::Int)
-                .map_err(|_| self.err("integer out of range"))
-        }
-    }
-
-    fn hex4(&mut self) -> Result<u32, ParseError> {
-        if self.i + 4 > self.s.len() {
-            return Err(self.err("truncated \\u escape"));
-        }
-        // Bytes, not `str`: a multi-byte character here must be an error, not a slice panic.
-        let Some(n) = hex_quad(&self.s[self.i..self.i + 4]) else {
-            return Err(self.err("invalid \\u escape"));
-        };
-        self.i += 4;
-        Ok(n)
-    }
-
-    fn string(&mut self) -> Result<String, ParseError> {
-        self.i += 1; // opening quote
-        let mut out = String::new();
-        loop {
-            let start = self.i;
-            self.i = plain_run_end(self.s, self.i);
-            out.push_str(&self.src[start..self.i]);
-            match self.peek() {
-                None => return Err(self.err("unterminated string")),
+            match peek {
+                None => fail("unexpected end", i),
                 Some(b'"') => {
-                    self.i += 1;
-                    return Ok(out);
+                    let end = string_body(src, i + 1, out)?;
+                    out.end_string(false);
+                    Ok(Some((end, Expect::AfterValue)))
                 }
-                Some(b'\\') => {
-                    self.i += 1;
-                    let c = self.peek().ok_or_else(|| self.err("unterminated escape"))?;
-                    self.i += 1;
-                    match c {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{8}'),
-                        b'f' => out.push('\u{c}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let u = self.hex4()?;
-                            let cp = if (0xd800..0xdc00).contains(&u) {
-                                // A high surrogate must be followed by an escaped low surrogate;
-                                // Python would keep a lone surrogate, which no Rust string can hold.
-                                if !self.s[self.i..].starts_with(b"\\u") {
-                                    return Err(self.err("lone surrogate"));
-                                }
-                                self.i += 2;
-                                let lo = self.hex4()?;
-                                surrogate_pair(u, lo).ok_or_else(|| self.err("lone surrogate"))?
-                            } else if (0xdc00..0xe000).contains(&u) {
-                                return Err(self.err("lone surrogate"));
-                            } else {
-                                u
-                            };
-                            out.push(
-                                char::from_u32(cp).ok_or_else(|| self.err("invalid code point"))?,
-                            );
-                        }
-                        _ => return Err(self.err("invalid escape")),
-                    }
+                Some(b'[') => {
+                    out.open(false);
+                    Ok(Some((i + 1, Expect::FirstElement)))
                 }
-                Some(_) => return Err(self.err("control character in string")),
+                Some(b'{') => {
+                    out.open(true);
+                    Ok(Some((i + 1, Expect::FirstKey)))
+                }
+                Some(c) if c == b'-' || c.is_ascii_digit() => {
+                    let (end, float) = number_end(s, i)?;
+                    out.number(&src[i..end], float)
+                        .map_err(|what| Fail { what, at: end })?;
+                    Ok(Some((end, Expect::AfterValue)))
+                }
+                Some(_) => fail("unexpected character", i),
             }
+        }
+        Expect::FirstKey if peek == Some(b'}') => {
+            out.close();
+            Ok(Some((i + 1, Expect::AfterValue)))
+        }
+        Expect::Key | Expect::FirstKey => {
+            if peek != Some(b'"') {
+                return fail("expected a string key", i);
+            }
+            let end = string_body(src, i + 1, out)?;
+            out.end_string(true);
+            Ok(Some((end, Expect::Colon)))
+        }
+        Expect::Colon => {
+            if peek != Some(b':') {
+                return fail("expected ':'", i);
+            }
+            Ok(Some((i + 1, Expect::Value)))
+        }
+        Expect::AfterValue => {
+            if out.depth() == 0 {
+                return match peek {
+                    None => Ok(None),
+                    Some(_) => fail("extra data", i),
+                };
+            }
+            let object = out.in_object();
+            match peek {
+                Some(b',') => Ok(Some((
+                    i + 1,
+                    if object { Expect::Key } else { Expect::Value },
+                ))),
+                Some(c) if c == if object { b'}' } else { b']' } => {
+                    out.close();
+                    Ok(Some((i + 1, Expect::AfterValue)))
+                }
+                _ => fail(
+                    if object {
+                        "expected ',' or '}'"
+                    } else {
+                        "expected ',' or ']'"
+                    },
+                    i,
+                ),
+            }
+        }
+    }
+}
+
+/// The parser: [`step`] from the start of `src` until the text is complete or a step fails.
+pub fn drive(src: &str, max_depth: usize, out: &mut impl Sink) -> Result<(), Fail> {
+    let (mut i, mut expect) = (0, Expect::Value);
+    while let Some(next) = step(src, i, expect, max_depth, out)? {
+        (i, expect) = next;
+    }
+    Ok(())
+}
+
+/// An open container, with the members read so far.
+enum Frame {
+    Arr(Vec<Json>),
+    /// The members, and the key whose value is being read.
+    Obj(Vec<(String, Json)>, String),
+}
+
+/// The [`Sink`] that builds the [`Json`].
+#[derive(Default)]
+struct Tree {
+    open: Vec<Frame>,
+    /// The string being read.
+    text: String,
+    done: Json,
+}
+
+impl Tree {
+    fn value(&mut self, v: Json) {
+        match self.open.last_mut() {
+            None => self.done = v,
+            Some(Frame::Arr(a)) => a.push(v),
+            // The last duplicate wins (Map::from_iter), as in Python.
+            Some(Frame::Obj(m, k)) => m.push((std::mem::take(k), v)),
+        }
+    }
+}
+
+impl Sink for Tree {
+    fn depth(&self) -> usize {
+        self.open.len()
+    }
+    fn in_object(&self) -> bool {
+        matches!(self.open.last(), Some(Frame::Obj(..)))
+    }
+    fn open(&mut self, object: bool) {
+        self.open.push(if object {
+            Frame::Obj(Vec::new(), String::new())
+        } else {
+            Frame::Arr(Vec::new())
+        });
+    }
+    fn close(&mut self) {
+        match self.open.pop() {
+            Some(Frame::Arr(a)) => self.value(Json::Arr(a)),
+            Some(Frame::Obj(m, _)) => self.value(Json::Obj(m.into_iter().collect())),
+            None => {}
+        }
+    }
+    fn null_or_bool(&mut self, v: Option<bool>) {
+        self.value(v.into());
+    }
+    fn number(&mut self, text: &str, float: bool) -> Result<(), &'static str> {
+        if float {
+            let f: f64 = text.parse().map_err(|_| "invalid float")?;
+            if !f.is_finite() {
+                return Err("float out of range");
+            }
+            self.value(Json::Float(f));
+        } else {
+            let n = text.parse::<i128>().map_err(|_| "integer out of range")?;
+            self.value(Json::Int(n));
+        }
+        Ok(())
+    }
+    fn run(&mut self, run: &str) {
+        self.text.push_str(run);
+    }
+    fn escaped(&mut self, c: char) {
+        self.text.push(c);
+    }
+    fn end_string(&mut self, key: bool) {
+        let s = std::mem::take(&mut self.text);
+        match self.open.last_mut() {
+            Some(Frame::Obj(_, k)) if key => *k = s,
+            _ => self.value(Json::Str(s)),
         }
     }
 }

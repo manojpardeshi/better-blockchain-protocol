@@ -334,13 +334,15 @@ class Desk:
                  price: int, payment_home: str, public_url: str, max_batch: int = 64, quote_ttl: int = 900,
                  starter_count: int = 3, starter_window: int = 86_400, retention: int = RETENTION,
                  max_open_per_client: int = MAX_OPEN_PER_CLIENT, max_open_total: int = MAX_OPEN_TOTAL,
-                 max_transitions: int = MAX_TRANSITIONS, pay_grace: int = PAY_GRACE, clock=None, save=None):
+                 max_transitions: int = MAX_TRANSITIONS, pay_grace: int = PAY_GRACE, require_refund_key: bool = False,
+                 clock=None, save=None):
         if not (_is_int(price) and price > 0 and 1 <= max_batch <= 1024 and quote_ttl > 0 and starter_count >= 0
                 and starter_window > 0):
             raise ValueError("price, max_batch (1..1024), quote_ttl and starter settings must be positive")
         if not (_is_int(pay_grace) and 0 <= pay_grace < UNPAID_RETENTION):
             raise ValueError("pay_grace must be from 0 to less than the unpaid-quote retention (the key is forgotten then)")
         self.pay_grace = pay_grace
+        self.require_refund_key = require_refund_key   # --require-refund-key: no refund without the committed key
         self.crash_hook = None   # tests: called with the name of each crash point; it may raise
         self.wallet, self.wallet_dir, self.store, self.witness, self.key = wallet, wallet_dir, store, witness, key
         self.asset, self.price, self.payment_home, self.public_url = asset, price, payment_home, public_url.rstrip("/")
@@ -694,13 +696,17 @@ class Desk:
         """An order whose payment commits to a refund key is refunded only on a request that key signed
         (PAID_STAMPS 15.6). The commitment list is ``[b_0 .. b_n-1, REFUND_MARK, r_0 .. r_n-1]`` with
         ``r_i = H("desk-refund-key", key of order i)``; the memo seals it, so nobody can strip or replace an entry.
-        A payment with no memo, or a list without the mark (a buyer from before this), is refunded as before."""
+        A payment with no memo, or a list without the mark (a buyer from before this), is refunded as before, unless
+        the desk was started with ``--require-refund-key``."""
         self._check_commitment(dossier, ref, bound, commitments)   # the list is the one the memo seals
         try:
             memo = dossier.transitions[ref["tx"]]["body"].get("memo", "")
         except (KeyError, TypeError, AttributeError):
             raise Refused("invalid payment: malformed dossier") from None
         if not (isinstance(memo, str) and memo.startswith(ORDERS_MEMO)) or REFUND_MARK not in commitments:
+            if self.require_refund_key:
+                raise Refused("this desk refunds only payments that commit to a refund key, and this one does not "
+                              "(it is from an older buyer); repeating the purchase still delivers its stamps")
             return
         n = commitments.index(REFUND_MARK)
         if len(commitments) != 2 * n + 1 or ref["i"] >= n:

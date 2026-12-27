@@ -230,6 +230,42 @@ class Compatibility(Case):
                 reply = desk.refund(pid, blinded, addr, payment, commitments)
                 self.assertEqual(reply["purchase_id"], pid)
 
+    def test_a_desk_that_requires_refund_keys_refuses_unsigned_refunds_and_takes_nothing(self):
+        """``--require-refund-key``: the old behaviour ends for buyers from before the refund key, and a payment the
+        desk refuses this way is not taken into its wallet. Their purchase itself still delivers."""
+        for memo_for in (lambda c: "", lambda c: ORDERS_MEMO + digest("desk-orders", c)):
+            with self.subTest(memo=memo_for(["0" * 64])[:12]):
+                desk, pid, blinded, payment, commitments = self._old_buyer(memo_for)     # paid, not delivered
+                desk.require_refund_key = True
+                addr = self.bob.address(self.w.H)
+                with self.assertRaisesRegex(Refused, "refunds only payments that commit to a refund key"):
+                    desk.refund(pid, blinded, addr, payment, commitments)
+                self.assertEqual(desk.store.get(pid)["state"], "paid")
+                self.assertEqual(len(desk.purchase(pid, payment, blinded, commitments)["signatures"]), 2)
+                desk.require_refund_key = False
+
+    def test_a_desk_that_requires_refund_keys_takes_no_late_payment_it_will_not_refund(self):
+        desk = self.w.desks[0]
+        desk.require_refund_key = True
+        pid = self.w.new_id()
+        q = desk.quote(pid, 2)
+        _s, _r, blinded = blinded_batch(self.w.witnesses[0].stamps.public, 2)
+        blinded = [format(b, "x") for b in blinded]
+        refs, outputs = self.bob.payment_outputs(self.w.asset, q["amount"], q["address"])
+        tid = self.bob.transact(refs, outputs)
+        payment = {"dossier": json.loads(self.bob.dossier.ancestry([tid]).to_json()), "refs": [model.ref(tid, 0)]}
+        with self.assertRaisesRegex(Refused, "refund key"):
+            desk.refund(pid, blinded, self.bob.address(self.w.H), payment, [digest("desk-blinded", blinded)])
+        self.assertEqual(desk.store.get(pid)["state"], "quoted")
+
+    def test_a_desk_that_requires_refund_keys_refunds_a_buyer_that_commits_to_one(self):
+        self.buy_unserved()
+        for d in self.w.desks:
+            d.require_refund_key = True
+        r, _ = self.refund_wire()
+        self.assertEqual(r["errors"], [])
+        self.assertEqual(self.bob.balance(self.w.asset), 1000)
+
     def test_a_malformed_signature_or_key_is_refused_not_a_crash(self):
         body = self.buy_unserved()[0]
         addr = self.thief.address(self.w.H)

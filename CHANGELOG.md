@@ -21,7 +21,15 @@ All notable changes to this project are documented in this file. The format is b
   Behaviour change: a proxy that drops the query string of `/v0/info` now makes purchases fail.
 - **A few addresses can no longer use up the budget for stampless repairs** (SPEC §5.1 step 4b, PAID_STAMPS 17; Python and
   Rust, no wire change). Evidence that failed verification is remembered and not verified again, and a client's refused
-  verifications are limited to 4, then one a minute. Taking the shared 4 per second up needs about 240 addresses (was 8).
+  verifications are limited to 4, then one a minute. Forged seals and authorisations are checked under a budget of their
+  own (32 per second, the first bad signatures ending the check); the 4 per second for binding are drawn on only by a
+  request a quorum really signed. Using the checks up needs about 1920 addresses (8 before the per-client limit, 240
+  with it alone). A genuine seal with a bad authorisation is still "malformed request or lock not satisfied".
+- **The free starter stamps are not asked for over plain http off loopback** (PAID_STAMPS 15.7). Whoever is on that path
+  can swap the blinded values and keep the stamps, and no desk can tell. Behaviour change: `buy-stamps --starter` to an
+  `http://` desk on another host now needs `--allow-insecure-starter`. No wire change.
+- **A desk can stop refunding payments that commit to no refund key** (`deskd run --require-refund-key`, off by
+  default; PAID_STAMPS 15.6). Buyers from before the refund key then get stamps for such a payment but no refund.
 
 ### Tests
 - The admission test of the per-client limit asserts the limiter's bound instead of a ratio that depended on machine speed.
@@ -35,6 +43,16 @@ All notable changes to this project are documented in this file. The format is b
   the report aside and signed a second transition over it (never two seals: Lemma 1). The scan now counts distinct
   transitions at the reported generations only, and the 4 entries of a reply keep the witness's own votes first. Upgrade
   every member; an old witness cannot be told apart by any wallet.
+- **A faulty predecessor can no longer silence later members' STATUS, or grow their logs** (Python and Rust witness;
+  SPEC §5.3, §5.4; no wire or store change). The parts of an owner authorisation no signature covers could be padded in a
+  FREEZE snapshot; ADOPT stored them, the STATUS reply passed the 256 KiB a wallet reads, every honest member counted as
+  silent, and a wallet that had lost its pledge signed a second transition over the live one (never two seals:
+  Lemma 1). Votes of a re-used key could be padded the same way. ADOPT and STANDBY now store one entry per meaning
+  (`(gen, tid)` for a binding, keeping the latest expiry) with unsigned padding removed from anything over 32 KiB, and
+  STATUS reduces what an older store holds. Upgrade every member. What remains (an owner who signs more than 64
+  transitions at one generation, or a huge signed header only a faulty member accepts; a contested candidate below the
+  record's generation) affects only the coin's own holders and is in SPEC §4 rule 3b (c) to (e), pinned by
+  `tests/test_evidence_bounds.py`.
 - **A released payment could be revived by a late STANDBY (SPEC §4 rule 3, §5.5).** A standby member that had not entered
   standby for the current version answered STATUS with nothing, so the wallet released the expired pledge; a late handover
   (after `RotationIncomplete`, with FREEZE snapshots collected again from another quorum) then gave it the binding, and a

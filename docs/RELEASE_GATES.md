@@ -52,6 +52,46 @@ unexecuted items).
 | B3 | [AUDIT_PACKAGE.md](AUDIT_PACKAGE.md); [VERIFICATION.md](VERIFICATION.md); [AI_THREAT_MODEL.md](AI_THREAT_MODEL.md) section 3 and 3.1 |
 | B4 | none in the repository |
 
+## CI check names (for branch protection)
+
+The check names the workflows emit, for whoever administers the repository's required status checks (repository
+settings; nothing in the tree sets them). Update this list when a job or a matrix in `.github/workflows/` changes.
+
+Reported on every pull request and every push to `main` (`test.yml`); these are the ones that can be required:
+
+```
+lint
+audit
+test (3.10)
+test (3.12)
+test (3.13)
+formal
+rotation-proof
+succession-proof
+wallet-proof
+rust
+macos
+integration (chaos-core)
+integration (chaos-rest)
+integration (e2e)
+containers
+```
+
+`formal`, `rotation-proof`, `succession-proof` and `wallet-proof` each check different proofs and TLC
+configs, so all four must be required for a merge to mean the formal models were checked.
+
+Scheduled or started by hand only, so **do not require them** (a pull request would wait for them for ever):
+`chaos` (`chaos.yml`), and `fuzz`, `bfs`, `kani` (`nightly-verify.yml`).
+
+### Nightly verification: first scheduled run pending
+
+`nightly-verify.yml` in its current form has not run on GitHub. (An earlier version of its `fuzz` and `kani`
+jobs ran there through a temporary pull-request trigger, [VERIFY_RUST.md](VERIFY_RUST.md) records it; the
+`bfs` job and the longer Kani list never have.) GitHub runs a schedule, and offers the manual *Run workflow*
+button, only for a workflow file that is on the default branch, so it has to be merged to `main` first. Then
+start it by hand: Actions, *nightly-verify*, *Run workflow* (optional input `fuzz_seconds`, default 120), or
+`gh workflow run nightly-verify.yml`. Until a run has passed, its three jobs are not evidence for any gate.
+
 Record a gate as *open* when evidence is absent or a drill fails. Do not infer
 real-value readiness from passing CI, the local Compose fixture, a worksheet,
 or this checklist.

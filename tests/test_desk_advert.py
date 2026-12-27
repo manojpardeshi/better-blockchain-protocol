@@ -249,6 +249,24 @@ class Replay(AdvertCase):
         out = self.buy([c] + self.w.remote_witnesses()[1:])
         self.assertIn("expired", self.assert_untouched(out, 0))
 
+    def test_how_long_a_capture_from_before_the_upgrade_can_be_replayed(self):
+        """An advertisement signed without the nonce mark (300 s) is taken on its signature alone until it expires:
+        300 s by the buyer's clock, and, the buyer's clock being at most ``SKEW`` behind (else it refuses fresh ones
+        as dated in the future), at most ``ADVERT_TTL + SKEW`` of real time."""
+        info = RemoteWitness(self.w.wsrv[0].url)._get("info")
+        issued = int(self.w.clock())
+        auth = advert.sign_advert(self.w.witnesses[0].kp, info["constellation"], info["version"], info["stamps"],
+                                  info["desk"], issued, ttl=advert.ADVERT_TTL)
+        self.assertFalse(advert.declares_fresh(auth))
+
+        def judged(buyer_now):
+            return advert.check_advert(info["pk"], info["constellation"], info["version"], info["stamps"],
+                                       info["desk"], auth, buyer_now)
+        self.assertIsNone(judged(issued + advert.ADVERT_TTL - 1))
+        self.assertIn("expired", judged(issued + advert.ADVERT_TTL))
+        self.assertIsNone(judged(issued - advert.SKEW))
+        self.assertIn("future", judged(issued - advert.SKEW - 1))
+
     def test_an_advert_dated_in_the_future_is_refused(self):
         info = RemoteWitness(self.w.wsrv[0].url)._get("info")
         now = int(self.w.clock())

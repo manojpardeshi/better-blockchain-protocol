@@ -7,9 +7,11 @@
 #   SIGIL_TLC_EXTRA="MC_proofs.cfg" formal/check.sh   add slow opt-in configs
 #     (late bind: MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg
 #      MC_lrotp_2t.cfg)
-#   SIGIL_ROT_PROOF=1 formal/check.sh       + the rotation proof and its TLC instances
-#   SIGIL_SUCC_PROOF=1 formal/check.sh      + the succession proof and its TLC instances
-#   SIGIL_WALLET_PROOF=1 formal/check.sh    + the wallet-guard proof and its TLC instances
+#   SIGIL_ROT_PROOF=1 formal/check.sh       only the rotation proof and its TLC instances
+#   SIGIL_SUCC_PROOF=1 formal/check.sh      only the succession proof and its TLC instances
+#   SIGIL_WALLET_PROOF=1 formal/check.sh    only the wallet-guard proof and its TLC instances
+# The default run and the three opt-in modes share no proof and no TLC config: CI runs each in its own job
+# (formal, rotation-proof, succession-proof, wallet-proof), and all four together are the whole check.
 #
 # Two tools:
 #   * TLAPS (tlapm) machine-checks formal/SigilProofs.tla: an UNBOUNDED proof
@@ -131,17 +133,22 @@ prove() {   # machine-check one TLAPS proof module
     fi
 }
 
-# Only run the proofs when invoked with no explicit config list. The rotation
+# Only run the proofs when invoked with no explicit config list. The default run
+# proves SigilProofs, SigilLateRotProofs and SigilLateRotAll; the opt-in modes do
+# not repeat them (the `formal` job checks them on every run). The rotation
 # proof (SigilRotProofs.tla, ~3,500 obligations), the succession proof
 # (SigilSuccProofs.tla, ~4,200 obligations) and their TLC instances are long,
 # so they are opt-in: SIGIL_ROT_PROOF=1 and SIGIL_SUCC_PROOF=1 each run a proof
-# and its instances instead of the default TLC configs (CI runs each in its own
+# and its instances instead of the default proofs and TLC configs (CI runs each in its own
 # job; both may be set together).
 if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
     if [[ "$(uname -s)-$(uname -m)" == "Linux-x86_64" ]] && ensure_tlapm; then
-        prove SigilProofs.tla
-        prove SigilLateRotProofs.tla
-        prove SigilLateRotAll.tla
+        if [[ "${SIGIL_ROT_PROOF:-0}" != "1" && "${SIGIL_SUCC_PROOF:-0}" != "1" &&
+              "${SIGIL_WALLET_PROOF:-0}" != "1" ]]; then
+            prove SigilProofs.tla
+            prove SigilLateRotProofs.tla
+            prove SigilLateRotAll.tla
+        fi
         if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
             prove SigilRotProofs.tla
         fi

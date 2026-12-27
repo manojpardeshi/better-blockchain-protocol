@@ -48,37 +48,130 @@ pub fn counted_witnesses<'r>(
     let cid = first.get("constellation")?.as_str()?;
     let version = first.get("version")?.as_int()?;
     let charter = registry.charter(cid, version)?;
-    // Candidates: the first vote of each distinct, eligible member; later duplicates are only
-    // looked at if an earlier vote by the same key turns out invalid (as in the reference).
-    let mut by_pk: Vec<(&str, Vec<&Json>)> = Vec::new();
-    let mut index: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
-    for v in votes {
-        if v.get("constellation")?.as_str()? != cid || v.get("version")?.as_int()? != version {
-            return None;
-        }
-        let pk = v.get("witness")?.as_str()?;
-        if !charter.is_member(pk) || convicted.contains(pk) {
-            continue;
-        }
-        match index.get(pk) {
-            Some(&i) => by_pk[i].1.push(v),
-            None => {
-                index.insert(pk, by_pk.len());
-                by_pk.push((pk, vec![v]));
-            }
-        }
-    }
     let mut counted = HashSet::new();
-    valid_signers(
-        &by_pk,
-        |v| vote_check(v, Some(charter)),
+    let consistent = tally(
+        votes.len(),
+        |i| {
+            let v = &votes[i];
+            ballot_of(
+                v.get("constellation").and_then(Json::as_str),
+                v.get("version").and_then(Json::as_int),
+                v.get("witness").and_then(Json::as_str),
+                (cid, version),
+                |pk| charter.is_member(pk),
+                |pk| convicted.contains(pk),
+            )
+        },
+        &mut HashGroups::default(),
+        |i| vote_check(&votes[i], Some(charter)),
         |checks| verify_many(checks, batch),
         |c| verify_many(&[c], false)[0],
-        |pk| {
+        |pk: &str| {
             counted.insert(pk.to_string());
         },
     );
-    Some((counted, charter))
+    consistent.then_some((counted, charter))
+}
+
+/// What one vote of a set contributes to the tally.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ballot<K> {
+    /// Unreadable, or of another constellation or charter version: the whole set counts nothing.
+    Inconsistent,
+    /// Of a key that is not a member, or is convicted: passed over.
+    Ineligible,
+    /// A vote of the eligible member `K`.
+    Of(K),
+}
+
+/// The membership and conviction step of the tally: what a vote with these fields contributes to
+/// a set of votes of `(cid, charter_version)`.
+pub fn ballot_of<'v>(
+    constellation: Option<&str>,
+    version: Option<i128>,
+    signer: Option<&'v str>,
+    (cid, charter_version): (&str, i128),
+    member: impl FnOnce(&str) -> bool,
+    convicted: impl FnOnce(&str) -> bool,
+) -> Ballot<&'v str> {
+    match (constellation, version, signer) {
+        (Some(c), Some(v), Some(pk)) if c == cid && v == charter_version => {
+            if member(pk) && !convicted(pk) {
+                Ballot::Of(pk)
+            } else {
+                Ballot::Ineligible
+            }
+        }
+        _ => Ballot::Inconsistent,
+    }
+}
+
+/// Votes (by index) grouped by signer. [`HashGroups`] is the shipped one; the Kani harness gives
+/// [`group_votes`] a fixed-size one.
+pub trait Groups<K> {
+    type Votes: AsRef<[usize]>;
+    /// Append `vote` to the group of `signer`, which is created, last, if there is none.
+    fn add(&mut self, signer: K, vote: usize);
+    /// The groups, in the order they were created.
+    fn all(&self) -> &[(K, Self::Votes)];
+}
+
+#[derive(Default)]
+struct HashGroups<'a> {
+    by_pk: Vec<(&'a str, Vec<usize>)>,
+    index: std::collections::HashMap<&'a str, usize>,
+}
+
+impl<'a> Groups<&'a str> for HashGroups<'a> {
+    type Votes = Vec<usize>;
+    fn add(&mut self, pk: &'a str, vote: usize) {
+        match self.index.get(pk) {
+            Some(&i) => self.by_pk[i].1.push(vote),
+            None => {
+                self.index.insert(pk, self.by_pk.len());
+                self.by_pk.push((pk, vec![vote]));
+            }
+        }
+    }
+    fn all(&self) -> &[(&'a str, Vec<usize>)] {
+        &self.by_pk
+    }
+}
+
+/// The grouping step of the tally, over votes `0..votes`: each eligible signer's votes, in order.
+/// `false` (and the groups mean nothing) if any vote is inconsistent with the set.
+pub fn group_votes<K>(
+    votes: usize,
+    ballot: impl Fn(usize) -> Ballot<K>,
+    groups: &mut impl Groups<K>,
+) -> bool {
+    for i in 0..votes {
+        match ballot(i) {
+            Ballot::Inconsistent => return false,
+            Ballot::Ineligible => {}
+            Ballot::Of(k) => groups.add(k, i),
+        }
+    }
+    true
+}
+
+/// [`group_votes`], then [`valid_signers`] over the groups: the whole tally.
+pub fn tally<K: Copy, C>(
+    votes: usize,
+    ballot: impl Fn(usize) -> Ballot<K>,
+    groups: &mut impl Groups<K>,
+    prepare: impl Fn(usize) -> Option<C>,
+    verify_all: impl FnOnce(&[C]) -> Vec<bool>,
+    verify_one: impl Fn(C) -> bool,
+    count: impl FnMut(K),
+) -> bool {
+    // Candidates: the first vote of each distinct, eligible member; later duplicates are only
+    // looked at if an earlier vote by the same key turns out invalid (as in the reference).
+    let consistent = group_votes(votes, ballot, groups);
+    if consistent {
+        valid_signers(groups.all(), |&i| prepare(i), verify_all, verify_one, count);
+    }
+    consistent
 }
 
 /// The signers that count, of `groups` of `(signer, their votes in order)`, at least one vote
@@ -170,16 +263,42 @@ pub fn seal_entry_vote<O: Fields>(common: &O, entry: &O) -> Option<O> {
     Some(v)
 }
 
+/// The loop of [`votes_of_seal`] over a seal's entries: `push` gets `step` of each, in order;
+/// `None` as soon as one has none. It knows nothing about entries or votes but `step`.
+pub fn collect_votes<E, V>(
+    entries: &[E],
+    step: impl Fn(&E) -> Option<V>,
+    mut push: impl FnMut(V),
+) -> Option<()> {
+    for e in entries {
+        push(step(e)?);
+    }
+    Some(())
+}
+
 /// `votes_of_seal`, refusing entries that are not exactly `{witness, time, sig}`.
 pub fn votes_of_seal(seal: &Json) -> Option<Vec<Json>> {
     let s = seal.as_obj()?;
     let common = seal_common(s)?;
     let entries = s.get("votes")?.as_arr()?;
     let mut out = Vec::with_capacity(entries.len());
-    for e in entries {
-        out.push(Json::Obj(seal_entry_vote(&common, e.as_obj()?)?));
-    }
+    collect_votes(
+        entries,
+        |e| Some(Json::Obj(seal_entry_vote(&common, e.as_obj()?)?)),
+        |v| out.push(v),
+    )?;
     Some(out)
+}
+
+/// The verdict of [`verify_seal`]: the seal gave votes, the tally of them succeeded with
+/// `(signers counted, members of the charter version)`, and the signers are a quorum.
+pub fn seal_verdict<W>(
+    votes: Option<W>,
+    tallied: impl FnOnce(W) -> Option<(usize, usize)>,
+) -> bool {
+    votes
+        .and_then(tallied)
+        .is_some_and(|(counted, members)| counted >= quorum(members))
 }
 
 /// `verify_seal`: at least a quorum of distinct, non-convicted members voted for exactly the
@@ -190,13 +309,32 @@ pub fn verify_seal(
     convicted: &HashSet<String>,
     batch: bool,
 ) -> bool {
+    seal_verdict(votes_of_seal(seal), |votes| {
+        counted_witnesses(&votes, registry, convicted, batch)
+            .map(|(counted, charter)| (counted.len(), charter.witnesses.len()))
+    })
+}
+
+/// `quorum_signed`: do `need` of this seal's votes verify? Stops as soon as they no longer can, so a seal of
+/// forged signatures costs `votes - need + 1` verifications and no more. A pre-check for a witness that must
+/// ration work (SPEC §5.1 step 4b): the caller has already required distinct charter members, and still judges
+/// the seal with [`verify_seal`].
+pub fn quorum_signed(seal: &Json, need: usize) -> bool {
     let Some(votes) = votes_of_seal(seal) else {
         return false;
     };
-    match counted_witnesses(&votes, registry, convicted, batch) {
-        Some((counted, charter)) => counted.len() >= quorum(charter.witnesses.len()),
-        None => false,
+    let Some(mut spare) = votes.len().checked_sub(need) else {
+        return false;
+    };
+    for v in &votes {
+        if !verify_vote(v) {
+            let Some(left) = spare.checked_sub(1) else {
+                return false;
+            };
+            spare = left;
+        }
     }
+    true
 }
 
 /// `verify_equivocation`: two valid votes by one witness, same constellation, sigil and

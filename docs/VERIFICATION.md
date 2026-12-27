@@ -169,7 +169,7 @@ an empty fingerprint cache on 4 cores) is for the pinned build and the 4,208-obl
 with the rebuilt tarball the same proof takes about 7 minutes and **8 type-preservation
 obligations time out, exactly the same 8 on the commit before the lone-survivor step** (§1b,
 "tlapm build"), none in `LoneInv`; the whole `SIGIL_SUCC_PROOF=1 formal/check.sh`
-run, with the base proof and the TLC instances, takes about 19 minutes.
+run, with the TLC instances (and, when this was measured, the base proof), takes about 19 minutes.
 Run it with `SIGIL_SUCC_PROOF=1 formal/check.sh` (CI job `succession-proof`),
 which also runs its TLC instances.
 
@@ -1707,6 +1707,17 @@ of the harness can produce it (it compares the order of events, not their timing
 
 ---
 
+### 4h. Bounded handover evidence (SPEC §5.3, §5.4; tests, not proofs)
+
+Padding in the unsigned parts of a handed-over authorisation pushed an honest member's STATUS reply past the 256 KiB a
+client reads; a wallet that had lost its pledge then signed a second transition over the live one (shown on Python,
+Rust and mixed daemons before the fix, `tests/integration/test_status_bounds.py`, which also compares the entry both
+implementations keep byte for byte). ADOPT and STANDBY now store one entry per meaning in bounded form.
+`tests/test_evidence_bounds.py` covers the minimal form, the reduction per kind, records stored by an earlier build,
+and pins the two limits that remain (SPEC §4 rule 3b (c), (e)). Golden vectors: a padded handover to ADOPT and STANDBY,
+and the minimal form of a multi-signature, hash and equivocation lock. Not covered: the Kani proofs and the TLA+ models
+say nothing about this reduction (`classify_entry` and `select_evidence` are unchanged and run before it).
+
 ## 5. What is **not** verified (the honest gaps)
 
 The results above concern the **witness protocol and its abstract model** under
@@ -1753,9 +1764,15 @@ The results above concern the **witness protocol and its abstract model** under
 * **Networking, the server, concurrency** (`sigil/server.py`, `sigil/gossip.py`,
   `witnessd.py`, the testnet): out of scope. The models deliver messages
   atomically as honest-witness actions.
-* **The Rust witness and standby member** (`rust/`): checked only against the
-  Python reference by golden vectors and interop runs in their own CI job, not
-  against the formal model.
+* **The Rust witness and standby member** (`rust/`): **partly** checked against the
+  formal model, and not proved as a whole ([VERIFY_RUST.md](VERIFY_RUST.md)). Kani proves that
+  a *transcription* of the SPEND and RELEASE record logic refines the TLA+ steps; an exhaustive
+  search of a small world checks that the shipped code behaves like it; harnesses on pure parts of
+  the shipped code check the contested RELEASE and lone-survivor rules against the TLA+ guards,
+  `verify_seal` by composition and the JSON parser step by step (bounded inputs, with stated glue
+  and induction outside). FREEZE, ADOPT, stamps, gossip, the standby member, the server and
+  persistence are checked only by tests: Rust tests, golden vectors and interop runs against the
+  Python reference, and fuzzing of the parsers and record operations.
 * **Liveness / availability**: only *safety* is addressed. Nothing here proves
   the protocol makes progress, resists censorship, or recovers funds in bounded
   time.
@@ -1780,13 +1797,14 @@ bugs reproduced and fixed (§4b).
 ```sh
 # TLAPS unbounded proof + all bounded TLC models with mutation tests (~8 min):
 formal/check.sh
-# + the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
+# The three opt-in modes below run only their own proof and instances, none of the default run's.
+# the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
 SIGIL_ROT_PROOF=1 formal/check.sh
 SIGIL_SUCC_PROOF=1 formal/check.sh
 # the late bind with rotation and succession (SigilLateRotProofs.tla, SigilLateRotAll.tla, MC_lrot* and MC_lrotp*) is part of
 # the default run; its slow instances are opt-in:
 SIGIL_TLC_EXTRA="MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg MC_lrotp_2t.cfg" formal/check.sh
-# + the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
+# the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
 SIGIL_WALLET_PROOF=1 formal/check.sh
 # just the proof:
 formal/check.sh            # (TLAPS runs only with no config args)
@@ -1840,8 +1858,9 @@ To re-pin (after an upstream rebuild breaks CI, or to take a newer build):
 1. Download the new tarball and compute its SHA-256 (`sha256sum`).
 2. Set `TLAPM_SHA256` in `formal/check.sh` to it (and `TLAPM_VERSION` if the
    release name changed), then re-prove every proof module locally with the
-   new build: `formal/check.sh` (SigilProofs), `SIGIL_ROT_PROOF=1
-   formal/check.sh` and `SIGIL_SUCC_PROOF=1 formal/check.sh`. All must check
+   new build: `formal/check.sh` (SigilProofs and the late-bind modules),
+   `SIGIL_ROT_PROOF=1 formal/check.sh`, `SIGIL_SUCC_PROOF=1 formal/check.sh`
+   and `SIGIL_WALLET_PROOF=1 formal/check.sh`. All must check
    with no failed obligation; a prover change that fails one is a finding to
    investigate, never a reason to weaken a proof.
 3. Update the cache key in `.github/workflows/test.yml` (every
