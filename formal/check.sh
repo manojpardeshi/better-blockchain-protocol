@@ -10,8 +10,10 @@
 #   SIGIL_ROT_PROOF=1 formal/check.sh       only the rotation proof and its TLC instances
 #   SIGIL_SUCC_PROOF=1 formal/check.sh      only the succession proof and its TLC instances
 #   SIGIL_WALLET_PROOF=1 formal/check.sh    only the wallet-guard proof and its TLC instances
-# The default run and the three opt-in modes share no proof and no TLC config: CI runs each in its own job
-# (formal, rotation-proof, succession-proof, wallet-proof), and all four together are the whole check.
+#   SIGIL_LATE_PROOF=1 formal/check.sh      only the late-bind-under-rotation proofs and their TLC instances
+# The default run and the four opt-in modes share no proof and no TLC config: CI runs each in its own job
+# (formal, rotation-proof, succession-proof, wallet-proof, late-bind-proof), and all five together are the
+# whole check. Every run ends with the time each step took, longest first.
 #
 # Two tools:
 #   * TLAPS (tlapm) machine-checks formal/SigilProofs.tla: an UNBOUNDED proof
@@ -23,10 +25,10 @@
 #     succession (dead-man takeover, SPEC 5.5). SigilWalletProofs.tla
 #     (SIGIL_WALLET_PROOF=1) proves, for arbitrary n and f, the wallet guard of
 #     SPEC 4 rules 3a/3b (GuardSound, GuardNoLive, UnpledgeSound).
-#     SigilLateRotProofs.tla (run by default, about a minute) proves the late
+#     SigilLateRotProofs.tla (SIGIL_LATE_PROOF=1, about a minute) proves the late
 #     bind of SPEC 5.1 step 4a under rotation and succession on top of
 #     SigilSuccProofs.tla, whose own obligations only SIGIL_SUCC_PROOF=1 checks.
-#     SigilLateRotAll.tla (run by default, about three minutes) proves, for every
+#     SigilLateRotAll.tla (SIGIL_LATE_PROOF=1, under ten minutes) proves, for every
 #     number of versions, that a pledge released by expiry is never sealed by
 #     any version (under the guards its header lists).
 #   * TLC exhaustively checks the bounded models (the original witness model,
@@ -38,6 +40,7 @@
 #   MC_late*   -> MC_late.tla (SigilLate: late bind on a seal, SPEC 5.1 step 4a)
 #   MC_lrotp_witness* -> MC_lrotpw.tla   MC_lrotp* -> MC_lrotp.tla
 #              (SigilLateRotAll: the proved restricted machine, three versions)
+#   MC_lrotc*  -> MC_lrotc.tla (certificates with a holder that follows no release rule)
 #   MC_lrot*   -> SigilLateRot.tla (the late bind with rotation and succession)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
@@ -98,6 +101,7 @@ if [[ ! -f "$JAR" ]] || [[ "$(sha256 "$JAR")" != "$TLA_SHA256" ]]; then
 fi
 
 status=0
+timings=()      # "<seconds> <step>", printed longest first at the end
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
@@ -126,6 +130,7 @@ prove() {   # machine-check one TLAPS proof module
         secs=$(( $(date +%s) - start ))
         grep -E 'obligations' "$WORK/tlaps-$name.log" || true
         echo ">>> $name: OK, all obligations proved (${secs}s)"
+        timings+=("$secs TLAPS $name")
     else
         echo ">>> $name: FAIL - proof did not check" >&2
         tail -40 "$WORK/tlaps-$name.log" >&2
@@ -134,18 +139,24 @@ prove() {   # machine-check one TLAPS proof module
 }
 
 # Only run the proofs when invoked with no explicit config list. The default run
-# proves SigilProofs, SigilLateRotProofs and SigilLateRotAll; the opt-in modes do
-# not repeat them (the `formal` job checks them on every run). The rotation
-# proof (SigilRotProofs.tla, ~3,500 obligations), the succession proof
-# (SigilSuccProofs.tla, ~4,200 obligations) and their TLC instances are long,
-# so they are opt-in: SIGIL_ROT_PROOF=1 and SIGIL_SUCC_PROOF=1 each run a proof
-# and its instances instead of the default proofs and TLC configs (CI runs each in its own
-# job; both may be set together).
+# proves SigilProofs; the opt-in modes do not repeat it (the `formal` job checks
+# it on every run). SIGIL_LATE_PROOF=1 proves SigilLateRotProofs and
+# SigilLateRotAll with their TLC instances (their own CI job, so that neither it
+# nor `formal` runs near its time limit). The rotation proof (SigilRotProofs.tla,
+# ~3,500 obligations), the succession proof (SigilSuccProofs.tla, ~4,200
+# obligations) and their TLC instances are long. Each SIGIL_*_PROOF=1 runs its
+# proofs and instances instead of the default ones (CI runs each in its own job;
+# several may be set together).
+opt_in=0
+for flag in "${SIGIL_ROT_PROOF:-0}" "${SIGIL_SUCC_PROOF:-0}" "${SIGIL_WALLET_PROOF:-0}" "${SIGIL_LATE_PROOF:-0}"; do
+    if [[ "$flag" == "1" ]]; then opt_in=1; fi
+done
 if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
     if [[ "$(uname -s)-$(uname -m)" == "Linux-x86_64" ]] && ensure_tlapm; then
-        if [[ "${SIGIL_ROT_PROOF:-0}" != "1" && "${SIGIL_SUCC_PROOF:-0}" != "1" &&
-              "${SIGIL_WALLET_PROOF:-0}" != "1" ]]; then
+        if [[ $opt_in == 0 ]]; then
             prove SigilProofs.tla
+        fi
+        if [[ "${SIGIL_LATE_PROOF:-0}" == "1" ]]; then
             prove SigilLateRotProofs.tla
             prove SigilLateRotAll.tla
         fi
@@ -172,7 +183,7 @@ fi
 # ----------------------------------------------------------------- TLC configs
 if [[ $# -gt 0 ]]; then
     CONFIGS=("$@")
-elif [[ "${SIGIL_ROT_PROOF:-0}" == "1" || "${SIGIL_SUCC_PROOF:-0}" == "1" || "${SIGIL_WALLET_PROOF:-0}" == "1" ]]; then
+elif [[ $opt_in == 1 ]]; then
     CONFIGS=()
     if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
         # The rotation proof's TLC instances (slow; CI job rotation-proof).
@@ -204,6 +215,28 @@ elif [[ "${SIGIL_ROT_PROOF:-0}" == "1" || "${SIGIL_SUCC_PROOF:-0}" == "1" || "${
                   MC_walletp_late_byz_mutant.cfg MC_walletp_late_any_mutant.cfg
                   MC_walletp_witness.cfg MC_walletp_witness2.cfg)
     fi
+    if [[ "${SIGIL_LATE_PROOF:-0}" == "1" ]]; then
+        # The late bind under rotation and succession, and release certificates (CI job late-bind-proof):
+        # SigilLateRot.tla, the proved SigilLateRotAll.tla on small instances, and MC_lrotc.tla, each with its
+        # mutants and reachability probes.
+        CONFIGS+=(MC_lrot.cfg MC_lrot_older.cfg MC_lrot_succ.cfg
+                  MC_lrot_thin_mutant.cfg MC_lrot_noguard_mutant.cfg MC_lrot_anytid_mutant.cfg
+                  MC_lrot_newer_mutant.cfg MC_lrot_stale_mutant.cfg
+                  MC_lrot_witness_late.cfg MC_lrot_witness_rotation.cfg MC_lrot_witness_standby.cfg
+                  MC_lrot_witness_release.cfg MC_lrot_witness_rival.cfg
+                  MC_lrot_replay.cfg MC_lrot_mirror_mutant.cfg MC_lrot_mirror_thin_mutant.cfg
+                  MC_lrot_witness_expired.cfg MC_lrot_witness_mirror.cfg
+                  MC_lrotp.cfg MC_lrotp_succ.cfg MC_lrotp_standby_mutant.cfg MC_lrotp_gate_mutant.cfg
+                  MC_lrotp_code.cfg MC_lrotp_code_mutant.cfg
+                  MC_lrotp_forge_mutant.cfg MC_lrotp_witness_late_standby.cfg
+                  MC_lrotp_cert.cfg MC_lrotp_cert_succ.cfg MC_lrotp_cert_strip_mutant.cfg MC_lrotp_cert_carry_mutant.cfg
+                  MC_lrotp_witness_v2_after_release_in_v1.cfg MC_lrotp_witness_v1_after_release_in_v0.cfg
+                  MC_lrotc.cfg MC_lrotc_succ.cfg MC_lrotc_3v.cfg MC_lrotc_honest.cfg MC_lrotc_forged.cfg
+                  MC_lrotc_unstored_mutant.cfg MC_lrotc_somestore_mutant.cfg MC_lrotc_nostandbystore_mutant.cfg
+                  MC_lrotc_live_mutant.cfg MC_lrotc_partial_mutant.cfg MC_lrotc_forged_mutant.cfg
+                  MC_lrotc_noseal_mutant.cfg MC_lrotc_witness_standby.cfg MC_lrotc_witness_voided.cfg
+                  MC_lrotc_witness_late_store.cfg)
+    fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
 else
     CONFIGS=(MC.cfg MC_all.cfg MC_lazy.cfg MC_mutant.cfg
@@ -217,18 +250,6 @@ else
              MC_late.cfg MC_late_big.cfg MC_late_fplus1.cfg MC_late_nolate.cfg
              MC_late_thin_mutant.cfg MC_late_noguard_mutant.cfg MC_late_anytid_mutant.cfg
              MC_late_witness.cfg MC_late_witness_stuck.cfg
-             MC_lrot.cfg MC_lrot_older.cfg MC_lrot_succ.cfg
-             MC_lrot_thin_mutant.cfg MC_lrot_noguard_mutant.cfg MC_lrot_anytid_mutant.cfg
-             MC_lrot_newer_mutant.cfg MC_lrot_stale_mutant.cfg
-             MC_lrot_witness_late.cfg MC_lrot_witness_rotation.cfg MC_lrot_witness_standby.cfg
-             MC_lrot_witness_release.cfg MC_lrot_witness_rival.cfg
-             MC_lrot_replay.cfg MC_lrot_mirror_mutant.cfg MC_lrot_mirror_thin_mutant.cfg
-             MC_lrot_witness_expired.cfg MC_lrot_witness_mirror.cfg
-             MC_lrotp.cfg MC_lrotp_succ.cfg MC_lrotp_standby_mutant.cfg MC_lrotp_gate_mutant.cfg
-             MC_lrotp_code.cfg MC_lrotp_code_mutant.cfg
-             MC_lrotp_forge_mutant.cfg MC_lrotp_witness_late_standby.cfg
-             MC_lrotp_cert.cfg MC_lrotp_cert_strip_mutant.cfg MC_lrotp_cert_carry_mutant.cfg
-             MC_lrotp_witness_v2_after_release_in_v1.cfg MC_lrotp_witness_v1_after_release_in_v0.cfg
              MC_deep.cfg MC_deep_mutant.cfg
              MC_wallet.cfg MC_wallet_live.cfg MC_wallet_code.cfg
              MC_wallet_gen_mutant.cfg MC_wallet_pending_mutant.cfg MC_wallet_abort_mutant.cfg
@@ -258,6 +279,7 @@ module_for() {   # map a config name to its TLA module
         MC_late*)   echo MC_late.tla ;;
         MC_lrotp_witness*) echo MC_lrotpw.tla ;;
         MC_lrotp*)  echo MC_lrotp.tla ;;
+        MC_lrotc*)  echo MC_lrotc.tla ;;
         MC_lrot*)   echo SigilLateRot.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;
         MC_walletp*) echo MC_walletp.tla ;;
@@ -292,6 +314,7 @@ for cfg in "${CONFIGS[@]}"; do
     rc=$?
     set -e
     secs=$(( $(date +%s) - start ))
+    timings+=("$secs TLC $name")
     grep -E 'Error:|violated|states generated,|depth of the complete|Finished in' "$log" || true
 
     case "$name" in
@@ -315,4 +338,10 @@ for cfg in "${CONFIGS[@]}"; do
             fi ;;
     esac
 done
+
+# Where the time went (CI job limits are per mode: keep headroom).
+if [[ ${#timings[@]} -gt 0 ]]; then
+    echo "=== Time per step, longest first (total ${SECONDS}s) ==="
+    printf '%s\n' "${timings[@]}" | sort -rn | awk '{ printf "%6ds  %s %s\n", $1, $2, $3 }'
+fi
 exit $status
