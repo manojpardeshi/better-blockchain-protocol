@@ -660,12 +660,12 @@ class WireCompatTests(unittest.TestCase):
                 wrong.append((text[:60], "body", {"rust": rust, "python": py}))
         self.assertEqual(wrong, [])
 
-        # The one known difference, the allowed way round (Rust stricter): Python's json.loads
-        # also reads a body with a byte-order mark, or in UTF-16; the Rust witness wants plain UTF-8.
+        # A byte-order mark, or UTF-16: json.loads alone would read these; both daemons want plain
+        # UTF-8 (docs/WIRE.md "Canonical forms").
         request = '{"sigil":"' + "0" * 64 + '"}'
         for raw in (b"\xef\xbb\xbf" + request.encode(), request.encode("utf-16"), request.encode("utf-16-le")):
             rust, py = both(raw)
-            self.assertEqual((rust, py), ((400, "bad_request"), (200, None)), raw[:12])
+            self.assertEqual((rust, py), ((400, "bad_request"), (400, "bad_request")), raw[:12])
 
     def report(self):
         r = self.rec
