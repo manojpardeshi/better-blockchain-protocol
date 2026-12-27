@@ -13,12 +13,7 @@ import secrets
 
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-
-def parse_hex(value: str) -> int:
-    """Parse the plain hexadecimal format required for stamp wire values."""
-    if not isinstance(value, str) or not value or any(c not in "0123456789abcdefABCDEF" for c in value):
-        raise ValueError("stamp value must be a plain hex string")
-    return int(value, 16)
+from .encoding import parse_hex_int as parse_hex  # the canonical form of stamp values on the wire
 
 
 def full_domain_hash(n: int, serial: str) -> int:

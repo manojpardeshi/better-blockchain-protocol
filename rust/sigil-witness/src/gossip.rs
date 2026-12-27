@@ -268,9 +268,10 @@ impl GossipStore {
         ) else {
             return false;
         };
-        match reg.charter(cid, version) {
-            Some(c) if c.is_member(pk) => {}
-            _ => return false,
+        // Both votes, as the reference: each names a charter version that lists the accused.
+        let listed = |v: i128| reg.charter(cid, v).is_some_and(|c| c.is_member(pk));
+        if !(listed(version) && b.get("version").and_then(Json::as_int).is_some_and(listed)) {
+            return false;
         }
         let (Some(ca), Some(cb)) = (vote_copy(a), vote_copy(b)) else {
             return false;

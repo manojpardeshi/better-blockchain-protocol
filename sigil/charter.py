@@ -10,7 +10,7 @@ with the committee's signatures.
 """
 
 from .crypto import KeyPair, verify
-from .encoding import canonical, digest
+from .encoding import canonical, digest, is_hash, is_int
 
 # Size of one charter version (SPEC §3.7). Genesis charters need no signatures and
 # anyone may gossip one, so without these one 1 MiB message could register a
@@ -75,10 +75,6 @@ def checkpoint_entries(records: dict) -> list:
     return [[s, g, t] for s, (g, t) in sorted(records.items())]
 
 
-def _is_hash(x) -> bool:
-    return isinstance(x, str) and len(x) == 64 and all(c in "0123456789abcdef" for c in x)
-
-
 def charter_body(name: str, version: int, witnesses: list, prev: str | None, successor: dict | None = None,
                  checkpoint: str | None = None, evidence: bool | None = None) -> dict:
     if len(set(witnesses)) != len(witnesses) or not witnesses:
@@ -91,7 +87,7 @@ def charter_body(name: str, version: int, witnesses: list, prev: str | None, suc
             raise ValueError("malformed successor clause")
         body["successor"] = {"committee": list(successor["committee"]), "dead_man": successor["dead_man"]}
     if checkpoint is not None:
-        if not _is_hash(checkpoint):
+        if not is_hash(checkpoint):
             raise ValueError("a checkpoint is a 64-character lowercase hex hash")
         body["checkpoint"] = checkpoint
     if evidence is not None:
@@ -159,17 +155,20 @@ def verify_chain(cid: str, chain: list) -> bool:
     if not chain:
         return False
     first = chain[0]["body"]
-    if first["version"] != 0 or first["prev"] is not None or constellation_id(first) != cid:
+    if not is_int(first["version"]) or first["version"] != 0 or first["prev"] is not None \
+            or constellation_id(first) != cid:
         return False
     for c in chain:
         ws = c["body"]["witnesses"]
+        if not is_int(c["body"]["version"]) or not isinstance(ws, list) or not all(isinstance(w, str) for w in ws):
+            return False
         if not ws or len(set(ws)) != len(ws):  # an empty charter would accept unsigned evidence
             return False
         if len(ws) > MAX_WITNESSES or len(canonical(c)) > MAX_CHARTER_BYTES:
             return False
         if "successor" in c["body"] and not valid_successor(c["body"]["successor"]):
             return False
-        if "checkpoint" in c["body"] and not _is_hash(c["body"]["checkpoint"]):
+        if "checkpoint" in c["body"] and not is_hash(c["body"]["checkpoint"]):
             return False
         if "evidence" in c["body"] and c["body"]["evidence"] is not True:
             return False
@@ -197,7 +196,7 @@ class Registry:
             return
         if not verify_chain(cid, chain):
             raise ValueError(f"invalid charter chain for {cid[:12]}")
-        if known and chain[: len(known)] != known:
+        if known and canonical(chain[: len(known)]) != canonical(known):   # ``==`` takes 1, 1.0 and True alike
             raise ValueError(f"charter fork for {cid[:12]}")
         self._chains[cid] = list(chain)
 
@@ -206,7 +205,7 @@ class Registry:
 
     def charter(self, cid: str, version: int) -> dict | None:
         chain = self._chains.get(cid)
-        if chain is None or not 0 <= version < len(chain):
+        if chain is None or not is_int(version) or not 0 <= version < len(chain):
             return None
         return chain[version]["body"]
 

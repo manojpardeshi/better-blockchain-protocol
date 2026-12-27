@@ -130,7 +130,7 @@ def verify(chains: dict, bundle: dict, *, signatures: list | None = None, limits
         advert = _advert(registry, bundle.get("advert"), quote)
         discharged = False
         if signatures is not None and advert is not None and advert["stamps"] is not None:
-            n, e = int(advert["stamps"]["n"], 16), int(advert["stamps"]["e"], 16)
+            n, e = parse_hex(advert["stamps"]["n"]), parse_hex(advert["stamps"]["e"])
             discharged = len(signatures) == len(values) and all(
                 pow(parse_hex(s), e, n) == v for s, v in zip(signatures, values))
         return {"purchase_id": bundle["purchase_id"], "desk": quote["desk"],

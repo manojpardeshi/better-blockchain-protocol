@@ -1225,7 +1225,7 @@ def limits_script():
     p3, s3 = mk("fe" * 16)
     junk = [{s3: [{"kind": "bind", "gen": i, "auth": None} for i in range(2 * W.MAX_GEN)]}]
     # A padded handover is stored once per meaning and in bounded form; so is the minimal form of a lock that needs every kind of unlock part, each of them padded.
-    pre, holders, accused = "AB" * 32, [kp(1160 + i) for i in range(3)], kp(1163)
+    pre, holders, accused = "ab" * 32, [kp(1160 + i) for i in range(3)], kp(1163)
     pre_hash = hash_preimage(pre)
     lock = locks.all_of(locks.multi(2, [k_.pk for k_ in holders]), locks.hashlock(pre_hash),
                         locks.equivocation(accused.pk))
