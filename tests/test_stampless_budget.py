@@ -9,7 +9,6 @@ request still gets through.
 import unittest
 from unittest import mock
 
-import sigil.locks
 import sigil.proofs as proofs
 from sigil.ratelimit import RateLimiter
 from sigil.server import STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE
