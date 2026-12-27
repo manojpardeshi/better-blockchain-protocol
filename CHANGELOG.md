@@ -35,6 +35,16 @@ All notable changes to this project are documented in this file. The format is b
   the report aside and signed a second transition over it (never two seals: Lemma 1). The scan now counts distinct
   transitions at the reported generations only, and the 4 entries of a reply keep the witness's own votes first. Upgrade
   every member; an old witness cannot be told apart by any wallet.
+- **A faulty predecessor can no longer silence later members' STATUS, or grow their logs** (Python and Rust witness;
+  SPEC §5.3, §5.4; no wire or store change). The parts of an owner authorisation no signature covers could be padded in a
+  FREEZE snapshot; ADOPT stored them, the STATUS reply passed the 256 KiB a wallet reads, every honest member counted as
+  silent, and a wallet that had lost its pledge signed a second transition over the live one (never two seals:
+  Lemma 1). Votes of a re-used key could be padded the same way. ADOPT and STANDBY now store one entry per meaning
+  (`(gen, tid)` for a binding, keeping the latest expiry) with unsigned padding removed from anything over 32 KiB, and
+  STATUS reduces what an older store holds. Upgrade every member. What remains (an owner who signs more than 64
+  transitions at one generation, or a huge signed header only a faulty member accepts; a contested candidate below the
+  record's generation) affects only the coin's own holders and is in SPEC §4 rule 3b (c) to (e), pinned by
+  `tests/test_evidence_bounds.py`.
 - **A released payment could be revived by a late STANDBY (SPEC §4 rule 3, §5.5).** A standby member that had not entered
   standby for the current version answered STATUS with nothing, so the wallet released the expired pledge; a late handover
   (after `RotationIncomplete`, with FREEZE snapshots collected again from another quorum) then gave it the binding, and a

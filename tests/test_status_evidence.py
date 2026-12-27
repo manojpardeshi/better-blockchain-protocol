@@ -467,24 +467,17 @@ class Compat(unittest.TestCase):
 
 
 class PaddedLog(unittest.TestCase):
-    """A handover log an honest member inherits can hold any number of distinct entries around one old
-    authorisation (ADOPT keeps every verified ``bind`` entry, keys it does not read included). The
-    evidence of the binding the member holds must not be lost behind them (SPEC §5.3)."""
+    """A record an earlier build adopted can hold any number of distinct entries around one old
+    authorisation (ADOPT then kept every verified ``bind`` entry, keys it does not read included; now it
+    keeps one per binding, ``tests/test_evidence_bounds.py``). The evidence of the binding the member
+    holds must not be lost behind them (SPEC §5.3)."""
 
     @staticmethod
     def padded_scene():
         """A coin at generation 1 (one aborted transition behind it), rotated to four honest members
-        by handover in which one faulty predecessor repeats the dead bind ``MAX_STATUS_SCAN`` times."""
-
-        class Padder(Witness):
-            def freeze(self, next_charter, checkpoint=None):
-                sig, snap = super().freeze(next_charter, checkpoint)
-                for s, log in snap.items():
-                    old = next(e for e in log if e["kind"] == "bind")
-                    snap[s] = [dict(old, pad=i) for i in range(MAX_STATUS_SCAN)] + log
-                return sig, snap
-
-        sc = Scene(4, {0: Padder})
+        whose records repeat the dead bind ``MAX_STATUS_SCAN`` times, as a store written by an earlier
+        build holds it."""
+        sc = Scene(4)
         alice = sc.alice
         coins = {h["sigil"]: h["ref"] for h in alice.holdings.values()}
         alice.issue("EUR", 100)
@@ -508,6 +501,10 @@ class PaddedLog(unittest.TestCase):
         assert alice.abort(header) == [sc.sigil]     # an ordinary recovery: the coin is now at generation 1
         sc.net.rotate(sc.X, [KeyPair.generate() for _ in range(4)])
         sc.members = sc.net.all_witnesses(sc.X)
+        for m in sc.members:
+            log = m.records[sc.sigil].log
+            old = next(e for e in log if e["kind"] == "bind")
+            m.records[sc.sigil].log = [dict(old, pad=i) for i in range(MAX_STATUS_SCAN)] + log
         alice.evidence_required.add(sc.X)
         return sc
 

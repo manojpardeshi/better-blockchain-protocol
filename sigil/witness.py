@@ -21,11 +21,11 @@ from dataclasses import asdict, dataclass, field
 from .charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, checkpoint_hash, quorum, sign_charter,
                       valid_checkpoint_set)
 from .crypto import KeyPair, verify
-from .encoding import canonical, digest
+from .encoding import canonical, digest, hash_preimage
 from .locks import evaluate, keys_in, unlock_message
-from .model import heartbeat_payload, release_payload, sigil_of, transition_id, vote_payload
+from .model import VOTE_FIELDS, heartbeat_payload, release_payload, sigil_of, transition_id, vote_payload
 from .proofs import (RELEASE_WITNESS, acked_by, parse_settlement, proves_dead, release_cert_key, unverifiable_death,
-                     verify_seal, verify_settlement, verify_vote)
+                     verify_equivocation, verify_seal, verify_settlement, verify_vote)
 from .ratelimit import RateLimiter
 from .stamps import StampMint
 from .store import WitnessStore, charter_entries, restore_charters
@@ -212,7 +212,7 @@ def seals_binding(seal, registry, cid: str, version: int, sigil: str, gen: int, 
 
 def _bind_key(sigil: str, entry) -> tuple | None:
     """The ``(gen, tid)`` a ``bind`` log entry binds, read from its own authorisation (never from
-    the entry's ``gen`` key, which ADOPT keeps as it received it), or None. Entries in a log were
+    the entry's ``gen`` key, which an earlier build's ADOPT kept as it received it), or None. Entries in a log were
     verified when they were kept, so this only derives, it does not check signatures."""
     try:
         if entry.get("kind") != "bind":
@@ -222,6 +222,117 @@ def _bind_key(sigil: str, entry) -> tuple | None:
         return (gens[0], transition_id(h)) if len(gens) == 1 else None
     except (KeyError, TypeError, ValueError, AttributeError):
         return None
+
+
+def _atoms(lock: dict, out: dict) -> dict:
+    """The preimage hashes and the accused witnesses a (well-formed) lock names."""
+    op = lock["op"]
+    if op == "hash":
+        out["hashes"].add(lock["h"])
+    elif op == "equivocation":
+        out["witnesses"].add(lock["witness"])
+    for x in lock["of"] if op in ("all", "any") else ():
+        _atoms(x, out)
+    return out
+
+
+def minimal_vote(v: dict) -> dict:
+    """``v`` with only the keys a vote has (SPEC §3.3); the rest is unsigned and anyone's to add."""
+    if not isinstance(v, dict) or all(k == "sig" or k in VOTE_FIELDS for k in v):
+        return v
+    return {k: v[k] for k in (*VOTE_FIELDS, "sig") if k in v}
+
+
+def bounded_auth(sigil: str, auth: dict) -> dict:
+    """A verified owner authorisation, as it is stored and returned: itself if a SPEND would take
+    it (``enc`` at most MAX_AUTH_BYTES, so byte for byte what was submitted), else its **minimal
+    form** (SPEC §5.3): ``{home, lock, salt, header, unlock}`` with, in ``unlock``, only the
+    signatures, preimages and equivocation proofs the lock names and that verify. Everything
+    dropped is unsigned, so whoever hands an authorisation over can add any amount of it. What is
+    left is signed or committed to by the sigil, and satisfies the lock exactly as before."""
+    if _too_big(auth, MAX_AUTH_BYTES) is not True:
+        return auth
+    try:
+        lock, unlock, header = auth["lock"], auth["unlock"], auth["header"]
+        msg = unlock_message(sigil, transition_id(header), unlock.get("expires"))
+
+        def field(name, kind):
+            x = unlock.get(name)
+            return x if isinstance(x, kind) else kind()
+
+        sigs, preimages = field("sigs", dict), field("preimages", dict)
+        atoms = _atoms(lock, {"hashes": set(), "witnesses": set()})
+        out_sigs = {pk: sigs[pk] for pk in sorted(keys_in(lock))
+                    if isinstance(sigs.get(pk), str) and verify(pk, "unlock", msg, sigs[pk])}
+        out_pre = {}
+        for h in sorted(atoms["hashes"]):
+            try:
+                if isinstance(preimages.get(h), str) and hash_preimage(preimages[h]) == h:
+                    out_pre[h] = bytes.fromhex(preimages[h]).hex()   # fromhex skips blanks
+            except ValueError:
+                pass
+        proofs = []
+        for w in sorted(atoms["witnesses"]):
+            for p in field("equivocations", list):
+                if (isinstance(p, dict) and isinstance(p.get("a"), dict) and p["a"].get("witness") == w
+                        and verify_equivocation(p)):
+                    proofs.append({x: {**vote_payload(p[x]), "sig": p[x]["sig"]} for x in ("a", "b")})
+                    break
+        return {"home": auth["home"], "lock": lock, "salt": auth["salt"], "header": header,
+                "unlock": {"sigs": out_sigs, "preimages": out_pre, "equivocations": proofs,
+                           "expires": unlock.get("expires")}}
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return auth   # not a verified authorisation: nothing to derive it from
+
+
+def _citation(proof: dict) -> bytes | int:
+    """Which charter versions a death proof rests on: a later adopter may know one and not another."""
+    cited = [proof["seal"]] if proof.get("kind") == "seal" else proof.get("votes", [])
+    return _encoding([proof.get("kind"),
+                      sorted({(v["constellation"], v["version"]) for v in cited})])
+
+
+def compact_evidence(sigil: str, entries: list, dead: set) -> list:
+    """Verified handover entries, each **meaning** once and in bounded form (SPEC §5.4).
+
+    ADOPT and STANDBY drop repeats by whole-entry encoding before they verify; a predecessor can
+    still make any number of distinct copies of one thing (a key nobody reads), which every later
+    version would carry. So after verification: one ``bind`` per ``(gen, tid)``, the one expiring
+    last (a release certificate voids by expiry, §5.8, so the latest expiry stands for all), then
+    the shortest, as ``bounded_auth``; one verified ``release`` per tid and cited charter
+    versions, one ``seal`` per ``(gen, tid, version)`` and one ``vote`` per
+    ``(witness, version, gen, tid)``, each the shortest. Each keeps only the keys of its kind,
+    and the place of the first of its meaning. Release certificates (already one per
+    transition) and releases nobody here can verify (``dead`` has no such tid; capped by
+    MAX_UNVERIFIED_RELEASES) are left as they are."""
+    out: dict = {}   # meaning -> (rank, entry), in order of first appearance
+    for e in entries:
+        kind, rank = e.get("kind"), ()
+        if kind == "bind":
+            auth = bounded_auth(sigil, e["auth"])
+            h = auth["header"]
+            gen = next(g for s, g in h["inputs"] if s == sigil)
+            meaning = (kind, gen, transition_id(h))
+            new = {"kind": kind, "gen": gen, "auth": auth}
+            rank = (-auth["unlock"]["expires"],)
+        elif kind == "release" and e.get("tid") in dead:
+            meaning = (kind, e["tid"], _citation(e["proof"]))
+            new = {k: e[k] for k in ("kind", "gen", "tid", "header", "proof") if k in e}
+        elif kind == "seal":
+            sl = e["seal"]
+            meaning = (kind, sl["gen"], sl["tid"], sl["version"])
+            new = {k: e[k] for k in ("kind", "gen", "tid", "seal") if k in e}
+        elif kind == "vote":
+            v = minimal_vote(e["vote"])
+            meaning = (kind, v["witness"], v["version"], v["gen"], v["tid"])
+            new = {"kind": kind, "vote": v}
+        else:
+            meaning, new = (None, _encoding(e)), e
+        enc = _encoding(new)
+        rank = (*rank, len(enc) if isinstance(enc, bytes) else 0)
+        if meaning not in out or rank < out[meaning][0]:
+            out[meaning] = (rank, new)
+    return [e for _rank, e in out.values()]
 
 
 def status_auths(sigil: str, rec: "Record", gen: int) -> list:
@@ -234,7 +345,7 @@ def status_auths(sigil: str, rec: "Record", gen: int) -> list:
     A holder reads a missing entry as "this member has no evidence" (§4 rule 3b), so neither cap
     may be spent on what it did not ask for. The scan counts distinct transitions that consume
     ``sigil`` at one of the reported generations, at most MAX_STATUS_SCAN: a handover log may
-    repeat one old authorisation any number of times (ADOPT keeps every verified ``bind`` entry).
+    repeat one old authorisation any number of times in a record an earlier build adopted.
     And when more than MAX_STATUS_AUTHS transitions have evidence, those this witness voted for
     at ``gen`` are kept first."""
     reported: list = []
@@ -272,7 +383,8 @@ def status_auths(sigil: str, rec: "Record", gen: int) -> list:
             found[k] = e["auth"]
     have = [k for k in reported if k in found]
     chosen = sorted(have, key=lambda k: k not in voted)[:MAX_STATUS_AUTHS]     # stable: our votes first
-    return [{"gen": g, "tid": t, "auth": found[(g, t)]} for g, t in have if (g, t) in chosen]
+    # A record stored by an earlier build may hold an entry of any size: never send it as it is.
+    return [{"gen": g, "tid": t, "auth": bounded_auth(sigil, found[(g, t)])} for g, t in have if (g, t) in chosen]
 
 
 class Evidence:
@@ -911,7 +1023,7 @@ class Witness:
         if self.cid is None:
             raise Rejected("witness not active")
         out = ({"gen": 0, "tid": None, "votes": []} if rec is None
-               else {"gen": rec.gen, "tid": rec.tid, "votes": list(rec.votes)})
+               else {"gen": rec.gen, "tid": rec.tid, "votes": [minimal_vote(v) for v in rec.votes]})
         if gen is not None:
             out["auths"] = [] if rec is None else status_auths(sigil, rec, gen)
         return out
@@ -1023,7 +1135,8 @@ class Witness:
 
         The new record's log keeps only the evidence that verified and bears
         on a binding: bind entries with a valid authorisation, and release and
-        seal entries that verify for a transaction bound in this evidence.
+        seal entries that verify for a transaction bound in this evidence,
+        each meaning once and in bounded form (``compact_evidence``).
         Everything else (junk, other keys' votes, releases of transactions
         nobody bound) is dropped, so a Byzantine predecessor cannot pad a
         sigil's log for every later version.
@@ -1061,7 +1174,8 @@ class Witness:
                         mine = [v]
                 except (KeyError, TypeError):
                     pass
-            records[sigil] = Record(gen=g, tid=t, vote=mine[0] if mine else None, votes=mine[:1],
+            mine = [minimal_vote(v) for v in mine[:1]]
+            records[sigil] = Record(gen=g, tid=t, vote=mine[0] if mine else None, votes=mine,
                                     settled=CHECKPOINTED)
         for sigil, log in evidence.items():
             if sigil in ck:
@@ -1083,7 +1197,8 @@ class Witness:
             # A death proof is a timeless fact about a transition, so it
             # retires that binding wherever it was reported.
             alive = {(g, t): h for (g, t), h in binds.items() if t not in dead}
-            rec = Record(gen=floor, log=list(ev.log), votes=list(own.values()))
+            rec = Record(gen=floor, log=compact_evidence(sigil, ev.log, dead),
+                         votes=[minimal_vote(v) for v in own.values()])
             lone = False
             if len(alive) == 1:
                 (g, t), = alive

@@ -28,7 +28,8 @@ below generation 16, and at most ``MAX_MIRROR_TIDS`` transitions per sigil and
 generation; a release entry needs a death proof of at most 128 KiB for a binding
 the member holds. Each refusal only withholds an ack (no ack, no vote), which
 costs liveness and never safety. The handover of STANDBY, like ADOPT, keeps every
-verifiable entry it is given, each distinct one once, and drops the rest.
+verifiable entry it is given, each meaning once and in bounded form (``compact_evidence``),
+and drops the rest.
 """
 
 import json
@@ -42,8 +43,9 @@ from .model import ack_payload, release_payload, transition_id
 from .proofs import RELEASE_STANDBY, proves_dead, release_cert_key, verify_heartbeat
 from .store import WitnessStore, charter_entries, restore_charters
 from .witness import (MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_RELEASE_CERTS,
-                      MAX_STATUS_AUTHS, MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises, certs_of,
-                      classify_evidence, covered, release_request, seals_binding)
+                      MAX_STATUS_AUTHS, MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises,
+                      bounded_auth, certs_of, classify_evidence, compact_evidence, covered, release_request,
+                      seals_binding)
 
 # Distinct transitions a member mirrors per (sigil, generation). An honest owner binds
 # one transition per generation, and re-pledges another only after the first expired
@@ -236,9 +238,9 @@ class Standby:
         mirror = {}
         members = set(self.registry.charter(cid, version)["witnesses"])
         for sigil, log in _members_snapshot_union(snapshots).items():
-            kept = classify_evidence(sigil, log, cid, self.registry, members=members).kept
-            if kept:
-                mirror[sigil] = kept
+            ev = classify_evidence(sigil, log, cid, self.registry, members=members)
+            if ev.kept:
+                mirror[sigil] = compact_evidence(sigil, ev.kept, ev.dead)
         since = int(self.clock())
         saved = dict(self._charters_saved)
         charters = []
@@ -501,7 +503,7 @@ class Standby:
                 k = _bind_key(sigil, e)
                 if k in wanted and k not in found:
                     found[k] = e["auth"]
-            out["auths"] = [{"gen": g, "tid": t, "auth": found[(g, t)]}
+            out["auths"] = [{"gen": g, "tid": t, "auth": bounded_auth(sigil, found[(g, t)])}
                             for g, t in wanted if (g, t) in found][:MAX_STATUS_AUTHS]
         return out
 
