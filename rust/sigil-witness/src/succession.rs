@@ -25,7 +25,8 @@
 //! [`MAX_MIRROR_TIDS`] transitions per sigil and generation; a release entry needs a death proof
 //! of at most [`MAX_PROOF_BYTES`] for a binding the member holds. Each refusal only withholds an
 //! ack (no ack, no vote), which costs liveness, never safety. The handover of STANDBY, like
-//! ADOPT, keeps every verifiable entry it is given, each distinct one once, and drops the rest.
+//! ADOPT, keeps every verifiable entry it is given, each meaning once and in bounded form
+//! (`compact_evidence`), and drops the rest.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -43,9 +44,9 @@ use crate::proofs::{
 use crate::store::{charter_entries, charter_entry, restore_charters, Entry, Loaded, Store};
 use crate::witness::checkpoint_for;
 use crate::witness::{
-    authorises, bind_key, certs_of, classify_evidence, covered, release_request, Clock, Error,
-    Outcome, MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_PROOF_BYTES, MAX_RELEASE_CERTS,
-    MAX_SEAL_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
+    authorises, bind_key, bounded_auth, certs_of, classify_evidence, compact_evidence, covered,
+    release_request, Clock, Error, Outcome, MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN,
+    MAX_PROOF_BYTES, MAX_RELEASE_CERTS, MAX_SEAL_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
 };
 
 /// Distinct transitions a member mirrors per (sigil, generation) (`succession.MAX_MIRROR_TIDS`).
@@ -400,9 +401,9 @@ impl Standby {
         let mirror: HashMap<String, Vec<Json>> = snapshot_union(snapshots)
             .into_iter()
             .filter_map(|(s, log)| {
-                let kept =
-                    classify_evidence(&s, log, cid, &registry, self.batch_verify, None, &members)
-                        .kept;
+                let ev =
+                    classify_evidence(&s, log, cid, &registry, self.batch_verify, None, &members);
+                let kept = compact_evidence(&s, ev.kept, &ev.dead, self.batch_verify);
                 (!kept.is_empty()).then_some((s, kept))
             })
             .collect();
@@ -1043,7 +1044,7 @@ impl Standby {
                         obj([
                             ("gen", Json::Int(*wg)),
                             ("tid", Json::str(wt)),
-                            ("auth", a.clone()),
+                            ("auth", bounded_auth(s, a, false)),
                         ])
                     })
                 })
