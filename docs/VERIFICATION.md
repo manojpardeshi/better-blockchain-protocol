@@ -344,7 +344,7 @@ version for exactly `(sigil, gen, tid)` (`LateSpend`), and the wallet releases a
 the current version holds (`Unpledge`, SPEC §4 rule 3).
 
 **Proved, unbounded** (TLAPS, 468 obligations; any number of versions, members, committees, sigils, transitions and
-generations; run by default by `formal/check.sh`; it builds on the theorems of `SigilSuccProofs.tla`, whose own
+generations; `SIGIL_LATE_PROOF=1 formal/check.sh`, CI job `late-bind-proof`; it builds on the theorems of `SigilSuccProofs.tla`, whose own
 obligations are checked by the `succession-proof` job):
 
 * `LateRefines`: every run with expiry, the late bind and release is a run of §1c's `Spec`. So `Inv`, `Safety`, one seal
@@ -381,7 +381,7 @@ standby member that missed a binding takes it later on the seal: both reachable)
 **A released pledge is never sealed by any later version (`formal/SigilLateRotAll.tla`).** The module above proves "no version
 that released it, or an earlier one, seals it"; that no LATER version does was only model-checked, on two versions. It is
 now proved for all sizes: **TLAPS, 2,354 obligations** of its own (it extends the module above, whose 468 are checked as
-before), run by the default `formal/check.sh` (about 6 minutes). The earlier proof stopped because the machine it
+before), run by `SIGIL_LATE_PROOF=1 formal/check.sh` (6 to 9 minutes on 4 cores). The earlier proof stopped because the machine it
 is about lets a member of a version's successor committee enter standby **late with the snapshots of any freezing quorum**,
 not those the members of its version adopted. A quorum no member of the version used can hold a binding that an honest
 key voted while it was live and froze after the others handed over; the committee member mirrors it after the pledge was
@@ -426,14 +426,43 @@ members' handovers and voids the authorisation. *Proved* (`LSpec4`, all sizes): 
 the honest part of the evidence holds nothing to strip (`PR`), so this is what the code's stripping of the whole union
 does. *Checked by TLC* (one handover): `MC_lrotp_cert` 11,008 distinct states; `MC_lrotp_cert_strip_mutant` (the adopter
 keeps what a certificate names) and `MC_lrotp_cert_carry_mutant` (the handover drops certificates) are refuted;
-`MC_lrotp_cert_succ` (opt-in) adds the committee, 30,976 distinct states. *Assumed, not proved:* the model's certificate
-exists exactly for the releases the wallet's rule allowed. A certificate obtained without that rule (a holder that asks
-`UNHELD` without the STATUS sweep) voids only authorisations no member of the version holds, argued in SPEC §5.8, not
-modelled; signatures are unforgeable; the holder of a release is the machine's honest wallet; and every honest member of
-a later version runs a build that reads certificates. Tests: `tests/test_late_standby_release.py`,
-`tests/test_release_certificate.py`, `tests/integration/test_release_certificate_daemons.py`, `vectors.json`
-(`release_certificate`). The `SigilLateRot.tla` statement `ReleasedNeverSealed` stays model-checked there (two versions;
-false with `Forge`: it has no certificates).
+`MC_lrotp_cert_succ` adds the committee, 30,976 distinct states. *Assumed, not proved, by the TLAPS result:* the model's
+certificate exists exactly for the releases the wallet's rule allowed, and every honest member stored it (the next
+paragraphs drop both, with TLC only); signatures are unforgeable; and every honest member of a later version runs a build
+that reads certificates. Tests: `tests/test_late_standby_release.py`, `tests/test_release_certificate.py`,
+`tests/integration/test_release_certificate_daemons.py`, `vectors.json` (`release_certificate`). The `SigilLateRot.tla`
+statement `ReleasedNeverSealed` stays model-checked there (two versions; false with `Forge`: it has no certificates).
+
+**A holder that follows no release rule (`formal/MC_lrotc.tla`, TLC only).** Here anyone who can sign a request collects
+`UNHELD` statements at any time, with no STATUS sweep and no wait for the committee, and stores the certificate at
+whichever members still take it, or at none. What is left is what the members enforce (`Witness.unheld` / `expire`,
+`Standby.unheld` / `expire`, `release_cert_key`, `classify_evidence`), and the adopter strips what the certificates name
+from **all** the evidence, honest logs included, except a binding with a seal in it. Results, on the instances in §2:
+
+* A certificate that is **stored** (at every honest member of its version and every honest standby member that signed)
+  is enough: what it names is never sealed or voted for by an honest key from that version on (`StoredNeverSealed`,
+  `StoredNoHonestVote`; rotation, succession with a committee of four, and three versions).
+* A certificate that is only **signed** protects nothing: a faulty member brings the binding back
+  (`MC_lrotc_unstored_mutant`). Nor is storing at one honest member enough (`_somestore_mutant`), nor at the members
+  without the standby signers under succession (`_nostandbystore_mutant`: the successor adopts from mirror logs). The
+  honest wallet keeps its pledge unless every member and standby member stored it; a holder that skips that step loses
+  the protection for its own release.
+* **It can void a binding an honest standby member holds** (`MC_lrotc_witness_standby`). Only a quorum of the committee
+  must sign, and EXPIRE is accepted by a member that holds the binding. A careless or faulty holder can so drop a
+  binding that was mirrored but that no member voted; a successor would otherwise have inherited it. The honest wallet
+  excludes this (every standby member is asked for its STATUS and none may report the binding): `MC_lrotc_honest`
+  holds `CertNoStandbyHolds`. No honest **member** of the version ever holds what a certificate names
+  (`CertNoMemberHolds`; refuted when a quorum of members is enough to sign, `_partial_mutant`).
+* **A certificate against a live seal.** Signers require the authorisation to have expired; without that a seal forms
+  after the certificate was stored (`_live_mutant`). Over one handover no certificate removes a binding an honest key
+  voted (`VoidedNeverVoted`). Over three versions it can (`_witness_late_store`): the binding was revived through a
+  faulty member before the certificate was stored, and a late STANDBY of the earlier version then drops it; the vote
+  stays and the stored-certificate invariants are not affected.
+* **Forged certificates and the seal override.** With verified certificates a seal and a certificate for one binding
+  do not occur in these instances, so the override never fires there; it is checked with certificates faulty members
+  made up (`MC_lrotc_forged` holds `VoidedNeverWithSeal`; `_noseal_mutant` is refuted). Such unverified certificates
+  would void bindings honest keys voted (`_forged_mutant`). Partial or forged certificates are rejected by
+  `release_cert_key` in the code; the model takes that as given.
 
 *What it does not cover.* Clocks and skew (`SigilExpiry.tla`, single version; the standby member's clock is assumed to
 lag the holder's by at most `skew`, as a witness's is), signing a released transition again, more than one coin or
@@ -494,8 +523,13 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_lrotp_{standby,gate,forge}_mutant` | `MC_lrotp.tla` | a late standby member takes any quorum's snapshots / a member mirrors before standby / a Byzantine signer adds the released binding | as `MC_lrotp` | **violated (expected)**: `ReleasedNeverSealed` | — |
 | `MC_lrotp_code`, `MC_lrotp_code_mutant` | `MC_lrotp.tla` | the code's machine `LSpec3`: any quorum's snapshots at STANDBY, a release only once the committee stands by / without that wait | as `MC_lrotp` | hold / **violated (expected)** | 1,460; — |
 | `MC_lrotp_witness_{late_standby,v2_after_release_in_v1,v1_after_release_in_v0}` | `MC_lrotpw.tla` | probes: a committee member enters standby after the release; version 2 adopted after a release in version 1; version 1 after one in version 0 | as `MC_lrotp` | **violated (expected: reachable)** | — |
-| `MC_lrotp_cert` (`_succ` opt-in) | `MC_lrotp.tla` | release certificates, `LSpec4`: a Byzantine signer adds any binding, the certificates strip the released ones (one handover) | `Inv`, `RI`, `RI2`, `Aux`, `EI`, `CI`, the three release theorems | hold | 11,008 (30,976) |
+| `MC_lrotp_cert`, `_cert_succ` | `MC_lrotp.tla` | release certificates, `LSpec4`: a Byzantine signer adds any binding, the certificates strip the released ones (one handover) | `Inv`, `RI`, `RI2`, `Aux`, `EI`, `CI`, the three release theorems | hold | 11,008 (30,976) |
 | `MC_lrotp_cert_{strip,carry}_mutant` | `MC_lrotp.tla` | the adopter keeps what a certificate names / handovers drop certificates | `ReleasedNeverSealed` | **violated (expected)** | — |
+| `MC_lrotc`, `_succ`, `_3v` | `MC_lrotc.tla` | **a holder with no release rule** (§1e): stored certificates, `StoredNeverSealed`, `StoredNoHonestVote`, `CertNoMemberHolds`, `VoidedNeverVoted` (not `_3v`), `VoidedNeverWithSeal`, `Safety` | rotation v0 = {h1,h2,h3,z} → {h4}; `_succ`: v0 = {h1} with committee {k1,k2,k3,z}; `_3v`: three versions | hold | 312; 4,896; 5,676 |
+| `MC_lrotc_honest` | `MC_lrotc.tla` | as `_succ` with the wallet's committee rule: `CertNoStandbyHolds` too | as `_succ` | hold | 3,290 |
+| `MC_lrotc_forged` | `MC_lrotc.tla` | unverified certificates, seals still win: `VoidedNeverWithSeal`, `Safety` | as `MC_lrotc` | hold | 374 |
+| `MC_lrotc_{unstored,somestore,nostandbystore,live,partial,forged,noseal}_mutant` | `MC_lrotc.tla` | signed only / stored at one member / standby signers need not store / no expiry check / a quorum of members signs / certificates unverified / a certificate beats a seal | as above | **violated (expected)** | — |
+| `MC_lrotc_witness_{standby,voided,late_store}` | `MC_lrotc.tla` | a standby-only binding is voided (careless holder); a handover removes a binding; a late-stored certificate drops an already voted binding | as above | **violated (expected: reachable)** | — |
 | `MC_late_witness`, `MC_late_witness_stuck` | `SigilLate.tla` | probes: with the rule the stuck state is escapable (`NotRepaired` violated); the stuck state is reachable at all (`NotStuck` violated) | same | **violated (expected)** | — |
 | `MC_deep` | `SigilDeep.tla` | **deep confirmation** (SPEC §9): `f+1` current-charter confirmations ⇒ the binding is real, against a retired-key forgery; and the true binding is always confirmable | current n=4 f=1, threshold 2 | hold | 4 |
 | `MC_deep_mutant` | `SigilDeep.tla` | threshold `f` instead of `f+1` | same | **violated (expected)** | — |
@@ -1797,13 +1831,14 @@ bugs reproduced and fixed (§4b).
 ```sh
 # TLAPS unbounded proof + all bounded TLC models with mutation tests (~8 min):
 formal/check.sh
-# The three opt-in modes below run only their own proof and instances, none of the default run's.
+# The four opt-in modes below run only their own proofs and instances, none of the default run's.
 # the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
 SIGIL_ROT_PROOF=1 formal/check.sh
 SIGIL_SUCC_PROOF=1 formal/check.sh
-# the late bind with rotation and succession (SigilLateRotProofs.tla, SigilLateRotAll.tla, MC_lrot* and MC_lrotp*) is part of
-# the default run; its slow instances are opt-in:
-SIGIL_TLC_EXTRA="MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg MC_lrotp_2t.cfg" formal/check.sh
+# the late bind with rotation and succession, and release certificates (SigilLateRotProofs.tla, SigilLateRotAll.tla,
+# MC_lrot*, MC_lrotp* and MC_lrotc*; ~20 min); its slow instances are opt-in:
+SIGIL_LATE_PROOF=1 formal/check.sh
+SIGIL_LATE_PROOF=1 SIGIL_TLC_EXTRA="MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg MC_lrotp_2t.cfg" formal/check.sh
 # the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
 SIGIL_WALLET_PROOF=1 formal/check.sh
 # just the proof:
@@ -1858,7 +1893,7 @@ To re-pin (after an upstream rebuild breaks CI, or to take a newer build):
 1. Download the new tarball and compute its SHA-256 (`sha256sum`).
 2. Set `TLAPM_SHA256` in `formal/check.sh` to it (and `TLAPM_VERSION` if the
    release name changed), then re-prove every proof module locally with the
-   new build: `formal/check.sh` (SigilProofs and the late-bind modules),
+   new build: `formal/check.sh` (SigilProofs), `SIGIL_LATE_PROOF=1 formal/check.sh` (the late-bind modules),
    `SIGIL_ROT_PROOF=1 formal/check.sh`, `SIGIL_SUCC_PROOF=1 formal/check.sh`
    and `SIGIL_WALLET_PROOF=1 formal/check.sh`. All must check
    with no failed obligation; a prover change that fails one is a finding to
