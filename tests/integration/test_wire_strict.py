@@ -395,9 +395,11 @@ class WireStrictTests(unittest.TestCase):
 
         def mutate(x):
             if isinstance(x, str):
-                i = rng.randrange(len(x) + 1)
-                return rng.choice([x.upper(), x[:i] + rng.choice(" \t_0g\uff10") + x[i:], x[:i] + x[i + 1:],
-                                   "0x" + x, x + "00", "", None, 5, [x]])
+                i = 2 * rng.randrange(len(x) // 2 + 1)   # between two bytes, where a lenient decoder skips
+                if rng.random() < 0.6:                    # the respellings a decoder is likeliest to take
+                    return rng.choice([x.upper(), x[:i] + rng.choice(" \t\n") + x[i:]])
+                return rng.choice([x[:i] + rng.choice("_0g\uff10") + x[i:], x[:i] + x[i + 1:], "0x" + x, x + "00",
+                                   "", None, 5, [x]])
             if type(x) is int:
                 return rng.choice([float(x), str(x), bool(x % 2), -x, x + 2**64, None, [x]])
             return rng.choice([None, 0, "", [x]])
