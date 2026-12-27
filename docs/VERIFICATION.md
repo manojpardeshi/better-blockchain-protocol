@@ -169,7 +169,7 @@ an empty fingerprint cache on 4 cores) is for the pinned build and the 4,208-obl
 with the rebuilt tarball the same proof takes about 7 minutes and **8 type-preservation
 obligations time out, exactly the same 8 on the commit before the lone-survivor step** (§1b,
 "tlapm build"), none in `LoneInv`; the whole `SIGIL_SUCC_PROOF=1 formal/check.sh`
-run, with the base proof and the TLC instances, takes about 19 minutes.
+run, with the TLC instances (and, when this was measured, the base proof), takes about 19 minutes.
 Run it with `SIGIL_SUCC_PROOF=1 formal/check.sh` (CI job `succession-proof`),
 which also runs its TLC instances.
 
@@ -1780,13 +1780,14 @@ bugs reproduced and fixed (§4b).
 ```sh
 # TLAPS unbounded proof + all bounded TLC models with mutation tests (~8 min):
 formal/check.sh
-# + the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
+# The three opt-in modes below run only their own proof and instances, none of the default run's.
+# the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
 SIGIL_ROT_PROOF=1 formal/check.sh
 SIGIL_SUCC_PROOF=1 formal/check.sh
 # the late bind with rotation and succession (SigilLateRotProofs.tla, SigilLateRotAll.tla, MC_lrot* and MC_lrotp*) is part of
 # the default run; its slow instances are opt-in:
 SIGIL_TLC_EXTRA="MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg MC_lrotp_2t.cfg" formal/check.sh
-# + the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
+# the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
 SIGIL_WALLET_PROOF=1 formal/check.sh
 # just the proof:
 formal/check.sh            # (TLAPS runs only with no config args)
@@ -1840,8 +1841,9 @@ To re-pin (after an upstream rebuild breaks CI, or to take a newer build):
 1. Download the new tarball and compute its SHA-256 (`sha256sum`).
 2. Set `TLAPM_SHA256` in `formal/check.sh` to it (and `TLAPM_VERSION` if the
    release name changed), then re-prove every proof module locally with the
-   new build: `formal/check.sh` (SigilProofs), `SIGIL_ROT_PROOF=1
-   formal/check.sh` and `SIGIL_SUCC_PROOF=1 formal/check.sh`. All must check
+   new build: `formal/check.sh` (SigilProofs and the late-bind modules),
+   `SIGIL_ROT_PROOF=1 formal/check.sh`, `SIGIL_SUCC_PROOF=1 formal/check.sh`
+   and `SIGIL_WALLET_PROOF=1 formal/check.sh`. All must check
    with no failed obligation; a prover change that fails one is a finding to
    investigate, never a reason to weaken a proof.
 3. Update the cache key in `.github/workflows/test.yml` (every
