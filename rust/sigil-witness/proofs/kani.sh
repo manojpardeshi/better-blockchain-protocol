@@ -8,8 +8,8 @@
 # Exit status is 1 if any harness FAILED (except the bug-1 documentation harness) or errored, or
 # if a harness expected to complete timed out or ran out of memory.
 # The `slow` harnesses (votes_of_seal over `Json`, the whole parser) did not finish in 400-1200 s when
-# last tried (docs/VERIFY_RUST.md section 2; exhaustive tests and harnesses on their pure parts stand
-# in for them); `parse_unicode_escape_finds_bug_1` documents
+# last tried (docs/VERIFY_RUST.md section 2.3; the compositional harnesses of sections 2.1 and 2.2
+# and exhaustive tests stand in for them); `parse_unicode_escape_finds_bug_1` documents
 # bug 1 (fixed), so a run that finishes is now SUCCESSFUL. Logs go to kani-logs/.
 set -uo pipefail
 cd "$(dirname "$0")"
