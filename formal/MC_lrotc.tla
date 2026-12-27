@@ -13,7 +13,7 @@
 (*     holds nothing of (gen, tid), and the authorisation has expired;      *)
 (*   - an honest standby member signs only while it stands by, unfenced,    *)
 (*     and mirrors nothing of (gen, tid);                                   *)
-(*   - the certificate takes EVERY member and a quorum of the committee;    *)
+(*   - the certificate takes EVERY member and EVERY committee member;       *)
 (*   - EXPIRE is refused by a frozen member and a fenced standby member;    *)
 (*   - ADOPT and STANDBY drop what the certificates in the evidence name,   *)
 (*     from ALL of the evidence (honest logs and faulty additions alike),   *)
@@ -22,17 +22,20 @@
 (* strips the faulty additions only (PR: its honest part holds nothing).    *)
 (* Faulty evidence comes only through a quorum with a faulty member in it.  *)
 (*                                                                         *)
-(* RESULT: a certificate is worth something once it is STORED (Stored:      *)
+(* RESULT: no certificate names what an honest member or standby member of  *)
+(* its version holds (CertNoMemberHolds, CertNoStandbyHolds), and it is     *)
+(* worth something once it is STORED (Stored:                               *)
 (* every honest member of the version and every honest standby member that  *)
 (* signed).  Then nothing it names is ever sealed or voted for by an honest *)
 (* key from that version on (StoredNeverSealed, StoredNoHonestVote), with   *)
 (* no other holder rule.  Merely signed, it protects nothing                *)
 (* (MC_lrotc_unstored_mutant), nor stored at some members, nor at the       *)
-(* members alone under succession.  It can void a binding that only an      *)
-(* honest STANDBY member outside the signing quorum holds                   *)
-(* (MC_lrotc_witness_standby), which the honest wallet's rule excludes      *)
-(* (MC_lrotc_honest); it never voids a binding an honest key voted          *)
-(* (VoidedNeverVoted).                                                      *)
+(* members alone under succession.  Over one handover it never voids a      *)
+(* binding an honest key voted (VoidedNeverVoted).  If only a QUORUM of the *)
+(* committee had to sign, a certificate could name a binding that only an   *)
+(* honest standby member left out holds, and the successor would drop it    *)
+(* (MC_lrotc_standbyquorum_mutant); the honest wallet's rule alone excluded *)
+(* that (MC_lrotc_honest), a careless or hostile holder did not.            *)
 (*                                                                         *)
 (* Mutants override one of the definitions below.                           *)
 (***************************************************************************)
@@ -47,6 +50,7 @@ cvars == <<lvars2, tb, tbm, certs, voided>>
 (* ---- what the members enforce (each overridden by one mutant) ----------- *)
 Expired(t) == t \notin live
 MemberSigners(v) == { Members[v] }           \* who must sign among the members
+StandbySigners(v) == { Committee[v] }        \* ... and among the successor committee
 NoCertExtra(Qx) == {}                         \* certificates faulty members can make up
 SealWins(b, XSs) == b \in XSs
 \* A certificate that is kept where protection needs it.
@@ -60,6 +64,7 @@ StoredSomewhere(c) == \E w \in Members[c[3]] \cap Honest : <<c[1], c[2], c[3]>> 
 StoredMembersOnly(c) == \A w \in Members[c[3]] \cap Honest : <<c[1], c[2], c[3]>> \in tb[c[3]][w]
 NeverExpired(t) == TRUE                      \* signers do not look at the expiry
 QuorumSigners(v) == { S \in SUBSET Members[v] : Cardinality(S) >= Quorum[v] }
+StandbyQuorum(v) == { A \in SUBSET Committee[v] : Cardinality(A) = KQuorum[v] }   \* more only strengthens Stored
 AnyCert(Qx) == IF Qx \cap Byz = {} THEN {} ELSE R3    \* adopters take unverified certificates
 NoSealWins(b, XSs) == FALSE
 
@@ -78,7 +83,7 @@ Certify(t, s, v, S, A) ==
     /\ S \in MemberSigners(v)
     /\ \A w \in S \cap Honest : SignerOK(w, v, s, t)
     /\ IF HasSucc(v)
-       THEN /\ Cardinality(A) = KQuorum[v]           \* more signers only strengthen Stored
+       THEN /\ A \in StandbySigners(v)
             /\ \A m \in A \cap Honest : StandbySignerOK(m, v, s, t)
        ELSE A = {}
     /\ certs' = certs \cup {<<t, s, v, A>>}
@@ -202,7 +207,7 @@ CertNoMemberHolds ==
     \A c \in certs : \A w \in Members[c[3]] \cap Honest :
         kv[w] = c[3] => ~Holds(w, c[2], GenOf(c[1], c[2]), c[1])
 
-\* ... nor an honest standby member of its committee (FALSE for a careless holder).
+\* ... nor an honest standby member of its committee (false if a quorum of them could sign).
 CertNoStandbyHolds ==
     \A c \in certs : \A m \in Committee[c[3]] \cap Honest :
         <<GenOf(c[1], c[2]), c[1]>> \notin mir[c[3]][m][c[2]]

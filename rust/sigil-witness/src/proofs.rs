@@ -438,8 +438,9 @@ pub const RELEASE_WITNESS: &str = "unheld";
 pub const RELEASE_STANDBY: &str = "unmirrored";
 
 /// `release_cert_key`: `(gen, tid, expires)` if `entry` is a valid release certificate of `sigil` in
-/// `cid`: every member of the charter version it names signed it, and so did a quorum of that version's
-/// successor committee if it has one; every listed signature verifies and no other key is listed.
+/// `cid`: every member of the charter version it names signed it, and so did **every** member of that
+/// version's successor committee if it has one; every signature verifies and no other key is listed. All,
+/// not a quorum: a standby member left out may be the only one that holds the binding (SPEC §5.8).
 pub fn release_cert_key(
     sigil: &str,
     entry: &Json,
@@ -466,8 +467,8 @@ pub fn release_cert_key(
         .unwrap_or_default();
     if sigs.len() != members.len()
         || !sigs.keys().all(|k| members.contains(k.as_str()))
+        || standby.len() != committee.len()
         || !standby.keys().all(|k| committee.contains(k.as_str()))
-        || (!committee.is_empty() && standby.len() < quorum(committee.len()))
     {
         return None;
     }

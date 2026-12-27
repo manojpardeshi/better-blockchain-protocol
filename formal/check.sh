@@ -234,7 +234,7 @@ elif [[ $opt_in == 1 ]]; then
                   MC_lrotc.cfg MC_lrotc_succ.cfg MC_lrotc_3v.cfg MC_lrotc_honest.cfg MC_lrotc_forged.cfg
                   MC_lrotc_unstored_mutant.cfg MC_lrotc_somestore_mutant.cfg MC_lrotc_nostandbystore_mutant.cfg
                   MC_lrotc_live_mutant.cfg MC_lrotc_partial_mutant.cfg MC_lrotc_forged_mutant.cfg
-                  MC_lrotc_noseal_mutant.cfg MC_lrotc_witness_standby.cfg MC_lrotc_witness_voided.cfg
+                  MC_lrotc_noseal_mutant.cfg MC_lrotc_standbyquorum_mutant.cfg MC_lrotc_witness_voided.cfg
                   MC_lrotc_witness_late_store.cfg)
     fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
