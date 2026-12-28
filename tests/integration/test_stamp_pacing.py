@@ -11,6 +11,7 @@ every step, while members of S are killed, stopped and brought back:
 """
 
 import signal
+import time
 import unittest
 
 from sigil import SealFailed, model
@@ -62,6 +63,11 @@ class StampPacingTests(StampCase):
         self.c.procs[stopped].send_signal(signal.SIGSTOP)
         try:
             before = self.pool(alice)
+            # Start just after a second begins. Expiry is in whole seconds, so these 2 s of authorisation last
+            # until 3 s after the start of the current second, and 2 s of that go on waiting out the stopped
+            # member (STATUS while authorising, then SPEND) before any other member is asked to vote. Started
+            # late in a second, the authorisation was already expired by then: 0 votes.
+            wait_until(int(time.time()) + 1, "a fresh second")
             alice.transact(*pay())
             self.assertEqual(self.spent(before, alice), [1, 1, 1, 1])
         finally:
