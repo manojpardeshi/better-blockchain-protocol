@@ -124,11 +124,13 @@ A standby member of a successor committee (SPEC §5.5) is served like a witness 
 | wallet | members and standby members | a released payment replayed by a faulty member |
 |---|---|---|
 | new | all new | refused |
+| new | daemons of the first certificate build (they accept a certificate signed by only a quorum of the committee) | refused. A holder that skips the STATUS check can, against those daemons, void a binding only a standby member holds: **upgrade them** |
+| first certificate build | all new | refused; where a standby member gave no statement the pledge is kept (its certificate with only a quorum is rejected) |
 | new | 1 to *f* old members (or 1 to *f*ₖ old standby members) | nothing is released: the holder keeps the pledge until they are upgraded (an old member cannot be told from a faulty one that stays silent, and a certificate needs every member) |
 | new | at least *f*+1 old members, or *f*ₖ+1 old standby members | released as before, with no certificate: **exposed** |
 | old | any | released as before, with no certificate: **exposed** |
 
-A certificate only protects handovers into members that understand it, so upgrade every witness and standby member, then the wallets.
+A certificate only protects handovers into members that understand it, so upgrade every witness and standby member, then the wallets. A new daemon takes a certificate only with **every** standby member's signature; one already stored with fewer is ignored, so it no longer protects that release.
 
 ## Transport security
 

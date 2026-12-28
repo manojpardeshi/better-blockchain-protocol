@@ -420,7 +420,7 @@ be faulty and omit it), so one faulty copy of a real authorisation looks exactly
 separates them. A rule at the vote instead (no first vote on an inherited expired binding) also stops legitimate
 completions (a successor voting a mirrored payment, healing a rotated home, a swap whose counter-party does not sign
 again; `tests/test_standby_expiry.py`, `tests/test_late_bind.py` pin some). So the release itself leaves the evidence:
-every member and a quorum of the committee sign that they hold nothing, and the certificate travels with the honest
+every member and every committee member sign that they hold nothing, and the certificate travels with the honest
 members' handovers and voids the authorisation. *Proved* (`LSpec4`, all sizes): `CertNeverSealed`, `CertNoHonestVote`,
 `CertNeverComplete`, with `CI` (who holds a certificate) the new invariant. The action strips the Byzantine additions;
 the honest part of the evidence holds nothing to strip (`PR`), so this is what the code's stripping of the whole union
@@ -447,12 +447,12 @@ from **all** the evidence, honest logs included, except a binding with a seal in
   without the standby signers under succession (`_nostandbystore_mutant`: the successor adopts from mirror logs). The
   honest wallet keeps its pledge unless every member and standby member stored it; a holder that skips that step loses
   the protection for its own release.
-* **It can void a binding an honest standby member holds** (`MC_lrotc_witness_standby`). Only a quorum of the committee
-  must sign, and EXPIRE is accepted by a member that holds the binding. A careless or faulty holder can so drop a
-  binding that was mirrored but that no member voted; a successor would otherwise have inherited it. The honest wallet
-  excludes this (every standby member is asked for its STATUS and none may report the binding): `MC_lrotc_honest`
-  holds `CertNoStandbyHolds`. No honest **member** of the version ever holds what a certificate names
-  (`CertNoMemberHolds`; refuted when a quorum of members is enough to sign, `_partial_mutant`).
+* **No certificate names what an honest participant holds.** It takes every member and every member of the successor
+  committee (`CertNoMemberHolds`, refuted when a quorum of members is enough, `_partial_mutant`; `CertNoStandbyHolds`,
+  refuted when a quorum of the committee is, `_standbyquorum_mutant`). The second was found by this model: with a quorum,
+  a holder that skips the STATUS sweep could void a binding that had been mirrored while live and that no member voted,
+  which a successor would otherwise inherit. The honest wallet's rule excluded it (`MC_lrotc_honest`, which keeps the
+  quorum certificate), the members did not; now they do (`release_cert_key`, Python and Rust).
 * **A certificate against a live seal.** Signers require the authorisation to have expired; without that a seal forms
   after the certificate was stored (`_live_mutant`). Over one handover no certificate removes a binding an honest key
   voted (`VoidedNeverVoted`). Over three versions it can (`_witness_late_store`): the binding was revived through a
@@ -525,11 +525,11 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_lrotp_witness_{late_standby,v2_after_release_in_v1,v1_after_release_in_v0}` | `MC_lrotpw.tla` | probes: a committee member enters standby after the release; version 2 adopted after a release in version 1; version 1 after one in version 0 | as `MC_lrotp` | **violated (expected: reachable)** | — |
 | `MC_lrotp_cert`, `_cert_succ` | `MC_lrotp.tla` | release certificates, `LSpec4`: a Byzantine signer adds any binding, the certificates strip the released ones (one handover) | `Inv`, `RI`, `RI2`, `Aux`, `EI`, `CI`, the three release theorems | hold | 11,008 (30,976) |
 | `MC_lrotp_cert_{strip,carry}_mutant` | `MC_lrotp.tla` | the adopter keeps what a certificate names / handovers drop certificates | `ReleasedNeverSealed` | **violated (expected)** | — |
-| `MC_lrotc`, `_succ`, `_3v` | `MC_lrotc.tla` | **a holder with no release rule** (§1e): stored certificates, `StoredNeverSealed`, `StoredNoHonestVote`, `CertNoMemberHolds`, `VoidedNeverVoted` (not `_3v`), `VoidedNeverWithSeal`, `Safety` | rotation v0 = {h1,h2,h3,z} → {h4}; `_succ`: v0 = {h1} with committee {k1,k2,k3,z}; `_3v`: three versions | hold | 312; 4,896; 5,676 |
-| `MC_lrotc_honest` | `MC_lrotc.tla` | as `_succ` with the wallet's committee rule: `CertNoStandbyHolds` too | as `_succ` | hold | 3,290 |
+| `MC_lrotc`, `_succ`, `_3v` | `MC_lrotc.tla` | **a holder with no release rule** (§1e): stored certificates, `StoredNeverSealed`, `StoredNoHonestVote`, `CertNoMemberHolds`, `CertNoStandbyHolds` (not the first), `VoidedNeverVoted` (not `_3v`), `VoidedNeverWithSeal`, `Safety` | rotation v0 = {h1,h2,h3,z} → {h4}; `_succ`: v0 = {h1} with committee {k1,k2,k3,z}; `_3v`: three versions | hold | 312; 1,782; 5,676 |
+| `MC_lrotc_honest` | `MC_lrotc.tla` | as `_succ` with a quorum of the committee signing and the wallet's committee rule: the same invariants | as `_succ` | hold | 3,290 |
 | `MC_lrotc_forged` | `MC_lrotc.tla` | unverified certificates, seals still win: `VoidedNeverWithSeal`, `Safety` | as `MC_lrotc` | hold | 374 |
-| `MC_lrotc_{unstored,somestore,nostandbystore,live,partial,forged,noseal}_mutant` | `MC_lrotc.tla` | signed only / stored at one member / standby signers need not store / no expiry check / a quorum of members signs / certificates unverified / a certificate beats a seal | as above | **violated (expected)** | — |
-| `MC_lrotc_witness_{standby,voided,late_store}` | `MC_lrotc.tla` | a standby-only binding is voided (careless holder); a handover removes a binding; a late-stored certificate drops an already voted binding | as above | **violated (expected: reachable)** | — |
+| `MC_lrotc_{unstored,somestore,nostandbystore,live,partial,standbyquorum,forged,noseal}_mutant` | `MC_lrotc.tla` | signed only / stored at one member / standby signers need not store / no expiry check / a quorum of members signs / a quorum of the committee signs / certificates unverified / a certificate beats a seal | as above | **violated (expected)** | — |
+| `MC_lrotc_witness_{voided,late_store}` | `MC_lrotc.tla` | a handover removes a binding; a late-stored certificate drops an already voted binding | as above | **violated (expected: reachable)** | — |
 | `MC_late_witness`, `MC_late_witness_stuck` | `SigilLate.tla` | probes: with the rule the stuck state is escapable (`NotRepaired` violated); the stuck state is reachable at all (`NotStuck` violated) | same | **violated (expected)** | — |
 | `MC_deep` | `SigilDeep.tla` | **deep confirmation** (SPEC §9): `f+1` current-charter confirmations ⇒ the binding is real, against a retired-key forgery; and the true binding is always confirmable | current n=4 f=1, threshold 2 | hold | 4 |
 | `MC_deep_mutant` | `SigilDeep.tla` | threshold `f` instead of `f+1` | same | **violated (expected)** | — |

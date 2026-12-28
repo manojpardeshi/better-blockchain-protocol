@@ -23,8 +23,9 @@ RELEASE_WITNESS, RELEASE_STANDBY = "unheld", "unmirrored"   # signing domains of
 def release_cert_key(sigil: str, entry, cid: str, registry: Registry) -> tuple | None:
     """``(gen, tid, expires)`` if ``entry`` is a valid release certificate of ``sigil`` in ``cid``, else None.
 
-    Valid: every member of the charter version it names signed it, and so did a quorum of that version's
-    successor committee if it has one; every listed signature verifies and no other key is listed.
+    Valid: every member of the charter version it names signed it, and so did **every** member of that version's
+    successor committee if it has one; every signature verifies and no other key is listed. All, not a quorum:
+    a standby member left out may be the only one that holds the binding (it was mirrored while live).
     """
     try:
         version, gen, tid, expires = entry["version"], entry["gen"], entry["tid"], entry["expires"]
@@ -38,9 +39,7 @@ def release_cert_key(sigil: str, entry, cid: str, registry: Registry) -> tuple |
         members = set(charter["witnesses"])
         succ = charter.get("successor")
         committee = set(succ["committee"]) if succ is not None else set()
-        if set(sigs) != members or not set(standby) <= committee:
-            return None
-        if committee and len(standby) < quorum(len(committee)):
+        if set(sigs) != members or set(standby) != committee:
             return None
         body = release_payload(cid, version, sigil, gen, tid, expires)
         if not all(verify(pk, RELEASE_WITNESS, body, sig) for pk, sig in sigs.items()):

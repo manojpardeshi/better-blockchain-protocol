@@ -1846,7 +1846,7 @@ def release_script():
         sc.run(who, "unheld", late, rH)                               # it holds this binding
         sc.run(who, "unheld", late, rA)
 
-    def cert(sigil, tid, gen=0, expires=exp, version=0, members=ws, standby=ks[:3]):
+    def cert(sigil, tid, gen=0, expires=exp, version=0, members=ws, standby=ks):
         body = model.release_payload(X, version, sigil, gen, tid, expires)
         return {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
                 "sigs": {k.pk: k.sign("unheld", body) for k in members},
@@ -1854,7 +1854,9 @@ def release_script():
 
     good = cert(sA, tA)
     forged = dict(good, sigs=dict(good["sigs"], **{ws[0].pk: "00" * 64}))
-    bad = [cert(sA, tA, members=ws[:3]), cert(sA, tA, standby=ks[:2]), forged, dict(good, expires=exp + 1),
+    bad = [cert(sA, tA, members=ws[:3]), cert(sA, tA, standby=ks[:2]),
+           cert(sA, tA, standby=ks[:3]),                                        # a quorum is not every member
+           forged, dict(good, expires=exp + 1),
            dict(good, gen=1), dict(good, version=1), dict(good, gen=True), dict(good, sigs=[]),
            cert(sA, tA, members=ws + [new]), cert(sA, tA, standby=ks + [new]), "not a certificate",
            dict(good, pad="x" * (64 << 10))]

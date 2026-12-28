@@ -588,7 +588,7 @@ class Wallet:
         """Leave a release certificate with the home before forgetting a pledge (SPEC §4 rule 3, §5.8), so that
         nobody can bring the transition back into a later version by handing its authorisation over.
 
-        Needs a statement from every member and a quorum of the successor committee, and every one of them to
+        Needs a statement from every member of the home and of its successor committee, and every one of them to
         store the certificate. A home of older daemons (at least f + 1 of the members, or of the committee,
         do not know the call, which f faulty ones cannot fake) keeps no certificate: the release goes through
         as it did before, with the replay a faulty member could then make (docs/VERIFICATION.md §1e).
@@ -597,7 +597,7 @@ class Wallet:
         home, version = h["parcel"]["home"], charter["version"]
         req = self._release_auth(h, sigil, tid, expires)
         succ = charter.get("successor")
-        committee = {} if succ is None else {pk: [standby[pk]] for pk in succ["committee"]}
+        committee = {} if succ is None else {pk: standby[pk] for pk in succ["committee"]}
 
         def old(group: dict, unknown: set) -> bool:
             return bool(group) and len(unknown) >= len(group) - quorum(len(group)) + 1
@@ -638,9 +638,12 @@ class Wallet:
         if release_cert_key(sigil, cert, home, self.network.registry) is None:
             return False   # a member or too much of the committee gave no statement: keep the pledge
         for group in (members, committee):
-            stored, _ = ask(group, lambda _pk, w: w.expire(sigil, cert))
-            if set(stored) != set(group):
-                return False
+            for ws in group.values():
+                for w in ws:   # every entry claiming the key: one that only says it stored must not stand in
+                    try:
+                        w.expire(sigil, cert)
+                    except (Rejected, OSError, KeyError, TypeError, ValueError):
+                        return False
         return True
 
     @staticmethod
@@ -1679,7 +1682,9 @@ class Wallet:
                     return False
         # Nothing holds it. Say so durably, at every member, before we forget it: otherwise a faulty member
         # could hand the authorisation to a later version, which would adopt it and seal it.
-        if not self._certify(h, sigil, pledge, charter, members, committee_members):
+        entries = [] if committee is None else list(self.network.committee(home))
+        standby = {pk: [m for m in entries if m.pk == pk] for pk in committee_members}
+        if not self._certify(h, sigil, pledge, charter, members, standby):
             return False
         # Every answer above came from the version we believe is current. If a member says its
         # version is retired (frozen for a successor, or a standby member fenced for one), a

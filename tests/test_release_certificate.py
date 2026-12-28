@@ -200,6 +200,60 @@ class ABindingHeldByOneHonestMemberStillCompletes(unittest.TestCase):
         self.assertIn((0, p.tid), ev.binds)
 
 
+class ABindingHeldByOneHonestStandbyMemberSurvives(unittest.TestCase):
+    """The request was mirrored while it was live and reached no member. A careless or hostile holder of a key
+    in the lock skips the wallet's STATUS step, collects every statement it can once the authorisation expired,
+    and hands the result to everyone: a certificate must not come out of it (the trace of
+    formal/MC_lrotc_quorumstandby_mutant.cfg)."""
+
+    def setUp(self):
+        keys = [KeyPair.generate() for _ in range(4)]
+        self.p = p = Payment(Network(), successor={"keys": keys, "dead_man": DEAD})
+        self.committee = p.net.committees[p.X]
+        self.holder = self.committee[0]
+        self.holder.mirror_bind(dict(p.req, version=0))
+        p.expire()
+
+    def careless_certificate(self) -> dict:
+        p, standby = self.p, {}
+        for m in self.committee:
+            try:
+                standby[m.pk] = m.unheld(dict(p.req, version=0))["sig"]
+            except Rejected:
+                self.assertIs(m, self.holder)
+        sigs = p.statements(p.members())
+        self.assertEqual((len(sigs), len(standby)), (4, 3))          # a quorum of the committee, not all of it
+        return p.cert(sigs, standby)
+
+    def test_no_certificate_comes_of_it(self):
+        p, cert = self.p, self.careless_certificate()
+        self.assertIsNone(release_cert_key(p.sigil, cert, p.X, p.net.registry))
+        for w in [*p.members(), *self.committee]:
+            with self.assertRaisesRegex(Rejected, "invalid release certificate"):
+                w.expire(p.sigil, cert)
+        ev = classify_evidence(p.sigil, [p.bind_entry(), cert], p.X, p.net.registry)
+        self.assertIn((0, p.tid), ev.binds)
+
+    def test_the_successor_inherits_the_binding_and_completes_it(self):
+        p, cert = self.p, self.careless_certificate()
+        for w in [*p.members(), *self.committee]:
+            try:
+                w.expire(p.sigil, cert)
+            except Rejected:
+                pass
+        self.committee[3].mirror.setdefault(p.sigil, []).append(cert)     # a faulty one hands it over anyway
+        p.net.down.update(w.pk for w in p.members())
+        for m in self.committee:
+            m.probe(p.net.witnesses(p.X))
+        p.net.clock.advance(DEAD + 1)
+        p.net.succeed(p.X, [KeyPair.generate() for _ in range(4)])
+        p.net.down.clear()
+        new = p.members()
+        votes = p.spend_all(new)
+        self.assertEqual(len(votes), 4, "the mirrored binding was voided")
+        self.assertTrue(verify_seal(model.seal_from_votes(votes), p.net.registry))
+
+
 class Refuses(Witness):
     def unheld(self, req):
         raise Rejected("no")
@@ -224,6 +278,45 @@ class WhoCanHoldBackARelease(unittest.TestCase):
     def test_a_member_that_gives_no_statement_keeps_the_pledge(self):
         p, released = self.release({3: Refuses})
         self.assertFalse(released)
+        self.assertIn(p.sigil, p.alice.pledged)
+
+    def test_a_silent_standby_member_keeps_the_pledge(self):
+        """Every standby member signs or nothing is released; the wallet's STATUS step needs them all already."""
+        keys = [KeyPair.generate() for _ in range(4)]
+        p = Payment(Network(), successor={"keys": keys, "dead_man": DEAD})
+        p.expire()
+        silent = p.net.committees[p.X][3]
+
+        def refuse(_req):
+            raise Rejected("no")
+
+        silent.unheld = refuse
+        self.assertFalse(p.alice.unpledge_if_unbound(p.sigil))
+        self.assertIn(p.sigil, p.alice.pledged)
+        del silent.unheld
+        self.assertTrue(p.alice.unpledge_if_unbound(p.sigil))
+
+    def test_an_entry_that_only_says_it_stored_does_not_stand_in_for_the_member(self):
+        """Two listed entries claim one member's key: the certificate must be stored at both."""
+        p = Payment(Network())
+        p.expire()
+        real = p.members()[0]
+
+        class SaysStored:
+            pk = real.pk
+
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def expire(self, _sigil, _cert):
+                return True
+
+        def refuse(_sigil, _cert):
+            raise Rejected("no")
+
+        p.net.members[p.X].insert(0, SaysStored())
+        real.expire = refuse
+        self.assertFalse(p.alice.unpledge_if_unbound(p.sigil))
         self.assertIn(p.sigil, p.alice.pledged)
 
     def test_one_member_claiming_to_be_old_cannot_switch_the_certificate_off(self):

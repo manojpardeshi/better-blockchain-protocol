@@ -23,7 +23,7 @@ SKEW = 1
 
 
 class Case(IntegrationCase):
-    def home(self, kinds: list, standby_kinds: list, old_kind: str | None = None, old: int = 0):
+    def home(self, kinds: list, standby_kinds: list, old_kind: str | None = None, old: int = 0, mirror=None):
         c = self.c
         S, idx = c.constellation("rel", kinds, committee=standby_kinds, dead_man=600, start=False)
         ks = [i for i, w in enumerate(c.witnesses) if w.get("role") == "standby"]
@@ -40,6 +40,8 @@ class Case(IntegrationCase):
         parcel = alice.dossier.output(body["inputs"][0])
         req = {"sigil": sigil, "header": header, "home": S, "lock": parcel["lock"], "salt": parcel["salt"],
                "unlock": unlocks[sigil]}
+        if mirror is not None:                            # ... but one standby member, while it is live
+            RemoteStandby(c.urls(ks)[mirror]).mirror_bind(dict(req, version=0))
         wait_until(alice.pledged[sigil][2] + SKEW + 1.5, "the authorisation to expire")
         return S, idx, ks, net, alice, sigil, tid, req
 
@@ -83,6 +85,54 @@ class ReleaseCertificateDaemons(Case):
             self.assertEqual(member.status(sigil)["tid"], tid)
             self.assertEqual(member.spend(req)["tid"], tid)
 
+    def run_standby_holder(self, kinds: list, standby_kinds: list, new_kind: str, holder: int = 0):
+        """A standby member alone holds the binding. A holder that skips STATUS collects every statement it
+        can once the authorisation expired: no daemon may take a certificate from that, and the binding must
+        reach the next version."""
+        c = self.c
+        S, old, ks, net, alice, sigil, tid, req = self.home(kinds, standby_kinds, mirror=holder)
+        expires = alice.pledged[sigil][2]
+        members, committee = [RemoteWitness(u) for u in c.urls(old)], [RemoteStandby(u) for u in c.urls(ks)]
+        sigs = {w.pk: w.unheld(dict(req, version=0))["sig"] for w in members}
+        standby = {}
+        for i, m in enumerate(committee):
+            if i == holder:
+                with self.assertRaisesRegex(Rejected, "holds the binding"):
+                    m.unheld(dict(req, version=0))
+            else:
+                standby[m.pk] = m.unheld(dict(req, version=0))["sig"]
+        cert = {"kind": "expired", "version": 0, "gen": 0, "tid": tid, "expires": expires,
+                "sigs": sigs, "standby": standby}
+        self.assertEqual(len(standby), 3)
+        taken = []
+        for w in [*members, *committee]:
+            try:
+                w.expire(sigil, cert)
+                taken.append(w.url)
+            except Rejected:
+                pass
+
+        new = c.add_members(S, [new_kind], c.admin())
+        c.start_all(new)
+        for i in new:
+            c.witnesses[i]["pending"] = False
+        faulty = c.urls(ks)[(holder + 1) % 4]
+
+        def lying(original):
+            def call(remote, *args, **kw):
+                sig, snapshot = original(remote, *args, **kw)
+                if remote.url == faulty:                  # a faulty one hands the certificate over anyway
+                    snapshot = dict(snapshot, **{sigil: snapshot.get(sigil, []) + [cert]})
+                return sig, snapshot
+            return call
+
+        with mock.patch.object(RemoteStandby, "succeed", lying(RemoteStandby.succeed)):
+            net.rotate(S, c.urls(new), c.token)
+        member = RemoteWitness(c.urls(new)[0])
+        self.assertEqual(member.status(sigil)["tid"], tid, "the mirrored binding was voided")
+        self.assertEqual(member.spend(req)["tid"], tid)
+        self.assertEqual(taken, [], "a certificate without every standby member was taken")
+
     def again(self):
         self.doCleanups()
         self.setUp()
@@ -98,6 +148,18 @@ class ReleaseCertificateDaemons(Case):
         self.run_case(MIXED, standby, "python")
         self.again()
         self.run_case(standby, MIXED, "rust")
+
+    def test_a_binding_one_rust_standby_member_holds_survives(self):
+        self.run_standby_holder(["rust"] * 4, ["rust"] * 4, "rust")
+
+    def test_a_binding_one_python_standby_member_holds_survives(self):
+        self.run_standby_holder(["python"] * 4, ["python"] * 4, "python")
+
+    def test_a_binding_one_standby_member_holds_survives_in_a_mixed_home(self):
+        standby = ["python", "rust", "python", "rust"]
+        self.run_standby_holder(MIXED, standby, "python", holder=1)      # a Rust holder
+        self.again()
+        self.run_standby_holder(standby, MIXED, "rust", holder=1)        # a Python holder
 
     def test_control_without_a_certificate_the_replay_completes(self):
         self.run_case(MIXED, MIXED, "rust", certificate=False)
