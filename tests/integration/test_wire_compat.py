@@ -301,6 +301,24 @@ class WireCompatTests(unittest.TestCase):
                {"sigil": sigil, "certificate": dict(cert, pad="x" * (65 << 10))}, expect=403)
         r.send(f"{role} expire valid", twins, role, "/v0/expire", {"sigil": sigil, "certificate": cert}, expect=200)
         r.send(f"{role} expire again", twins, role, "/v0/expire", {"sigil": sigil, "certificate": cert}, expect=200)
+        body = model.release_payload(cid, 0, sigil, 0, tid, past)
+        final = dict(cert, stored=True, sigs={k.pk: k.sign("stored", body) for k in keys},
+                     standby={k.pk: k.sign("stored_mirror", body) for k in committee})
+        for name, bad in (("junk", {"kind": "expired"}), ("final", final), ("not an object", 7),
+                          ("one signature short", dict(cert, sigs=dict(list(cert["sigs"].items())[1:])))):
+            r.send(f"{role} receipt {name}", twins, role, "/v0/receipt", {"sigil": sigil, "certificate": bad},
+                   expect=403)
+        r.send(f"{role} receipt valid", twins, role, "/v0/receipt", {"sigil": sigil, "certificate": cert}, expect=200)
+        for name, bad in (("statements as receipts", dict(cert, stored=True)),
+                          ("receipts as statements", dict(cert, sigs=final["sigs"], standby=final["standby"])),
+                          ("stored false", dict(final, stored=False)), ("stored one", dict(final, stored=1))):
+            r.send(f"{role} expire {name}", twins, role, "/v0/expire", {"sigil": sigil, "certificate": bad},
+                   expect=403)
+        for name, ok in (("final", final), ("final again", final), ("bare after final", cert)):
+            r.send(f"{role} expire {name}", twins, role, "/v0/expire", {"sigil": sigil, "certificate": ok}, expect=200)
+        # The veto: held, the certificate refuses the authorisation it covers.
+        path = "/v0/spend" if role == "witness" else "/v0/mirror"
+        r.send(f"{role} released", twins, role, path, {"request": gone}, expect=403)
 
     # ------------------------------------------------------------ the run
 
@@ -331,7 +349,7 @@ class WireCompatTests(unittest.TestCase):
                              ("/v0/status", ["sigil"]),
                              ("/v0/heartbeat", ["challenge"]), ("/v0/gossip", ["charters", "proofs", "forks"]),
                              ("/v0/settle", ["settlement"]), ("/v0/unheld", ["request"]),
-                             ("/v0/expire", ["sigil", "certificate"])):
+                             ("/v0/expire", ["sigil", "certificate"]), ("/v0/receipt", ["sigil", "certificate"])):
             r.generic(P, W, path, fields)
         for path, fields in (("/v0/freeze", ["charter"]), ("/v0/adopt", ["constellation", "version", "snapshots"]),
                              ("/v0/settled", [])):
@@ -341,7 +359,8 @@ class WireCompatTests(unittest.TestCase):
         r.generic(ST, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
         for path, fields in (("/v0/mirror", ["request"]), ("/v0/note_release", ["sigil", "entry"]),
                              ("/v0/status", ["sigil"]), ("/v0/gossip", ["charters", "proofs", "forks"]),
-                             ("/v0/unheld", ["request"]), ("/v0/expire", ["sigil", "certificate"])):
+                             ("/v0/unheld", ["request"]), ("/v0/expire", ["sigil", "certificate"]),
+                             ("/v0/receipt", ["sigil", "certificate"])):
             r.generic(SB, S, path, fields)
         for path, fields in (("/v0/standby", ["constellation", "version", "snapshots"]),
                              ("/v0/succeed", ["charter", "sigs"]), ("/v0/probe", ["urls"]), ("/v0/settled", [])):
