@@ -309,6 +309,9 @@ from TLC 1.8.0 on 4 cores. All of these run from `formal/check.sh`.
 | `MC_wallet_crash_mutant` | `SigilWallet.tla` | library `Wallet.pay` (no save between authorise and the first request): bug W7 | as `MC_wallet` | **violated (expected)** | — |
 | `MC_wallet_expiry_mutant`, `…_status_mutant`, `…_noproof_mutant` | `SigilWallet.tla` | unpledge without expiry / trusting one member's STATUS / abort without a death proof | as `MC_wallet` | **violated (expected)** | — |
 | `MC_wallet_witness`, `…_witness2` | `SigilWallet.tla` | non-vacuity: a payment completes after an abort / after an expired pledge is dropped | as `MC_wallet` | **violated (expected)** | — |
+| `MC_walletrot` | `SigilWalletRot.tla` | rule-3 release by a wallet whose view of its home may stay at version 0 while the home rotates (W11, issue #81), with the fix: `UnpledgeSound` (no released pledge is sealed at any version), `NoSelfEquiv`, `OneSealed` | each version n=4 q=3 (1 Byz), fresh keys at v1, 2 tids, TTL 2, time 0..4 + FOREVER | hold | 7,070 |
+| `MC_walletrot_stale_mutant` | `SigilWalletRot.tla` | rule 3 as before the fix (STATUS from frozen members counts): reproduces W11 | as `MC_walletrot` | **violated (expected)** | — |
+| `MC_walletrot_witness`, `…_witness2` | `SigilWalletRot.tla` | non-vacuity: the fixed wallet still releases a dead pledge after learning v1 / on its v0 view | as `MC_walletrot` | **violated (expected)** | — |
 
 What the rotation model covers (SPEC §5.4): FREEZE then ADOPT over two charter
 versions with evidence logs (bind/release entries), the **contested** state,
@@ -588,7 +591,7 @@ models assume the fixed semantics (a vote is counted only under the seal's own
 
 ## 4b. Wallet bugs found (all fixed)
 
-All ten are fixed in `sigil/wallet.py`, `sigil/wallet_store.py`,
+All eleven are fixed in `sigil/wallet.py`, `sigil/wallet_store.py`,
 `sigil/validate.py` (`Dossier.merge`), `sigil/cli.py` and, for W9,
 `sigil/witness.py`. The twelve reproductions in `tests/test_wallet_findings.py`
 were expected failures, each shown to fail by assertion against the old code;
@@ -645,6 +648,7 @@ the model level, and the fixed design is model-checked (`MC_wallet`,
 | W8 | medium | `Wallet.abort` | drops the pledge only if a quorum *released*; never-bound witnesses do not count, and `unpledge` is then blocked by the released witnesses' vote history | a betrayed swap input bound at fewer than q witnesses is frozen forever (one crash + one silent Byzantine suffice) | `AbortTests`, `MC_wallet_abort_mutant` (liveness) |
 | W9 | medium | wallet × witness ADOPT | a pledge legitimately released under SPEC §4 rule 3 plus one Byzantine witness's genuine (expired) bind in its FREEZE evidence makes the sigil CONTESTED after rotation, forever | deep confirmation of the legitimate payment fails forever (or the sigil is frozen if the rotation came first) | `RotationFindings` |
 | W10 | low | `Wallet.receive` | two parcels paid to one address share a sigil; both are credited | `balance` overstates; only one is spendable | `ReceiveLockTests.test_two_parcels_on_one_sigil_are_not_both_credited` |
+| W11 | high | `Wallet.unpledge_if_unbound` (SPEC §4 rule 3) | a wallet whose registry and directory are a version behind its home asks the members of a version that already handed over; they answer "unbound" from their own records while the successor bound the pledge before it expired | the wallet releases a pledge a successor quorum voted for and may sign a second tid at the same generation (rule 1); the first can be sealed (issue #81, below) | `tests/test_stale_registry_release.py`, `MC_walletrot_stale_mutant` |
 
 Also noted: `wallet_store.load` dropped `pledge_ttl` and `max_skew` (now
 saved); `finalise` never deletes the pledges of consumed inputs (harmless);
@@ -653,6 +657,78 @@ size, so a directory listing one member twice would let it skip a member
 (`MC_wallet_status_mutant` shows why every member must answer); and STATUS
 answers are unauthenticated, so both rule-3 releases and deep confirmation
 are only as strong as the transport.
+
+**W11: release on a stale view of the home (issue #81).** The December 7
+nightly chaos run (seed 3, `d85ee10`) reported S6: four distinct honest
+version-1 witnesses had voted for `(tid, sigil, gen)`, and the observer held
+those votes *before* the wallet started the rule-3 sweep that released the
+pledge. Later runs (December 11 seed 60, December 14 seed 39) logged the
+sweep itself: the releasing wallet used its **version-0** roster, every member
+(and standby member) of that roster answered with no binding or vote, and the
+version-1 voters were outside it.
+
+*Root cause.* `unpledge_if_unbound` treated the latest charter in the
+wallet's own registry as the home's current charter. A wallet only learns a
+new version when its directory and registry are refreshed (the chaos harness
+publishes a rotation to one wallet at a time, under that wallet's lock, after
+the install; a deferred rotation is published only at the end of the run).
+Meanwhile:
+
+1. the home rotates (a quorum of version 0 FREEZEs, version 1 ADOPTs) or is
+   taken over (a quorum of the committee fences and signs);
+2. before the authorisation expires, someone holding the request delivers it
+   to version 1, which binds and votes. The authorisation is a bearer
+   instrument. The harness path found in the code is a swap, whose coordinator
+   seals *every* input through its own view (`op_swap` → `a.seal`), so a
+   coordinator that already received the publication binds the stale
+   party's input at version 1 (four distinct version-1 voters, as in the
+   alert). The December 7 archive could not be re-read here to confirm which
+   operation it was; any relay of the request would do the same;
+3. after `expires + skew` the stale wallet sweeps the version-0 members. A
+   frozen member still answers STATUS (truthfully, from its own record), and
+   after a takeover the old members are not even frozen, only fenced away
+   from the committee: none of them saw the version-1 binding, so the sweep
+   reads "unbound" and the pledge is released. The wallet may then sign a
+   second transition at the same generation, while a version-1 quorum
+   already voted for the first. Witness safety still prevents a double spend
+   (version 1 refuses the second tid), but the owner breaks SPEC §4 rule 1,
+   loses track of the sealed payment and S6 fires.
+
+The expiry condition is not the gap: no witness newly binds after `expires`
+anywhere. What the sweep missed are bindings made *before* expiry at a version
+it did not ask. `tests/test_stale_registry_release.py` reproduces it
+in-process for a rotation, a takeover and the swap path, and over HTTP; on
+the old code the wallet then also authorises a second tid at the same
+generation while the first is sealed by version 1 (the same tests assert that
+this `authorise` is refused). `MC_walletrot_stale_mutant` finds the
+same trace (two members freeze, v1 installs and votes, the wallet with a v0
+view releases).
+
+*Fix.* STATUS replies now carry the answering process's state: members
+`{gen, tid, votes, version, frozen}`, standby members `{bindings, version,
+fenced}` (Python and Rust, wire-identical; `vectors.json` regenerated). Rule 3
+counts a reply only from an **unfrozen member of exactly the version it
+checked** and, with a committee, an **unfenced standby member of that
+version**; anything else (frozen, fenced, another version, or a reply without
+the fields) keeps the pledge until the wallet learns the successor. This is
+sufficient without trusting any directory: a binding at version v+1 can only
+exist if v+1 was installed before the authorisation expired, which needs a
+quorum of v to have frozen (rotation) or a quorum of the committee to have
+fenced (takeover) *before* the sweep starts. Both are irreversible and
+persisted, a quorum always contains an honest process, and rule 3 already
+requires every member (and every standby member) to answer, so at least one
+honest reply is frozen or fenced. A rotation after the sweep only hands over
+records that the sweep saw clean, and none can gain a new binding after expiry.
+A Byzantine process can claim to be frozen and stall the release, which it
+could already do by not answering.
+
+*Residuals.* Liveness: a wallet that never learns its home's new directory
+keeps such pledges until it does (it can still complete or abort them). The
+documented rule-3 residual remains: a Byzantine member that hides its own
+binding from STATUS can hand it over at FREEZE as a lone binding
+(`SigilWalletRot` takes ADOPT evidence from honest frozen members only for
+that reason). `authorise`'s lost-pledge check (`_bound_elsewhere`) also asks
+the known members only; it is a best-effort crash check, not rule 3.
 
 **What holds (properties (a)–(f)).** With honest header construction:
 (a) no self-equivocation and (b) pledges released only when unsealable hold

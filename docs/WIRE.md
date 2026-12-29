@@ -24,7 +24,7 @@ A wallet trusts by default only its home and the constellations its directory na
 | GET | `/v0/charters/<cid>` | — | `[charter, …]`: the chain of constellation `cid`, `[]` if unknown. Clients ask for the chains they are configured with this way, since gossip admits any valid genesis chain, so `/v0/charters` can grow past what a client reads |
 | POST | `/v0/spend` | `{request}` (SPEC §5.1; `request.mirror` carries the mirror acks a version with a successor committee needs, §5.5) | vote |
 | POST | `/v0/release` | `{sigil, proof}` (SPEC §5.2) | new generation (int) |
-| POST | `/v0/status` | `{sigil}` (SPEC §5.3) | `{gen, tid, votes}`; `rejected` ("witness not active") from a witness that has not joined a charter version (awaiting ADOPT), whose "unbound" would otherwise read as a member's answer |
+| POST | `/v0/status` | `{sigil}` (SPEC §5.3) | `{gen, tid, votes, version, frozen}` (`version`: the witness's charter version; `frozen`: it froze for a successor; a wallet's rule-3 release counts only unfrozen replies at the version it checked); `rejected` ("witness not active") from a witness that has not joined a charter version (awaiting ADOPT), whose "unbound" would otherwise read as a member's answer |
 | POST | `/v0/sell_stamp` | `{blinded: hex}` | blind signature (hex) |
 | POST | `/v0/heartbeat` | `{challenge}`: a string of 1 to 128 characters (SPEC §5.5) | `{constellation, version, witness, challenge, sig}`; only an active, unfrozen witness answers |
 | POST | `/v0/settle` | `{settlement}`: a settlement certificate `{header, inputs: [{parcel: {home, lock, salt}, seal}]}` (SPEC §3.12, §5.7), at most 512 KiB encoded, every seal from its home's current version | `{settled: [sigil, …]}`: the inputs living here that the witness held bound to exactly the certificate's binding, now settled (rate limited like every public call) |
@@ -66,7 +66,7 @@ A standby member of a successor committee (SPEC §5.5) is served like a witness 
 | GET | `/v0/charters`, `/v0/charters/<cid>`, `/v0/proofs`; POST `/v0/gossip` | as for a witness | as for a witness |
 | POST | `/v0/mirror` | `{request}`: a SPEND request plus the `version` it is for | mirror ack `{constellation, version, member, sigil, gen, tid, sig}` |
 | POST | `/v0/note_release` | `{sigil, entry}`: a release entry `{kind: "release", gen, tid, header, proof}` for a binding it holds | `true` if new, `false` if held already |
-| POST | `/v0/status` | `{sigil}` | `{bindings: [[gen, tid], …]}`: every binding of the sigil in its mirror log (holders ask before releasing a pledge, SPEC §4 rule 3) |
+| POST | `/v0/status` | `{sigil}` | `{bindings: [[gen, tid], …], version, fenced}`: every binding of the sigil in its mirror log, the version it stands by for (`null` before STANDBY) and whether it fenced for a successor (holders ask before releasing a pledge and count only unfenced replies at the version they checked, SPEC §4 rule 3) |
 | POST | `/v0/standby` (admin) | `{constellation, version, snapshots: [snapshot, …], checkpoint?}`: the handover of a later version, with its checkpoint set if its charter carries one | `{constellation, version}` |
 | POST | `/v0/succeed` (admin) | `{charter, sigs?, checkpoint?}`: the next charter's body, the members' signatures on it for a cooperative rotation, and its checkpoint set (it must keep every entry of the version's own set, and equal it for a dead-man takeover, SPEC §5.7) | `{sig, snapshot}`: its signature and its mirror log minus the checkpointed sigils |
 | POST | `/v0/settled` (admin) | `{}` | `{settled: [], checkpointed: S}`: the version's checkpoint set |
@@ -94,7 +94,7 @@ Why a rate limit and not stamps by default: stamps (SPEC §3.10) price attention
 ## Client behaviour
 
 * A witness that cannot be reached counts as crashed. It does not vote, and it can never be assumed to hold no vote (see the wallet's `unpledge_if_unbound`).
-* A request may be delayed in flight and reach a witness after the client gave up on it. Witnesses refuse to newly bind on an authorisation whose `unlock.expires` has passed (SPEC §5.1), so a wallet releases a failed pledge only after `expires` plus a clock-skew margin, and only if every current member answered STATUS with no binding or vote for it (SPEC §4 rule 3).
+* A request may be delayed in flight and reach a witness after the client gave up on it. Witnesses refuse to newly bind on an authorisation whose `unlock.expires` has passed (SPEC §5.1), so a wallet releases a failed pledge only after `expires` plus a clock-skew margin, and only if every current member answered STATUS with no binding or vote for it, as an unfrozen member of the version the wallet checked (SPEC §4 rule 3).
 * Constellation sizes come from the verified charter, never from how many witnesses answered.
 * Charter chains fetched from witnesses are verified against the constellation id (SPEC §3.7) before use. Invalid or forked chains are ignored.
 * A `rejected` reply with HTTP 429 means "not now": the reference client raises `Rejected("rate limited")`, like any refusal, and the witness counts as not having voted.

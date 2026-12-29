@@ -18,6 +18,7 @@ from sigil.charter import Registry
 from sigil.crypto import KeyPair
 from sigil.proofs import verify_seal
 from sigil.server import RemoteNetwork, WitnessServer
+from sigil.swap import propose_swap
 from sigil.wallet import request_seal
 from sigil.witness import Witness
 
@@ -118,6 +119,33 @@ class StaleReleaseTests(unittest.TestCase):
         self.move_home_on()
         self.net.clock.advance(self.bob.pledged[self.sigil][2] + self.bob.max_skew + 1 - self.net.clock())
         self.assertTrue(self.bob.unpledge_if_unbound(self.sigil))
+
+
+class StaleSwapPartyTests(unittest.TestCase):
+    """The chaos harness's path (``op_swap``): the coordinator seals every input of a swap
+    through its own view. With the coordinator's view fresh and the other party's stale,
+    version 1 binds the other party's input; the swap then fails (here: the kill-switch
+    round never runs) and, once expired, the stale party must keep its pledge."""
+
+    def test_counter_party_with_a_stale_view_keeps_the_pledge_the_coordinator_bound(self):
+        net = Network()
+        X = net.create_constellation("orion")
+        a, b = Wallet("a", net, X), Wallet("b", net, X)
+        usd, eur = a.issue("USD", 50), b.issue("EUR", 50)
+        header, body, _terms = propose_swap(a, usd, 5, b, eur, 7)
+        b.network = StaleView(net)                       # b has not heard of version 1
+        net.rotate(X, [KeyPair.generate() for _ in range(4)])
+        unlocks = {**a.authorise(header, body), **b.authorise(header, body)}
+        kills = (a.kill_switches | b.kill_switches) & {s for s, _ in header["inputs"]}
+        a.seal(header, body, unlocks, only={s for s, _ in header["inputs"]} - kills)
+        mine = [s for s, _ in header["inputs"] if s in b.pledged and s not in kills]
+        self.assertTrue(mine)
+        for s in mine:  # version 1 voted for b's input; version 0 (frozen) never saw it
+            self.assertGreaterEqual(sum(1 for w in net.witnesses(X) if w.status(s)["tid"]), 3)
+            self.assertTrue(all(w.status(s)["tid"] is None for w in b.network.witnesses(X)))
+        net.clock.advance(max(b.pledged[s][2] for s in mine) + b.max_skew + 1 - net.clock())
+        for s in mine:
+            self.assertFalse(b.unpledge_if_unbound(s))
 
 
 class StaleSuccessionReleaseTests(StaleReleaseTests):
