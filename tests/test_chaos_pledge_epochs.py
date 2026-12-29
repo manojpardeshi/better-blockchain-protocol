@@ -228,5 +228,16 @@ class PledgeEpochChecks(unittest.TestCase):
         self.assertGreater(episode.reauthorised_order, episode.released_order)
 
 
+class ClusterPid(unittest.TestCase):
+    def test_pid_of_a_process_that_is_gone(self):
+        """A seeded chaos run (seed 8) logged a disk-full episode after the process had gone:
+        ``c.procs[i].pid`` raised KeyError in the fault loop. The pid lookup tolerates it."""
+        from tests.integration.chaos.cluster import ChaosCluster
+        c = SimpleNamespace(procs={1: SimpleNamespace(pid=42)})
+        self.assertEqual(ChaosCluster.pid(c, 1), 42)
+        self.assertEqual(ChaosCluster.pid(c, 2), "?")
+
+
 if __name__ == "__main__":
     unittest.main()
+
