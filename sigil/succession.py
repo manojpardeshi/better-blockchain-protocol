@@ -277,6 +277,11 @@ class Standby:
         gen, tid = bound
         if (sigil, gen, tid) not in self.mirrored:
             # A binding already stored is acknowledged again whatever these say: it costs nothing.
+            # Never *newly* store one on an expired authorisation (as SPEND never newly binds,
+            # SPEC 5.1): a successor inherits what we store, so a late MIRROR would otherwise
+            # revive a pledge its owner released after expiry (SPEC 4 rule 3, issue #81).
+            if int(self.clock()) > auth["unlock"]["expires"]:
+                raise Rejected("authorisation expired")
             if gen >= MAX_GEN:
                 raise Rejected("generation limit reached for this sigil")
             if self._tids.get((sigil, gen), 0) >= MAX_MIRROR_TIDS:

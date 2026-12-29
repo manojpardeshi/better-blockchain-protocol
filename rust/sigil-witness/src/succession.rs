@@ -392,6 +392,13 @@ impl Standby {
         }
         if !st.mirrored.contains(&(sigil.clone(), gen, tid.clone())) {
             // A binding already stored is acknowledged again whatever these say: it costs nothing.
+            // Never *newly* store one on an expired authorisation (as SPEND never newly binds):
+            // a successor inherits what we store, so a late MIRROR would otherwise revive a
+            // pledge its owner released after expiry (SPEC §4 rule 3, issue #81).
+            let expires = auth.get("unlock").and_then(|u| u.get("expires")).and_then(Json::as_int).expect("checked");
+            if self.now() > expires {
+                return rejected("authorisation expired");
+            }
             if gen >= MAX_GEN {
                 return rejected("generation limit reached for this sigil");
             }
