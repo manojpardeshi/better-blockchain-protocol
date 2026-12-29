@@ -1,45 +1,44 @@
 ------------------------------ MODULE MC_lrotc -------------------------------
 (* RELEASE CERTIFICATES AND A HOLDER THAT DOES NOT FOLLOW THE RELEASE RULE  *)
-(* (SPEC 5.8), TLC only (configs MC_lrotc*.cfg).                            *)
+(* (SPEC 5.8), TLC only (configs MC_lrotc*.cfg, MC_lrotd*.cfg).             *)
 (*                                                                         *)
 (* In SigilLateRotAll.tla (LSpec4) a certificate exists only for a release  *)
-(* the honest wallet's rule allowed (Unpledge and Entered).  Here there is  *)
-(* no wallet rule at all.  Anyone who can sign a request collects UNHELD    *)
-(* statements at any time (Certify), stores the certificate at whichever    *)
-(* members will take it, or at none (StoreM, StoreS), and never does the    *)
-(* STATUS sweep, never waits for the committee to stand by.  What is left   *)
-(* is what the members themselves enforce:                                  *)
-(*   - an honest member signs only while it serves that version, unfrozen,  *)
-(*     holds nothing of (gen, tid), and the authorisation has expired;      *)
-(*   - an honest standby member signs only while it stands by, unfenced,    *)
+(* the honest wallet's rule allowed, and it reaches every participant in    *)
+(* one step.  Here there is no wallet rule at all.  Anyone who can sign a   *)
+(* request collects UNHELD statements at any time (Certify), stores the     *)
+(* certificate at whichever members will take it, one at a time, or at none *)
+(* (StoreM, StoreS), and never does the STATUS sweep, never waits for the   *)
+(* committee to stand by.  What is left is what the members enforce:         *)
+(*   - an honest member signs UNHELD only while it serves that version,     *)
+(*     unfrozen, holds nothing of (gen, tid), and the authorisation has     *)
+(*     expired; an honest standby member only while it stands by, unfenced, *)
 (*     and mirrors nothing of (gen, tid);                                   *)
 (*   - the certificate takes EVERY member and EVERY committee member;       *)
-(*   - EXPIRE is refused by a frozen member and a fenced standby member;    *)
-(*   - ADOPT and STANDBY drop what the certificates in the evidence name,   *)
-(*     from ALL of the evidence (honest logs and faulty additions alike),   *)
-(*     except a binding with a seal in the evidence.                        *)
-(* The last point is classify_evidence as written; SigilLateRotAll.tla      *)
-(* strips the faulty additions only (PR: its honest part holds nothing).    *)
+(*   - it is stored (EXPIRE) only by an unfrozen member, an unfenced        *)
+(*     standby member;                                                      *)
+(*   - ADOPT and STANDBY carry the certificates of the evidence into the    *)
+(*     new log;                                                             *)
+(*   - THE VETO: a member that holds a certificate of (s, t), in any form,  *)
+(*     never casts a new vote for it (a valid seal overrides);              *)
+(*   - THE DROP: only a FINAL certificate (every honest signer stored it    *)
+(*     while it could still hand it over, which in the code its signed      *)
+(*     storage receipt says) removes a bind from the evidence of a later    *)
+(*     handover, from honest logs and faulty additions alike, never one     *)
+(*     with a seal or a death proof in the evidence.  Whoever asks chooses  *)
+(*     which final certificates to show (K).                               *)
 (* Faulty evidence comes only through a quorum with a faulty member in it.  *)
 (*                                                                         *)
-(* RESULT: no certificate names what an honest member or standby member of  *)
-(* its version holds (CertNoMemberHolds, CertNoStandbyHolds), and it is     *)
-(* worth something once it is STORED (Stored:                               *)
-(* every honest member of the version and every honest standby member that  *)
-(* signed).  Then nothing it names is ever sealed or voted for by an honest *)
-(* key from that version on (StoredNeverSealed, StoredNoHonestVote), with   *)
-(* no other holder rule.  Merely signed, it protects nothing                *)
-(* (MC_lrotc_unstored_mutant), nor stored at some members, nor at the       *)
-(* members alone under succession.  Over one handover it never voids a      *)
-(* binding an honest key voted (VoidedNeverVoted).  If only a QUORUM of the *)
-(* committee had to sign, a certificate could name a binding that only an   *)
-(* honest standby member left out holds, and the successor would drop it    *)
-(* (MC_lrotc_standbyquorum_mutant); the honest wallet's rule alone excluded *)
-(* that (MC_lrotc_honest), a careless or hostile holder did not.            *)
+(* WHY: a final certificate is held by every honest participant of its      *)
+(* version and, carried, of every later one; the veto then stops every      *)
+(* honest vote, so what it names is never sealed (StoredNeverSealed,        *)
+(* StoredNoHonestVote; for all sizes: SigilCertVeto.tla), and dropping it   *)
+(* drops nothing any seal can rest on (OneSealAcrossVersions).              *)
 (*                                                                         *)
-(* OPEN HOLE: a partly stored certificate is NOT harmless. It can drop a     *)
-(* binding honest members voted and two rivals are sealed (MC_lrotd.tla);   *)
-(* the instances here are too small to show it.                             *)
+(* THE RULE BEFORE (drop on any certificate, no veto: DropAny, NoVeto)     *)
+(* let a certificate stored at one member remove a bind honest members had  *)
+(* voted and sealed, and a rival was sealed (MC_lrotd_oldrule_*_mutant).    *)
+(* Dropping nothing (DropNone, NoVeto) revives released transitions         *)
+(* (MC_lrotd_stopgap_mutant).                                               *)
 (*                                                                         *)
 (* Mutants override one of the definitions below.                           *)
 (***************************************************************************)
@@ -61,6 +60,14 @@ SealWins(b, XSs) == b \in XSs
 Stored(c) ==
     /\ \A w \in Members[c[3]] \cap Honest : <<c[1], c[2], c[3]>> \in tb[c[3]][w]
     /\ \A m \in c[4] \cap Honest : <<c[1], c[2], c[3]>> \in tbm[c[3]][m]
+\* The certificates that may DROP a bind: the storage receipts of every signer exist.
+Final(c) ==
+    /\ \A w \in Members[c[3]] \cap Honest : <<c[1], c[2], c[3]>> \in tb[c[3]][w]
+    /\ \A m \in c[4] \cap Honest : <<c[1], c[2], c[3]>> \in tbm[c[3]][m]
+\* C: the certificates the evidence carries; K: the final ones the request shows (and made-up ones).
+DropSet(C, K) == K
+CarrySet(C) == C
+Vetoed(held, s, t) == \E c \in held : c[1] = t /\ c[2] = s
 
 (* ---- mutations ---------------------------------------------------------- *)
 StoredAlways(c) == TRUE
@@ -71,6 +78,11 @@ QuorumSigners(v) == { S \in SUBSET Members[v] : Cardinality(S) >= Quorum[v] }
 StandbyQuorum(v) == { A \in SUBSET Committee[v] : Cardinality(A) = KQuorum[v] }   \* more only strengthens Stored
 AnyCert(Qx) == IF Qx \cap Byz = {} THEN {} ELSE R3    \* adopters take unverified certificates
 NoSealWins(b, XSs) == FALSE
+DropAny(C, K) == C \cup K                      \* THE RULE BEFORE: any certificate drops
+DropNone(C, K) == {}                           \* THE STOPGAP: nothing drops
+NoVeto(held, s, t) == FALSE
+NoCarrySet(C) == {}                            \* handovers drop the certificates
+FinalSomewhere(c) == \E w \in Members[c[3]] \cap Honest : <<c[1], c[2], c[3]>> \in tb[c[3]][w]
 
 (* ---- the holder: no rule at all ----------------------------------------- *)
 SignerOK(w, v, s, t) ==
@@ -105,15 +117,17 @@ StoreS(c, m) ==
 
 (* ---- handovers: classify_evidence on the whole union -------------------- *)
 Named(s, b, C) == \E c \in C : c[2] = s /\ c[1] = b[2] /\ GenOf(b[2], s) = b[1]
-Void(E, C, XS) == [s \in Sigils |-> { b \in E[s] : ~Named(s, b, C) \/ SealWins(b, XS[s]) }]
-Voids(E, C, XS) ==
-    UNION { { <<s, b[1], b[2], b \in XS[s]>> : b \in E[s] \ Void(E, C, XS)[s] } : s \in Sigils }
+Void(E, D, XS, ED) == [s \in Sigils |-> { b \in E[s] : ~Named(s, b, D) \/ SealWins(b, XS[s]) \/ b[2] \in ED[s] }]
+Voids(E, D, XS, ED) ==
+    UNION { { <<s, b[1], b[2], b \in XS[s]>> : b \in E[s] \ Void(E, D, XS, ED)[s] } : s \in Sigils }
+Shown(Qx) == SUBSET ({c \in certs : Final(c)} \cup NoCertExtra(Qx))
+Trip(K) == { <<c[1], c[2], c[3]>> : c \in K }
 Added(Qx) == IF Qx \cap Byz = {} THEN NoForgeB ELSE ForgeBinds
 
-CAdoptWith(w, v, E, ED, XS, NG, C) ==
-    /\ AdoptCore(w, v, Void(E, C, XS), ED, XS, NG)
-    /\ tb' = [tb EXCEPT ![v][w] = @ \cup C]
-    /\ voided' = voided \cup Voids(E, C, XS)
+CAdoptWith(w, v, E, ED, XS, NG, C, K) ==
+    /\ AdoptCore(w, v, Void(E, DropSet(C, K), XS, ED), ED, XS, NG)
+    /\ tb' = [tb EXCEPT ![v][w] = @ \cup CarrySet(C \cup Trip(K))]
+    /\ voided' = voided \cup Voids(E, DropSet(C, K), XS, ED)
     /\ UNCHANGED <<live, released, rd, tbm, certs>>
 
 CAdopt ==
@@ -123,9 +137,10 @@ CAdopt ==
         /\ Cardinality(F) >= Quorum[v - 1]
         /\ F \cap Honest \subseteq fr[v - 1]
         /\ \A s \in Sigils : \A b \in XS[s] : Sealed(s, b[1], b[2])
-        /\ CAdoptWith(w, v, [s \in Sigils |-> EvB(v - 1, F, XB, s)],
-                      [s \in Sigils |-> UNION { sd[v - 1][h][s] : h \in F \cap Honest }],
-                      XS, NG, TbB(v - 1, F) \cup NoCertExtra(F))
+        /\ \E K \in Shown(F) :
+             CAdoptWith(w, v, [s \in Sigils |-> EvB(v - 1, F, XB, s)],
+                        [s \in Sigils |-> UNION { sd[v - 1][h][s] : h \in F \cap Honest }],
+                        XS, NG, TbB(v - 1, F) \cup NoCertExtra(F), K)
 
 CAdoptS ==
     \E w \in Honest, v \in Vers \ {0}, XS \in ForgeSeals, NG \in [Sigils -> Nat] :
@@ -135,13 +150,15 @@ CAdoptS ==
         /\ Cardinality(T) >= KQuorum[v - 1]
         /\ T \cap Honest \subseteq fz[v - 1]
         /\ \A s \in Sigils : \A b \in XS[s] : Sealed(s, b[1], b[2])
-        /\ CAdoptWith(w, v, [s \in Sigils |-> EvM(v - 1, T, XB, s)],
-                      [s \in Sigils |-> {}], XS, NG, TbM(v - 1, T) \cup NoCertExtra(T))
+        /\ \E K \in Shown(T) :
+             CAdoptWith(w, v, [s \in Sigils |-> EvM(v - 1, T, XB, s)],
+                        [s \in Sigils |-> {}], XS, NG, TbM(v - 1, T) \cup NoCertExtra(T), K)
 
-CStandbyWith(m, v, E, XS, C) ==
-    /\ StandbyCore(m, v, Void(E, C, XS))
-    /\ tbm' = [tbm EXCEPT ![v][m] = @ \cup C]
-    /\ voided' = voided \cup Voids(E, C, XS)
+CStandbyWith(m, v, E, XS, C, K) ==
+    LET ED == [s \in Sigils |-> {}] IN
+    /\ StandbyCore(m, v, Void(E, DropSet(C, K), XS, ED))
+    /\ tbm' = [tbm EXCEPT ![v][m] = @ \cup CarrySet(C \cup Trip(K))]
+    /\ voided' = voided \cup Voids(E, DropSet(C, K), XS, ED)
     /\ UNCHANGED <<live, released, rd, tb, certs>>
 
 CStandby ==
@@ -153,7 +170,8 @@ CStandby ==
           /\ Cardinality(F) >= Quorum[v - 1]
           /\ F \cap Honest \subseteq fr[v - 1]
           /\ \A s \in Sigils : \A b \in XS[s] : Sealed(s, b[1], b[2])
-          /\ CStandbyWith(m, v, [s \in Sigils |-> EvB(v - 1, F, XB, s)], XS, TbB(v - 1, F) \cup NoCertExtra(F))
+          /\ \E K \in Shown(F) :
+               CStandbyWith(m, v, [s \in Sigils |-> EvB(v - 1, F, XB, s)], XS, TbB(v - 1, F) \cup NoCertExtra(F), K)
     \/ \E m \in Honest, v \in Vers \ {0}, XS \in ForgeSeals :
        \E T \in SUBSET Committee[v - 1] :
        \E XB \in Added(T) :
@@ -161,10 +179,13 @@ CStandby ==
           /\ Cardinality(T) >= KQuorum[v - 1]
           /\ T \cap Honest \subseteq fz[v - 1]
           /\ \A s \in Sigils : \A b \in XS[s] : Sealed(s, b[1], b[2])
-          /\ CStandbyWith(m, v, [s \in Sigils |-> EvM(v - 1, T, XB, s)], XS, TbM(v - 1, T) \cup NoCertExtra(T))
+          /\ \E K \in Shown(T) :
+               CStandbyWith(m, v, [s \in Sigils |-> EvM(v - 1, T, XB, s)], XS, TbM(v - 1, T) \cup NoCertExtra(T), K)
 
 CPlain ==
-    /\ \/ \E w \in Honest, s \in Sigils, t \in Tids : SpendL(w, s, t) \/ LateSpend(w, s, t)
+    /\ \/ \E w \in Honest, s \in Sigils, t \in Tids :
+             \/ ~Vetoed(tb[kv[w]][w], s, t) /\ SpendL(w, s, t)
+             \/ LateSpend(w, s, t)
        \/ /\ \/ \E w \in Honest, s \in Sigils : Release(w, s)
              \/ \E w \in Honest, s \in Sigils, c \in Nat \X Tids, ng \in Nat : ReleaseCand(w, s, c, ng)
              \/ \E w \in Honest, s \in Sigils, b \in Nat \X Tids : ResolveContested(w, s, b)
@@ -219,6 +240,9 @@ CertNoStandbyHolds ==
 \* No certificate ever removes a binding that an honest key voted for.
 VoidedNeverVoted ==
     \A x \in voided : \A v \in Vers, w \in Honest : ~HV(v, w, x[1], x[2], x[3])
+
+\* Nothing a certificate ever removed from evidence is sealed, by any version (shown or not).
+VoidedNeverSealed == \A x \in voided : ~Sealed(x[1], x[2], x[3])
 
 \* A verified seal in the evidence outranks a certificate.
 VoidedNeverWithSeal == \A x \in voided : ~x[4]

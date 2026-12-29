@@ -31,6 +31,8 @@
 #     SigilLateRotAll.tla (SIGIL_LATE_PROOF=1, under ten minutes) proves, for every
 #     number of versions, that a pledge released by expiry is never sealed by
 #     any version (under the guards its header lists).
+#     SigilCertVeto.tla (SIGIL_LATE_PROOF=1, seconds) proves, for every size, that a release certificate
+#     stored by every honest member and standby of its version is never followed by a seal (the veto).
 #   * TLC exhaustively checks the bounded models (the original witness model,
 #     the proof's own non-vacuity instance, charter rotation, owner-signed
 #     expiry, deep confirmation and the wallet state machine) on small
@@ -41,7 +43,7 @@
 #   MC_lrotp_witness* -> MC_lrotpw.tla   MC_lrotp* -> MC_lrotp.tla
 #              (SigilLateRotAll: the proved restricted machine, three versions)
 #   MC_lrotc*  -> MC_lrotc.tla (certificates with a holder that follows no release rule)
-#   MC_lrotd*  -> MC_lrotd.tla (OPEN HOLE: a partly stored certificate leads to two seals of one coin)
+#   MC_lrotd*  -> MC_lrotd.tla (certificates with late adopters, three versions, partial or late store)
 #   MC_lrot*   -> SigilLateRot.tla (the late bind with rotation and succession)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
@@ -160,6 +162,7 @@ if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
         if [[ "${SIGIL_LATE_PROOF:-0}" == "1" ]]; then
             prove SigilLateRotProofs.tla
             prove SigilLateRotAll.tla
+            prove SigilCertVeto.tla
         fi
         if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
             prove SigilRotProofs.tla
@@ -237,9 +240,12 @@ elif [[ $opt_in == 1 ]]; then
                   MC_lrotc_live_mutant.cfg MC_lrotc_partial_mutant.cfg MC_lrotc_forged_mutant.cfg
                   MC_lrotc_noseal_mutant.cfg MC_lrotc_standbyquorum_mutant.cfg MC_lrotc_witness_voided.cfg
                   MC_lrotc_witness_late_store.cfg)
-        # OPEN HOLE (SPEC 5.8), expected to violate OneSealAcrossVersions until certificates are fixed; a
-        # fix must turn these into configs that hold, not delete them.
-        CONFIGS+=(MC_lrotd_late_store_witness.cfg MC_lrotd_partial_witness.cfg)
+        # Certificates with a late adopter, three versions and a partial or late store (MC_lrotd.tla): the double-seal
+        # traces and the focused machine hold; the rule before, the stopgap and one mutant per new clause are refuted.
+        CONFIGS+=(MC_lrotd.cfg MC_lrotd_late_store.cfg MC_lrotd_partial.cfg
+                  MC_lrotd_oldrule_mutant.cfg MC_lrotd_oldrule_late_store_mutant.cfg MC_lrotd_oldrule_partial_mutant.cfg
+                  MC_lrotd_stopgap_mutant.cfg MC_lrotd_noveto_mutant.cfg MC_lrotd_nocarry_mutant.cfg
+                  MC_lrotd_somefinal_mutant.cfg MC_lrotd_witness_attack.cfg MC_lrotd_witness_spent.cfg)
     fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
 else

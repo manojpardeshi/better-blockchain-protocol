@@ -24,7 +24,7 @@ from .crypto import KeyPair, verify
 from .encoding import canonical, digest, hash_preimage
 from .locks import evaluate, keys_in, unlock_message
 from .model import VOTE_FIELDS, heartbeat_payload, release_payload, sigil_of, transition_id, vote_payload
-from .proofs import (RELEASE_WITNESS, acked_by, parse_settlement, proves_dead, release_cert_key, unverifiable_death,
+from .proofs import (RELEASE_WITNESS, STORED_WITNESS, acked_by, parse_settlement, proves_dead, release_cert_key, unverifiable_death,
                      quorum_signed, verify_equivocation, verify_seal, verify_settlement, verify_vote)
 from .ratelimit import RateLimiter
 from .stamps import StampMint
@@ -204,10 +204,41 @@ def certs_of(log: list) -> int:
     return sum(1 for e in log if isinstance(e, dict) and e.get("kind") == "expired")
 
 
-def covered(log: list, gen: int, tid: str, expires: int) -> bool:
-    """Does ``log`` already hold a release certificate of ``(gen, tid)`` reaching ``expires``?"""
-    return any(isinstance(e, dict) and e.get("kind") == "expired" and e.get("gen") == gen and e.get("tid") == tid
-               and e.get("expires", -1) >= expires for e in log)
+def _cert_of(e, gen: int, tid: str) -> bool:
+    return isinstance(e, dict) and e.get("kind") == "expired" and e.get("gen") == gen and e.get("tid") == tid
+
+
+def covered(log: list, gen: int, tid: str, expires: int, final: bool = False) -> bool:
+    """Does ``log`` already hold a release certificate of ``(gen, tid)`` reaching ``expires``? A final one is
+    only covered by a final one."""
+    return any(_cert_of(e, gen, tid) and e.get("expires", -1) >= expires and (not final or e.get("stored") is True)
+               for e in log)
+
+
+def with_certificate(log: list, cert: dict, gen: int, tid: str, expires: int) -> list:
+    """``log`` with ``cert`` added; a final certificate replaces the bare ones it covers."""
+    if cert.get("stored") is True:
+        log = [e for e in log if not (_cert_of(e, gen, tid) and e.get("stored") is not True
+                                      and e.get("expires", -1) <= expires)]
+    if certs_of(log) >= MAX_RELEASE_CERTS:
+        raise Rejected("too many release certificates for this sigil")
+    return log + [cert]
+
+
+def vetoed(sigil: str, log: list, gen: int, tid: str, expires: int) -> tuple[bool, bool]:
+    """The veto of release certificates (SPEC §5.8), for a new vote (or mirror ack) on an authorisation of
+    ``(gen, tid)`` expiring ``expires``, by a key whose log is ``log``: ``(refuse, record)``.
+
+    ``refuse``: a certificate we hold covers that authorisation and every one of this transition in our log.
+    ``record``: it covers those in our log but not this later one, which must be in the log before the vote
+    leaves, or a later handover could drop the binding we voted."""
+    held = max((e["expires"] for e in log if _cert_of(e, gen, tid) and _is_int(e.get("expires"))), default=None)
+    if held is None:
+        return False, False
+    bound = max((e["auth"]["unlock"]["expires"] for e in log
+                 if isinstance(e, dict) and e.get("kind") == "bind" and _bind_key(sigil, e) == (gen, tid)),
+                default=-1)
+    return max(expires, bound) <= held, bound <= held < expires
 
 
 def seals_binding(seal, registry, cid: str, version: int, sigil: str, gen: int, tid: str) -> bool:
@@ -412,7 +443,8 @@ class Evidence:
         self.votes: list = []                # verified votes of this constellation on the sigil
         self.log: list = []                  # verified evidence bearing on a binding, in order
         self.kept: list = []                 # ``log`` plus the verified vote entries, in order
-        self.released: dict = {}             # (gen, tid) -> (expires, entry) of verified release certificates
+        self.released: dict = {}             # (gen, tid) -> (expires, entry) of verified final certificates
+        self.bare: dict = {}                 # (gen, tid) -> (expires, entry) of verified bare certificates
 
 
 def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | None = None,
@@ -440,8 +472,10 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
         kind = e.get("kind")
         if kind == "expired":
             k = release_cert_key(sigil, e, cid, registry) if _too_big(e, MAX_CERT_BYTES) is False else None
-            if k is not None and k[2] > ev.released.get(k[:2], (-1,))[0]:
-                ev.released[k[:2]] = (k[2], e)
+            if k is not None:
+                best = ev.released if e.get("stored") is True else ev.bare
+                if k[2] > best.get(k[:2], (-1,))[0]:
+                    best[k[:2]] = (k[2], e)
         elif kind == "vote":
             v = e.get("vote")
             try:
@@ -480,16 +514,19 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
                     unknown.append((t, e))
             except (KeyError, TypeError, ValueError):
                 pass
-    # A release certificate voids every authorisation of its transition up to its expiry, however it got
-    # into this evidence (SPEC §5.8): unless a seal shows the transition was bound by a quorum after all.
+    # A FINAL release certificate voids every authorisation of its transition up to its expiry, however it got
+    # into this evidence (SPEC §5.8): unless a seal shows the transition was bound by a quorum after all, or a
+    # death proof already settles it. A bare certificate drops nothing here: it is carried, and its holders veto.
     for b, e in bound:
-        if b in ev.released and b not in ev.sealed and e["auth"]["unlock"]["expires"] <= ev.released[b][0]:
+        if (b in ev.released and b not in ev.sealed and b[1] not in ev.dead
+                and e["auth"]["unlock"]["expires"] <= ev.released[b][0]):
             continue
         ev.binds[b] = e["auth"]["header"]
         ev.log.append(e)
     bound_tids = {t for (_g, t) in ev.binds}
     useful = {id(e) for e in ev.log}
     useful |= {id(e) for _x, e in ev.released.values()}
+    useful |= {id(e) for b, (x, e) in ev.bare.items() if x > ev.released.get(b, (-1,))[0]}
     useful |= {id(e) for t, e in releases if t in bound_tids}
     useful |= {id(e) for b, e in seals if b in ev.binds}
     ev.log = [e for e in log if id(e) in useful]
@@ -792,6 +829,12 @@ class Witness:
         if rec.vote is None and rec.abstain:
             raise Rejected("this key already voted for another transition at this generation")
         if rec.vote is None:
+            # The veto (SPEC §5.8): never a new vote for what a certificate we carry released.
+            refuse, record = vetoed(sigil, rec.log, gen, tid, auth["unlock"]["expires"])
+            if refuse and not self._sealed_for(req, sigil, gen, tid):
+                raise Rejected("released by a certificate we hold")
+            if record:
+                rec.log.append({"kind": "bind", "gen": gen, "auth": auth})
             # Mirror before vote (SPEC §5.5): a version with a successor committee
             # never creates a vote that a committee quorum has not stored first, so
             # any succession inherits it. Nothing is persisted on refusal. Without
@@ -944,7 +987,8 @@ class Witness:
         return {"witness": self.pk, "sig": self.kp.sign(RELEASE_WITNESS, body)}
 
     def expire(self, sigil: str, cert: dict) -> bool:
-        """Keep a release certificate of our version in ``sigil``'s log, so every handover carries it."""
+        """Keep a release certificate (bare or final) of our version in ``sigil``'s log, so every handover
+        carries it."""
         if self.cid is None or self.frozen:
             raise Rejected("witness not active")
         big = _too_big(cert, MAX_CERT_BYTES)
@@ -954,15 +998,21 @@ class Witness:
         if key is None or cert["version"] != self.version:
             raise Rejected("invalid release certificate")
         old = self.records.get(sigil)
-        if old is not None and covered(old.log, *key):
+        if old is not None and covered(old.log, *key, final=cert.get("stored") is True):
             return True
-        if old is not None and certs_of(old.log) >= MAX_RELEASE_CERTS:
-            raise Rejected("too many release certificates for this sigil")
         rec = old.copy() if old is not None else Record()
-        rec.log.append(cert)
+        rec.log = with_certificate(rec.log, cert, *key)
         self._persist(self._rec(sigil, rec))   # durable before the holder forgets its pledge
         self.records[sigil] = rec
         return True
+
+    def receipt(self, sigil: str, cert: dict) -> dict:
+        """Store a bare release certificate and sign that we did (SPEC §5.8): one signature of a final one."""
+        if not isinstance(cert, dict) or "stored" in cert:
+            raise Rejected("invalid release certificate")
+        self.expire(sigil, cert)
+        body = release_payload(self.cid, self.version, sigil, cert["gen"], cert["tid"], cert["expires"])
+        return {"witness": self.pk, "sig": self.kp.sign(STORED_WITNESS, body)}
 
     # ------------------------------------------------------------ settlement
 

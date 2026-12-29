@@ -5,14 +5,20 @@ old member and a faulty old standby member add the authorisation back to what th
 must not take it. The control shows that without the certificate (an older wallet) the same hand-over makes
 the new member vote the released payment.
 
-With ``SIGIL_OLD_WITNESS_BIN`` (a Rust witness from before the certificate, e.g. commit 36cfa65): a home of
-older daemons still releases.
+And one seal per coin (formal/MC_lrotd.tla): three versions, a member of the second that adopts after the
+certificate was stored at one member, a hostile owner, and one faulty key.
+
+With ``SIGIL_OLD_WITNESS_BIN``: a home of older daemons still releases. From before the certificate (commit
+36cfa65), or from before storage receipts (commit 2a7a2d8), where only the bare certificate is stored.
 """
 
 import os
 import unittest
 from unittest import mock
 
+from sigil import model
+from sigil.charter import charter_body, charter_hash
+from sigil.proofs import release_cert_key, verify_seal
 from sigil.server import RemoteStandby, RemoteWitness, Unsupported
 from sigil.wallet import Wallet
 from sigil.witness import Rejected
@@ -133,9 +139,124 @@ class ReleaseCertificateDaemons(Case):
         self.assertEqual(member.spend(req)["tid"], tid)
         self.assertEqual(taken, [], "a certificate without every standby member was taken")
 
+    def run_one_seal(self, v0: list, v1: list, v2: list, *, stored_first: bool):
+        """v0 = {a, b, c, z}, v1 = {d, e, g, h}, v2 = four new members; z and h stand for the faulty key (a
+        daemon adopts once, so a member of v0 cannot serve v1). The hand-overs are made by hand, so that g
+        adopts v1 after the certificate reached c."""
+        c = self.c
+        S, old, _ks, net, alice, sigil, tid_a, req_a = self.home(v0, [])
+        alice.pledged.pop(sigil, None)                        # a hostile owner keeps no pledge
+        bob = Wallet("bob", net, S)
+        a, b, third, z = [RemoteWitness(u, admin_token=c.token) for u in c.urls(old)]
+        new1, new2 = c.add_members(S, v1, c.admin()), c.add_members(S, v2, c.admin())
+        c.start_all(new1 + new2)
+        for i in new1 + new2:
+            c.witnesses[i]["pending"] = False
+        d, e, g, h = [RemoteWitness(u, admin_token=c.token) for u in c.urls(new1)]
+        fresh = [RemoteWitness(u, admin_token=c.token) for u in c.urls(new2)]
+        everyone = [a, b, third, z, d, e, g, h, *fresh]
+        cert = {"kind": "expired", "version": 0, "gen": 0, "tid": tid_a, "expires": req_a["unlock"]["expires"],
+                "sigs": {w.pk: w.unheld(dict(req_a, version=0))["sig"] for w in (a, b, third, z)}, "standby": {}}
+
+        def rotate(signers, members):
+            chain = net.registry.chain(S)
+            cur = chain[-1]["body"]
+            nxt = charter_body(cur["name"], cur["version"] + 1, [w.pk for w in members], charter_hash(cur))
+            sigs, snapshots = {}, []
+            for w in signers:
+                sigs[w.pk], snapshot = w.freeze(nxt)
+                snapshots.append(snapshot)
+            chain = chain + [{"body": nxt, "sigs": sigs}]
+            net.registry.add_chain(S, chain)
+            for w in everyone:
+                w.gossip({"charters": {S: chain}})
+            return nxt["version"], snapshots
+
+        poison = {sigil: [{"kind": "bind", "gen": 0,
+                           "auth": {k: req_a[k] for k in ("home", "lock", "salt", "unlock", "header")}}]}
+        first, (sa, sb, _) = rotate((a, b, z), (d, e, g, h))
+        for w in (d, e, h):
+            w.adopt(S, first, [sa, sb, poison])
+        if stored_first:
+            third.expire(sigil, cert)
+        seal = model.seal_from_votes([w.spend(req_a) for w in (d, e, h)])
+        self.assertTrue(verify_seal(seal, net.registry), "A was not sealed in v1")
+        if not stored_first:
+            third.expire(sigil, cert)
+        _, sc = third.freeze(net.registry.charter(S, first))
+        g.adopt(S, first, [sa, sc, poison])
+        second, (sd, sg, _) = rotate((d, g, h), fresh)
+        for w in fresh:
+            w.adopt(S, second, [sd, sg])
+            self.assertEqual(w.status(sigil)["tid"], tid_a, "the sealed binding was lost in the hand-over")
+        # The second payment of the coin, signed only now (a live authorisation).
+        net.urls[S] = c.urls(new2)
+        alice._bound_elsewhere = lambda *x: False
+        (held,) = [h for h in alice.holdings.values() if h["sigil"] == sigil]
+        header, body, _tid = alice.prepare(*alice.payment_outputs(held["parcel"]["asset"], 10, bob.address()))
+        unlocks = alice.authorise(header, body)
+        req_b = dict(req_a, header=header, unlock=unlocks[sigil])
+        votes = []
+        for w in fresh:
+            try:
+                votes.append(w.spend(req_b))
+            except Rejected:
+                pass
+        self.assertEqual(votes, [], "a second spend of one coin was voted")
+
+    def run_bare_certificate(self, kind: str, new_kind: str):
+        """The certificate reached every member but never in its final form: nothing is dropped, and every
+        member that inherits the binding votes nothing."""
+        c = self.c
+        S, old, _ks, net, alice, sigil, tid, req = self.home([kind] * 4, [])
+        members = [RemoteWitness(u) for u in c.urls(old)]
+        cert = {"kind": "expired", "version": 0, "gen": 0, "tid": tid, "expires": alice.pledged[sigil][2],
+                "sigs": {w.pk: w.unheld(dict(req, version=0))["sig"] for w in members}, "standby": {}}
+        receipts = {w.pk: w.receipt(sigil, cert)["sig"] for w in members}
+        self.assertIsNotNone(release_cert_key(sigil, dict(cert, stored=True, sigs=receipts), S, net.registry))
+        with self.assertRaisesRegex(Rejected, "invalid release certificate"):
+            members[0].expire(sigil, dict(cert, stored=True))         # statements are not receipts
+        new = c.add_members(S, [new_kind], c.admin())
+        c.start_all(new)
+        for i in new:
+            c.witnesses[i]["pending"] = False
+        entry = {"kind": "bind", "gen": 0, "auth": {k: req[k] for k in ("home", "lock", "salt", "unlock", "header")}}
+        faulty = c.urls(old)[3]
+
+        def lying(original):
+            def call(remote, *args, **kw):
+                sig, snapshot = original(remote, *args, **kw)
+                if remote.url == faulty:
+                    snapshot = dict(snapshot, **{sigil: snapshot.get(sigil, []) + [entry]})
+                return sig, snapshot
+            return call
+
+        with mock.patch.object(RemoteWitness, "freeze", lying(RemoteWitness.freeze)):
+            net.rotate(S, c.urls(new), c.token)
+        member = RemoteWitness(c.urls(new)[0])
+        self.assertEqual(member.status(sigil)["tid"], tid)
+        with self.assertRaisesRegex(Rejected, "released by a certificate"):
+            member.spend(req)
+
     def again(self):
         self.doCleanups()
         self.setUp()
+
+    def test_one_seal_with_rust_daemons(self):
+        self.run_one_seal(["rust"] * 4, ["rust"] * 4, ["rust"] * 4, stored_first=False)
+
+    def test_one_seal_with_python_daemons(self):
+        self.run_one_seal(["python"] * 4, ["python"] * 4, ["python"] * 4, stored_first=False)
+
+    def test_one_seal_in_mixed_homes(self):
+        self.run_one_seal(MIXED, ["rust", "python", "rust", "python"], MIXED, stored_first=False)
+        self.again()
+        self.run_one_seal(MIXED, ["python", "rust", "python", "rust"], MIXED, stored_first=True)
+
+    def test_a_bare_certificate_is_carried_and_vetoed_on(self):
+        self.run_bare_certificate("rust", "python")
+        self.again()
+        self.run_bare_certificate("python", "rust")
 
     def test_rust_daemons(self):
         self.run_case(["rust"] * 4, ["rust"] * 4, "rust")
@@ -191,6 +312,22 @@ class AHomeOfOlderDaemons(Case):
 
     def test_one_older_member_holds_the_pledge(self):
         *_, alice, sigil, _tid, _req = self.home(["rust"] * 4, ["rust"] * 4, "rust_old", old=1)
+        self.assertFalse(alice.unpledge_if_unbound(sigil))
+
+
+@unittest.skipUnless(os.environ.get("SIGIL_OLD_WITNESS_BIN"),
+                     "set SIGIL_OLD_WITNESS_BIN to a Rust witness built before storage receipts (commit 2a7a2d8)")
+class AHomeOfDaemonsWithoutReceipts(Case):
+    def test_it_releases_with_the_bare_certificate(self):
+        _s, idx, *_, alice, sigil, _tid, req = self.home(["rust_old"] * 4, [], "rust_old", old=4)
+        old = RemoteWitness(self.c.urls(idx)[0])
+        old.unheld(dict(req, version=0))                  # this build has certificates ...
+        with self.assertRaises(Unsupported):
+            old.receipt(sigil, {})                        # ... and no receipts
+        self.assertTrue(alice.unpledge_if_unbound(sigil))
+
+    def test_one_of_them_holds_the_pledge(self):
+        *_, alice, sigil, _tid, _req = self.home(["rust"] * 4, [], "rust_old", old=1)
         self.assertFalse(alice.unpledge_if_unbound(sigil))
 
 

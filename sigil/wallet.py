@@ -16,7 +16,7 @@ from .crypto import KeyPair, verify
 from .exposure import cap_for, held_at
 from .locks import keys_in, sign_unlock
 from .network import Network
-from .proofs import (RELEASE_STANDBY, RELEASE_WITNESS, proves_dead, release_cert_key, verify_ack, verify_equivocation,
+from .proofs import (RELEASE_STANDBY, RELEASE_WITNESS, STORED_STANDBY, STORED_WITNESS, proves_dead, release_cert_key, verify_ack, verify_equivocation,
                      verify_seal, verify_vote)
 from .stamps import buy_stamp
 from .validate import Dossier, InvalidDossier, TrustPolicy, Verifier, check_transfer_values
@@ -588,10 +588,12 @@ class Wallet:
         """Leave a release certificate with the home before forgetting a pledge (SPEC §4 rule 3, §5.8), so that
         nobody can bring the transition back into a later version by handing its authorisation over.
 
-        Needs a statement from every member of the home and of its successor committee, and every one of them to
-        store the certificate. A home of older daemons (at least f + 1 of the members, or of the committee,
-        do not know the call, which f faulty ones cannot fake) keeps no certificate: the release goes through
-        as it did before, with the replay a faulty member could then make (docs/VERIFICATION.md §1e).
+        Needs a statement from every member of the home and of its successor committee, then every one of them to
+        store the certificate and sign that it did, then every one of them to store the **final** certificate made
+        of those receipts (the one that lets later versions drop a replayed binding). A home of older daemons (at
+        least f + 1 of the members, or of the committee, do not know the call, which f faulty ones cannot fake)
+        keeps no certificate, or only a bare one: the release goes through with the exposure that leaves
+        (docs/VERIFICATION.md §1e).
         """
         gen, tid, expires = pledge
         home, version = h["parcel"]["home"], charter["version"]
@@ -637,11 +639,42 @@ class Wallet:
                 "sigs": sigs, "standby": standby_sigs}
         if release_cert_key(sigil, cert, home, self.network.registry) is None:
             return False   # a member or too much of the committee gave no statement: keep the pledge
+        def store(group: dict, domain: str) -> tuple[dict, set] | None:
+            """EXPIRE the bare certificate at every entry claiming each key (one that only says it stored must
+            not stand in), with a receipt where the daemon signs one: ``(receipts, keys without)``, or None."""
+            got, unknown = {}, set()
+            for pk, ws in group.items():
+                for w in ws:
+                    try:
+                        try:
+                            if not hasattr(w, "receipt"):
+                                raise Unsupported("unknown method")
+                            st = w.receipt(sigil, cert)
+                        except Unsupported:
+                            unknown.add(pk)
+                            w.expire(sigil, cert)
+                            continue
+                        if not verify(pk, domain, body, st["sig"]):
+                            return None
+                        got[pk] = st["sig"]
+                    except (Rejected, OSError, KeyError, TypeError, ValueError):
+                        return None
+            return got, unknown
+
+        stored = store(members, STORED_WITNESS)
+        standby_stored = None if stored is None else store(committee, STORED_STANDBY)
+        if standby_stored is None:
+            return False
+        if stored[1] or standby_stored[1]:
+            return old(members, stored[1]) or old(committee, standby_stored[1])
+        final = dict(cert, stored=True, sigs=stored[0], standby=standby_stored[0])
+        if release_cert_key(sigil, final, home, self.network.registry) is None:
+            return False
         for group in (members, committee):
             for ws in group.values():
-                for w in ws:   # every entry claiming the key: one that only says it stored must not stand in
+                for w in ws:
                     try:
-                        w.expire(sigil, cert)
+                        w.expire(sigil, final)
                     except (Rejected, OSError, KeyError, TypeError, ValueError):
                         return False
         return True

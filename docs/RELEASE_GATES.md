@@ -80,9 +80,6 @@ containers
 
 `formal`, `rotation-proof`, `succession-proof`, `wallet-proof` and `late-bind-proof` each check different
 proofs and TLC configs, so all five must be required for a merge to mean the formal models were checked.
-A green `late-bind-proof` does **not** mean release certificates are safe: it includes two configs that are expected to
-find two seals of one coin (`MC_lrotd_*_witness`, an open hole, docs/VERIFICATION.md §1e).
-
 `late-bind-proof` was split out of `formal`: a branch protection rule that lists only the older four no
 longer requires the late-bind proofs until it is added.
 

@@ -1790,8 +1790,8 @@ def evidence_script():
 
 
 def release_script():
-    """Release certificates (SPEC §5.8): UNHELD and EXPIRE on a witness and a standby member, and the
-    replay they refuse after the rotation.
+    """Release certificates (SPEC §5.8): UNHELD, EXPIRE and RECEIPT on a witness and a standby member, the
+    final form made of the receipts, the veto, and the replay refused after the rotation.
 
     X v0 = w0..w3 with committee k0..k3; v1 is n0 alone. Replayed by the Rust test: w0, k0 and n0. Two
     authorisations expire at ``exp``: ``sA``'s reaches only w1, ``sH``'s is mirrored to k0 and voted by
@@ -1869,8 +1869,30 @@ def release_script():
         sc.run(who, "expire", late, sA, good)                         # idempotent
         sc.run(who, "expire", late, sA, cert(sA, tA, expires=exp - 1))  # covered
     sc.run("w0", "record", late, sA)
+    # The veto: a certificate held refuses the authorisation it covers, even to a clock on which it is live.
+    sc.run("w0", "spend", exp - 50, rA)
+    sc.run("k0", "mirror", exp - 50, rA)
+
+    def final(sigil, tid, gen=0, expires=exp, version=0):
+        body = model.release_payload(X, version, sigil, gen, tid, expires)
+        return dict(cert(sigil, tid, gen, expires, version), stored=True,
+                    sigs={k.pk: k.sign("stored", body) for k in ws},
+                    standby={k.pk: k.sign("stored_mirror", body) for k in ks})
+
+    done = final(sA, tA)
+    for who in ("w0", "k0"):
+        for c in (done, forged, dict(good, stored=False), dict(good, stored=1), "not a certificate",
+                  cert(sA, tA, members=ws[:3])):
+            sc.run(who, "receipt", late, sA, c)
+        sc.run(who, "receipt", late, sA, good)
+        for c in (dict(done, sigs=good["sigs"]), dict(good, sigs=done["sigs"]), dict(done, stored=False),
+                  dict(done, standby=good["standby"])):                   # statements are not receipts
+            sc.run(who, "expire", late, sA, c)
+        sc.run(who, "expire", late, sA, done)                             # replaces the bare one
+        sc.run(who, "expire", late, sA, done)
+        sc.run(who, "expire", late, sA, good)                             # covered by the final one
+    sc.run("w0", "record", late, sA)
     # A seal of the certified transition outranks the certificate (it takes every member lying).
-    over_seal = cert(sH, model.transition_id(rH["header"]))
     votes = []
     for k in ws[:3]:
         v = {"constellation": X, "version": 0, "witness": k.pk, "sigil": sH, "gen": 0,
@@ -1891,6 +1913,7 @@ def release_script():
     for who in ("w0",):
         sc.run(who, "unheld", late + 2, rA)                           # frozen: signs nothing, keeps nothing
         sc.run(who, "expire", late + 2, sA, good)
+        sc.run(who, "receipt", late + 2, sA, good)
     out = sc.run("k0", "succeed", late + 3, nxt, sigs)["ok"]
     snaps.append(out["snapshot"])
     sigs[ks[0].pk] = out["sig"]
@@ -1907,13 +1930,21 @@ def release_script():
     rB = req(sB, pB, "c3")
     pC, sC = mk("d4")
     rC, rC_again = req(sC, pC, "d4"), req(sC, pC, "d4", expires=exp + 10 ** 6)
+    pE, sE = mk("e5")
+    rE, rE_again = req(sE, pE, "e5"), req(sE, pE, "e5", expires=exp + 10 ** 6)
+    tE = model.transition_id(rE["header"])
     forged_bind = {sA: [bind(rA)], sB: [cert(sB, model.transition_id(rB["header"]), members=ws[:3]), bind(rB)],
-                   sC: [bind(rC_again), cert(sC, model.transition_id(rC["header"]))],
-                   sH: [over_seal, {"kind": "seal", "seal": model.seal_from_votes(votes)}]}
+                   sC: [bind(rC_again), final(sC, model.transition_id(rC["header"]))],
+                   sE: [bind(rE), cert(sE, tE)],                          # bare: carried, drops nothing
+                   sH: [final(sH, model.transition_id(rH["header"])),
+                        {"kind": "seal", "seal": model.seal_from_votes(votes)}]}
     sc.add("n0", Witness(new, reg1, lambda: clock[0]), 1520, "v1", adopt=True)
     sc.run("n0", "adopt", late + 4, X, 1, snaps + [forged_bind])
-    for x in (sA, sB, sC, sH):
+    for x in (sA, sB, sC, sE, sH):
         sc.run("n0", "record", late + 5, x)
+    sc.run("n0", "spend", late + 6, dict(rE, version=1))              # held, and vetoed
+    sc.run("n0", "spend", late + 6, dict(rE_again, version=1))        # recorded, then voted
+    sc.run("n0", "record", late + 6, sE)
     sc.run("n0", "spend", late + 6, dict(rA, version=1))              # voided, and expired
     sc.run("n0", "spend", late + 6, dict(rC_again, version=1))        # a later authorisation is not voided
     return sc.done(cid=X, registries={"v0": {X: chain0}, "v1": {X: reg1.chain(X)}})
