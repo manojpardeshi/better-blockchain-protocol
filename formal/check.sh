@@ -41,6 +41,7 @@
 #   MC_lrotp_witness* -> MC_lrotpw.tla   MC_lrotp* -> MC_lrotp.tla
 #              (SigilLateRotAll: the proved restricted machine, three versions)
 #   MC_lrotc*  -> MC_lrotc.tla (certificates with a holder that follows no release rule)
+#   MC_lrotd*  -> MC_lrotd.tla (OPEN HOLE: a partly stored certificate leads to two seals of one coin)
 #   MC_lrot*   -> SigilLateRot.tla (the late bind with rotation and succession)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
@@ -236,6 +237,9 @@ elif [[ $opt_in == 1 ]]; then
                   MC_lrotc_live_mutant.cfg MC_lrotc_partial_mutant.cfg MC_lrotc_forged_mutant.cfg
                   MC_lrotc_noseal_mutant.cfg MC_lrotc_standbyquorum_mutant.cfg MC_lrotc_witness_voided.cfg
                   MC_lrotc_witness_late_store.cfg)
+        # OPEN HOLE (SPEC 5.8), expected to violate OneSealAcrossVersions until certificates are fixed; a
+        # fix must turn these into configs that hold, not delete them.
+        CONFIGS+=(MC_lrotd_late_store_witness.cfg MC_lrotd_partial_witness.cfg)
     fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
 else
@@ -279,6 +283,7 @@ module_for() {   # map a config name to its TLA module
         MC_late*)   echo MC_late.tla ;;
         MC_lrotp_witness*) echo MC_lrotpw.tla ;;
         MC_lrotp*)  echo MC_lrotp.tla ;;
+        MC_lrotd*)  echo MC_lrotd.tla ;;
         MC_lrotc*)  echo MC_lrotc.tla ;;
         MC_lrot*)   echo SigilLateRot.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;

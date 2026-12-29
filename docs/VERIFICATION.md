@@ -337,6 +337,28 @@ transition (rule 3a step 3: TLC only); and the wallet outside the guard (pledges
 
 ### 1e. The late bind under rotation and succession (`formal/SigilLateRotProofs.tla`, `formal/SigilLateRotAll.tla`, `formal/SigilLateRot.tla`)
 
+**OPEN SAFETY HOLE (release certificates, SPEC §5.8).** A certificate stored at only some members can lead to two
+rival transitions of one sigil being sealed, with one faulty witness of four (f = 1) and a hostile owner. No proof or
+model below that reports certificates "safe" covers it. Trace (`formal/MC_lrotd.tla`; against the code,
+`formal/repro_cert_double_seal.py`, Python; Rust has the same drop rule by reading, not run):
+
+v0 = {a,b,c,z} → v1 = {d,e,g,z} → v2 (one member `k` in the model, four new keys in the script), z faulty; Ta and Tb
+spend one coin.
+
+1. Ta expires, never bound by an honest key. Every v0 member signs `UNHELD`; the certificate is complete, not stored.
+2. a, b, z freeze for v1; z adds Ta to its snapshot. d and e adopt, hold Ta, re-vote it (allowed after expiry); with
+   z's vote v1 **seals Ta**, and a payee accepts it.
+3. Only now (or at any time before) the certificate is stored, at c alone, still unfrozen in v0; c freezes.
+4. g adopts v1 late, from {a, c, z}: the certificate voids z's copy; g holds nothing and its log keeps the certificate.
+5. d, g, z freeze for v2; d's snapshot holds Ta's bind entry **and d's vote**. The v2 members adopt: g's certificate
+   drops d's bind entry (the request shows no seal; a vote entry does not count against the certificate).
+6. v2 members hold nothing of the coin, bind the live Tb and **seal it**; a second payee accepts it.
+
+Control: with step 3 removed, all four v2 members refuse Tb. So the certificate's drop rule causes it. The cause is
+that the rule applies to **honest** logs of any later version, while a certificate only says what version v's
+participants held. `LSpec4` below has neither feature (it stores atomically and strips only faulty additions), and the
+`MC_lrotc` instances are too small (v1 has one member). No fix is specified or verified.
+
 The late bind of [SPEC §5.1 step 4a](SPEC.md) together with charter versions, ADOPT, successor committees and standby
 members. Both modules take the succession machine of §1c as it is (a version without a committee is plain rotation) and
 add the authorisation's life: transitions expire, a **new** binding needs a live one or a seal of the member's **own**
@@ -422,9 +444,10 @@ completions (a successor voting a mirrored payment, healing a rotated home, a sw
 again; `tests/test_standby_expiry.py`, `tests/test_late_bind.py` pin some). So the release itself leaves the evidence:
 every member and every committee member sign that they hold nothing, and the certificate travels with the honest
 members' handovers and voids the authorisation. *Proved* (`LSpec4`, all sizes): `CertNeverSealed`, `CertNoHonestVote`,
-`CertNeverComplete`, with `CI` (who holds a certificate) the new invariant. The action strips the Byzantine additions;
-the honest part of the evidence holds nothing to strip (`PR`), so this is what the code's stripping of the whole union
-does. *Checked by TLC* (one handover): `MC_lrotp_cert` 11,008 distinct states; `MC_lrotp_cert_strip_mutant` (the adopter
+`CertNeverComplete`, with `CI` (who holds a certificate) the new invariant. The action strips the Byzantine additions
+only; when the certificate was stored at every participant at the moment of release (which the action does atomically),
+the honest part holds nothing to strip (`PR`). It says **nothing** about a certificate stored in part, where the code's
+stripping of the whole union removes honest bindings (the open hole above). *Checked by TLC* (one handover): `MC_lrotp_cert` 11,008 distinct states; `MC_lrotp_cert_strip_mutant` (the adopter
 keeps what a certificate names) and `MC_lrotp_cert_carry_mutant` (the handover drops certificates) are refuted;
 `MC_lrotp_cert_succ` adds the committee, 30,976 distinct states. *Assumed, not proved, by the TLAPS result:* the model's
 certificate exists exactly for the releases the wallet's rule allowed, and every honest member stored it (the next
@@ -457,7 +480,8 @@ from **all** the evidence, honest logs included, except a binding with a seal in
   after the certificate was stored (`_live_mutant`). Over one handover no certificate removes a binding an honest key
   voted (`VoidedNeverVoted`). Over three versions it can (`_witness_late_store`): the binding was revived through a
   faulty member before the certificate was stored, and a late STANDBY of the earlier version then drops it; the vote
-  stays and the stored-certificate invariants are not affected.
+  stays. With a larger v1 the same step leads to **two seals of one coin** (`MC_lrotd`, the open hole above), so this
+  is not harmless.
 * **Forged certificates and the seal override.** With verified certificates a seal and a certificate for one binding
   do not occur in these instances, so the override never fires there; it is checked with certificates faulty members
   made up (`MC_lrotc_forged` holds `VoidedNeverWithSeal`; `_noseal_mutant` is refuted). Such unverified certificates
@@ -529,6 +553,7 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_lrotc_honest` | `MC_lrotc.tla` | as `_succ` with a quorum of the committee signing and the wallet's committee rule: the same invariants | as `_succ` | hold | 3,290 |
 | `MC_lrotc_forged` | `MC_lrotc.tla` | unverified certificates, seals still win: `VoidedNeverWithSeal`, `Safety` | as `MC_lrotc` | hold | 374 |
 | `MC_lrotc_{unstored,somestore,nostandbystore,live,partial,standbyquorum,forged,noseal}_mutant` | `MC_lrotc.tla` | signed only / stored at one member / standby signers need not store / no expiry check / a quorum of members signs / a quorum of the committee signs / certificates unverified / a certificate beats a seal | as above | **violated (expected)** | — |
+| `MC_lrotd_{late_store,partial}_witness` | `MC_lrotd.tla` (steps of `MC_lrotc` narrowed to one scenario; `InCNext` checks each is a `CNext` step) | **OPEN HOLE**: `OneSealAcrossVersions` with a certificate stored at one member | v0 = {a,b,c,z}, v1 = {d,e,g,z}, v2 = {k} | **violated (a real defect)** | — |
 | `MC_lrotc_witness_{voided,late_store}` | `MC_lrotc.tla` | a handover removes a binding; a late-stored certificate drops an already voted binding | as above | **violated (expected: reachable)** | — |
 | `MC_late_witness`, `MC_late_witness_stuck` | `SigilLate.tla` | probes: with the rule the stuck state is escapable (`NotRepaired` violated); the stuck state is reachable at all (`NotStuck` violated) | same | **violated (expected)** | — |
 | `MC_deep` | `SigilDeep.tla` | **deep confirmation** (SPEC §9): `f+1` current-charter confirmations ⇒ the binding is real, against a retired-key forgery; and the true binding is always confirmable | current n=4 f=1, threshold 2 | hold | 4 |
@@ -1764,6 +1789,7 @@ The results above concern the **witness protocol and its abstract model** under
   succession (SPEC §5.5 L1–L3: the committee gates progress, no premature
   takeover under the stated timing, recovery after death) is argued, tested
   (`tests/test_succession.py`, `bench/interop.py`) and not proved.
+* **Release certificates have an open safety hole** (§1e): a partly stored certificate can lead to two seals of one sigil.
 * **A released pledge** is not revived in any later version (§1e, all sizes), given that the release left a certificate
   (SPEC §5.8), that every honest member of the later versions reads certificates, and that every honest standby member
   runs the MIRROR expiry check (WIRE.md "MIRROR expiry: mixed builds", "Release certificates: mixed builds").

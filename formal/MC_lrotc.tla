@@ -37,6 +37,10 @@
 (* (MC_lrotc_standbyquorum_mutant); the honest wallet's rule alone excluded *)
 (* that (MC_lrotc_honest), a careless or hostile holder did not.            *)
 (*                                                                         *)
+(* OPEN HOLE: a partly stored certificate is NOT harmless. It can drop a     *)
+(* binding honest members voted and two rivals are sealed (MC_lrotd.tla);   *)
+(* the instances here are too small to show it.                             *)
+(*                                                                         *)
 (* Mutants override one of the definitions below.                           *)
 (***************************************************************************)
 EXTENDS MC_lrotp
