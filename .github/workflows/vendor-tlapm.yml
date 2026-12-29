@@ -1,0 +1,39 @@
+# One-shot: copy the tlapm tarball CI already cached (and proved everything with)
+# into a release asset of this repository. A push of this file to the working
+# branch runs it once; the run can restore caches saved on main. It is removed
+# again in the next commit.
+name: vendor-tlapm
+on:
+  push:
+    branches: [claude/blockchain-protocol-design-3dwhhy]
+    paths: [.github/workflows/vendor-tlapm.yml]
+permissions:
+  contents: write
+jobs:
+  vendor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/sigil-tla
+          key: tla2tools-1.7.4-tlapm-1.6.0-pre-99db29f119cb
+          fail-on-cache-miss: true
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: 99db29f119cb6f43ffed653b212ba2d005e5bf8e242c53468876cb0d08da6bcc
+        run: |
+          set -euo pipefail
+          if gh release view tlapm-1.6.0-pre-99db29f119cb --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "release already exists"; exit 0
+          fi
+          src=~/.cache/sigil-tla/tlapm-1.6.0-pre-99db29f119cb.tar.gz
+          got=$(sha256sum "$src" | cut -d' ' -f1)
+          echo "sha256 $got"; test "$got" = "$WANT"
+          mkdir -p out && cp "$src" out/tlapm-1.6.0-pre-x86_64-linux-gnu.tar.gz
+          tar -xzf out/*.tar.gz -C "$RUNNER_TEMP" && "$RUNNER_TEMP/tlapm/bin/tlapm" --version
+          gh release create tlapm-1.6.0-pre-99db29f119cb \
+            out/tlapm-1.6.0-pre-x86_64-linux-gnu.tar.gz \
+            --repo "$GITHUB_REPOSITORY" --target main --prerelease \
+            --title "tlapm 1.6.0-pre (vendored build 99db29f119cb)" \
+            --notes "Unmodified copy of https://github.com/tlaplus/tlapm/releases/download/1.6.0-pre/tlapm-1.6.0-pre-x86_64-linux-gnu.tar.gz as fetched 2026-11-21. SHA-256 $WANT. Pinned by formal/check.sh; see docs/VERIFICATION.md section 6."
