@@ -203,9 +203,9 @@ class StaleReleaseOverHttp(unittest.TestCase):
 class Setup:
     """bob holds a coin of X and pledged it to a transition that reached nobody."""
 
-    def make(self, successor=None):
+    def make(self, successor=None, n=4):
         self.net = Network()
-        self.X = self.net.create_constellation("orion", successor=successor)
+        self.X = self.net.create_constellation("orion", n, successor=successor)
         self.alice = Wallet("alice", self.net, self.X)
         self.bob = Wallet("bob", self.net, self.X)
         self.usd = self.alice.issue("USD", 100)
@@ -313,16 +313,49 @@ class HandoverCountTests(Setup, unittest.TestCase):
         self.assertFalse(self.bob.unpledge_if_unbound(self.sigil))
 
     def test_a_key_listed_twice_counts_frozen_once(self):
+        """Two processes answer for one key (the directory lists both, e.g. a re-used key's
+        old and new process): both frozen still count as one frozen key, not two (f = 1)."""
         self.make()
         self.pledge()
         self.expire()
         ws = self.net.all_witnesses(self.X)
-        self.net.members[self.X] = ws + [ws[0]]  # a duplicate directory entry
+        twin = Witness(ws[0].kp, self.net.registry, self.net.clock)  # a second process, same key
+        twin.join(self.X, 0)
+        self.assertIsNot(twin, ws[0])
+        self.net.members[self.X] = ws + [twin]
         self.patch_status(ws[0], frozen=True)
+        self.patch_status(twin, frozen=True)
         self.assertTrue(self.bob.unpledge_if_unbound(self.sigil))
         self.pledge()
         self.expire()
-        self.patch_status(ws[1], frozen=True)
+        self.patch_status(ws[1], frozen=True)                         # a second key: f + 1
+        self.assertFalse(self.bob.unpledge_if_unbound(self.sigil))
+
+    def fence(self, ms):
+        for m in ms:
+            self.patch_status(m, fenced=True)
+
+    def test_fenced_count_uses_the_committee_size_not_n(self):
+        """n = 7 (f = 2), k = 4 (f_k = 1): two fenced standby members can be a takeover's
+        honest signers, so the pledge is kept although 2 <= f."""
+        self.make({"n": 4, "dead_man": DEAD}, n=7)
+        self.pledge()
+        self.expire()
+        self.fence(self.net.committee(self.X)[:2])
+        self.assertFalse(self.bob.unpledge_if_unbound(self.sigil))
+
+    def test_fenced_minority_of_a_large_committee_does_not_block(self):
+        """n = 4 (f = 1), k = 7 (f_k = 2): two fenced standby members cannot be a takeover's
+        signers (it needs at least 3 honest ones), so the release goes ahead; three keep it."""
+        self.make({"n": 7, "dead_man": DEAD}, n=4)
+        self.pledge()
+        self.expire()
+        ms = self.net.committee(self.X)
+        self.fence(ms[:2])
+        self.assertTrue(self.bob.unpledge_if_unbound(self.sigil))
+        self.pledge()
+        self.expire()
+        self.fence(ms[2:3])
         self.assertFalse(self.bob.unpledge_if_unbound(self.sigil))
 
     def test_one_fenced_standby_member_does_not_block_release(self):
