@@ -72,6 +72,10 @@ class StampPacingTests(StampCase):
             self.assertEqual(self.spent(before, alice), [1, 1, 1, 1])
         finally:
             self.c.procs[stopped].send_signal(signal.SIGCONT)
+        # Let that authorisation end: while it is live the next payment first tops up the short seal, and whether
+        # the resumed member has answered the request it was stopped on by then (else a second stamp goes to it)
+        # is a race. The wallet fixes the expiry after STATUS, so it is still live just after the waits above.
+        wait_until(int(time.time()) + alice.pledge_ttl + 1, "the first authorisation to expire")
 
         # One member killed: the connection is refused, nothing left this machine, the stamp comes back.
         self.c.kill(self.sidx[PYTHON], signal.SIGKILL)
