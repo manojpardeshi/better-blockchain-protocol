@@ -638,8 +638,7 @@ class Interop:
             code, body, _ = post(url, "/v0/spend", {"request": req})
             assert (code, body) == (403, {"error": "rejected", "message": "authorisation too large", "vote": None}), (code, body)
             code, body, _ = post(url, "/v0/status", {"sigil": s})
-            assert {k: body["ok"][k] for k in ("gen", "tid", "votes", "frozen")} == {
-                "gen": 0, "tid": None, "votes": [], "frozen": False}, body
+            assert body["ok"] == {"gen": 0, "tid": None, "votes": [], "version": 0, "frozen": False}, body
             # Charters: one over MAX_WITNESSES is dropped, one at it is learned.
             for n, want in ((MAX_WITNESSES + 1, 0), (MAX_WITNESSES, 1)):
                 b = {"name": f"big{n}", "version": 0, "witnesses": [os.urandom(32).hex() for _ in range(n)], "prev": None}
