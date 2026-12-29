@@ -73,8 +73,9 @@ class ByzantineStandby:
     def status(self, sigil):
         if "garbage" in self.modes and self.roll():
             return "raw", (200, b'{"ok": {"bindings": 7}}')
-        if "lie" in self.modes:
-            return "json", (200, {"ok": {"bindings": []}})
+        if "lie" in self.modes:  # hides the mirror log; its version and fence stay true
+            with self.lock:
+                return "json", (200, {"ok": dict(self.m.status(sigil), bindings=[])})
         with self.lock:
             return "json", (200, {"ok": self.m.status(sigil)})
 

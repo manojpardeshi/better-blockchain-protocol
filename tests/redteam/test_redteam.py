@@ -463,7 +463,8 @@ class _LyingWitness(Witness):
     reports the sigil unbound (used only by Finding 2)."""
 
     def status(self, sigil):
-        return {"gen": 0, "tid": None, "votes": []}
+        # Lies about the record only: its version and frozen state are reported as they are.
+        return dict(super().status(sigil), gen=0, tid=None, votes=[])
 
 
 if __name__ == "__main__":

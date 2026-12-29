@@ -554,9 +554,13 @@ class Witness:
         # would read as an answer from a current member (SPEC §4 rule 3), so it answers nothing.
         if self.cid is None:
             raise Rejected("witness not active")
+        # Our version and whether we froze for a successor travel with every answer: a
+        # wallet whose view of the home is behind must not read "unbound" from a version
+        # that handed over as the absence of a binding at its successor (SPEC §4 rule 3).
         if rec is None:
-            return {"gen": 0, "tid": None, "votes": []}
-        return {"gen": rec.gen, "tid": rec.tid, "votes": list(rec.votes)}
+            return {"gen": 0, "tid": None, "votes": [], "version": self.version, "frozen": self.frozen}
+        return {"gen": rec.gen, "tid": rec.tid, "votes": list(rec.votes), "version": self.version,
+                "frozen": self.frozen}
 
     def sell_stamp(self, blinded: int) -> int:
         if self.stamps is None:

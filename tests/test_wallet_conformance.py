@@ -94,7 +94,8 @@ class ByzX(Equivocator):
     """Votes for anything; reports every sigil unbound; claims every release."""
 
     def status(self, sigil):
-        return {"gen": 0, "tid": None, "votes": []}
+        # Lies about the record only: its version and frozen state are reported as they are.
+        return dict(super().status(sigil), gen=0, tid=None, votes=[])
 
     def release(self, sigil, proof):
         return 1

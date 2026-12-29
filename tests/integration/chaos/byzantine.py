@@ -112,8 +112,10 @@ class Byzantine:
             return "silent", None
         if mode == "garbage":
             return "raw", self.garbage("status")
-        if mode == "lie":
-            return "json", (200, {"ok": {"gen": 0, "tid": None, "votes": []}})
+        if mode == "lie":  # hides the record; its version and frozen flag stay true
+            with self.lock:
+                st = self.w.status(sigil)
+            return "json", (200, {"ok": dict(st, gen=0, tid=None, votes=[])})
         with self.lock:
             st = self.w.status(sigil)
             st["votes"] = [v for (s, _g, _t), v in self.votes.items() if s == sigil]

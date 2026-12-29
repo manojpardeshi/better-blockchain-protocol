@@ -655,10 +655,17 @@ impl Standby {
         let mut binds: Vec<(i128, String)> =
             sigil.as_str().and_then(|s| st.by_sigil.get(s)).map(|b| b.iter().cloned().collect()).unwrap_or_default();
         binds.sort();
-        let out = obj([(
-            "bindings",
-            Json::Arr(binds.into_iter().map(|(g, t)| Json::Arr(vec![Json::Int(g), Json::str(&t)])).collect()),
-        )]);
+        // With the version we stand by for and whether we fenced for its successor: after a
+        // takeover our mirror log no longer covers what the successor binds (issue #81).
+        let version = st.member.as_ref().map(|m| Json::Int(m.1)).unwrap_or(Json::Null);
+        let out = obj([
+            (
+                "bindings",
+                Json::Arr(binds.into_iter().map(|(g, t)| Json::Arr(vec![Json::Int(g), Json::str(&t)])).collect()),
+            ),
+            ("version", version),
+            ("fenced", Json::Bool(st.fenced_for.is_some())),
+        ]);
         let seq = self.store.last_submitted();
         (Ok(out), seq)
     }

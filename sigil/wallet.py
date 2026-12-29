@@ -127,6 +127,17 @@ def _status(w, sigil: str) -> dict | None:
         return None
 
 
+def _answers_at(st: dict, version: int, handed_over: str) -> bool:
+    """Is a STATUS reply from a process still serving exactly charter ``version``?
+
+    ``handed_over`` names the reply's flag for having signed a successor (``frozen``
+    for a member, ``fenced`` for a standby member). A reply without the fields (an
+    older peer) cannot show it, so it does not count either (SPEC §4 rule 3).
+    """
+    v = st.get("version")
+    return type(v) is int and v == version and st.get(handed_over) is False
+
+
 class Wallet:
     # A sigil is newly bound only below MAX_GEN (SPEC §5.1), and every abort moves a coin one
     # generation on. From this generation the wallet moves the coin to a fresh address of its
@@ -864,6 +875,14 @@ class Wallet:
         "Every member" means one answer from each distinct key of the home's
         *current* charter: an entry for a retired key, or a second entry for one
         member, never stands in for a member that did not answer.
+
+        "Current" is checked, not assumed: our registry may be behind the home (a
+        rotation or takeover we have not learned yet), and members of a version that
+        handed over answer from their own records, which do not show what its
+        successor bound before our authorisation expired. So every member must
+        answer as an unfrozen member of exactly the version we checked, and every
+        standby member as unfenced at it; otherwise we keep the pledge until we
+        learn the successor (issue #81).
         """
         pledge = self.pledged.get(sigil)
         h = next((h for h in self.holdings.values() if h["sigil"] == sigil), None)
@@ -889,11 +908,17 @@ class Wallet:
             if st is not None and ((st["gen"] == gen and st["tid"] == tid) or any(
                     v["gen"] == gen and v["tid"] == tid for v in st["votes"])):
                 return False
+        version = charter["version"]
         for ws in members.values():
             for w in ws:  # every entry claiming the key must answer, and none may hold it
                 st = None if w.pk in self.network.down else _status(w, sigil)
                 if st is None:
                     return False  # unreachable: it might hold a vote
+                if not _answers_at(st, version, "frozen"):
+                    # Frozen for a successor, or at another version: the home has moved on
+                    # (a rotation needs a quorum of us frozen first), and a successor's
+                    # bindings are in no record of ours.
+                    return False
                 if (st["gen"] == gen and st["tid"] == tid) or any(
                         v["gen"] == gen and v["tid"] == tid for v in st["votes"]):
                     return False
@@ -910,6 +935,8 @@ class Wallet:
                     st = None
                 if st is None:
                     return False  # unreachable: it might hold the binding
+                if not _answers_at(st, version, "fenced"):
+                    return False  # signed a successor (a takeover needs a quorum of us)
                 if [gen, tid] in st["bindings"]:
                     return False
         # If the local registry advanced while gathering replies, the new charter

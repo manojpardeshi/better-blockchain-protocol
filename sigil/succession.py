@@ -429,7 +429,10 @@ class Standby:
         """
         if isinstance(sigil, (list, dict)):
             raise TypeError("unhashable sigil")
-        return {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ()))}
+        # With the version we stand by for and whether we signed (fenced for) its successor:
+        # after a takeover, our mirror log no longer covers what the successor binds.
+        return {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ())),
+                "version": self.version, "fenced": self.fenced_for is not None}
 
     def snapshot(self) -> dict:
         """Our mirror log, in FREEZE snapshot format (SPEC §5.4)."""
