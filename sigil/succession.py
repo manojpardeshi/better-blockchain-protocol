@@ -277,6 +277,11 @@ class Standby:
         gen, tid = bound
         if (sigil, gen, tid) not in self.mirrored:
             # A binding already stored is acknowledged again whatever these say: it costs nothing.
+            # Never *newly* store one on an expired authorisation (as SPEND never newly binds,
+            # SPEC 5.1): a successor inherits what we store, so a late MIRROR would otherwise
+            # revive a pledge its owner released after expiry (SPEC 4 rule 3, issue #81).
+            if int(self.clock()) > auth["unlock"]["expires"]:
+                raise Rejected("authorisation expired")
             if gen >= MAX_GEN:
                 raise Rejected("generation limit reached for this sigil")
             if self._tids.get((sigil, gen), 0) >= MAX_MIRROR_TIDS:
@@ -429,7 +434,10 @@ class Standby:
         """
         if isinstance(sigil, (list, dict)):
             raise TypeError("unhashable sigil")
-        return {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ()))}
+        # With the version we stand by for and whether we signed (fenced for) its successor:
+        # after a takeover, our mirror log no longer covers what the successor binds.
+        return {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ())),
+                "version": self.version, "fenced": self.fenced_for is not None}
 
     def snapshot(self) -> dict:
         """Our mirror log, in FREEZE snapshot format (SPEC §5.4)."""

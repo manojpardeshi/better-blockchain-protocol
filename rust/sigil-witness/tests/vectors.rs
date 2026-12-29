@@ -173,6 +173,7 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
                 "enter" => m.enter(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3)).0,
                 "mirror" => m.mirror_bind(&a[0]).0,
                 "note_release" => m.note_release(&a[0], &a[1]).0,
+                "status" => m.status(&a[0]).0,
                 "observe" => Ok(Json::Bool(m.observe(&a[0], a[1].as_str().unwrap()))),
                 "dead" => Ok(Json::Bool(m.dead())),
                 "succeed" => m.succeed(&a[0], a.get(1), a.get(2)).0,

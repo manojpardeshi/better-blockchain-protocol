@@ -747,7 +747,7 @@ impl Witness {
         obj([("settled", Json::Arr(settled)), ("checkpointed", Json::Arr(checkpointed))])
     }
 
-    /// STATUS (SPEC §5.3): `{gen, tid, votes}`.
+    /// STATUS (SPEC §5.3): `{gen, tid, votes, version, frozen}`.
     pub fn status(&self, sigil: &Json) -> Outcome {
         if matches!(sigil, Json::Arr(_) | Json::Obj(_)) {
             return (Err(Error::BadRequest("unhashable sigil".into())), 0);
@@ -757,9 +757,25 @@ impl Witness {
         if st.member.is_none() {
             return (Err(Error::Rejected("witness not active".into())), 0);
         }
+        // Our version and frozen flag travel with every answer, so a wallet whose view of the
+        // home is behind never reads "unbound" from a version that handed over (SPEC §4 rule 3).
+        let version = Json::Int(st.member.as_ref().map(|m| m.1).unwrap_or(0));
+        let frozen = Json::Bool(st.frozen);
         let out = match sigil.as_str().and_then(|s| st.records.get(s)) {
-            None => obj([("gen", Json::Int(0)), ("tid", Json::Null), ("votes", Json::Arr(vec![]))]),
-            Some(r) => obj([("gen", Json::Int(r.gen)), ("tid", r.tid.clone().into()), ("votes", Json::Arr(r.votes.clone()))]),
+            None => obj([
+                ("gen", Json::Int(0)),
+                ("tid", Json::Null),
+                ("votes", Json::Arr(vec![])),
+                ("version", version),
+                ("frozen", frozen),
+            ]),
+            Some(r) => obj([
+                ("gen", Json::Int(r.gen)),
+                ("tid", r.tid.clone().into()),
+                ("votes", Json::Arr(r.votes.clone())),
+                ("version", version),
+                ("frozen", frozen),
+            ]),
         };
         let seq = self.store.last_submitted();
         drop(st);

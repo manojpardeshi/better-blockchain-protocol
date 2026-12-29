@@ -127,6 +127,20 @@ def _status(w, sigil: str) -> dict | None:
         return None
 
 
+def _handed_over(st: dict, version: int, flag: str) -> bool | None:
+    """What a STATUS reply says about its process's charter ``version`` (SPEC §5.3).
+
+    ``flag`` names the reply's field for having signed a successor (``frozen`` for a
+    member, ``fenced`` for a standby member). Returns whether it did, or None if the
+    reply is not from a process of exactly ``version`` or cannot show it (an older peer
+    without the fields, or malformed ones): such a reply does not count (SPEC §4 rule 3).
+    """
+    v, h = st.get("version"), st.get(flag)
+    if type(v) is not int or v != version or type(h) is not bool:
+        return None
+    return h
+
+
 class Wallet:
     # A sigil is newly bound only below MAX_GEN (SPEC §5.1), and every abort moves a coin one
     # generation on. From this generation the wallet moves the coin to a fresh address of its
@@ -864,6 +878,15 @@ class Wallet:
         "Every member" means one answer from each distinct key of the home's
         *current* charter: an entry for a retired key, or a second entry for one
         member, never stands in for a member that did not answer.
+
+        "Current" is checked, not assumed: our registry may be behind the home (a
+        rotation or takeover we have not learned yet), and members of a version that
+        handed over answer from their own records, which do not show what its
+        successor bound before our authorisation expired. So every member must
+        answer as a member of exactly the version we checked, and at most f of them
+        (and at most f_k standby members) may report having signed a successor: a
+        successor needs a quorum of signers, of which more than f are honest.
+        Otherwise we keep the pledge until we learn the successor (issue #81).
         """
         pledge = self.pledged.get(sigil)
         h = next((h for h in self.holdings.values() if h["sigil"] == sigil), None)
@@ -889,19 +912,34 @@ class Wallet:
             if st is not None and ((st["gen"] == gen and st["tid"] == tid) or any(
                     v["gen"] == gen and v["tid"] == tid for v in st["votes"])):
                 return False
+        version = charter["version"]
+        frozen = set()  # distinct member keys reporting that they froze for a successor
         for ws in members.values():
             for w in ws:  # every entry claiming the key must answer, and none may hold it
                 st = None if w.pk in self.network.down else _status(w, sigil)
                 if st is None:
                     return False  # unreachable: it might hold a vote
+                handed = _handed_over(st, version, "frozen")
+                if handed is None:
+                    return False  # another version, or a reply that cannot say
+                if handed:
+                    frozen.add(w.pk)
                 if (st["gen"] == gen and st["tid"] == tid) or any(
                         v["gen"] == gen and v["tid"] == tid for v in st["votes"]):
                     return False
+        # A successor is signed by a quorum (n - f keys) of this version, so at least
+        # n - 2f >= f + 1 of the keys that froze for it are honest and say so: more than f
+        # frozen keys means the home may have moved on, and a successor's bindings are in
+        # no record of ours. Up to f frozen (a rotation that never completed, or liars)
+        # cannot be one.
+        if len(frozen) > faults(len(keys)):
+            return False
         # A binding the successor committee mirrored is inherited by the members of a
         # successor if the home is taken over (SPEC §5.4/§5.5): it is not dead either.
         committee = charter.get("successor")
         if committee is not None:
             members = {m.pk: m for m in self.network.committee(home)}
+            fenced = set()
             for pk in committee["committee"]:
                 m = members.get(pk)
                 try:
@@ -910,8 +948,17 @@ class Wallet:
                     st = None
                 if st is None:
                     return False  # unreachable: it might hold the binding
+                handed = _handed_over(st, version, "fenced")
+                if handed is None:
+                    return False
+                if handed:
+                    fenced.add(pk)
                 if [gen, tid] in st["bindings"]:
                     return False
+            # A takeover is signed by a quorum of the committee: as for frozen members,
+            # more than f_k fenced keys means a successor may exist.
+            if len(fenced) > faults(len(committee["committee"])):
+                return False
         # If the local registry advanced while gathering replies, the new charter
         # needs its own complete STATUS sweep before this pledge may be released.
         if self.network.registry.latest(home) != charter:

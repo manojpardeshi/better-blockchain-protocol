@@ -544,7 +544,8 @@ class StatusLiar(Witness):
     """Follows the protocol but always answers STATUS with "unbound" (within f)."""
 
     def status(self, sigil):
-        return {"gen": 0, "tid": None, "votes": []}
+        # Hides the record, and never admits to having frozen (the strongest liar).
+        return dict(super().status(sigil), gen=0, tid=None, votes=[], frozen=False)
 
 
 class RotationFindings(unittest.TestCase):

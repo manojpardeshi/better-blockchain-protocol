@@ -25,6 +25,7 @@
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
 #   MC_deep*   -> SigilDeep.tla     MC_wallet* -> MC_wallet.tla (SigilWallet)
+#   MC_walletrot* -> MC_walletrot.tla (SigilWalletRot: a stale view across a rotation)
 #   MC_rotp_witness* -> MC_rotpw.tla   MC_rotp* -> MC_rotp.tla (SigilRotProofs)
 #   MC_ckpt*   -> MC_ckpt.tla (compaction on SigilRotProofs, three versions)
 #   MC_succ_witness* -> MC_succw.tla   MC_succ_c* -> MC_succ3.tla
@@ -200,6 +201,7 @@ else
              MC_wallet_gen_mutant.cfg MC_wallet_pending_mutant.cfg MC_wallet_abort_mutant.cfg
              MC_wallet_crash_mutant.cfg MC_wallet_expiry_mutant.cfg MC_wallet_status_mutant.cfg
              MC_wallet_noproof_mutant.cfg MC_wallet_witness.cfg MC_wallet_witness2.cfg
+             MC_walletrot.cfg MC_walletrot_stale_mutant.cfg MC_walletrot_mirror_mutant.cfg MC_walletrot_witness.cfg MC_walletrot_witness2.cfg
              ${SIGIL_TLC_EXTRA:-})
 fi
 
@@ -216,6 +218,7 @@ module_for() {   # map a config name to its TLA module
         MC_rot*)    echo MC_rot.tla ;;
         MC_expiry*) echo SigilExpiry.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;
+        MC_walletrot*) echo MC_walletrot.tla ;;
         MC_wallet*) echo MC_wallet.tla ;;
         *)          echo MC.tla ;;
     esac
