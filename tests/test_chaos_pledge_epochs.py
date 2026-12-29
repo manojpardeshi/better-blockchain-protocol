@@ -62,7 +62,7 @@ class PledgeEpochChecks(unittest.TestCase):
 
     def test_sweep_evidence_uses_only_consumed_status_replies(self):
         net = ReleaseTraceNetwork({})
-        reply = {"gen": 0, "votes": [], "other": "unrecorded"}
+        reply = {"gen": 0, "votes": [], "version": 1, "frozen": True, "other": "unrecorded"}
         member = SimpleNamespace(pk="alice", version=1, status=Mock(return_value=reply))
         standby_reply = {"bindings": [[0, "other-transaction"]]}
         standby = SimpleNamespace(pk="bob", version=1, status=Mock(return_value=standby_reply))
@@ -85,9 +85,10 @@ class PledgeEpochChecks(unittest.TestCase):
             self.assertIs(member.status("coin"), reply)
         self.assertEqual(original.call_count, 4)
         self.assertEqual(sweep, {"omitted": 0, "replies": [
-            {"role": "member", "client_pk": "alice", "client_version": 1, "record_gen": 0,
-             "has_binding": False, "matching_binding": False, "vote_count": 0, "matching_vote": False},
-            {"role": "standby", "client_pk": "bob", "client_version": 1, "binding_count": 1,
+            {"role": "member", "client_pk": "alice", "client_version": 1, "reply_version": 1,
+             "handed_over": True, "record_gen": 0, "has_binding": False, "matching_binding": False, "vote_count": 0, "matching_vote": False},
+            {"role": "standby", "client_pk": "bob", "client_version": 1, "reply_version": None,
+             "handed_over": None, "binding_count": 1,
              "matching_binding": False},
             {"role": "member", "client_pk": "alice", "client_version": 1, "error": "Rejected"},
         ]})
