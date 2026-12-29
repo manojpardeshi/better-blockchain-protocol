@@ -77,6 +77,7 @@ PARTS = {
         "tests.integration.test_trusted_proxy",
         "tests.integration.test_wallet_kill",
         "tests.integration.test_wire_compat",
+        "tests.integration.test_wire_framing",
         "tests.integration.test_wire_strict",
     ],
 }

@@ -62,7 +62,7 @@ Each value on the wire has **one spelling**, and both witnesses refuse every oth
 | `gen`, `version`, `time`, `expires`, a time lock's `t`, `k`, `dead_man` | a JSON integer: not `1.0`, `1e3`, `"1"` or `true` |
 | a header input | `[string, integer in [0, 2⁶²)]`, for every input of the header |
 | a seal's vote entry | an object with exactly `witness`, `time`, `sig` |
-| `Content-Length` | ASCII digits |
+| `Content-Length` | 1 to 10 ASCII digits, sent once ("Request framing") |
 
 "Lowercase hex" is `0-9a-f` only: no upper case, no blanks anywhere, no `0x`, sign or underscore. No wire value is base64.
 
@@ -71,7 +71,42 @@ Each value on the wire has **one spelling**, and both witnesses refuse every oth
 * A release certificate (SPEC §5.8) must name a canonical `sigil` and `tid`.
 * A request body is UTF-8 without a byte order mark. A value overwritten by a repeated key (the last one wins) must still be portable JSON.
 
-The reference has one decoder for each form in `sigil/encoding.py` (`decode_hex`, `parse_hex_int`, `is_int`, `load_wire_json`); the Rust witness's are `crypto::decode_hex` and `stamps::parse_hex`. Files an operator writes (keys, stamp key) are not wire input.
+The reference has one decoder for each form in `sigil/encoding.py` (`decode_hex`, `parse_hex_int`, `is_int`, `load_wire_json`); the Rust witness's are `crypto::decode_hex` and `stamps::parse_hex`. Files an operator writes (keys, stamp key) are not wire input; their forms are under "Files".
+
+## Request framing
+
+Both witnesses, the standby members, their admin listeners, the stamp desk and the auditor judge the head of a request by the same rules before anything else (`sigil/httpframe.py`, `rust/sigil-witness/src/framing.rs`). The point is that no two readers of one byte stream (a proxy, either daemon) can disagree on what a request is.
+
+**One request per connection.** Every reply says `Connection: close` and the server closes. What follows the first request (a pipelined or "smuggled" second one, bytes past `Content-Length`) is read and dropped, never run. A client that reuses connections must open a new one for each call, as the reference clients do.
+
+**The head** ends with the first empty line. Refused, in this order, with the status shown, a body `{"error": "bad_request", "message": str, "vote": null}` (none for `HEAD`), and without charging the rate limit:
+
+| What | Status |
+|---|---|
+| a line feed without a carriage return before it; an empty line before the request line | 400 |
+| a head longer than 16,384 bytes, counting the final empty line | 431 |
+| a request line other than `METHOD SP target SP HTTP/d.d` (exactly one space each) | 400 |
+| a version other than `HTTP/1.0` or `HTTP/1.1` | 505 |
+| a method other than `GET` or `POST` (upper case) | 405 |
+| a target not starting with `/`, or holding anything but `A-Z a-z 0-9 - . _ ~ ! $ & ' ( ) * + , ; = : @ / ? %` | 400 |
+| `%` before the first `?` (paths are never percent-decoded); any `?` on a `POST` | 404 |
+| more than 64 header lines | 431 |
+| a header line other than `name:value` with a token name (no space before the colon), no folded line (one starting with a blank), no control byte but tab in the value | 400 |
+| any `Transfer-Encoding` header, whatever it says: **chunked request bodies are not supported** | 400 |
+| `Content-Length`, `Host`, `Authorization` or `Expect` more than once, even with equal values | 400 |
+| `HTTP/1.1` without `Host` | 400 |
+| a `Content-Length` that is not 1 to 10 ASCII digits | 400 |
+| a `POST` without `Content-Length` | 411 |
+| a `GET` with a `Content-Length` other than zero | 400 |
+| `HTTP/1.1` with an `Expect` other than `100-continue` (any case) | 417 |
+
+Header names are matched without regard to case, and blanks and tabs around a value are dropped. A head cut off by the client closing gets no reply.
+
+**Paths** are matched exactly: no trailing slash, doubled slash or dot segment is tidied away, and the answer is 404 `unknown path`. A query on a `GET` is ignored (`/v0/info` reads its `nonce`). A `POST` to a path that serves `GET` is 405; a `POST /v0/<name>` with an unknown name is 400 `unknown method`.
+
+**The body** is the `Content-Length` bytes after the head. A declared length over the limit of the call is 400 `body too large`, without waiting for the bytes; a body that ends early is 400 `body shorter than Content-Length` and is **not** run, even if what arrived is valid JSON; one that does not arrive within 30 seconds is 400 `body not received in time`. `100 Continue` is sent, to a client that asked, only when the server is about to read a body it will take.
+
+`tests/integration/test_wire_framing.py` sends each of these to both daemons.
 
 ## Rotation
 
@@ -298,6 +333,19 @@ A witness may publish the witness bonds that back it (docs/design/BONDS.md). The
 ```json
 {"<cid>": [{"body": {...}, "sigs": {...}}, "..."]}
 ```
+
+**Operator files.** Both daemons read these at start and refuse anything outside the form, naming the file (`sigil/configfiles.py`, `rust/sigil-witness/src/config.rs`; `tests/config_file_cases.json` is the table both are tested with). "One newline" means at most one `\n` or `\r\n` at the very end. JSON here is one document in UTF-8 without a byte order mark, with no key twice in an object, and portable ("Portable JSON"); blanks and newlines between its tokens are free.
+
+| File | Form |
+|---|---|
+| token (`--admin-token`, `--stamp-token`, the desk's `--witness-token`) | one line of 1 to 4096 visible ASCII characters (`0x21`–`0x7e`, so no blanks), then one newline or nothing |
+| witness key (`--key`) | JSON `{"seed": hex, "pk": hex}`, 64 lowercase hex characters each, `pk` optional and then matching the seed; no other member |
+| public key (`genesis --keys`, `--committee`) | 64 lowercase hex characters and one newline or nothing, or a key file with `pk` |
+| stamp key (`<store>.stamps.json`) | JSON `{"n", "e", "d"}` and nothing else, each a string of hex digits (either case, no prefix, sign or blanks) with `1 < e < n`, `1 < d < n`, `n` of at most 8192 bits, and `d` inverting `e` |
+| desk config (`--desk-config`) | JSON `{url, pk, asset, amount, max_batch}` and nothing else: an `http(s)://` URL with no trailing slash, 64 lowercase hex, a non-empty string, a positive integer, an integer in 1..1024 |
+| registry (`--registry`) | JSON object of charter lists (above); every chain is verified |
+
+Token, key, public key, stamp key and desk config files are at most 64 KiB. TLS files are PEM: the certificate file has `CERTIFICATE` blocks and the key is **not encrypted** (no daemon asks for a passphrase). Text around the PEM blocks is left to each TLS library. The signed bonds document (`--bonds`) is read on every request, not at start: it is served if it is a JSON object (portable, at most 64 deep, at most 4 MiB), else `GET /v0/bonds` answers `null`.
 
 ## Reference implementation
 

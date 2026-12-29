@@ -39,7 +39,6 @@ import sqlite3
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler
 
 from . import locks, model
 from .bonds import DEFAULT_MIN_UNBOND, MIN_AUDITORS, MIN_K, BondError, manifest_dossier, parse_bond_lock, verify_bond
@@ -49,6 +48,7 @@ from .durability import configure_sqlite
 from .proofs import verify_equivocation, verify_vote
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
                         ConnectionLimiter, RateLimiter, client_key, is_loopback)
+from .httpframe import StrictHandler
 from .server import MAX_BODY, RemoteWitness, Unreachable, _HTTPServer, tls_server_context
 from .validate import InvalidDossier, TrustPolicy, Verifier
 from .wallet import Wallet
@@ -321,7 +321,7 @@ class AuditorServer:
         self.limiter = RateLimiter(rate_limit, rate_burst) if rate_limit > 0 else None
         server = self
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(StrictHandler):
             timeout = IDLE_TIMEOUT
 
             def log_message(self, *args):
@@ -349,11 +349,11 @@ class AuditorServer:
                 try:
                     if self.path != "/v0/audit/sign":
                         return self._reply(404, {"error": "bad_request", "message": "unknown path"})
-                    n = int(self.headers.get("Content-Length", "0"))
-                    if not 0 <= n <= 4 * MAX_BODY:
+                    n = self.declared_length()
+                    if not n <= 4 * MAX_BODY:
                         raise ValueError("body too large")
                     try:
-                        body = json.loads(self.rfile.read(n) or b"{}")
+                        body = json.loads(self.read_body(n) or b"{}")
                     except RecursionError:
                         raise ValueError("invalid JSON: nesting too deep") from None
                     if not isinstance(body, dict):

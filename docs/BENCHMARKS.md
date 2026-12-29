@@ -105,7 +105,10 @@ python3 bench/bench_costs.py stampkey|corpus|stampmicro|desk|storegrowth|fillsto
   witness core. TLS runs use a throwaway CA and `--tls-cert/--tls-key` on the witness. Every
   run uses a fresh witness and a fresh store, and counts only responses that carry the
   requested vote; a run with failed requests aborts the suite. `c1` is one client, `c16` sixteen
-  keep-alive clients, `newconn` a new TCP (and TLS) connection per request.
+  keep-alive clients, `newconn` a new TCP (and TLS) connection per request. The `c1` and `c16`
+  figures here were measured when the witness kept connections open; it now closes each one after
+  its reply (WIRE.md "Request framing"), so a re-run measures a connection per request in every
+  mode, as `newconn` does.
 * **Witness CPU per request** is the witness process's `utime + stime` from `/proc/<pid>/stat`
   across the run, divided by the requests. Ticks are 10 ms, so a figure is exact to a few
   percent only over a run of thousands of requests. It is a better measure than requests per

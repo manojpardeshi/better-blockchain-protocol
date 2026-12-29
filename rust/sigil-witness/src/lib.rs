@@ -14,9 +14,11 @@
 
 pub mod charter;
 pub mod client;
+pub mod config;
 pub mod crypto;
 #[cfg(feature = "failpoints")]
 pub mod failpoint;
+pub mod framing;
 pub mod gossip;
 pub mod json;
 pub mod locks;
@@ -55,29 +57,17 @@ pub use witness::Witness;
 
 /// Load a key file written by `python -m sigil.witnessd keygen`: `{"seed": hex, "pk": hex}`.
 pub fn load_key(path: &str) -> Result<KeyPair, String> {
-    let text = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let v = json::parse(&text).map_err(|e| format!("{path}: {e}"))?;
-    let seed = v
-        .get("seed")
-        .and_then(Json::as_str)
-        .ok_or_else(|| format!("{path}: no seed"))?;
-    let seed: [u8; 32] = crypto::decode_hex(seed)
-        .and_then(|b| b.try_into().ok())
-        .ok_or_else(|| format!("{path}: seed must be 32 bytes of hex"))?;
+    let (seed, pk) = config::load(path, Some(config::MAX_SECRET_FILE), config::parse_key)?;
     let kp = KeyPair::from_seed(&seed);
-    if let Some(pk) = v.get("pk") {
-        if pk.as_str() != Some(kp.pk.as_str()) {
-            return Err(format!("{path}: public key does not match seed"));
-        }
+    if pk.is_some_and(|pk| pk != kp.pk) {
+        return Err(format!("{path}: public key does not match seed"));
     }
     Ok(kp)
 }
 
 /// Load a charter registry file `{cid: [charter, …]}`, verifying every chain.
 pub fn load_registry(path: &str) -> Result<Registry, String> {
-    let text = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let v = json::parse(&text).map_err(|e| format!("{path}: {e}"))?;
-    Registry::from_json(&v)
+    Registry::from_json(&config::load(path, None, config::parse_registry)?)
 }
 
 /// Write `data` to `path` readable only by its owner (mode 0600), as the reference's
@@ -173,12 +163,7 @@ pub fn write_private_new(path: &str, data: &[u8]) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// The operator token in `path` that authorises `/v0/freeze` and `/v0/adopt` (trimmed).
+/// The operator token in `path` that authorises `/v0/freeze` and `/v0/adopt`.
 pub fn load_admin_token(path: &str) -> Result<String, String> {
-    let t = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-    let t = t.trim();
-    if t.is_empty() {
-        return Err(format!("{path}: empty admin token"));
-    }
-    Ok(t.to_string())
+    config::load(path, Some(config::MAX_SECRET_FILE), config::parse_token)
 }

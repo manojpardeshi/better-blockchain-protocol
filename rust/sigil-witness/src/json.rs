@@ -12,10 +12,10 @@
 //!   position <= -4 or > 16, `.0` appended to integral values);
 //! * duplicate keys: the last one wins (as in Python).
 //!
-//! Where Python would accept input that cannot be represented here (lone UTF-16 surrogates,
-//! `NaN`/`Infinity`, integers beyond i128, nesting deeper than [`MAX_DEPTH`], non-UTF-8 bytes)
-//! the parser refuses it, so the witness rejects the request: being stricter than the reference
-//! can only make it abstain, never vote where the reference would not.
+//! What cannot be represented here (lone UTF-16 surrogates, `NaN`/`Infinity`, integers beyond
+//! i128, nesting deeper than [`MAX_DEPTH`], non-UTF-8 bytes) is refused. The reference refuses the
+//! same request bodies (`sigil/encoding.py`, `load_wire_json` and `portable`; docs/WIRE.md
+//! "Portable JSON"), so the two witnesses accept the same input.
 
 use std::fmt::Write as _;
 

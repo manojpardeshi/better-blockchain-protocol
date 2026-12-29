@@ -23,7 +23,7 @@ import signal
 import sys
 import time
 
-from . import cli, wallet_store
+from . import cli, configfiles, wallet_store
 from .desk import PAY_GRACE, Desk, DeskConfigError, DeskServer, DeskStore
 from .ratelimit import DEFAULT_BURST
 from .server import RemoteWitness, require_secure_exposure
@@ -40,11 +40,10 @@ def _price(text: str) -> tuple[str, int]:
 
 
 def _read_token(path: str) -> str:
-    with open(path) as f:
-        token = f.read().strip()
-    if not token:
-        raise SystemExit(f"{path}: empty token")
-    return token
+    try:
+        return configfiles.load(path, configfiles.parse_token)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"sigil.deskd: {e}") from None
 
 
 def init(args) -> dict:
@@ -81,9 +80,13 @@ def build_desk(args) -> tuple[Desk, str]:
         wallet.trust(cid)
     wallet_store.save(wallet, args.wallet)
     asset, amount = args.price
+    try:
+        key = load_key(args.key)
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"sigil.deskd: {e}") from None
     witness = RemoteWitness(args.witness, admin_token=_read_token(args.witness_token), cafile=args.ca_file,
                             admin_url=args.witness_admin_url)
-    desk = Desk(wallet, args.wallet, DeskStore(args.db), witness, load_key(args.key), asset=asset, price=amount,
+    desk = Desk(wallet, args.wallet, DeskStore(args.db), witness, key, asset=asset, price=amount,
                 payment_home=args.payment_home or wallet.home, public_url=args.public_url, max_batch=args.max_batch,
                 quote_ttl=args.quote_ttl, pay_grace=args.pay_grace, starter_count=args.starter_count,
                 starter_window=args.starter_window, require_refund_key=args.require_refund_key)

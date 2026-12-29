@@ -68,7 +68,8 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
 use sigil_witness::charter::{constellation_id, short, Successor, MAX_WITNESSES};
-use sigil_witness::json::{obj, parse, Json};
+use sigil_witness::config;
+use sigil_witness::json::{obj, Json};
 use sigil_witness::stamps::load_mint_checked;
 use sigil_witness::store::Store;
 use sigil_witness::witness::system_clock;
@@ -272,39 +273,13 @@ enum Cmd {
     },
 }
 
-/// The stamp-desk advertisement of `--desk-config`: exactly `{url, pk, asset, amount, max_batch}`
-/// in the shape clients accept (`sigil.server._desk_advert`); anything else would be ignored by
-/// every client, so it is refused here.
+/// The stamp-desk advertisement of `--desk-config` ([`config::parse_desk_config`]).
 fn load_desk_config(path: &str) -> Result<Json, String> {
-    let bad = || {
-        format!(
-            "{path}: a desk config is {{url, pk, asset, amount, max_batch}}: an http(s) url, a 64-hex-digit pk, a string asset, \
-             positive integer amount, max_batch in 1..1024"
-        )
-    };
-    let text = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let v = parse(&text).map_err(|e| format!("{path}: {e}"))?;
-    let m = v.as_obj().ok_or_else(bad)?;
-    let text_of = |k: &str| m.get(k).and_then(Json::as_str).filter(|s| !s.is_empty());
-    let int_of = |k: &str| match m.get(k) {
-        Some(Json::Int(i)) => Some(*i),
-        _ => None,
-    };
-    let ok = m.len() == 5
-        && text_of("url").is_some_and(|u| u.starts_with("http://") || u.starts_with("https://"))
-        && text_of("pk").is_some_and(|k| {
-            k.len() == 64
-                && k.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
-        && text_of("asset").is_some()
-        && int_of("amount").is_some_and(|a| a > 0)
-        && int_of("max_batch").is_some_and(|b| (1..=1024).contains(&b));
-    if ok {
-        Ok(v)
-    } else {
-        Err(bad())
-    }
+    config::load(
+        path,
+        Some(config::MAX_SECRET_FILE),
+        config::parse_desk_config,
+    )
 }
 
 fn pub_path(key: &str) -> String {
@@ -322,17 +297,7 @@ fn read_pk(arg: &str) -> Result<String, String> {
         }
         return Ok(pk);
     }
-    let text = std::fs::read_to_string(arg).map_err(|e| e.to_string())?;
-    let text = text.trim();
-    if text.starts_with('{') {
-        let v = parse(text.as_bytes()).map_err(|e| e.to_string())?;
-        v.get("pk")
-            .and_then(Json::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| format!("{arg}: no pk"))
-    } else {
-        Ok(text.to_string())
-    }
+    config::load(arg, Some(config::MAX_SECRET_FILE), config::parse_public_key)
 }
 
 fn main() {
@@ -564,7 +529,7 @@ fn genesis(
     }
     let cid = constellation_id(&body);
     let mut reg = match std::fs::read(out) {
-        Ok(b) => parse(&b).map_err(|e| format!("{out}: {e}"))?,
+        Ok(b) => config::parse_registry(&b).map_err(|e| format!("{out}: {e}"))?,
         Err(_) => Json::Obj(Default::default()),
     };
     if let Json::Obj(m) = &mut reg {
