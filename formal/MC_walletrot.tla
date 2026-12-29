@@ -5,5 +5,5 @@
 EXTENDS SigilWalletRot, TLC
 
 RTids == {"t", "u"}
-SymRot == Permutations(H0) \cup Permutations(H1)
+SymRot == Permutations(H0) \cup Permutations(H1) \cup Permutations(K0)
 ================================================================================

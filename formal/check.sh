@@ -180,7 +180,7 @@ else
              MC_wallet_gen_mutant.cfg MC_wallet_pending_mutant.cfg MC_wallet_abort_mutant.cfg
              MC_wallet_crash_mutant.cfg MC_wallet_expiry_mutant.cfg MC_wallet_status_mutant.cfg
              MC_wallet_noproof_mutant.cfg MC_wallet_witness.cfg MC_wallet_witness2.cfg
-             MC_walletrot.cfg MC_walletrot_stale_mutant.cfg MC_walletrot_witness.cfg MC_walletrot_witness2.cfg
+             MC_walletrot.cfg MC_walletrot_stale_mutant.cfg MC_walletrot_mirror_mutant.cfg MC_walletrot_witness.cfg MC_walletrot_witness2.cfg
              ${SIGIL_TLC_EXTRA:-})
 fi
 
