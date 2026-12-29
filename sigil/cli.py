@@ -58,6 +58,7 @@ import time
 from . import locks, model, wallet_store
 from .durability import fsync_parent
 from .network import Network
+from .protections import home_report
 from .validate import Dossier, InvalidDossier
 from .wallet import SealFailed, Wallet
 
@@ -355,6 +356,14 @@ def cmd_trust(args):
     w.trust(args.cid)
     wallet_store.save(w, args.wallet)
     return {"trusted": sorted(w.policy.trusted)}
+
+
+def cmd_check_home(args):
+    """Ask every member and standby member of a home which protections its build has (``sigil/protections.py``)."""
+    net = _network(args.directory)
+    if args.cid not in net.registry:
+        raise CliError("constellation not in the directory (or its charter could not be verified)")
+    return home_report(net, args.cid)
 
 
 def cmd_evidence(args):
@@ -986,6 +995,8 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("payment"); s.add_argument("--deep", action="store_true")
     s = sub.add_parser("export-dossier"); s.set_defaults(fn=cmd_export_dossier)
     s = sub.add_parser("trust"); s.set_defaults(fn=cmd_trust); s.add_argument("cid")
+    s = sub.add_parser("check-home", help="ask every member of a home which protections its build lacks")
+    s.set_defaults(fn=cmd_check_home); s.add_argument("cid")
     s = sub.add_parser("evidence", help="require STATUS evidence of a constellation (SPEC 4 rule 3b): only once every one of its "
                        "members runs a build that returns it; with no option, print the constellations required")
     s.set_defaults(fn=cmd_evidence)
@@ -1077,6 +1088,10 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def _release_warnings() -> list:
+    return sorted({m for w in _LOADED for m in w.release_warnings.values()})
+
+
 def _stamp_alerts() -> dict:
     return {pk: a for w in _LOADED for pk, a in w.stamp_alerts.items()}
 
@@ -1099,8 +1114,8 @@ def main(argv=None, out=None) -> int:
         else:
             result = args.fn(args)
     except (CliError, InvalidDossier, SealFailed, ValueError, OSError, wallet_store.WalletBusy) as e:
-        for a in _stamp_alerts().values():
-            print(f"warning: {a['message']}", file=sys.stderr)
+        for m in [a["message"] for a in _stamp_alerts().values()] + _release_warnings():
+            print(f"warning: {m}", file=sys.stderr)
         print(json.dumps({"error": type(e).__name__, "message": str(e)}), file=sys.stderr)
         return 1
     alerts = _stamp_alerts()
@@ -1110,6 +1125,12 @@ def main(argv=None, out=None) -> int:
             result = dict(result, stamp_warnings=sorted(alerts.values(), key=lambda a: a["witness"]))
         for a in alerts.values():
             print(f"warning: {a['message']}", file=sys.stderr)
+    warnings = _release_warnings()
+    if warnings:
+        if isinstance(result, dict):
+            result = dict(result, release_warnings=warnings)
+        for m in warnings:
+            print(f"warning: {m}", file=sys.stderr)
     print(json.dumps(result, sort_keys=True, indent=2), file=out)
     return 0
 

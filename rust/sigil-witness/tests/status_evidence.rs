@@ -9,7 +9,8 @@ use sigil_witness::model::transition_id;
 use sigil_witness::store::Store;
 use sigil_witness::testkit::{genesis, spend_request};
 use sigil_witness::witness::{
-    status_auths, system_clock, Error, Record, Witness, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
+    status_auths, system_clock, Error, Record, Witness, FEATURES, MAX_AUTH_BYTES, MAX_STATUS_AUTHS,
+    MAX_STATUS_SCAN,
 };
 
 struct TempDir(std::path::PathBuf);
@@ -324,4 +325,50 @@ fn the_voted_transition_is_not_crowded_out_by_candidates() {
         .map(transition_id)
         .collect();
     assert_eq!(tids_of(&status_auths(&sigil, &rec, 0)), want);
+}
+
+/// SPEC §5.3 "Reply size": an authorisation whose signed parts are over the limit (a store an
+/// earlier build wrote, or a handover) is left out of STATUS; `/v0/info` announces the feature list.
+#[test]
+fn an_authorisation_over_the_limit_is_not_sent_as_evidence() {
+    let (dir, reg, cid) = setup();
+    let owner = KeyPair::from_py_seed(b"owner");
+    let (fits, sigil, tid) = spend_request(&owner, &cid, "aa", 0, 1i128 << 40, "one");
+    let mut rec = Record {
+        tid: Some(tid.clone()),
+        ..Record::default()
+    };
+    rec.log.push(obj([
+        ("kind", "bind".into()),
+        ("gen", Json::Int(0)),
+        ("auth", auth_of(&fits)),
+    ]));
+    assert_eq!(status_auths(&sigil, &rec, 0).len(), 1);
+
+    let mut auth = auth_of(&fits);
+    let note = Json::str("n".repeat(MAX_AUTH_BYTES));
+    let Json::Obj(m) = &mut auth else { panic!() };
+    let Some(Json::Obj(header)) = m.get_mut("header") else {
+        panic!()
+    };
+    header.insert("note".into(), note);
+    let big = transition_id(&m["header"]);
+    rec.tid = Some(big);
+    rec.log[0] = obj([
+        ("kind", "bind".into()),
+        ("gen", Json::Int(0)),
+        ("auth", auth),
+    ]);
+    assert!(status_auths(&sigil, &rec, 0).is_empty());
+
+    let w = open(&dir.0.join("w0.redb"), &reg, &cid);
+    let info = w.info();
+    let features: Vec<_> = info
+        .get("features")
+        .and_then(Json::as_arr)
+        .unwrap()
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(features, FEATURES);
 }
