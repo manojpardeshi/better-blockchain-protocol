@@ -196,6 +196,7 @@ class _HTTPServer(ThreadingHTTPServer):
 
     def __init__(self, addr, handler, conns: ConnectionLimiter, tls: ssl.SSLContext | None = None,
                  admin: bool = False, proxies: TrustedProxies | None = None):
+        self._answered: set = set()
         self.conns = conns
         self.proxies = proxies or TrustedProxies()
         self.tls = tls
@@ -223,7 +224,13 @@ class _HTTPServer(ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self.conns.release(client_key(client_address[0]))
+            self.conns.release(client_key(client_address[0]), answered=request in self._answered)
+            self._answered.discard(request)
+
+    def answered(self, request, client_address) -> None:
+        """A reply is about to be written on this connection (``ConnectionLimiter.answered``)."""
+        if request not in self._answered and self.conns.answered(client_key(client_address[0])):
+            self._answered.add(request)
 
 
 class WitnessServer:

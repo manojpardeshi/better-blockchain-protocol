@@ -70,8 +70,8 @@ pub use tokio_rustls::TlsAcceptor;
 use crate::framing;
 use crate::json::{obj, parse, parse_with_depth, Json, MAX_DEPTH};
 use crate::ratelimit::{
-    client_key, ConnectionLimiter, RateLimiter, TrustedProxies, IDLE_TIMEOUT, MAX_CONNECTIONS,
-    STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
+    client_key, ConnectionGuard, ConnectionLimiter, RateLimiter, TrustedProxies, IDLE_TIMEOUT,
+    MAX_CONNECTIONS, STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
 };
 use crate::succession::Standby;
 use crate::witness::{Error, Outcome, Witness};
@@ -1051,16 +1051,16 @@ where
         let stop = stop_rx.clone();
         let tls = tls.clone();
         tasks.spawn(async move {
-            let _slot = slot;
+            let slot = Arc::new(slot);
             match tls {
-                None => serve_connection(stream, addr, app, idle, stop).await,
+                None => serve_connection(stream, addr, app, idle, stop, slot).await,
                 Some(acceptor) => {
                     // The handshake is the client's first words: it gets no more patience than a
                     // request's headers, and a failed one (a plain-HTTP client, a stall) just ends.
                     if let Ok(Ok(stream)) =
                         tokio::time::timeout(idle, acceptor.accept(stream)).await
                     {
-                        serve_connection(stream, addr, app, idle, stop).await
+                        serve_connection(stream, addr, app, idle, stop, slot).await
                     }
                 }
             }
@@ -1079,6 +1079,7 @@ async fn serve_connection<S>(
     app: Router,
     idle: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    slot: Arc<ConnectionGuard>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1092,6 +1093,7 @@ async fn serve_connection<S>(
     let data = match head {
         framing::Head::Ok(data) => data,
         framing::Head::Refused(e) => {
+            slot.answered();
             if io.write_all(&framing::refusal(&e)).await.is_ok() {
                 framing::linger(&mut io).await;
             }
@@ -1102,8 +1104,13 @@ async fn serve_connection<S>(
     let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         req.extensions_mut().insert(ConnectInfo(addr));
         let mut app = app.clone();
+        let slot = slot.clone();
         // Boxed so that the connection is `Unpin`, which `poll_without_shutdown` needs.
-        Box::pin(async move { tower_service::Service::call(&mut app, req.map(Body::new)).await })
+        Box::pin(async move {
+            let reply = tower_service::Service::call(&mut app, req.map(Body::new)).await;
+            slot.answered();
+            reply
+        })
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
     // One request per connection; a client that half-closes after it still gets its answer.

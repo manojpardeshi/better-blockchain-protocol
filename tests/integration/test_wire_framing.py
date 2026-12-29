@@ -383,6 +383,31 @@ class WireFramingTests(unittest.TestCase):
         self.check("admin: PUT", request(b"PUT", b"/v0/settled"), 405, twins=t, admin=True)
 
 
+@requires_rust
+class ConnectionCapTests(unittest.TestCase):
+    """With one request per connection, a client's cap of 16 counts calls not yet answered."""
+
+    def test_the_next_call_is_not_refused_while_the_last_ones_close(self):
+        d = make_tmpdir(self, "framing-cap")
+        c = new_constellation(d, "cap", 1)
+        for kind in KINDS:
+            with self.subTest(kind):
+                dmn = Daemon(kind, c["keys"][0], c["registry"], c["cid"], os.path.join(d, f"{kind}.store"),
+                             os.path.join(d, f"{kind}.log"), args=["--rate-limit", "1000", "--rate-burst", "1000"])
+                self.addCleanup(dmn.stop)
+                dmn.start()
+                held = []
+                try:
+                    for i in range(32):  # 16 answered and still open, then 16 more
+                        s = socket.create_connection(("127.0.0.1", dmn.port), timeout=10)
+                        held.append(s)
+                        s.sendall(get(b"/v0/info"))
+                        self.assertTrue(s.recv(65536).startswith(b"HTTP/1.1 200"), f"{kind}: call {i + 1}")
+                finally:
+                    for s in held:
+                        s.close()
+
+
 class OtherServersTests(unittest.TestCase):
     """The stamp desk and the auditor are Python only; they take the same request heads."""
 

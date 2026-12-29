@@ -206,7 +206,12 @@ class StrictHandler(BaseHTTPRequestHandler):
             raise BodyError("body not received in time") from None
         return b"".join(chunks)
 
+    def _answering(self):
+        if answered := getattr(self.server, "answered", None):
+            answered(self.request, self.client_address)
+
     def end_headers(self):
+        self._answering()
         self.send_header("Connection", "close")
         super().end_headers()
 
@@ -216,6 +221,7 @@ class StrictHandler(BaseHTTPRequestHandler):
                  f"Content-Length: {len(data)}", "Connection: close"]
         if e.status == 405:
             lines.append("Allow: GET, POST")
+        self._answering()
         self.wfile.write(("\r\n".join(lines) + "\r\n\r\n").encode() + (b"" if e.head else data))
 
     def _linger(self):
