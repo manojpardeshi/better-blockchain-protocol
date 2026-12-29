@@ -332,7 +332,9 @@ class LegacyStoreTests(unittest.TestCase):
     def check(self, dmn: Daemon, frozen: bool):
         L = self.L
         for s in L["sigils"]:
-            self.assertEqual(http(dmn.url, "/v0/status", {"sigil": s})[1]["ok"], L["status"][s], (dmn.kind, s))
+            # The same record; the reply also says whether the store froze (SPEC §5.3).
+            self.assertEqual(http(dmn.url, "/v0/status", {"sigil": s})[1]["ok"],
+                             dict(L["status"][s], frozen=frozen), (dmn.kind, s))
         info = http(dmn.url, "/v0/info")[1]["ok"]
         self.assertEqual((info["constellation"], info["version"], info["frozen"]), (L["c"]["cid"], 0, frozen))
         tok = {"Authorization": f"Bearer {self.token}"}

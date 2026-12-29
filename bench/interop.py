@@ -279,7 +279,8 @@ class Interop:
         assert post("/v0/spend", b"not json")[0] == 400
         assert post("/v0/spend", b'{"request": 5}') == (403, {"error": "rejected", "message": "malformed request", "vote": None})
         assert post("/v0/nope", b"{}")[0] == 400
-        assert post("/v0/status", b'{"sigil": "x"}') == (200, {"ok": {"gen": 0, "tid": None, "votes": []}})
+        assert post("/v0/status", b'{"sigil": "x"}') == (200, {"ok": {"gen": 0, "tid": None, "votes": [],
+                                                                   "version": 0, "frozen": False}})
         assert post("/v0/release", b'{"sigil": "x", "proof": {}}')[0] == 403
         assert post("/v0/spend", b'{"request": {}, "pad": "' + b"x" * (1 << 20) + b'"}')[0] == 400
         try:
@@ -450,7 +451,8 @@ class Interop:
             assert w.status(s)["tid"] == "!contested", w
         assert try_seal(Ta) is None, "the new charter sealed a second tid at (s,0)"
         release_all({"kind": "seal", "sigil": s, "gen": 0, "parcel": tgt(ps), "seal": seal_b})
-        assert all(w.status(s) == {"gen": 1, "tid": None, "votes": []} for w in net.witnesses(X))
+        assert all(w.status(s) == {"gen": 1, "tid": None, "votes": [], "version": 1, "frozen": False}
+                   for w in net.witnesses(X))
         assert try_seal(Tg) is not None
         assert try_seal(Ta) is None
 
@@ -636,7 +638,8 @@ class Interop:
             code, body, _ = post(url, "/v0/spend", {"request": req})
             assert (code, body) == (403, {"error": "rejected", "message": "authorisation too large", "vote": None}), (code, body)
             code, body, _ = post(url, "/v0/status", {"sigil": s})
-            assert body["ok"] == {"gen": 0, "tid": None, "votes": []}
+            assert {k: body["ok"][k] for k in ("gen", "tid", "votes", "frozen")} == {
+                "gen": 0, "tid": None, "votes": [], "frozen": False}, body
             # Charters: one over MAX_WITNESSES is dropped, one at it is learned.
             for n, want in ((MAX_WITNESSES + 1, 0), (MAX_WITNESSES, 1)):
                 b = {"name": f"big{n}", "version": 0, "witnesses": [os.urandom(32).hex() for _ in range(n)], "prev": None}
