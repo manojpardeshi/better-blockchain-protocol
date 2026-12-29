@@ -864,30 +864,72 @@ Tooling: TLAPS (tlapm 1.6.0-pre, bundling Zenon/Z3/Isabelle) and TLC
 pinned and SHA-256-verified, over TLS. Linux x86_64 for the proof; TLC needs
 only Java ≥ 11.
 
-**Why tlapm is pinned to a rolling build, and how to re-pin it.** tla2tools
-1.7.4 is an immutable release, but tlapm has no stable release that can check
-these proofs: `1.6.0-pre` is a rolling pre-release whose tarball upstream
-rebuilds in place under the same URL. `formal/check.sh` therefore pins one
-specific build by its SHA-256 (`TLAPM_SHA256`) and fails closed: if upstream
-rebuilds the tarball, the download no longer matches, `check.sh` reports
-`TLAPS: FAIL` and exits non-zero. On Linux x86_64 (the platform CI runs on) a
-missing or mismatched prover is always a failure, never a skip, so a green CI
-run always means the proofs were machine-checked by the pinned build. Only an
-explicit `SIGIL_SKIP_TLAPS=1`, or a platform tlapm does not support, skips
-the proofs, and the latter says so. CI's `actions/cache` entry keeps the
-verified tarball, which shields runs from an upstream rebuild only while the
-cache lives; the hash check runs on every use regardless.
+**Why tlapm is vendored, and how to re-vendor it.** tla2tools 1.7.4 is an
+immutable upstream release (its jar still hashes to the pinned value), so it is
+fetched from upstream. tlapm has no immutable release that can check these
+proofs: `1.6.0-pre` is a rolling pre-release whose tarball upstream rebuilds in
+place under the same URL (it has changed hash repeatedly, which broke
+every machine without CI's cache). This repository therefore **vendors** one
+exact build: a byte-for-byte copy of the upstream tarball is attached as a
+release asset of this repository, and `formal/check.sh` pins it by SHA-256
+(`TLAPM_SHA256`). `check.sh` tries the sources in `TLAPM_URLS` in order — the
+vendored asset first, the upstream rolling URL second — and accepts a download
+only if it matches the pinned hash; a mismatch is discarded and the next source
+tried. If no source serves the pinned bytes, `check.sh` reports `TLAPS: FAIL`
+and exits non-zero, so nothing unverified ever runs. On Linux x86_64 (the
+platform CI runs on) a missing or mismatched prover is always a failure, never
+a skip, so a green CI run always means the proofs were machine-checked by the
+pinned build. Only an explicit `SIGIL_SKIP_TLAPS=1`, or a platform tlapm does
+not support, skips the proofs, and the latter says so. CI's `actions/cache`
+entry keeps the verified tarball between runs; the hash check runs on every
+download regardless.
 
-To re-pin (after an upstream rebuild breaks CI, or to take a newer build):
+The vendored build is the one every proof in this repository was checked
+with (CI's `formal`, `rotation-proof` and `succession-proof` jobs):
 
-1. Download the new tarball and compute its SHA-256 (`sha256sum`).
-2. Set `TLAPM_SHA256` in `formal/check.sh` to it (and `TLAPM_VERSION` if the
-   release name changed), then re-prove every proof module locally with the
-   new build: `formal/check.sh` (SigilProofs), `SIGIL_ROT_PROOF=1
+| | |
+|---|---|
+| upstream URL | `https://github.com/tlaplus/tlapm/releases/download/1.6.0-pre/tlapm-1.6.0-pre-x86_64-linux-gnu.tar.gz` |
+| fetched | 2026-11-21 (pinned in commit `c31536c`); upstream no longer serves it |
+| SHA-256 | `99db29f119cb6f43ffed653b212ba2d005e5bf8e242c53468876cb0d08da6bcc` |
+| vendored as | release `tlapm-1.6.0-pre-99db29f119cb`, asset `tlapm-1.6.0-pre-x86_64-linux-gnu.tar.gz`, an unmodified copy of the tarball CI cached under key `tla2tools-1.7.4-tlapm-1.6.0-pre-99db29f119cb` |
+| proves | SigilProofs 842, SigilRotProofs 3467, SigilSuccProofs 4208 obligations, all |
+
+**Later upstream builds do not check these proofs yet.** The build upstream
+served on 2026-12-29 (SHA-256
+`0054c2791f2821bb7fab3707642a1939f4f4364687be174838cdc144edb633bb`, upstream
+commit `7f1d135`) proves SigilProofs (842/842) and every TLC config of the
+three `check.sh` runs behaves as expected with its libraries, but it fails
+5–6 of the 3467 SigilRotProofs obligations and 8 of the 4208 SigilSuccProofs
+obligations (still 3 with `--stretch 5`). Every failure is a `TypeOK'`
+step that a nested `EXCEPT` update keeps a function in its type, e.g.
+`lg' \in [Honest -> [Sigils -> SUBSET (Nat \X Tids)]]` (SigilRotProofs lines
+1257, 1550, 1553, 1697, 1853; SigilSuccProofs lines 1550, 1856, 1859, 2008,
+2009, 2169, 2967, 3068). Moving to a newer build means first splitting those
+steps until the new prover checks them (strengthening, never weakening, the
+proof), then re-vendoring as below.
+
+To re-vendor (to take a newer build; never needed just because upstream
+rebuilt, since the vendored copy stays):
+
+1. Download the upstream tarball into an empty directory, record its
+   SHA-256 (`sha256sum`), the date, the `Last-Modified` header, and the
+   upstream commit (`tlapm/bin/tlapm --version`, and `git ls-remote --tags
+   https://github.com/tlaplus/tlapm 1.6.0-pre`).
+2. Set `TLAPM_SHA256` in `formal/check.sh` (and `TLAPM_VERSION` /
+   `TLAPM_ASSET` if upstream renamed them). The vendor tag is derived as
+   `tlapm-<version>-<first 12 hex digits of the hash>`.
+3. Re-prove every proof module with the new build (`TLA_CACHE=<fresh dir>`
+   so the old build cannot be reused): `formal/check.sh`, `SIGIL_ROT_PROOF=1
    formal/check.sh` and `SIGIL_SUCC_PROOF=1 formal/check.sh`. All must check
-   with no failed obligation; a prover change that fails one is a finding to
-   investigate, never a reason to weaken a proof.
-3. Update the cache key in `.github/workflows/test.yml` (every
-   `tla2tools-…-tlapm-…-<first 12 hex digits of the hash>` key, one per
-   formal job), so CI does not reuse the old tarball, and commit the hash and
-   the keys together.
+   with no failed obligation and every TLC config as expected; a prover change
+   that fails one is a finding to investigate, never a reason to weaken a
+   proof.
+4. Create a release of this repository with that tag and upload the exact
+   tarball, unmodified, under the asset name (e.g. `gh release create
+   tlapm-1.6.0-pre-<hash12> <tarball> --prerelease`), then check that
+   downloading the asset URL yields the same SHA-256. Never delete an older
+   vendor release: old commits pin it.
+5. Update the cache key in `.github/workflows/test.yml` (every
+   `tla2tools-…-tlapm-…-<hash12>` key, one per formal job), update the table
+   above, and commit the hash, the keys and the table together.
