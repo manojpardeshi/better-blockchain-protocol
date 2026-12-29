@@ -14,12 +14,12 @@ first is already sealed by the successor. Each test fails on the pre-fix wallet.
 import unittest
 
 from sigil import Network, Wallet, model
-from sigil.charter import Registry
+from sigil.charter import Registry, charter_body, charter_hash
 from sigil.crypto import KeyPair
 from sigil.proofs import verify_seal
 from sigil.server import RemoteNetwork, WitnessServer
 from sigil.swap import propose_swap
-from sigil.wallet import request_seal
+from sigil.wallet import SealFailed, request_seal
 from sigil.witness import Witness
 
 DEAD = 60
@@ -198,6 +198,182 @@ class StaleReleaseOverHttp(unittest.TestCase):
         self.assertEqual(bob.network.registry.latest(X)["version"], 0)  # bob has not learned v1
         self.assertFalse(bob.unpledge_if_unbound(held["sigil"]))
         self.assertIn(held["sigil"], bob.pledged)
+
+
+class Setup:
+    """bob holds a coin of X and pledged it to a transition that reached nobody."""
+
+    def make(self, successor=None):
+        self.net = Network()
+        self.X = self.net.create_constellation("orion", successor=successor)
+        self.alice = Wallet("alice", self.net, self.X)
+        self.bob = Wallet("bob", self.net, self.X)
+        self.usd = self.alice.issue("USD", 100)
+        refs, outs = self.alice.payment_outputs(self.usd, 10, self.bob.address())
+        tid = self.alice.transact(refs, outs)
+        self.bob.receive(self.alice.dossier.ancestry([tid]), [model.ref(tid, 0)])
+        self.held = next(iter(self.bob.holdings.values()))
+        self.sigil = self.held["sigil"]
+
+    def pledge(self):
+        c = self.alice.address()
+        h, b, tid = self.bob.prepare([self.held["ref"]], [model.parcel(self.X, self.usd, 10, c["lock"], c["salt"])])
+        unlocks = self.bob.authorise(h, b)
+        p = self.held["parcel"]
+        self.req = {"sigil": self.sigil, "header": h, "home": self.X, "lock": p["lock"], "salt": p["salt"],
+                    "unlock": unlocks[self.sigil]}
+        self.tid = tid
+
+    def expire(self):
+        self.net.clock.advance(self.bob.pledged[self.sigil][2] + self.bob.max_skew + 1 - self.net.clock())
+
+    def patch_status(self, w, **fields):
+        real = w.status
+
+        def status(sigil):
+            st = dict(real(sigil))
+            for k, v in fields.items():
+                if v is _DROP:
+                    st.pop(k, None)
+                else:
+                    st[k] = v
+            return st
+        w.status = status
+
+
+_DROP = object()
+
+
+class LateMirrorTests(Setup, unittest.TestCase):
+    """Review of #81: after a clean sweep released an expired pledge, a delayed MIRROR of the
+    same request must not store the binding, or a later rotation or takeover inherits it as a
+    lone binding and seals the released transition. MIRROR now refuses to newly store a
+    binding once its authorisation expired (by the standby member's clock), as SPEND does."""
+
+    def check(self, move_on):
+        self.make({"n": 4, "dead_man": DEAD})
+        self.pledge()
+        self.expire()
+        self.net.probe(self.X)
+        self.assertTrue(self.bob.unpledge_if_unbound(self.sigil))  # clean, current, nobody frozen
+        acks = []
+        for m in self.net.committee(self.X):
+            try:
+                acks.append(m.mirror_bind(dict(self.req, version=0)))
+            except Exception:
+                pass
+        self.assertEqual(acks, [])                                  # the late MIRROR stores nothing
+        move_on()
+        self.assertTrue(all(w.status(self.sigil)["tid"] is None for w in self.net.witnesses(self.X)))
+        with self.assertRaises(SealFailed):
+            request_seal(self.net, self.req)
+
+    def test_late_mirror_then_rotation(self):
+        self.check(lambda: self.net.rotate(self.X, [KeyPair.generate() for _ in range(4)]))
+
+    def test_late_mirror_then_takeover(self):
+        def take_over():
+            self.net.clock.advance(DEAD + 1)
+            self.net.succeed(self.X, [KeyPair.generate() for _ in range(4)])
+        self.check(take_over)
+
+    def test_a_mirrored_binding_is_still_acked_after_expiry(self):
+        """Mirror before vote stays live: a binding stored before expiry is acked again."""
+        self.make({"n": 4, "dead_man": DEAD})
+        self.pledge()
+        m = self.net.committee(self.X)[0]
+        a = m.mirror_bind(dict(self.req, version=0))
+        self.expire()
+        self.assertEqual(m.mirror_bind(dict(self.req, version=0)), a)
+
+
+class HandoverCountTests(Setup, unittest.TestCase):
+    """Review of #81: rule 3 refuses on more than f frozen members (f_k fenced standby
+    members), never on a minority that a failed rotation or a liar leaves behind; and a reply
+    of another version, or one that cannot say, never counts."""
+
+    def test_one_frozen_member_of_a_failed_rotation_does_not_block_release(self):
+        self.make()
+        ws = self.net.all_witnesses(self.X)
+        self.net.down |= {w.pk for w in ws[1:]}
+        with self.assertRaises(RuntimeError):
+            self.net.rotate(self.X, [KeyPair.generate() for _ in range(4)])
+        self.net.down.clear()
+        self.assertEqual([w.frozen for w in ws], [True, False, False, False])
+        self.pledge()
+        self.expire()
+        self.assertTrue(self.bob.unpledge_if_unbound(self.sigil))
+
+    def test_two_frozen_members_block_release(self):
+        self.make()
+        self.pledge()
+        self.expire()
+        for w in self.net.all_witnesses(self.X)[:2]:
+            self.patch_status(w, frozen=True)
+        self.assertFalse(self.bob.unpledge_if_unbound(self.sigil))
+
+    def test_a_key_listed_twice_counts_frozen_once(self):
+        self.make()
+        self.pledge()
+        self.expire()
+        ws = self.net.all_witnesses(self.X)
+        self.net.members[self.X] = ws + [ws[0]]  # a duplicate directory entry
+        self.patch_status(ws[0], frozen=True)
+        self.assertTrue(self.bob.unpledge_if_unbound(self.sigil))
+        self.pledge()
+        self.expire()
+        self.patch_status(ws[1], frozen=True)
+        self.assertFalse(self.bob.unpledge_if_unbound(self.sigil))
+
+    def test_one_fenced_standby_member_does_not_block_release(self):
+        self.make({"n": 4, "dead_man": DEAD})
+        self.pledge()
+        self.expire()
+        cur = self.net.registry.latest(self.X)
+        nxt = charter_body(cur["name"], 1, [KeyPair.generate().pk for _ in range(4)], charter_hash(cur))
+        m = self.net.committee(self.X)[0]
+        m.succeed(nxt)                                     # the dead man, alone: fenced
+        self.assertTrue(m.status(self.sigil)["fenced"])
+        self.assertTrue(self.bob.unpledge_if_unbound(self.sigil))
+
+    def test_two_fenced_standby_members_block_release(self):
+        self.make({"n": 4, "dead_man": DEAD})
+        self.pledge()
+        self.expire()
+        for m in self.net.committee(self.X)[:2]:
+            self.patch_status(m, fenced=True)
+        self.assertFalse(self.bob.unpledge_if_unbound(self.sigil))
+
+    def bad_reply(self, standby=False, **fields):
+        self.make({"n": 4, "dead_man": DEAD} if standby else None)
+        self.pledge()
+        self.expire()
+        w = (self.net.committee(self.X) if standby else self.net.all_witnesses(self.X))[0]
+        self.patch_status(w, **fields)
+        self.assertFalse(self.bob.unpledge_if_unbound(self.sigil), fields)
+
+    def test_a_reply_without_the_fields_does_not_count(self):
+        self.bad_reply(version=_DROP)
+        self.bad_reply(frozen=_DROP)
+        self.bad_reply(standby=True, version=_DROP)
+        self.bad_reply(standby=True, fenced=_DROP)
+
+    def test_a_reply_of_another_version_does_not_count(self):
+        self.bad_reply(version=1, frozen=False)       # e.g. a re-used key's new process
+        self.bad_reply(standby=True, version=1, fenced=False)
+
+    def test_malformed_fields_do_not_count(self):
+        self.bad_reply(version=False)                 # a bool is not version 0
+        self.bad_reply(frozen=0)
+        self.bad_reply(standby=True, fenced=None)
+
+    def test_bool_version_is_not_version_one(self):
+        self.make()
+        self.net.rotate(self.X, [KeyPair.generate() for _ in range(4)])
+        self.pledge()
+        self.expire()
+        self.patch_status(self.net.all_witnesses(self.X)[0], version=True)
+        self.assertFalse(self.bob.unpledge_if_unbound(self.sigil))
 
 
 if __name__ == "__main__":
