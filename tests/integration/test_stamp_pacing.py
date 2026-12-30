@@ -63,10 +63,8 @@ class StampPacingTests(StampCase):
         self.c.procs[stopped].send_signal(signal.SIGSTOP)
         try:
             before = self.pool(alice)
-            # Start just after a second begins. Expiry is in whole seconds, so these 2 s of authorisation last
-            # until 3 s after the start of the current second, and 2 s of that go on waiting out the stopped
-            # member (STATUS while authorising, then SPEND) before any other member is asked to vote. Started
-            # late in a second, the authorisation was already expired by then: 0 votes.
+            # Start just after a second begins: expiry is in whole seconds and this one is only 2 s. (The wait for the
+            # stopped member's STATUS no longer counts against it, and members are sent SPEND at once.)
             wait_until(int(time.time()) + 1, "a fresh second")
             alice.transact(*pay())
             self.assertEqual(self.spent(before, alice), [1, 1, 1, 1])
