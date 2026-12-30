@@ -41,6 +41,22 @@ use crate::succession::well_formed_body;
 
 pub const CONTESTED: &str = "!contested";
 
+/// What a member announces in `/v0/info` (`witness.FEATURES`, WIRE.md "Features").
+pub const FEATURES: [&str; 7] = [
+    "checkpoint",
+    "evidence",
+    "release-certificates",
+    "committee-certificates",
+    "mirror-expiry",
+    "bounded-evidence",
+    "canonical-forms",
+];
+
+/// [`FEATURES`] as `/v0/info` carries it.
+pub(crate) fn features() -> Json {
+    Json::Arr(FEATURES.iter().map(|f| Json::str(*f)).collect())
+}
+
 /// `enc({home, lock, salt, unlock, header})` of a SPEND (`witness.MAX_AUTH_BYTES`). Each of these
 /// bounds what one request can make a witness store; a refusal is a clean rejection that changes
 /// nothing (abstention), so they cannot affect safety.
@@ -391,6 +407,16 @@ pub(crate) fn bounded_auth(sigil: &str, auth: &Json, batch: bool) -> Json {
     minimal_auth(sigil, auth, batch).unwrap_or_else(|| auth.clone())
 }
 
+/// `auth` as a STATUS reply may carry it: its bounded form if that is at most [`MAX_AUTH_BYTES`],
+/// which is all a SPEND or MIRROR takes, so a reply of [`MAX_STATUS_AUTHS`] of them stays under
+/// what a client reads (`witness.reply_auths`, SPEC §5.3 "Reply size"). `None` for a larger one:
+/// its signed parts are too large (a handover, which has no size limit, or an earlier build's
+/// store), and the binding is then reported as one without evidence.
+pub(crate) fn reply_auth(sigil: &str, auth: &Json) -> Option<Json> {
+    let bounded = bounded_auth(sigil, auth, false);
+    (bounded.canonical().len() <= MAX_AUTH_BYTES).then_some(bounded)
+}
+
 fn minimal_auth(sigil: &str, auth: &Json, batch: bool) -> Option<Json> {
     let (lock, unlock, header) = (auth.get("lock")?, auth.get("unlock")?, auth.get("header")?);
     unlock.as_obj()?;
@@ -644,18 +670,20 @@ pub fn status_auths(sigil: &str, rec: &Record, gen: i128) -> Vec<Json> {
             seen.push(header);
             Some(bind_key(sigil, e).zip(Some(auth)))
         });
-    let mut found = match_evidence(&wanted, binds, MAX_STATUS_SCAN, MAX_STATUS_AUTHS);
+    // Every entry found, then the cap: one too large to send takes no place under it.
+    let mut found = match_evidence(&wanted, binds, MAX_STATUS_SCAN, wanted.len());
+    found.retain(|(_, a)| reply_auth(sigil, a).is_some());
+    found.truncate(MAX_STATUS_AUTHS);
     found.sort_by_key(|(i, _)| reported.iter().position(|k| *k == wanted[*i]));
     found
         .into_iter()
-        .map(|(i, a)| {
+        .filter_map(|(i, a)| {
             let (g, t) = wanted[i];
-            obj([
+            Some(obj([
                 ("gen", Json::Int(g)),
                 ("tid", Json::str(t)),
-                // A record stored by an earlier build may hold an entry of any size.
-                ("auth", bounded_auth(sigil, a, false)),
-            ])
+                ("auth", reply_auth(sigil, a)?),
+            ]))
         })
         .collect()
 }
@@ -2518,10 +2546,7 @@ impl Witness {
             ("version", version),
             ("frozen", Json::Bool(st.frozen)),
             ("stamps", stamps),
-            (
-                "features",
-                Json::Arr(vec![Json::str("checkpoint"), Json::str("evidence")]),
-            ),
+            ("features", features()),
             ("desk", self.desk.clone().unwrap_or(Json::Null)),
             ("desk_auth", desk_auth),
         ]);
