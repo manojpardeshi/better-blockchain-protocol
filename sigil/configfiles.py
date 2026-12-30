@@ -17,7 +17,7 @@ MAX_STAMP_BITS = 8192
 TOKEN_FORM = "a token file is one line of 1 to 4096 visible ASCII characters (no blanks), then at most one newline"
 KEY_FORM = 'a key file is {"seed": 64 lowercase hex digits, "pk": 64 lowercase hex digits}, "pk" optional, nothing else'
 STAMP_FORM = ('a stamp key is {"n", "e", "d"}, each a string of hex digits without prefix, sign or blanks, nothing '
-              "else, with 1 < e < n, 1 < d < n and n of at most 8192 bits")
+              "else, with 1 < e < n, 0 < d < n and n of at most 8192 bits")
 PUB_FORM = "a public key file is 64 lowercase hex digits and at most one newline, or a key file"
 
 
@@ -111,7 +111,7 @@ def parse_stamp_key(data: bytes) -> tuple[int, int, int]:
         n, e, d = (_key_number(v[k]) for k in ("n", "e", "d"))
     except ValueError:
         raise ValueError(STAMP_FORM) from None
-    if not (1 < e < n and 1 < d < n and n.bit_length() <= MAX_STAMP_BITS):
+    if not (1 < e < n and 0 < d < n and n.bit_length() <= MAX_STAMP_BITS):
         raise ValueError(STAMP_FORM)
     return n, e, d
 

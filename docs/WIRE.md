@@ -341,7 +341,7 @@ A witness may publish the witness bonds that back it (docs/design/BONDS.md). The
 | token (`--admin-token`, `--stamp-token`, the desk's `--witness-token`) | one line of 1 to 4096 visible ASCII characters (`0x21`–`0x7e`, so no blanks), then one newline or nothing |
 | witness key (`--key`) | JSON `{"seed": hex, "pk": hex}`, 64 lowercase hex characters each, `pk` optional and then matching the seed; no other member |
 | public key (`genesis --keys`, `--committee`) | 64 lowercase hex characters and one newline or nothing, or a key file with `pk` |
-| stamp key (`<store>.stamps.json`) | JSON `{"n", "e", "d"}` and nothing else, each a string of hex digits (either case, no prefix, sign or blanks) with `1 < e < n`, `1 < d < n`, `n` of at most 8192 bits, and `d` inverting `e` |
+| stamp key (`<store>.stamps.json`) | JSON `{"n", "e", "d"}` and nothing else, each a string of hex digits (either case, no prefix, sign or blanks) with `1 < e < n`, `0 < d < n`, `n` of at most 8192 bits, and `d` inverting `e` |
 | desk config (`--desk-config`) | JSON `{url, pk, asset, amount, max_batch}` and nothing else: an `http(s)://` URL with no trailing slash, 64 lowercase hex, a non-empty string, a positive integer, an integer in 1..1024 |
 | registry (`--registry`) | JSON object of charter lists (above); every chain is verified |
 

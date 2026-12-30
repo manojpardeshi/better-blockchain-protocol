@@ -125,7 +125,7 @@ impl StampKey {
     /// The key file's `{n, e, d}` and nothing else (`crate::config`, `sigil/configfiles.py`).
     pub fn from_json(v: &Json) -> Result<StampKey, String> {
         const FORM: &str = "a stamp key is {\"n\", \"e\", \"d\"}, each a string of hex digits without prefix, sign or \
-             blanks, nothing else, with 1 < e < n, 1 < d < n and n of at most 8192 bits";
+             blanks, nothing else, with 1 < e < n, 0 < d < n and n of at most 8192 bits";
         let num = |k: &str| {
             v.get(k)
                 .and_then(Json::as_str)
@@ -135,7 +135,7 @@ impl StampKey {
         let (n, e, d) = (num("n")?, num("e")?, num("d")?);
         let one = BigUint::one();
         if v.as_obj().is_none_or(|m| m.len() != 3)
-            || !(e > one && e < n && d > one && d < n)
+            || !(e > one && e < n && !d.is_zero() && d < n)
             || n.bits() > crate::config::MAX_STAMP_BITS
         {
             return Err(FORM.into());
