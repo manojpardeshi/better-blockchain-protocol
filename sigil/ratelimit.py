@@ -179,11 +179,15 @@ class RateLimiter:
 
 
 class ConnectionLimiter:
-    """Counts open connections, in all and per client."""
+    """Counts open connections, in all and per client. A connection whose reply is on its way out
+    (``answered``) no longer counts against its client's cap, so that the client's next call, on a
+    new connection, is not refused while the old one closes; at most ``per_client`` of those are set
+    aside per client, and all of them count against the total until released."""
 
     def __init__(self, total: int = MAX_CONNECTIONS, per_client: int | None = MAX_CLIENT_CONNECTIONS):
         self.total, self.per_client = total, per_client
         self._open: dict[str, int] = {}
+        self._draining: dict[str, int] = {}
         self._n = 0
         self._lock = threading.Lock()
 
@@ -198,11 +202,25 @@ class ConnectionLimiter:
             self._open[key] = self._open.get(key, 0) + 1
             return True
 
-    def release(self, key: str) -> None:
+    def answered(self, key: str) -> bool:
+        """Take one of ``key``'s connections out of its per-client count; ``False`` if too many are
+        already set aside. If ``True``, pass ``answered=True`` when releasing it."""
+        with self._lock:
+            if self.per_client is not None and self._draining.get(key, 0) >= self.per_client:
+                return False
+            self._draining[key] = self._draining.get(key, 0) + 1
+            self._drop(self._open, key)
+            return True
+
+    def release(self, key: str, answered: bool = False) -> None:
         with self._lock:
             self._n -= 1
-            left = self._open.get(key, 1) - 1
-            if left:
-                self._open[key] = left
-            else:
-                self._open.pop(key, None)
+            self._drop(self._draining if answered else self._open, key)
+
+    @staticmethod
+    def _drop(counts: dict, key: str) -> None:
+        left = counts.get(key, 1) - 1
+        if left:
+            counts[key] = left
+        else:
+            counts.pop(key, None)

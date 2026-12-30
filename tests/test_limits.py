@@ -77,6 +77,18 @@ class RateLimiterTests(unittest.TestCase):
         c.release("a")
         self.assertTrue(c.acquire("c"))
 
+    def test_an_answered_connection_leaves_its_clients_cap(self):
+        c = RL.ConnectionLimiter(5, 2)
+        self.assertTrue(c.acquire("a") and c.acquire("a"))
+        self.assertTrue(c.answered("a") and c.answered("a"))
+        self.assertTrue(c.acquire("a") and c.acquire("a"))  # the next calls, while the old ones close
+        self.assertFalse(c.answered("a"))  # no more than the cap set aside
+        self.assertFalse(c.acquire("a"))
+        self.assertTrue(c.acquire("b"))
+        self.assertFalse(c.acquire("c"))  # the total still counts every one
+        c.release("a", answered=True)
+        self.assertTrue(c.acquire("c"))
+
 
 class AdmissionOverHTTP(unittest.TestCase):
     def setUp(self):

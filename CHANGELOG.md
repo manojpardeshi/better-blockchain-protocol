@@ -6,6 +6,23 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Security
+- **Both witnesses read HTTP requests by one strict rule** (WIRE.md "Request framing"; wire-visible). The Python
+  daemons ignored `Transfer-Encoding`, ran a body cut short of its `Content-Length`, ran a request whose headers were
+  cut off, and took folded header lines; the Rust witness decoded chunked bodies and served pipelined requests. Now
+  any `Transfer-Encoding`, a repeated `Content-Length`, `Host`, `Authorization` or `Expect`, bare line feeds, folded
+  lines, a `%` in a path, a query on a `POST`, more than 64 headers or 16 KiB of head, and a `POST` without
+  `Content-Length` are refused alike, and **every connection serves one request** (`Connection: close`). The reference
+  wallet, desk, daemons and standby prober are unaffected. A client that pipelines, reuses connections without
+  honouring `Connection: close`, sends chunked bodies or `POST`s without a length must change; a client that reuses
+  connections pays a TCP (and TLS) handshake per call against the Rust witness, which the Python one already did.
+  The stamp desk and auditor take the same request heads.
+- **Operator files have one form each, and anything else stops the start** (WIRE.md "Files"). The two daemons read
+  tokens, keys, stamp keys, desk configs and registries differently (a token with blanks, an upper-case seed, a
+  repeated member, `0x` in a stamp key, a desk URL with a trailing slash). **Check your files before upgrading:** a
+  token with a blank or non-ASCII character, a key or stamp key file with extra members, and a desk URL ending in `/`
+  were accepted by at least one daemon and are now refused. Files written by `keygen`, `init-store` and the testnet
+  launcher are unaffected. An encrypted TLS key is refused (the Python daemons prompted for its passphrase), and the
+  Python standby reads `--ca-file` at start instead of at its first probe.
 - **A member that does not answer no longer uses up an authorisation's lifetime** (reference wallet). The expiry was
   fixed before the members were asked STATUS and they were asked to vote one after the other, so with a short
   `pledge_ttl` a payment could expire before anyone voted. The expiry is now fixed after the checks, and members

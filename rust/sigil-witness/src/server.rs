@@ -64,13 +64,14 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Extension;
 use axum::Router;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 pub use tokio_rustls::TlsAcceptor;
 
+use crate::framing;
 use crate::json::{obj, parse, parse_with_depth, Json, MAX_DEPTH};
 use crate::ratelimit::{
-    client_key, ConnectionLimiter, RateLimiter, TrustedProxies, IDLE_TIMEOUT, MAX_CONNECTIONS,
-    STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
+    client_key, ConnectionGuard, ConnectionLimiter, RateLimiter, TrustedProxies, IDLE_TIMEOUT,
+    MAX_CONNECTIONS, STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
 };
 use crate::succession::Standby;
 use crate::witness::{Error, Outcome, Witness};
@@ -106,6 +107,19 @@ fn error(code: StatusCode, kind: &str, message: &str, vote: Option<Json>) -> Res
 
 fn bad_request(message: &str) -> Response {
     error(StatusCode::BAD_REQUEST, "bad_request", message, None)
+}
+
+/// A `POST` to a path that answers `GET` only.
+async fn get_only() -> Response {
+    let mut r = error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "bad_request",
+        "method not allowed",
+        None,
+    );
+    r.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET"));
+    r
 }
 
 fn internal() -> Response {
@@ -220,11 +234,11 @@ pub fn router_with_bonds(
     bonds: Option<String>,
 ) -> Router {
     let r = Router::new()
-        .route("/v0/info", get(info))
-        .route("/v0/charters", get(charters))
-        .route("/v0/charters/:cid", get(charter_chain))
-        .route("/v0/proofs", get(proofs))
-        .route("/v0/bonds", get(bonds_doc))
+        .route("/v0/info", get(info).post(get_only))
+        .route("/v0/charters", get(charters).post(get_only))
+        .route("/v0/charters/:cid", get(charter_chain).post(get_only))
+        .route("/v0/proofs", get(proofs).post(get_only))
+        .route("/v0/bonds", get(bonds_doc).post(get_only))
         .route(
             "/v0/:method",
             post(call).fallback(|| async {
@@ -460,8 +474,20 @@ async fn read_body(
     let big = admin && !SCOPED_METHODS.contains(&method);
     let limit = if big { MAX_ADMIN_BODY } else { MAX_BODY };
     let patience = if big { Duration::MAX } else { IDLE_TIMEOUT };
+    // The head's check left at most ten ASCII digits.
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.parse::<usize>().unwrap_or(usize::MAX));
+    if declared.is_some_and(|n| n > limit) {
+        return Err(bad_request("body too large"));
+    }
     let bytes = match tokio::time::timeout(patience, to_bytes(body, limit)).await {
         Ok(Ok(b)) => b,
+        // Within the limit, what fails is a body that ends before its Content-Length.
+        Ok(Err(_)) if declared.is_some() => {
+            return Err(bad_request("body shorter than Content-Length"))
+        }
         Ok(Err(_)) => return Err(bad_request("body too large")),
         Err(_) => return Err(bad_request("body not received in time")),
     };
@@ -664,10 +690,10 @@ pub fn standby_router(
     members: Vec<String>,
 ) -> Router {
     let r = Router::new()
-        .route("/v0/info", get(sb_info))
-        .route("/v0/charters", get(sb_charters))
-        .route("/v0/charters/:cid", get(sb_charter_chain))
-        .route("/v0/proofs", get(sb_proofs))
+        .route("/v0/info", get(sb_info).post(get_only))
+        .route("/v0/charters", get(sb_charters).post(get_only))
+        .route("/v0/charters/:cid", get(sb_charter_chain).post(get_only))
+        .route("/v0/proofs", get(sb_proofs).post(get_only))
         .route(
             "/v0/:method",
             post(sb_call).fallback(|| async {
@@ -930,7 +956,11 @@ pub fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
     if certs.is_empty() {
         return Err(format!("{cert}: no PEM certificate found"));
     }
-    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("{key}: {e}"))?;
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| {
+        format!(
+            "{key}: no unencrypted PEM private key found (an encrypted one is not supported): {e}"
+        )
+    })?;
     #[allow(deprecated)]
     // the ring provider's own default list; the PQ-capable defaults need aws-lc
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
@@ -1035,16 +1065,16 @@ where
         let stop = stop_rx.clone();
         let tls = tls.clone();
         tasks.spawn(async move {
-            let _slot = slot;
+            let slot = Arc::new(slot);
             match tls {
-                None => serve_connection(stream, addr, app, idle, stop).await,
+                None => serve_connection(stream, addr, app, idle, stop, slot).await,
                 Some(acceptor) => {
                     // The handshake is the client's first words: it gets no more patience than a
                     // request's headers, and a failed one (a plain-HTTP client, a stall) just ends.
                     if let Ok(Ok(stream)) =
                         tokio::time::timeout(idle, acceptor.accept(stream)).await
                     {
-                        serve_connection(stream, addr, app, idle, stop).await
+                        serve_connection(stream, addr, app, idle, stop, slot).await
                     }
                 }
             }
@@ -1063,27 +1093,62 @@ async fn serve_connection<S>(
     app: Router,
     idle: Duration,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    slot: Arc<ConnectionGuard>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut io = WriteTimeout::new(stream, idle);
+    // The head is judged before hyper sees it (`crate::framing`); a silent or trickling client is
+    // dropped after `idle`, and at a stop a connection that has sent no whole request is just closed.
+    let head = tokio::select! {
+        h = tokio::time::timeout(idle, framing::read_head(&mut io)) => h.unwrap_or(framing::Head::Gone),
+        _ = stop.changed() => return,
+    };
+    let data = match head {
+        framing::Head::Ok(data) => data,
+        framing::Head::Refused(e) => {
+            slot.answered();
+            if io.write_all(&framing::refusal(&e)).await.is_ok() {
+                framing::linger(&mut io).await;
+            }
+            return;
+        }
+        framing::Head::Gone => return,
+    };
     let svc = hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
         req.extensions_mut().insert(ConnectInfo(addr));
         let mut app = app.clone();
-        async move { tower_service::Service::call(&mut app, req.map(Body::new)).await }
+        let slot = slot.clone();
+        // Boxed so that the connection is `Unpin`, which `poll_without_shutdown` needs.
+        Box::pin(async move {
+            let reply = tower_service::Service::call(&mut app, req.map(Body::new)).await;
+            slot.answered();
+            reply
+        })
     });
     let mut builder = hyper::server::conn::http1::Builder::new();
-    builder
-        .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(idle);
-    let io = hyper_util::rt::TokioIo::new(WriteTimeout::new(stream, idle));
-    let conn = builder.serve_connection(io, svc);
-    tokio::pin!(conn);
-    tokio::select! {
-        _ = conn.as_mut() => {}
-        _ = stop.changed() => {
-            conn.as_mut().graceful_shutdown();
-            let _ = conn.await;
+    // One request per connection; a client that half-closes after it still gets its answer.
+    builder.keep_alive(false).half_close(true);
+    let io = hyper_util::rt::TokioIo::new(framing::Prefixed::new(data, io));
+    let mut conn = builder.serve_connection(io, svc);
+    let done = {
+        let exchange = std::future::poll_fn(|cx| conn.poll_without_shutdown(cx));
+        tokio::pin!(exchange);
+        tokio::select! {
+            r = exchange.as_mut() => Some(r),
+            _ = stop.changed() => None,
         }
+    };
+    let done = match done {
+        Some(r) => r,
+        None => {
+            Pin::new(&mut conn).graceful_shutdown();
+            std::future::poll_fn(|cx| conn.poll_without_shutdown(cx)).await
+        }
+    };
+    if done.is_ok() {
+        let mut io = conn.into_parts().io.into_inner().into_inner();
+        framing::linger(&mut io).await;
     }
 }
 

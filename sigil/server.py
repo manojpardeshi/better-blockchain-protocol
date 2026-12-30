@@ -32,7 +32,7 @@ import socket
 import ssl
 import threading
 import urllib.parse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import ThreadingHTTPServer
 
 from .advert import (FRESH_ADVERT_TTL, NONCE, check_advert, check_fresh, declares_fresh, sign_advert,
                      sign_fresh)
@@ -41,6 +41,7 @@ from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quo
 from .crypto import verify
 from .encoding import ADMIN_DEPTH, MAX_DEPTH, is_hash, load_wire_json, portable
 from .gossip import GossipStore
+from .httpframe import BodyError, StrictHandler
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
                         STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
                         ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
@@ -62,10 +63,19 @@ MAX_BONDS_FILE = 4 << 20  # GET /v0/bonds: the largest bonds document served or 
 # --------------------------------------------------------------------- TLS
 
 def tls_server_context(cert: str, key: str) -> ssl.SSLContext:
-    """A server-side context for ``cert`` (PEM chain) and ``key``: TLS 1.2 at the least."""
+    """A server-side context for ``cert`` (PEM chain) and ``key``: TLS 1.2 at the least.
+
+    As the Rust witness (WIRE.md "Files"): the chain has ``CERTIFICATE`` blocks and the key is not
+    encrypted (OpenSSL would ask for a passphrase on the terminal)."""
+    def no_passphrase():
+        raise ValueError(f"{key}: an encrypted private key is not supported")
+
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(cert, key)
+    with open(cert, "rb") as f:
+        if b"-----BEGIN CERTIFICATE-----" not in f.read():
+            raise ValueError(f"{cert}: no PEM certificate found")
+    ctx.load_cert_chain(cert, key, password=no_passphrase)
     return ctx
 
 
@@ -182,6 +192,7 @@ class _HTTPServer(ThreadingHTTPServer):
 
     def __init__(self, addr, handler, conns: ConnectionLimiter, tls: ssl.SSLContext | None = None,
                  admin: bool = False, proxies: TrustedProxies | None = None):
+        self._answered: set = set()
         self.conns = conns
         self.proxies = proxies or TrustedProxies()
         self.tls = tls
@@ -209,7 +220,13 @@ class _HTTPServer(ThreadingHTTPServer):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self.conns.release(client_key(client_address[0]))
+            self.conns.release(client_key(client_address[0]), answered=request in self._answered)
+            self._answered.discard(request)
+
+    def answered(self, request, client_address) -> None:
+        """A reply is about to be written on this connection (``ConnectionLimiter.answered``)."""
+        if request not in self._answered and self.conns.answered(client_key(client_address[0])):
+            self._answered.add(request)
 
 
 class WitnessServer:
@@ -266,7 +283,7 @@ class WitnessServer:
         self.gossip = GossipStore(witness.registry)
         server = self
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(StrictHandler):
             timeout = IDLE_TIMEOUT  # a silent or slow client is dropped, never waited on forever
 
             def log_message(self, *args):  # quiet
@@ -282,15 +299,9 @@ class WitnessServer:
                     return True
                 if body:  # read (and drop) what was sent, so the client reliably gets the answer
                     try:
-                        left = int(self.headers.get("Content-Length", "0"))
-                    except ValueError:
-                        left = 0
-                    left = max(0, min(left, MAX_BODY))
-                    while left > 0:
-                        chunk = self.rfile.read(min(left, 1 << 16))
-                        if not chunk:
-                            break
-                        left -= len(chunk)
+                        self.read_body(min(self.declared_length(), MAX_BODY))
+                    except BodyError:
+                        pass
                 self._reply(429, {"error": "rejected", "message": "rate limited", "vote": None},
                             {"Retry-After": str(wait)})
                 return False
@@ -322,9 +333,9 @@ class WitnessServer:
                 super().handle()
 
             def do_GET(self):
-                if not self._admitted(self.path.removeprefix("/v0/"), False):
-                    return
                 path = self.path.split("?", 1)[0]  # a query is ignored, as by the Rust witness
+                if not self._admitted(path.removeprefix("/v0/"), False):
+                    return
                 if self.server.is_admin and path != "/v0/info":
                     return self._reply(404, {"error": "bad_request", "message": "unknown path", "vote": None})
                 if path == "/v0/info":
@@ -359,15 +370,22 @@ class WitnessServer:
                             raise Rejected("operator calls are served on the admin listener only")
                         return self._reply(404, {"error": "bad_request", "message": "unknown path",
                                                  "vote": None})
+                    if not self.path.startswith("/v0/") or not method or (not admin and "/" in method):
+                        if not server.get_resource(self.path):
+                            return self._reply(404, {"error": "bad_request", "message": "unknown path",
+                                                     "vote": None})
+                    if server.get_resource(self.path):
+                        return self._reply(405, {"error": "bad_request", "message": "method not allowed",
+                                                 "vote": None}, {"Allow": "GET"})
                     if admin:  # before reading the (large) body
                         server.check_admin(self.headers.get("Authorization"), method)
                     # sell_stamp carries one number: even authorised, it is never read at admin size.
                     big = admin and method not in SCOPED_METHODS
-                    n = _content_length(self.headers)
-                    if not 0 <= n <= (MAX_ADMIN_BODY if big else MAX_BODY):
+                    n = self.declared_length()
+                    if n > (MAX_ADMIN_BODY if big else MAX_BODY):
                         raise ValueError("body too large")
                     try:
-                        body = load_wire_json(self.rfile.read(n) or b"{}")
+                        body = load_wire_json(self.read_body(n, patient=big) or b"{}")
                     except RecursionError:
                         raise ValueError("invalid JSON: nesting too deep") from None
                     if not isinstance(body, dict):
@@ -429,6 +447,13 @@ class WitnessServer:
         host, port = self.admin_listener.server_address[:2]
         return f"{'https' if self.admin_listener.tls is not None else 'http'}://{host}:{port}"
 
+    def get_resource(self, path: str) -> bool:
+        """Is ``path`` one this server answers to GET only (so a POST to it is a 405)?"""
+        if path in ("/v0/info", "/v0/charters", "/v0/proofs") or (path == "/v0/bonds" and self.serves_bonds):
+            return True
+        cid = path.removeprefix("/v0/charters/")
+        return path.startswith("/v0/charters/") and bool(cid) and "/" not in cid
+
     def info(self, nonce: str | None = None) -> dict:
         w = self.witness
         stamps = _pub_out(w.stamps.public) if w.stamps is not None else None
@@ -451,7 +476,9 @@ class WitnessServer:
         try:
             with open(self.bonds_file, "rb") as f:
                 raw = f.read(MAX_BONDS_FILE + 1).strip(b" \t\n\r\x0c")
-            if len(raw) <= MAX_BONDS_FILE and isinstance(json.loads(raw), dict):
+            # UTF-8, portable JSON at most 64 deep: what the Rust witness serves, byte for byte.
+            doc = load_wire_json(raw) if len(raw) <= MAX_BONDS_FILE else None
+            if isinstance(doc, dict) and portable(doc, 64):
                 return b'{"ok":' + raw + b"}"
         except (OSError, TypeError, ValueError, RecursionError):
             pass
@@ -515,7 +542,7 @@ class WitnessServer:
                 out = self.gossip.merge(body)
                 w.remember_charters()  # a restart must not forget a version learned here
                 return out
-        raise ValueError(f"unknown method {method!r}")
+        raise ValueError(f"unknown method '{method}'")
 
     def _admin(self, method: str, body: dict):
         """Operator calls (the caller holds the lock and has checked the token)."""
@@ -667,7 +694,7 @@ class StandbyServer(WitnessServer):
                 return {"sig": sig, "snapshot": snapshot}
             if method == "settled":
                 return s.settled_records()
-        raise ValueError(f"unknown method {method!r}")
+        raise ValueError(f"unknown method '{method}'")
 
     def start(self) -> "StandbyServer":
         super().start()
@@ -684,16 +711,6 @@ class StandbyServer(WitnessServer):
     def stop(self) -> None:
         self._stopping.set()
         super().stop()
-
-
-def _content_length(headers) -> int:
-    """The request's ``Content-Length``, plain ASCII digits as the Rust witness takes it (``int`` alone
-    also reads ``+5``, ``1_000`` and blanks); two different values are refused."""
-    values = {v.strip(" \t") for v in headers.get_all("Content-Length") or ["0"]}
-    value = values.pop()
-    if values or not (value.isascii() and value.isdigit()):
-        raise ValueError("bad Content-Length")
-    return int(value)
 
 
 def _pub_out(pub: dict) -> dict:

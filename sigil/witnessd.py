@@ -85,12 +85,13 @@ import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from . import configfiles
 from .charter import Registry, charter_body, constellation_id, successor_clause
 from .crypto import KeyPair
 from .durability import fsync_fd, fsync_parent
 from .encoding import decode_hex
 from .ratelimit import DEFAULT_BURST, DEFAULT_RATE
-from .server import StandbyServer, WitnessServer, _desk_advert, require_secure_exposure
+from .server import StandbyServer, WitnessServer, _desk_advert, require_secure_exposure, tls_client_context
 from .stamps import StampMint
 from .store import WitnessStore
 from .succession import Standby, StandbyStore
@@ -165,10 +166,9 @@ def generate_key(out: str) -> KeyPair:
 
 
 def load_key(path: str) -> KeyPair:
-    with open(path) as f:
-        data = json.load(f)
-    kp = KeyPair(Ed25519PrivateKey.from_private_bytes(bytes.fromhex(data["seed"])))
-    if data.get("pk", kp.pk) != kp.pk:
+    seed, pk = configfiles.load(path, configfiles.parse_key)
+    kp = KeyPair(Ed25519PrivateKey.from_private_bytes(seed))
+    if pk is not None and pk != kp.pk:
         raise ValueError(f"{path}: public key does not match seed")
     return kp
 
@@ -178,9 +178,7 @@ def read_pk(arg: str) -> str:
     if not os.path.exists(arg):
         decode_hex(arg.lower(), 32)
         return arg.lower()
-    with open(arg) as f:
-        text = f.read().strip()
-    return json.loads(text)["pk"] if text.startswith("{") else text
+    return configfiles.load(arg, configfiles.parse_public_key)
 
 
 def genesis(name: str, pks: list, committee: list | None = None, dead_man: int | None = None,
@@ -198,8 +196,7 @@ def genesis(name: str, pks: list, committee: list | None = None, dead_man: int |
 
 def load_registry(path: str) -> Registry:
     """Load a charter registry file, verifying every chain (invalid ones are fatal)."""
-    with open(path) as f:
-        chains = json.load(f)
+    chains = configfiles.load(path, configfiles.parse_registry, cap=None)
     reg = Registry()
     for cid, chain in chains.items():
         reg.add_chain(cid, chain)
@@ -216,12 +213,9 @@ def load_mint(path: str, bits: int = 2048, *, create: bool = True) -> StampMint:
         mint = StampMint(bits)
         _write_new_private(path, {k: format(v, "x") for k, v in mint.numbers().items()})
         return mint
-    with open(path) as f:
-        k = json.load(f)
     # Redeemed serials come back from the witness store.
-    mint = StampMint.from_numbers(int(k["n"], 16), int(k["e"], 16), int(k["d"], 16))
-    if min(mint.n, mint.e, mint._d) <= 1 or any(pow(pow(x, mint._d, mint.n), mint.e, mint.n) != x
-                                                for x in (2, 3)):
+    mint = StampMint.from_numbers(*configfiles.load(path, configfiles.parse_stamp_key))
+    if any(pow(pow(x, mint._d, mint.n), mint.e, mint.n) != x for x in (2, 3)):
         raise ValueError(f"{path}: stamp private exponent does not match public key")
     return mint
 
@@ -232,11 +226,10 @@ def load_admin_token(path: str | None) -> str | None:
     """The operator token for the rotation calls (``None``: rotation calls disabled)."""
     if path is None:
         return None
-    with open(path) as f:
-        token = f.read().strip()
-    if not token:
-        raise SystemExit(f"{path}: empty admin token")
-    return token
+    try:
+        return configfiles.load(path, configfiles.parse_token)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
 
 
 def load_desk_config(path: str | None) -> dict | None:
@@ -247,8 +240,10 @@ def load_desk_config(path: str | None) -> dict | None:
     """
     if path is None:
         return None
-    with open(path) as f:
-        cfg = json.load(f)
+    try:
+        cfg = configfiles.load(path, configfiles.strict_json)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
     if not isinstance(cfg, dict) or set(cfg) != {"url", "pk", "asset", "amount", "max_batch"} \
             or _desk_advert(cfg) != cfg:
         raise SystemExit(f"{path}: a desk config is {{url, pk, asset, amount, max_batch}}: an http(s) url, "
@@ -511,6 +506,8 @@ def _admin_note(server) -> str:
 
 def standby(args) -> None:
     check_transport(args)
+    if args.ca_file is not None:
+        tls_client_context(args.ca_file)  # a bad bundle stops the start, not the first probe
     token = load_admin_token(args.admin_token)
     m = build_standby(args.key, args.registry, args.constellation, args.store, args.wait,
                       args.require_existing_store)
@@ -730,13 +727,15 @@ def main(argv=None) -> None:
     elif args.cmd == "genesis":
         if bool(args.committee) != (args.dead_man is not None):
             raise SystemExit("--committee and --dead-man go together")
-        cid, chain = genesis(args.name, [read_pk(a) for a in args.keys],
-                             [read_pk(a) for a in args.committee] if args.committee else None, args.dead_man,
-                             args.evidence)
+        try:
+            cid, chain = genesis(args.name, [read_pk(a) for a in args.keys],
+                                 [read_pk(a) for a in args.committee] if args.committee else None, args.dead_man,
+                                 args.evidence)
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"sigil.witnessd: {e}") from None
         reg = {}
         if os.path.exists(args.out):
-            with open(args.out) as f:
-                reg = json.load(f)
+            reg = configfiles.load(args.out, configfiles.parse_registry, cap=None)
         reg[cid] = chain
         _write_json(args.out, reg)
         print(cid)

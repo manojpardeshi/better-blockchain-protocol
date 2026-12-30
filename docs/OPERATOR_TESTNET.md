@@ -181,7 +181,7 @@ start it with `standby`, now and on every restart. Both daemons refuse a missing
 empty or foreign standby store before opening a listener, and the same store
 protection and backup rules apply.
 
-The token file must contain a nonempty secret. The daemon checks it for
+The token file must hold one line of visible ASCII (no blanks; docs/WIRE.md "Files"). The daemon checks it for
 operator calls; it does not provision the file or protect the network. If
 rotation will not be exercised, omitting `--admin-token` disables those calls.
 Serve the local daemon through the separately configured protected transport.

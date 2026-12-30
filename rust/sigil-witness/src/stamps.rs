@@ -122,14 +122,25 @@ impl StampKey {
         ])
     }
 
+    /// The key file's `{n, e, d}` and nothing else (`crate::config`, `sigil/configfiles.py`).
     pub fn from_json(v: &Json) -> Result<StampKey, String> {
+        const FORM: &str = "a stamp key is {\"n\", \"e\", \"d\"}, each a string of hex digits without prefix, sign or \
+             blanks, nothing else, with 1 < e < n, 0 < d < n and n of at most 8192 bits";
         let num = |k: &str| {
             v.get(k)
                 .and_then(Json::as_str)
                 .and_then(parse_key_hex)
-                .ok_or_else(|| format!("stamp key: bad {k}"))
+                .ok_or(FORM)
         };
-        StampKey::from_numbers(num("n")?, num("e")?, num("d")?)
+        let (n, e, d) = (num("n")?, num("e")?, num("d")?);
+        let one = BigUint::one();
+        if v.as_obj().is_none_or(|m| m.len() != 3)
+            || !(e > one && e < n && !d.is_zero() && d < n)
+            || n.bits() > crate::config::MAX_STAMP_BITS
+        {
+            return Err(FORM.into());
+        }
+        StampKey::from_numbers(n, e, d)
     }
 
     /// `sign_blinded`: the blind signature `blindedᵈ mod n`; `Err` if `blinded` is not in `(0, n)`.
@@ -176,9 +187,15 @@ pub fn load_mint(path: &str, bits: usize) -> Result<StampKey, String> {
 /// Load a key, generating one only when `create` is true. Startup passes false after a
 /// store has pinned this key so a lost sidecar cannot silently invalidate sold stamps.
 pub fn load_mint_checked(path: &str, bits: usize, create: bool) -> Result<StampKey, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => {
-            let v = crate::json::parse(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    let cap = crate::config::MAX_SECRET_FILE as u64 + 1;
+    match std::fs::File::open(path).and_then(|f| f.take(cap).read_to_end(&mut bytes)) {
+        Ok(n) => {
+            if n > crate::config::MAX_SECRET_FILE {
+                return Err(format!("{path}: file too large"));
+            }
+            let v = crate::config::strict_json(&bytes).map_err(|e| format!("{path}: {e}"))?;
             let key = StampKey::from_json(&v).map_err(|e| format!("{path}: {e}"))?;
             for x in [2u32, 3] {
                 let probe = BigUint::from(x);

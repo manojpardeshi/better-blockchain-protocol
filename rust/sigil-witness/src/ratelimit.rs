@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -306,11 +307,30 @@ impl RateLimiter {
     }
 }
 
-/// Counts open connections, in all and per client.
+/// Counts open connections, in all and per client. A connection whose reply is on its way out
+/// ([`ConnectionGuard::answered`]) no longer counts against its client's cap, so that the client's
+/// next call, on a new connection, is not refused while the old one closes; at most `per_client`
+/// of those are set aside per client, and all of them count against the total until dropped.
 pub struct ConnectionLimiter {
     total: usize,
     per_client: Option<usize>,
-    open: Mutex<(usize, HashMap<String, usize>)>,
+    open: Mutex<Counts>,
+}
+
+#[derive(Default)]
+struct Counts {
+    all: usize,
+    open: HashMap<String, usize>,
+    draining: HashMap<String, usize>,
+}
+
+fn drop_one(counts: &mut HashMap<String, usize>, key: &str) {
+    if let Some(n) = counts.get_mut(key) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(key);
+        }
+    }
 }
 
 impl ConnectionLimiter {
@@ -318,14 +338,15 @@ impl ConnectionLimiter {
     /// its address, so the per-client cap is skipped (never the total).
     pub fn acquire_proxy(self: &Arc<Self>, key: &str) -> Option<ConnectionGuard> {
         let mut o = self.open.lock().expect("connection lock");
-        if o.0 >= self.total {
+        if o.all >= self.total {
             return None;
         }
-        o.0 += 1;
-        *o.1.entry(key.to_string()).or_insert(0) += 1;
+        o.all += 1;
+        *o.open.entry(key.to_string()).or_insert(0) += 1;
         Some(ConnectionGuard {
             limiter: self.clone(),
             key: key.to_string(),
+            answered: AtomicBool::new(false),
         })
     }
 }
@@ -334,17 +355,33 @@ impl ConnectionLimiter {
 pub struct ConnectionGuard {
     limiter: Arc<ConnectionLimiter>,
     key: String,
+    answered: AtomicBool,
+}
+
+impl ConnectionGuard {
+    /// A reply is about to be written on this connection ([`ConnectionLimiter`]).
+    pub fn answered(&self) {
+        let mut o = self.limiter.open.lock().expect("connection lock");
+        let aside = o.draining.get(&self.key).copied().unwrap_or(0);
+        if self.answered.load(Ordering::Relaxed)
+            || self.limiter.per_client.is_some_and(|p| aside >= p)
+        {
+            return;
+        }
+        self.answered.store(true, Ordering::Relaxed);
+        o.draining.insert(self.key.clone(), aside + 1);
+        drop_one(&mut o.open, &self.key);
+    }
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         let mut o = self.limiter.open.lock().expect("connection lock");
-        o.0 -= 1;
-        if let Some(n) = o.1.get_mut(&self.key) {
-            *n -= 1;
-            if *n == 0 {
-                o.1.remove(&self.key);
-            }
+        o.all -= 1;
+        if self.answered.load(Ordering::Relaxed) {
+            drop_one(&mut o.draining, &self.key);
+        } else {
+            drop_one(&mut o.open, &self.key);
         }
     }
 }
@@ -361,21 +398,22 @@ impl ConnectionLimiter {
     /// A slot for a connection from `key`, or `None` if a cap is reached.
     pub fn acquire(self: &Arc<Self>, key: &str) -> Option<ConnectionGuard> {
         let mut o = self.open.lock().expect("connection lock");
-        let mine = o.1.get(key).copied().unwrap_or(0);
-        if o.0 >= self.total || self.per_client.is_some_and(|p| mine >= p) {
+        let mine = o.open.get(key).copied().unwrap_or(0);
+        if o.all >= self.total || self.per_client.is_some_and(|p| mine >= p) {
             return None;
         }
-        o.0 += 1;
-        o.1.insert(key.to_string(), mine + 1);
+        o.all += 1;
+        o.open.insert(key.to_string(), mine + 1);
         Some(ConnectionGuard {
             limiter: self.clone(),
             key: key.to_string(),
+            answered: AtomicBool::new(false),
         })
     }
 
     /// Open connections now.
     pub fn open(&self) -> usize {
-        self.open.lock().expect("connection lock").0
+        self.open.lock().expect("connection lock").all
     }
 }
 
@@ -401,6 +439,22 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert_eq!(r.admit_at("a", 1.0), 0);
         assert!(RateLimiter::new(0.0, 1).is_err() && RateLimiter::new(1.0, 0).is_err());
+    }
+
+    #[test]
+    fn an_answered_connection_leaves_its_clients_cap() {
+        let c = ConnectionLimiter::new(5, Some(2));
+        let old = [c.acquire("a").unwrap(), c.acquire("a").unwrap()];
+        old.iter().for_each(ConnectionGuard::answered);
+        old[0].answered(); // once only
+        let new = [c.acquire("a").unwrap(), c.acquire("a").unwrap()];
+        new[0].answered(); // no more than the cap set aside
+        assert!(c.acquire("a").is_none());
+        let _b = c.acquire("b").unwrap();
+        assert!(c.acquire("c").is_none()); // the total still counts every one
+        drop(old);
+        assert_eq!(c.open(), 3);
+        assert!(c.acquire("c").is_some());
     }
 
     #[test]

@@ -40,6 +40,7 @@ from .encoding import MAX_DEPTH, digest, portable
 from .gossip import MAX_CHAIN
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
                         ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
+from .httpframe import BodyError, StrictHandler
 from .server import _HTTPServer, tls_server_context
 from .stamps import parse_hex
 from .validate import Dossier, InvalidDossier
@@ -911,7 +912,6 @@ class DeskServer:
     def __init__(self, desk: Desk, host: str = "127.0.0.1", port: int = 0, *, rate_limit: float | None = None,
                  rate_burst: int = DEFAULT_BURST, tls_cert: str | None = None, tls_key: str | None = None,
                  max_body_bytes_in_flight: int = MAX_PURCHASE_BYTES_IN_FLIGHT, trusted_proxies=()):
-        from http.server import BaseHTTPRequestHandler
         if (tls_cert is None) != (tls_key is None):
             raise ValueError("tls_cert and tls_key go together")
         self.desk = desk
@@ -923,7 +923,7 @@ class DeskServer:
         self.proxies = TrustedProxies(trusted_proxies)  # --trusted-proxy: whose X-Forwarded-For is believed
         server = self
 
-        class Handler(BaseHTTPRequestHandler):
+        class Handler(StrictHandler):
             timeout = IDLE_TIMEOUT
 
             def log_message(self, *args):
@@ -950,15 +950,9 @@ class DeskServer:
                     return True
                 if body:  # read and drop (bounded) what was sent, so the client reliably gets the answer
                     try:
-                        left = int(self.headers.get("Content-Length", "0"))
-                    except ValueError:
-                        left = 0
-                    left = max(0, min(left, MAX_BODY))
-                    while left > 0:
-                        chunk = self.rfile.read(min(left, 1 << 16))
-                        if not chunk:
-                            break
-                        left -= len(chunk)
+                        self.read_body(min(self.declared_length(), MAX_BODY))
+                    except BodyError:
+                        pass
                 self._reply(429, {"error": "rejected", "message": "rate limited", "vote": None}, {"Retry-After": str(wait)})
                 return False
 
@@ -977,11 +971,8 @@ class DeskServer:
                     method = self.path.removeprefix("/v0/desk/")
                     if not self.path.startswith("/v0/desk/") or method not in ("quote", "purchase", "starter", "refund"):
                         return self._reply(404, {"error": "bad_request", "message": "unknown path", "vote": None})
-                    try:
-                        n = int(self.headers.get("Content-Length", "0"))
-                    except ValueError:
-                        n = -1
-                    if not 0 <= n <= (MAX_PURCHASE_BODY if method in ("purchase", "refund") else MAX_BODY):
+                    n = self.declared_length()
+                    if not n <= (MAX_PURCHASE_BODY if method in ("purchase", "refund") else MAX_BODY):
                         raise BadRequest("body too large")
                     if method in ("purchase", "refund"):  # held until the request is answered: the parsed dossier is bigger than its bytes
                         if not server.budget.take(n):
@@ -989,7 +980,11 @@ class DeskServer:
                             raise Unavailable("the desk is busy reading other payments: retry", retry_after=1)
                         held = n
                     try:
-                        body = json.loads(self.rfile.read(n) or b"{}")
+                        data = self.read_body(n)
+                    except BodyError as e:
+                        raise BadRequest(str(e)) from None
+                    try:
+                        body = json.loads(data or b"{}")
                     except (ValueError, RecursionError):
                         raise BadRequest("invalid JSON") from None
                     if not isinstance(body, dict):
