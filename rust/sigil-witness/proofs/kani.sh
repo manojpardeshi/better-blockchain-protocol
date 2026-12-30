@@ -39,7 +39,10 @@ completing=(quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisf
             verify_seal_composition_7 verify_seal_composition_8
             valid_signers_counts_exactly_for_fewer_signers
             json_number_end_stays_in_bounds json_escape_never_panics_or_splits_a_character
-            json_string_body_ends_after_a_quote json_step_advances_and_keeps_the_invariant)
+            json_string_body_ends_after_a_quote json_step_advances_and_keeps_the_invariant
+            json_number_end_of_any_length json_escape_of_any_length json_string_body_of_any_length
+            json_step_of_any_length json_drive_of_any_length
+            votes_of_seal_whole_entries_0 votes_of_seal_whole_entries_1 votes_of_seal_whole_entries_2)
 slow=(votes_of_seal_shapes_own_none votes_of_seal_shapes_own_w votes_of_seal_shapes_own_t
       votes_of_seal_shapes_own_wt votes_of_seal_shapes_own_s votes_of_seal_shapes_own_ws
       votes_of_seal_shapes_own_ts votes_of_seal_shapes_own_wts
@@ -49,12 +52,21 @@ case "${1:-}" in
     --all) set -- "${completing[@]}" "${slow[@]}" ;;
     "") echo "usage: $0 [-t SECONDS] --completing | --all | harness..." >&2; exit 2 ;;
 esac
+# Flags some harnesses need (docs/VERIFY_RUST.md section 2; mutants.py has the same table). CBMC's
+# default of 16 object bits makes it run out of memory on these; with too few it says so and fails.
+flags_for() {
+    case "$1" in
+        json_*_of_any_length) echo "-Z loop-contracts --cbmc-args --object-bits 8" ;;
+        votes_of_seal_whole_*) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
+    esac
+}
 mkdir -p kani-logs
 status=0
 for h in "$@"; do
     log="kani-logs/$h.log"
     start=$(date +%s)
-    timeout "$limit" cargo kani --harness "kani_proofs::$h" --exact >"$log" 2>&1
+    # shellcheck disable=SC2046  # the flags are words
+    timeout "$limit" cargo kani --harness "kani_proofs::$h" --exact $(flags_for "$h") >"$log" 2>&1
     code=$?
     secs=$(( $(date +%s) - start ))
     if [ $code -eq 124 ]; then
