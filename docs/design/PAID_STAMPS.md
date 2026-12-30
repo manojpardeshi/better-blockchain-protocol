@@ -1088,9 +1088,10 @@ domain `desk-advert`, over `{witness, constellation, version, stamps, desk, issu
 
 **Buyer rules** (`Buyer.advert_problem`):
 
+* the witness must say it is a member of the constellation **the stamps are bought for**, with a key that
+  constellation's current charter names (below, "Which charter");
 * a `desk_auth` that is present must verify under the witness's key against exactly the advertisement and stamp key
-  in the same reply, the witness must be a member of its constellation's current charter, and `issued - 120 s <= now
-  < expires` with `expires - issued <= 3600 s` (the witness signs 300 s). A bad signature is **never** excused, so a
+  in the same reply, and `issued - 120 s <= now < expires` with `expires - issued <= 3600 s` (the witness signs 300 s). A bad signature is **never** excused, so a
   forged or replayed advertisement cannot be downgraded to "unsigned"; a `desk_auth` of any other shape is a bad one;
 * the signature is read afresh at every run (`RemoteWitness.refresh_desk`): a cached one would expire;
 * an advertisement with no `desk_auth` (a witness from before this change) is taken **only** over https, on loopback,
@@ -1098,6 +1099,17 @@ domain `desk-advert`, over `{witness, constellation, version, stamps, desk, issu
   signature, so it is refused with a message that names the remedies;
 * the checks are per witness: one witness's bad advertisement skips that witness (an error with `paid: false`) and the
   others are bought from as usual; one witness's advertisement shown as another's fails (the signature names the witness).
+
+**Which charter (fixed).** The membership rule used to be applied to the constellation the *witness named*, not to
+the one asked for. A wallet learns charters from every dossier it verifies, so whoever could answer at a member's
+address (a path attacker over plain http) and had shown the wallet a charter of a constellation of their own could
+answer with their own witness: signature genuine, membership genuine, and the payment or the starter request went
+to their desk. The rule now names the constellation asked for. No wire change; desks and witnesses are unaffected.
+Tests: `tests/test_desk_constellation.py`; mutant `advert4_desk_of_the_constellation_the_witness_names`.
+
+**Unsigned desks: a warning, and `--require-signed-desk`.** Where an unsigned advertisement is still taken (https,
+loopback, `--allow-unsigned-desk`), `buy-stamps` and `refund-stamps` now say so: `warning:` on stderr and
+`desk_warnings` in the result. `--require-signed-desk` (off by default) asks nothing of such a desk, wherever it is.
 
 **Not downgrade-proof by a ratchet.** The wallet keeps no memory of "this witness used to sign". It does not need it
 on the rule above, because the only unsigned adverts it ever takes are ones no network attacker can have written
@@ -1327,7 +1339,25 @@ attacker gains at most `starter.count` stamps per window and no money.
 | new | http to another host | not asked for; `--allow-insecure-starter` asks as before |
 | older | any | as before |
 
-No wire change and no desk change: every desk version behaves the same towards both.
+No wire change and no desk change: every desk version behaves the same towards both. A starter asked over plain
+http by choice is also reported in `desk_warnings`.
+
+**Could the charter authenticate the starter desk?** It already does, as far as it can. The desk's URL, key and price
+are signed by a witness key that the charter of the constellation asked for names (15.1), so the *advertisement*
+cannot be swapped. What is swapped here is the *request*, on the connection from the buyer to that genuine desk, and
+no statement about who the desk is changes that:
+
+* a desk key listed in the charter, or vouched for by a quorum of members, says the same thing the witness signature
+  says (the desk and its witness are one operator, T5). A quorum would add protection only against the one member,
+  who can already refuse or sell nothing; it would cost a charter format change, or a new round among members on every
+  desk key change;
+* a reply signed by the desk would be a genuine signature over the values the desk was sent, the attacker's. The buyer
+  could tell that its values were not signed, which it can already (the signatures do not verify), after the
+  allowance is spent;
+* what would work is a channel to the desk that the path cannot write to. https to the advertised URL is that channel,
+  and the advertisement fixes which URL it is.
+
+So there is no addition to the wire here: use https, or leave the default refusal in place.
 
 ## 16. Stamps spent while a wallet recovers pending payments
 
@@ -1367,12 +1397,12 @@ one request unstamped (SPEC §5.1 step 4b): a full-quorum seal shows the home wa
 | Attempt | Cost to the attacker | Cost to the witness | Bound |
 |---|---|---|---|
 | no seal, short, padded, foreign, another transition | a request | structural checks, no signature | the daemon's rate limit |
-| right shape, forged signatures | a request | `votes − q + 1` verifications (1 for a seal of exactly a quorum; more only with genuine votes of faulty members in front) | per client: 4 refused, then one a minute; 32 checks/s in all (burst 256) |
+| right shape, forged signatures | a request | `votes − q + 1` verifications (1 for a seal of exactly a quorum; more only with genuine votes of faulty members in front) | per client: 4 refused, then one a minute; 32 checks/s in all (burst 256), the last 64 kept for clients with no refusal in the last hour |
 | genuine seal, bad authorisation | a quorum's stamps, once | the seal and ≤ 64 signatures | the same budgets; never the budget for binding |
 | the same refused request again, from anywhere | a request | one hash | remembered (the last 4096); no token taken |
 | replaying a real seal (anyone with the dossier and unlocks) | a dossier | one binding and one disk write | once per member; only the sealed transition; 4/s in all (burst 32) |
 | replaying it at a bound member | a request | structure and a lookup | never served |
-| exhausting the budget for checks | about 1920 addresses, continuously (before: 240) | at most 32 failed checks a second | delays stampless repairs only; a stamp still works |
+| exhausting the reserve | about 32 new addresses (never refused) a second, continuously (before: 8) | at most 32 failed checks a second | delays stampless repairs only; a stamp still works |
 
 **Two shared budgets.** Until this change one budget (4/s) served both forgeries and genuine seals, so 240 addresses of
 forgeries, each within its own limits, kept every honest stampless repair out. A forgery now costs one failed signature
@@ -1380,33 +1410,72 @@ check and is charged to a budget of its own; the 4/s are drawn on only by reques
 whose authorisation holds. The seal is checked before the authorisation, which the sender sizes (a lock of up to 64 keys).
 
 **Fairness.** Each client has a budget for verifications that end refused (`STAMPLESS_FAIL_RATE`, `STAMPLESS_FAIL_BURST`:
-4, then one a minute), taken before the shared one and given back when the request succeeds or when a shared one is empty,
-so an honest client is not charged for an attack on others. Failed evidence is remembered by digest.
+4, then one a minute), taken before the shared one and given back when the request succeeds or when the shared one has
+nothing for it, so an honest client is not charged for an attack on others. Failed evidence is remembered by digest.
 
-**Measured** (`tests/test_stampless_budget.py`'s flood on a fake clock; n = 4, q = 3; each address sends a forged seal as
-often as the per-client attempt limit allows; 300 s after 60 s of flood; "admitted": an honest repair sent at a random
-moment of each 2 s round passes the budgets; verifications are all Ed25519 verifications, per second):
+**Good standing and the reserve.** A client that has had a request refused after the work was done (one token, refilled
+once an hour: `STAMPLESS_STANDING_RATE`) is served from the budget for checks only while that leaves at least 64
+tokens in it (`STAMPLESS_CHECK_RESERVE`). A client with no refusal to its name may use those too. So addresses that
+keep sending, however many, can take all of the refill except what the others need. The daemon without a rate limit
+names no client and is unchanged. The verification rate is bounded as before (32/s, burst 256): the rule only takes
+away, from clients that have been refused.
 
-| Flood | Before: verifications/s | admitted | After: verifications/s | admitted |
-|---|---:|---:|---:|---:|
-| 8 addresses | 0.7 | 100% | 0.1 | 100% |
-| 60 addresses | 5 | 100% | 1 | 100% |
-| 240 addresses | 20 | 0% | 4 | 100% |
-| 1000 addresses | 20 | 0% | 22 | 61% (the first four refusals of each are still being served) |
-| 2400 addresses | 20 | 0% | 32 | 0.7% |
-| 1 new address/s | 20 | 100% | 4 | 100% |
-| 4 new addresses/s | 20 | 15% | 16 | 100% |
-| 10 new addresses/s | 20 | 5% | 32 | 49% |
+**Measured on a fake clock** (the budgets and verification code of one member; n = 4, q = 3; each steady address sends
+a forged seal every 2 s, each "new" address four in the second it appears, at random moments; an honest repair at a
+random moment of each 2 s; 300 s after 240 s of flood; "admitted": it passed the budgets; "with a refusal": the same
+for an honest client that had one refusal in the last hour):
 
-**Residual.** An attacker with about 1920 addresses (or IPv6 /64s), or about 8 new ones a second (each brings four checks),
-still delays stampless repairs. The budget for binding can still be used up, but only with genuine seals this member has
-not bound: one per binding, each costing stamps at a quorum of members (or a faulty quorum), or with one such seal whose
-binding this member refuses for a reason of its own state (no mirror acks, a time condition), 4 then one a minute per
-address. A larger constellation makes a failed check dearer when faulty members' genuine votes are put first (at most
-about 2n/3 verifications). Clients behind one NAT share a budget, spent only by refused requests: one of them flooding
-shuts the others out of stampless repair (a stamp still works). A daemon without a rate limit (loopback, or
+| Flood | Before: checks/s | admitted | with a refusal | After: checks/s | admitted | with a refusal |
+|---|---:|---:|---:|---:|---:|---:|
+| 8 addresses | 0.1 | 100% | 100% | 0.1 | 100% | 100% |
+| 60 addresses | 1 | 100% | 100% | 1 | 100% | 100% |
+| 240 addresses | 4 | 100% | 100% | 4 | 100% | 99% |
+| 1000 addresses | 17 | 100% | 100% | 16 | 100% | 2% |
+| 2400 addresses | 32 | 3% | 5% | 16 | 100% | 1% |
+| 1 new address/s | 4 | 100% | 100% | 4 | 100% | 100% |
+| 4 new addresses/s | 16 | 100% | 100% | 16 | 100% | 100% |
+| 8 new addresses/s | 32 | 100% | 100% | 24 | 100% | 74% |
+| 10 new addresses/s | 32 | 77% | 77% | 26 | 100% | 57% |
+| 14 new addresses/s | 32 | 60% | 61% | 30 | 100% | 42% |
+| 20 new addresses/s | 32 | 34% | 29% | 32 | 34% | 29% |
+| 40 new addresses/s | 32 | 20% | 17% | 32 | 20% | 17% |
+
+"Checks/s" counts the flood's signature verifications. The last two rows of "new" addresses are past the refill:
+this model hands the tokens out in order of arrival, and there the reserve is empty.
+
+**Measured on the daemons** (`bench/stampless_delay.py`: four stamped daemons of one implementation on loopback behind
+a trusted proxy, the flood and the honest client on the same machine, 4 cores shared with other work; how long until
+an honest repair that retries every 2 s is taken; 8 repairs each, patience 30 s; one run, so read it as an order of
+magnitude):
+
+Mean / worst wait in seconds; "(k of 8)" where the rest were still refused after 30 s.
+
+| Flood (requests offered a second) | Python before | Python after | Rust before | Rust after |
+|---|---|---|---|---|
+| 240 addresses, steady (60) | 0 / 0 | 0 / 0 | 0 / 0 | 0 / 0 |
+| 2400 addresses, steady (60) | 9 / 16 | 0 / 0 | 12 / 28 | 0 / 0 |
+| 9600 addresses, steady (200) | 9 / 20 | not measured | 21 / 30+ (5 of 8) | not measured |
+| 10 new addresses/s (40) | 6 / 18 | 0 / 0 | 4 / 10 | 0 / 0 |
+| 20 new addresses/s (80) | 7 / 20 | 0 / 0 | 12 / 30+ (6 of 8) | 0 / 0 |
+| 40 new addresses/s (160) | 11 / 28 | 13 / 30+ (7 of 8) | 24 / 30+ (4 of 8) | 13 / 30+ (6 of 8) |
+
+**The price, stated.** An honest client that had a refusal in the last hour (a mirror-ack hiccup at this member, or a
+neighbour behind the same NAT sending rubbish) is now treated like the flood: above, 1000 addresses keep it out, where
+before they did not (2400 kept everybody out either way). It can still repair with a stamp. In return, clients with no
+refusal are no longer affected by any number of addresses that keep sending, and it takes four times the rate of new
+addresses to delay them. When a flood begins, its addresses count as new until each has been refused once, which for A
+addresses takes about A/32 s at least.
+
+**Residual.** 32 new addresses (or IPv6 /64s) a second, continuously (115,200 an hour), or more than 65,536 addresses in
+rotation (the limiters forget the least recently seen, standing included), still delay stampless repairs. The budget
+for binding can still be used up, but only with genuine seals this member has not bound: one per binding, each costing
+stamps at a quorum of members (or a faulty quorum), or with one such seal whose binding this member refuses for a reason
+of its own state (no mirror acks, a time condition), 4 then one a minute per address. A larger constellation makes a
+failed check dearer when faulty members' genuine votes are put first (at most about 2n/3 verifications). Clients behind
+one NAT share a budget and a standing, spent only by refused requests. A daemon without a rate limit (loopback, or
 `--rate-limit 0`) names no client and has only the shared budgets and the memory: 32 forgeries a second use up the checks.
-A member cannot prefer repairs of transitions it "already knows about": it never saw this one, which is why it is asked.
+A member cannot prefer repairs of transitions it "already knows about": it never saw this one, which is why it is asked;
+and an authorisation proves nothing against a flood, since anyone can sign one for a lock of their own.
 
 The stamps were not bought automatically by the wallet instead: that spends a user's money unasked, and fails for exactly
 the payee who has none yet (no coin where the desk is paid, desk down).

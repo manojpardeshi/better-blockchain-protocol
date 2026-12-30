@@ -242,6 +242,17 @@ impl RateLimiter {
 
     /// [`RateLimiter::admit`] at clock reading `now` (seconds), as `RateLimiter.admit(key, now)`.
     pub fn admit_at(&self, key: &str, now: f64) -> u64 {
+        self.take(key, now, 0)
+    }
+
+    /// Take one token for `key` now, only if that leaves at least `keep` of them (for callers
+    /// that keep fewer), as `RateLimiter.admit(key, keep=keep)`.
+    pub fn admit_keeping(&self, key: &str, keep: u32) -> u64 {
+        self.take(key, self.start.elapsed().as_secs_f64(), keep)
+    }
+
+    fn take(&self, key: &str, now: f64, keep: u32) -> u64 {
+        let need = 1.0 + f64::from(keep);
         let mut b = self.inner.lock().expect("rate limiter lock");
         b.tick += 1;
         let tick = b.tick;
@@ -254,10 +265,10 @@ impl RateLimiter {
         };
         tokens = self.burst.min(tokens + (now - last).max(0.0) * self.rate);
         let mut wait = 0;
-        if tokens >= 1.0 {
+        if tokens >= need {
             tokens -= 1.0;
         } else {
-            wait = (((1.0 - tokens) / self.rate).ceil() as u64).max(1);
+            wait = (((need - tokens) / self.rate).ceil() as u64).max(1);
         }
         b.by_key.insert(
             key.to_string(),
