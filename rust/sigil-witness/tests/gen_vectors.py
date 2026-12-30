@@ -1173,6 +1173,14 @@ def limits_script():
     step("record", s_big)
     step("spend", r_fit)
     step("spend", dict(r_fit, unlock=dict(r_fit["unlock"], pad="0" * 64)))  # padding past the cap
+    step("status", s_fit, 0)                                # an entry at the limit is sent as evidence
+
+    # An authorisation whose signed parts are over the limit: refused by SPEND, and it arrives only by
+    # a handover, which keeps it (it might be sealed) but never sends it in STATUS (SPEC 5.3).
+    p5, s5 = mk("9a" * 16)
+    r5 = req({"inputs": [[s5, 0]], "body": "77" * 32, "note": "n" * W.MAX_AUTH_BYTES}, s5, p5)
+    step("spend", r5)
+    signed_over = {s5: [{"kind": "bind", "gen": 0, "auth": {k_: v for k_, v in r5.items() if k_ != "sigil"}}]}
 
     # A kill switch k sealed once kills every header {[s, g], [k, 0]}.
     pk_, k = mk("ab" * 16)
@@ -1240,11 +1248,14 @@ def limits_script():
     pa, pb = vote(accused, X, "66" * 32, 0, "7" * 64), vote(accused, X, "66" * 32, 0, "8" * 64)
     u["equivocations"] = [{"a": 5}, {"a": dict(pa, pad="p"), "b": pb, "pad": "p"}, {"a": pa, "b": pb}]
     a4 = {"home": X, "lock": lock, "salt": "min", "header": h4, "unlock": dict(u, pad="p"), "pad": "p"}
-    padded = [padded_copies(snaps, s), padded_copies(snaps, s2), {s4: [{"kind": "bind", "auth": a4, "pad": 1}]}]
+    padded = [padded_copies(snaps, s), padded_copies(snaps, s2), {s4: [{"kind": "bind", "auth": a4, "pad": 1}]}, signed_over]
     sc.run("m0", "adopt", 1700001000, X, 1, padded + snaps + snaps + junk)
     for x in (s2, k, s, s3, s4):
         sc.run("m0", "record", 1700001001, x)
     sc.run("m0", "status", 1700001001, s4, 0)
+    sc.run("m0", "record", 1700001001, s5)
+    st = sc.run("m0", "status", 1700001001, s5, 0)["ok"]
+    assert st["tid"] == model.transition_id(r5["header"]) and st["auths"] == []
     sc.run("m0", "spend", 1700001002, req({"inputs": [[s3, 0]], "body": "44" * 32}, s3, p3))
 
     # Gossip: charters over MAX_WITNESSES or MAX_CHARTER_BYTES are dropped.
@@ -1521,13 +1532,21 @@ def succession_script():
     step("c0", "status", sE, 0)
     # A padded handover is stored once per meaning and in bounded form, by STANDBY and ADOPT alike.
     sc.add_standby("c3", Standby(k1s[3], reg1, lambda: clock[0]), 1333, "v1", wait=True)
-    step("c3", "enter", X, 1, [padded_copies(snaps, sA)] + snaps)
+    # An authorisation whose signed parts are over the limit: a handover keeps it, STATUS never sends it (SPEC 5.3).
+    pO, sO = mk("o1")
+    rO = req(hdr([(sO, 0)], "o1", note="n" * MAX_AUTH_BYTES), sO, pO)
+    over = [{sO: [{"kind": "bind", "gen": 0, "auth": {k: v for k, v in rO.items() if k != "sigil"}}]}]
+    step("c3", "enter", X, 1, [padded_copies(snaps, sA)] + over + snaps)
     step("c3", "snapshot")
     step("c3", "status", sA, 0)
+    st = step("c3", "status", sO, 0)["ok"]
+    assert len(st["bindings"]) == 1 and st["auths"] == []
     sc.add("n1", Witness(new[1], reg1, lambda: clock[0]), 1321, "v1", adopt=True)
-    step("n1", "adopt", X, 1, [padded_copies(snaps, sA)] + snaps)
+    step("n1", "adopt", X, 1, [padded_copies(snaps, sA)] + over + snaps)
     step("n1", "record", sA)
     step("n1", "status", sA, 0)
+    st = step("n1", "status", sO, 0)["ok"]
+    assert st["tid"] is not None and st["auths"] == []
     return sc.done(registries={"v0": {X: chain0}, "v1": {X: chain1}}, cid=X)
 
 

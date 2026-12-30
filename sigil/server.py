@@ -46,15 +46,11 @@ from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CO
                         ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
 from .network import plan_checkpoint, settled_answers
 from .stamps import parse_hex
-from .witness import MAX_STATUS_AUTHS, Conflict, Rejected, Unsupported, Witness
+from .witness import FEATURES, MAX_STATUS_AUTHS, Conflict, Rejected, Unsupported, Witness
 
 MAX_BODY = 1 << 20
 MAX_ADMIN_BODY = 256 << 20  # ADOPT carries every predecessor's evidence; read only once authorised
 MAX_RESPONSE = 16 << 20   # largest gossip snapshot a client reads from one witness
-# Protocol features a daemon announces in /v0/info. "checkpoint": it understands charter
-# checkpoints (SPEC §5.7); a driver puts a checkpoint in a charter only if every member that
-# must adopt or stand by for it announces this, since an older version would ignore the set.
-FEATURES = ["checkpoint", "evidence"]
 # ``sell_stamp`` is an operator call too (docs/WIRE.md "Stamps are sold through a desk"): it is
 # the only one a scoped ``stamp_token`` authorises, so the stamp desk never holds a token that
 # can also freeze or adopt.
@@ -864,6 +860,7 @@ class RemoteWitness:
 
     admin_methods = ADMIN_METHODS
     max_response = MAX_RESPONSE  # the largest reply read (operator calls: MAX_ADMIN_BODY)
+    concurrent = True            # a wallet asks such members at once (every call is its own connection)
 
     def __init__(self, url: str, timeout: float = 5.0, *, admin_token: str | None = None,
                  cafile: str | None = None, admin_url: str | None = None):

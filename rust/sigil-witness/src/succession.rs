@@ -44,8 +44,8 @@ use crate::proofs::{
 use crate::store::{charter_entries, charter_entry, restore_charters, Entry, Loaded, Store};
 use crate::witness::checkpoint_for;
 use crate::witness::{
-    authorises, bind_key, bounded_auth, certs_of, classify_evidence, compact_evidence, covered,
-    release_request, stored_payload, vetoed, with_certificate, Clock, Error, Outcome,
+    authorises, bind_key, certs_of, classify_evidence, compact_evidence, covered, features,
+    release_request, reply_auth, stored_payload, vetoed, with_certificate, Clock, Error, Outcome,
     MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_PROOF_BYTES, MAX_SEAL_BYTES, MAX_STATUS_AUTHS,
     MAX_STATUS_SCAN,
 };
@@ -1087,12 +1087,12 @@ impl Standby {
                 .iter()
                 .zip(found)
                 .filter_map(|((wg, wt), a)| {
-                    a.map(|a| {
-                        obj([
+                    a.and_then(|a| {
+                        Some(obj([
                             ("gen", Json::Int(*wg)),
                             ("tid", Json::str(wt)),
-                            ("auth", bounded_auth(s, a, false)),
-                        ])
+                            ("auth", reply_auth(s, a)?),
+                        ]))
                     })
                 })
                 .take(MAX_STATUS_AUTHS)
@@ -1134,10 +1134,7 @@ impl Standby {
             ("dead", Json::Bool(self.dead_locked(&st))),
             ("frozen", Json::Bool(false)),
             ("stamps", Json::Null),
-            (
-                "features",
-                Json::Arr(vec![Json::str("checkpoint"), Json::str("evidence")]),
-            ),
+            ("features", features()),
         ])
     }
 }

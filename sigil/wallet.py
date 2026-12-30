@@ -7,8 +7,10 @@ and recovering parcels from failed multi-party transitions.
 
 import logging
 import secrets
+import threading
 import time
 from collections import OrderedDict, defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 from . import locks, model
 from .charter import charter_hash, faults, quorum, serves_evidence, taken_over
@@ -20,7 +22,7 @@ from .proofs import (RELEASE_STANDBY, RELEASE_WITNESS, STORED_STANDBY, STORED_WI
                      verify_seal, verify_vote)
 from .stamps import buy_stamp
 from .validate import Dossier, InvalidDossier, TrustPolicy, Verifier, check_transfer_values
-from .witness import CONTESTED, MAX_GEN, Conflict, Rejected, Unsupported, authorises
+from .witness import CONTESTED, MAX_AUTH_BYTES, MAX_GEN, Conflict, Rejected, Unsupported, _too_big, authorises
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +31,20 @@ class SealFailed(Exception):
     def __init__(self, sigil: str, votes: list, conflicts: list):
         super().__init__(f"could not seal {sigil[:12]}: {len(votes)} votes, {len(conflicts)} conflicting")
         self.sigil, self.votes, self.conflicts = sigil, votes, conflicts
+
+
+def _each(members: list, call):
+    """``call(m)`` for every member, results in the order of ``members``.
+
+    Members reached over the network (``concurrent``) are asked at once, so one that does not answer costs
+    one timeout in all and never delays what the others are sent: an authorisation's lifetime is already
+    running. Anything else (the in-process ``Network``) is asked one after the other, each result handled
+    before the next is asked.
+    """
+    if len(members) < 2 or not all(getattr(m, "concurrent", False) for m in members):
+        return map(call, members)
+    with ThreadPoolExecutor(len(members)) as pool:
+        return list(pool.map(call, members))
 
 
 def mirror_acks(network: Network, req: dict) -> list:
@@ -47,13 +63,15 @@ def mirror_acks(network: Network, req: dict) -> list:
         # The evidence of a late bind (SPEC §5.1 step 4a): a standby member that does not hold the
         # binding yet needs it too, once the authorisation has expired (SPEC §5.5).
         mreq["seal"] = req["seal"]
-    acks = []
-    for m in network.committee(req["home"]):
+    def ask(m):
         try:
-            a = m.mirror_bind(mreq)
+            return m, m.mirror_bind(mreq)
         except Rejected:  # includes Unreachable
-            continue
-        if verify_ack(a) and a.get("member") == m.pk:
+            return m, None
+
+    acks = []
+    for m, a in _each(network.committee(req["home"]), ask):
+        if a is not None and verify_ack(a) and a.get("member") == m.pk:
             acks.append(a)
     return acks
 
@@ -106,38 +124,41 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
                 have.add(v["witness"])
                 by_version[latest].append(v)
     newer = False    # an answer from another version than the held seal's: a rotation we had not heard of
-    for w in network.witnesses(req["home"]):
-        if w.pk in have or (ledger is not None and ledger.skip(w)):
-            continue
+    members = [w for w in network.witnesses(req["home"])
+               if not (w.pk in have or (ledger is not None and ledger.skip(w)))]
+    pool = threading.Lock()     # the stamp pool: members may be asked at once (``_each``)
+
+    def ask(w):
+        """``(member, stamp sent, its STATUS vote, its SPEND vote, the refusal)``."""
         if again and getattr(w, "stamps", None) is not None:
             try:
                 st = w.status(req["sigil"])
             except Rejected as e:
-                if ledger is not None:
-                    ledger.outcome(w, None, e)
-                continue
+                return w, None, None, None, e
             v = _stored_vote(st, w.pk, req, tid, gen, latest)
             if v is not None:
-                by_version[latest].append(v)
-                continue
+                return w, None, v, None, None
         r = dict(req)
-        stamp = stamp_for(w) if stamp_for else None
+        with pool:
+            stamp = stamp_for(w) if stamp_for else None
         if stamp is not None:
             r["stamp"] = stamp
         try:
-            v = w.spend(r)
-        except Conflict as e:
-            if ledger is not None:
-                ledger.outcome(w, stamp, e)
-            if e.vote is not None:
-                conflicts.append(e.vote)
-            continue
-        except Rejected as e:
-            if ledger is not None:
-                ledger.outcome(w, stamp, e)
+            return w, stamp, None, w.spend(r), None
+        except Rejected as e:  # includes Conflict and Unreachable
+            return w, stamp, None, None, e
+
+    for w, stamp, stored, v, error in _each(members, ask):
+        if stored is not None:
+            by_version[latest].append(stored)
             continue
         if ledger is not None:
-            ledger.outcome(w, stamp, None)
+            with pool:
+                ledger.outcome(w, stamp, error)
+        if error is not None:
+            if isinstance(error, Conflict) and error.vote is not None:
+                conflicts.append(error.vote)
+            continue
         if (verify_vote(v) and v["sigil"] == req["sigil"] and v["tid"] == tid
                 and v["gen"] == gen and v["constellation"] == req["home"]):
             newer = newer or v["version"] != latest
@@ -152,6 +173,8 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
     raise SealFailed(req["sigil"], [v for vs in by_version.values() for v in vs], conflicts)
 
 
+UNCERTIFIED = "uncertified"   # ``Wallet._certify``: release the pledge without a release certificate
+BARE = "bare"                 # ``Wallet._certify``: release it on a bare certificate, which never becomes final
 STAMP_LOW = 3          # a pool this small (or smaller) after a spend is reported as low
 BACKOFF_MAX = 8        # requests skipped at most, per member, after repeated failures in one recovery pass
 
@@ -371,6 +394,9 @@ class Wallet:
         # default for a charter without the flag: until every member of a home is upgraded, an honest
         # member may have none.
         self.evidence_required: set[str] = set()
+        # home -> warning: a pledge was released there with no release certificate, because too many
+        # members or standby members run a build without them (memory only; the CLI prints it).
+        self.release_warnings: dict[str, str] = {}
         # Reports a member made that its own evidence disproves (bounded, newest last, memory only).
         self.false_reports: list[dict] = []
         # Called after every authorisation, before any witness sees it: save the
@@ -584,16 +610,30 @@ class Wallet:
         return {"sigil": sigil, "header": pending["header"], "home": parcel["home"], "lock": parcel["lock"],
                 "salt": parcel["salt"], "unlock": unlock}
 
-    def _certify(self, h: dict, sigil: str, pledge: tuple, charter: dict, members: dict, standby: dict) -> bool:
+    def _warn_uncertified(self, home: str, bare: bool = False) -> None:
+        """Say, once per home, that a release went through the exposed path (SPEC §5.8, "Not covered")."""
+        if home in self.release_warnings:
+            return
+        if bare:
+            what, risk = "no final release certificate", "two seals of one coin are possible through them"
+        else:
+            what, risk = "no release certificate", "a faulty one could bring the released payment back into a later version"
+        msg = self.release_warnings[home] = (
+            f"released a payment at home {home[:12]} with {what}: more members or standby members than the home "
+            f"tolerates run a build without them, so {risk}. Upgrade them (cli check-home lists which)")
+        log.warning("%s", msg)
+
+    def _certify(self, h: dict, sigil: str, pledge: tuple, charter: dict, members: dict, standby: dict):
         """Leave a release certificate with the home before forgetting a pledge (SPEC §4 rule 3, §5.8), so that
         nobody can bring the transition back into a later version by handing its authorisation over.
 
         Needs a statement from every member of the home and of its successor committee, then every one of them to
         store the certificate and sign that it did, then every one of them to store the **final** certificate made
-        of those receipts (the one that lets later versions drop a replayed binding). A home of older daemons (at
-        least f + 1 of the members, or of the committee, do not know the call, which f faulty ones cannot fake)
-        keeps no certificate, or only a bare one: the release goes through with the exposure that leaves
-        (docs/VERIFICATION.md §1e).
+        of those receipts (the one that lets later versions drop a replayed binding). Returns False to keep the
+        pledge, True once the final certificate is stored everywhere, and ``UNCERTIFIED`` or ``BARE`` to release
+        with less. A home of older daemons (at least f + 1 of the members, or of the committee, do not know the
+        call, which f faulty ones cannot fake) keeps no certificate (``UNCERTIFIED``) or only a bare one
+        (``BARE``): the release goes through with the exposure that leaves (docs/VERIFICATION.md §1e).
         """
         gen, tid, expires = pledge
         home, version = h["parcel"]["home"], charter["version"]
@@ -634,7 +674,7 @@ class Wallet:
         sigs, old_members = ask(members, statement(RELEASE_WITNESS))
         standby_sigs, old_committee = ask(committee, statement(RELEASE_STANDBY))
         if old(members, old_members) or old(committee, old_committee):
-            return True
+            return UNCERTIFIED
         cert = {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
                 "sigs": sigs, "standby": standby_sigs}
         if release_cert_key(sigil, cert, home, self.network.registry) is None:
@@ -666,7 +706,7 @@ class Wallet:
         if standby_stored is None:
             return False
         if stored[1] or standby_stored[1]:
-            return old(members, stored[1]) or old(committee, standby_stored[1])
+            return BARE if old(members, stored[1]) or old(committee, standby_stored[1]) else False
         final = dict(cert, stored=True, sigs=stored[0], standby=standby_stored[0])
         if release_cert_key(sigil, final, home, self.network.registry) is None:
             return False
@@ -1168,10 +1208,14 @@ class Wallet:
                   release_kill: bool = False, expires: int | None = None) -> dict:
         """Sign for our own inputs. Refuses to ever sign two spends of one sigil.
 
-        Each authorisation expires ``pledge_ttl`` seconds from now (or at ``expires``, when
-        the caller fixed it: a bond claim carries auditor signatures that bind that exact
-        value): no witness will newly bind the sigil for it after that. Re-authorising
-        the same transition is allowed and extends the expiry.
+        Each authorisation expires ``pledge_ttl`` seconds from the moment of signing (or at
+        ``expires``, when the caller fixed it: a bond claim carries auditor signatures that bind
+        that exact value): no witness will newly bind the sigil for it after that.
+        Re-authorising the same transition is allowed and extends the expiry. The expiry is
+        fixed only after the members have been asked, so one that does not answer costs no part
+        of the authorisation's lifetime.
+
+        An authorisation a witness would refuse as too large (SPEC §5.1 step 2a) is never signed.
 
         We sign only what we have checked: the header commits to ``body``,
         every input we hold sits at its own position with its own sigil and
@@ -1187,9 +1231,7 @@ class Wallet:
                 or header.get("body") != model.body_hash(body)
                 or len(header["inputs"]) != len(body["inputs"])):
             raise ValueError("header does not commit to this body")
-        if expires is None:
-            expires = int(self.clock()) + self.pledge_ttl
-        elif type(expires) is not int or expires <= 0:
+        if expires is not None and (type(expires) is not int or expires <= 0):
             raise ValueError("expires must be a positive integer time")
         ours = []
         for r, (s, g) in zip(body["inputs"], header["inputs"]):
@@ -1198,6 +1240,7 @@ class Wallet:
                 continue
             if [s, g] != [h["sigil"], h["gen"]]:
                 raise ValueError("header names our input with the wrong sigil or generation")
+            self._check_size(header, h, (extra or {}).get(s, {}), expires)
             prior = self.pledged.get(s)
             if prior is not None and prior[1] != tid and self.unpledge_if_unbound(s):
                 prior = None  # the earlier pledge expired and provably bound nothing
@@ -1208,6 +1251,8 @@ class Wallet:
                 # member already holds a binding or vote at this generation.
                 raise ValueError("refusing to equivocate: sigil is already bound to another transition")
             ours.append((r, s, g, h))
+        if expires is None:     # fixed last: the checks above may have waited out a silent member
+            expires = int(self.clock()) + self.pledge_ttl
         unlocks = {}
         for r, s, g, h in ours:
             if s in self.kill_switches and not release_kill and (prior := self.pledged.get(s)) is None:
@@ -1234,6 +1279,20 @@ class Wallet:
             if self.on_pledge is not None:
                 self.on_pledge(self)
         return unlocks
+
+    def _check_size(self, header: dict, h: dict, extra: dict, expires: int | None) -> None:
+        """Refuse, before anything is signed or recorded, to authorise what no witness would take: the
+        authorisation of holding ``h`` in ``header``, as it will be sent, longer than MAX_AUTH_BYTES
+        (SPEC §5.1 step 2a). A pledge of it could be neither sealed nor released (UNHELD refuses it too)."""
+        parcel = h["parcel"]
+        unlock = locks.empty_unlock(int(self.clock()) + self.pledge_ttl if expires is None else expires)
+        for pk in keys_in(parcel["lock"]) & set(self.keys):
+            unlock["sigs"][pk] = "0" * 128       # as long as a signature
+        auth = {"home": parcel["home"], "lock": parcel["lock"], "salt": parcel["salt"],
+                "unlock": locks.merge_unlocks(unlock, extra), "header": header}
+        if _too_big(auth, MAX_AUTH_BYTES) is not False:
+            raise ValueError(f"authorisation too large: home, lock, salt, header and unlock may be at most "
+                             f"{MAX_AUTH_BYTES} bytes encoded")
 
     def _forget_release(self, sigil: str, gen: int, tid: str) -> None:
         rec = self.released.get(sigil)
@@ -1717,7 +1776,8 @@ class Wallet:
         # could hand the authorisation to a later version, which would adopt it and seal it.
         entries = [] if committee is None else list(self.network.committee(home))
         standby = {pk: [m for m in entries if m.pk == pk] for pk in committee_members}
-        if not self._certify(h, sigil, pledge, charter, members, standby):
+        certified = self._certify(h, sigil, pledge, charter, members, standby)
+        if not certified:
             return False
         # Every answer above came from the version we believe is current. If a member says its
         # version is retired (frozen for a successor, or a standby member fenced for one), a
@@ -1738,6 +1798,8 @@ class Wallet:
         if self.pledged.get(sigil) != pledge:
             return False
         del self.pledged[sigil]
+        if certified in (UNCERTIFIED, BARE):
+            self._warn_uncertified(home, bare=certified == BARE)
         # Remember what was released and under which charter: the members answered "no binding" and
         # none can newly bind it (expiry + skew), so a later report of it by a few members is not
         # evidence of an honest binding (``_bound_elsewhere``). It survives a rotation or succession: the
@@ -1812,8 +1874,9 @@ class Wallet:
         a = self.aborted.get(sigil)
         if a is None or a["gen"] >= gen:
             return
-        for w in self.network.witnesses(home):
-            st = self._status(w, sigil)
+        for w, st in _each(self.network.witnesses(home), lambda w: (w, _status(w, sigil))):
+            if st is not None:
+                self.note_votes(st.get("votes"), sigil=sigil)
             if st is None or st["tid"] is None or (st["gen"] >= gen and st["tid"] != CONTESTED):
                 continue
             self._share_charters(w, a["proof"])

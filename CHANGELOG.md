@@ -6,6 +6,16 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Security
+- **A member that does not answer no longer uses up an authorisation's lifetime** (reference wallet). The expiry was
+  fixed before the members were asked STATUS and they were asked to vote one after the other, so with a short
+  `pledge_ttl` a payment could expire before anyone voted. The expiry is now fixed after the checks, and members
+  reached over the network are sent SPEND and MIRROR at once.
+- **STATUS never sends an authorisation larger than a SPEND takes** (SPEC §5.3; Python and Rust). One with a header,
+  lock or salt over 32 KiB, which only a handover could bring in, made an honest member's reply too large to read.
+  Its binding is now reported without evidence. The wallet refuses to sign such an authorisation.
+- **Old daemons in a home can be seen** (WIRE.md "Features"): `/v0/info` lists the protections of the build,
+  `cli check-home CID` says which members and standby members lack which, and whether the home is exposed, and the
+  wallet warns when it releases a payment with no release certificate. Daemons of earlier builds show as lacking them (`release-receipts` marks the builds that can still end in two seals of one coin).
 - **The Python and Rust witnesses accept and refuse the same spellings** (WIRE.md "Canonical forms"; wire-visible).
   They differed, so one request could split a quorum of mixed daemons: the reference accepted blanks inside hex
   (signatures, keys, preimages), release proofs and votes whose generation or version was `1.0` or `false`,

@@ -43,9 +43,9 @@ from .model import ack_payload, release_payload, transition_id
 from .proofs import RELEASE_STANDBY, STORED_STANDBY, proves_dead, release_cert_key, verify_heartbeat
 from .store import WitnessStore, charter_entries, restore_charters
 from .witness import (MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_STATUS_AUTHS,
-                      MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises, bounded_auth,
-                      classify_evidence, compact_evidence, covered, release_request, seals_binding, vetoed,
-                      with_certificate)
+                      MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises, classify_evidence,
+                      compact_evidence, covered, release_request, seals_binding, reply_auths, vetoed,
+                      with_certificate, FEATURES)
 
 # Distinct transitions a member mirrors per (sigil, generation). An honest owner binds
 # one transition per generation, and re-pledges another only after the first expired
@@ -128,6 +128,7 @@ def _is_int(x) -> bool:
 class Standby:
     """One member of a successor committee, standing by for one charter version at a time."""
 
+    features = FEATURES
     def __init__(self, kp: KeyPair, registry: Registry, clock, *, store: StandbyStore | None = None):
         self.kp = kp
         self.pk = kp.pk
@@ -529,8 +530,9 @@ class Standby:
                 k = _bind_key(sigil, e)
                 if k in wanted and k not in found:
                     found[k] = e["auth"]
-            out["auths"] = [{"gen": g, "tid": t, "auth": bounded_auth(sigil, found[(g, t)])}
-                            for g, t in wanted if (g, t) in found][:MAX_STATUS_AUTHS]
+            fits = reply_auths(sigil, found)
+            out["auths"] = [{"gen": g, "tid": t, "auth": fits[(g, t)]}
+                            for g, t in wanted if (g, t) in fits][:MAX_STATUS_AUTHS]
         return out
 
     def snapshot(self) -> dict:
