@@ -7,8 +7,9 @@ step is written to the wallet (``Wallet.stamp_orders``) before the next request 
 reply is resumed by running the command again: the same ``purchase_id`` gets the same signatures and the
 desk never charges twice.
 
-Nothing the desk says is trusted beyond what it can prove. The stamp public key is the witness's (from its
-``/v0/info``), never the desk's; the quote is checked against the desk key the witness advertises and against
+Nothing the desk says is trusted beyond what it can prove. Which desk it is comes from the witness, and the
+witness must be a member of the charter of the constellation the stamps are bought for (``advert_problem``). The
+stamp public key is the witness's (from its ``/v0/info``), never the desk's; the quote is checked against the desk key the witness advertises and against
 the advertised price; a signature that does not make a valid stamp is an error.
 """
 
@@ -108,8 +109,10 @@ class Buyer:
     def __init__(self, wallet, save, *, max_price: int | None = None, change_home: str | None = None,
                  exact: bool = False, timeout: float = 10.0, allow_unsigned_desk: bool = False,
                  require_fresh_desk: bool = False, allow_stale_desk: bool = False,
-                 allow_insecure_starter: bool = False):
+                 allow_insecure_starter: bool = False, require_signed_desk: bool = False):
         self.w, self.save = wallet, save
+        self.require_signed_desk = require_signed_desk
+        self.warnings: list[str] = []
         self.allow_insecure_starter = allow_insecure_starter
         self.allow_unsigned_desk = allow_unsigned_desk
         self.require_fresh_desk, self.allow_stale_desk = require_fresh_desk, allow_stale_desk
@@ -129,29 +132,44 @@ class Buyer:
     def _error(self, witness, message: str, **extra) -> None:
         self.errors.append({"witness": witness.pk, "error": message, **extra})
 
-    def advert_problem(self, witness) -> str | None:
-        """Why this witness's desk advertisement may not be believed, or ``None`` (``sigil.advert``).
+    def advert_problem(self, witness, cid: str | None = None) -> str | None:
+        """Why this witness's desk advertisement may not be believed for ``cid``, or ``None`` (``sigil.advert``).
 
-        A signature, if there is one, must verify under the witness key and the key must be a member of the
-        constellation's current charter: a bad signature is never excused by the transport, so a forged or
-        replayed advertisement cannot be downgraded to "unsigned". An advertisement without a signature (a
-        witness from before ``desk_auth``) is taken only over https, on loopback, or with
-        ``allow_unsigned_desk``: elsewhere a path attacker could simply strip the signature."""
+        The authority for a desk is the charter of the constellation whose stamps are bought (``cid``; without it,
+        the one the witness names): the witness must say it is a member of it, with a key its current charter
+        names. Whatever answers at a member's
+        address may otherwise be a member of a constellation of its own, whose charter the wallet knows from
+        some dossier and whose advertisement is signed, with a desk that takes the money.
+
+        A signature, if there is one, must verify under the witness key: a bad signature is never excused by the
+        transport, so a forged or replayed advertisement cannot be downgraded to "unsigned". An advertisement
+        without a signature (a witness from before ``desk_auth``) is taken only over https, on loopback, or with
+        ``allow_unsigned_desk`` (elsewhere a path attacker could simply strip the signature), with a warning, and
+        not at all with ``require_signed_desk``."""
         problem = getattr(witness, "desk_problem", None)
         if problem is None:
             return None   # an in-process witness object: no network between us
         why = problem(int(self.w.clock()))
-        if why is None:
-            charter = self.w.network.registry.latest(witness.info_cid) if witness.info_cid is not None else None
-            if charter is None or witness.pk not in charter.get("witnesses", ()):
-                return "the witness is not a member of its constellation's charter; its desk advertisement is not vouched for"
-            return None
+        if why is not None and why != "unsigned":
+            return why
+        unsigned = None
         if why == "unsigned":
+            if self.require_signed_desk:
+                return "the desk advertisement is unsigned, and --require-signed-desk takes no such desk"
             if self.allow_unsigned_desk or witness.unsigned_ok:
-                return None
-            return ("the desk advertisement is unsigned and arrived over plain http from a non-loopback address, "
-                    "where anyone on the path could have written it; use https or --allow-unsigned-desk")
-        return why
+                unsigned = (f"the desk advertisement of witness {witness.pk[:12]} is not signed: nothing but the "
+                            "connection says that the desk is the witness's (--require-signed-desk refuses it)")
+            else:
+                return ("the desk advertisement is unsigned and arrived over plain http from a non-loopback address, "
+                        "where anyone on the path could have written it; use https or --allow-unsigned-desk")
+        want = cid if cid is not None else witness.info_cid
+        charter = self.w.network.registry.latest(want) if want is not None else None
+        if charter is None or witness.info_cid != want or witness.pk not in charter.get("witnesses", ()):
+            return ("the witness is not a member of the charter of the constellation asked for (it names another one, "
+                    "or the charter does not list its key); its desk advertisement is not vouched for")
+        if unsigned is not None:
+            self.warnings.append(unsigned)
+        return None
 
     def stale_problem(self, witness) -> str | None:
         """Challenge the witness with a nonce (``sigil.advert``): why its advertisement cannot be taken as
@@ -638,6 +656,9 @@ class Buyer:
                             "(anyone on the path could take it): use an https desk or --allow-insecure-starter",
                             paid=False)
                 continue
+            if cleartext_off_machine(t.client.url):
+                self.warnings.append(f"the starter request to {t.client.url} goes over plain http: anyone on the "
+                                     "path can take the stamps (--allow-insecure-starter)")
             quota = (t.info.get("starter") or {}).get("count", 0)
             size = min(count, quota)
             while count - served > 0 and size > 0:
@@ -726,6 +747,10 @@ class Buyer:
         return served
 
 
+def _warned(b: "Buyer") -> dict:
+    return {"desk_warnings": list(dict.fromkeys(b.warnings))} if b.warnings else {}
+
+
 def _open_desks(b: "Buyer", wallet, cid: str, timeout: float, *, challenge: bool = False) -> None:
     """Fill ``b.targets`` with every stamp-selling witness of ``cid`` whose desk advertisement is believed and
     whose desk describes itself consistently; the others go to ``b.errors`` / ``b.skipped``."""
@@ -745,7 +770,7 @@ def _open_desks(b: "Buyer", wallet, cid: str, timeout: float, *, challenge: bool
         if witness.desk is None:
             b.skipped.append({"witness": witness.pk, "reason": "no stamp desk advertised"})
             continue
-        problem = b.advert_problem(witness)
+        problem = b.advert_problem(witness, cid)
         if problem is not None:
             b._error(witness, problem, paid=False)
             continue
@@ -757,22 +782,24 @@ def _open_desks(b: "Buyer", wallet, cid: str, timeout: float, *, challenge: bool
 
 
 def refund_stamps(wallet, save, cid: str, *, purchase_id: str | None = None, timeout: float = 10.0,
-                  allow_unsigned_desk: bool = False, change_home: str | None = None) -> dict:
+                  allow_unsigned_desk: bool = False, change_home: str | None = None,
+                  require_signed_desk: bool = False) -> dict:
     """Ask the desks of ``cid`` to refund every paid order that was not delivered (or just ``purchase_id``).
 
     ``change_home`` names the constellation of the refund address (default: the wallet's home if the desk trusts
     it, else one the desk advertises as trusted that the wallet trusts too)."""
-    b = Buyer(wallet, save, timeout=timeout, allow_unsigned_desk=allow_unsigned_desk, change_home=change_home)
+    b = Buyer(wallet, save, timeout=timeout, allow_unsigned_desk=allow_unsigned_desk, change_home=change_home,
+              require_signed_desk=require_signed_desk)
     _open_desks(b, wallet, cid, timeout)
     refunds = b.refund(purchase_id)
-    return {"refunds": refunds, "orders": b.orders, "errors": b.errors, "skipped": b.skipped}
+    return {"refunds": refunds, "orders": b.orders, "errors": b.errors, "skipped": b.skipped, **_warned(b)}
 
 
 def buy_stamps(wallet, save, cid: str, count: int, *, max_price: int | None = None, starter: bool = False,
                exact: bool = False, change_home: str | None = None, resume_only: bool = False,
                timeout: float = 10.0, top_up: bool = False, allow_unsigned_desk: bool = False,
                require_fresh_desk: bool = False, allow_stale_desk: bool = False,
-               allow_insecure_starter: bool = False) -> dict:
+               allow_insecure_starter: bool = False, require_signed_desk: bool = False) -> dict:
     """Buy ``count`` stamps from each stamp-selling witness of ``cid`` through its desk.
 
     All desks are paid with ONE payment transition per asset (one output per desk and batch); ``top_up``
@@ -780,11 +807,12 @@ def buy_stamps(wallet, save, cid: str, count: int, *, max_price: int | None = No
     """
     b = Buyer(wallet, save, max_price=max_price, change_home=change_home, exact=exact, timeout=timeout,
               allow_unsigned_desk=allow_unsigned_desk, require_fresh_desk=require_fresh_desk,
-              allow_stale_desk=allow_stale_desk, allow_insecure_starter=allow_insecure_starter)
+              allow_stale_desk=allow_stale_desk, allow_insecure_starter=allow_insecure_starter,
+              require_signed_desk=require_signed_desk)
     # A resumed run pays quotes it left unpaid, so it confirms the advertisement too; paid orders only need delivery.
     unpaid = any(o.get("quote") is not None and o.get("payment_tid") is None and o.get("state") != "done"
                  for o in wallet.stamp_orders.values())
     _open_desks(b, wallet, cid, timeout, challenge=not resume_only or unpaid)
     got = b.starter(count) if starter else b.run(count, resume_only=resume_only, top_up=top_up)
     return {"stamps": {pk: len(v) for pk, v in wallet.stamps.items() if v}, "bought": got, "spent": b.spent,
-            "payments": b.payments, "orders": b.orders, "errors": b.errors, "skipped": b.skipped}
+            "payments": b.payments, "orders": b.orders, "errors": b.errors, "skipped": b.skipped, **_warned(b)}

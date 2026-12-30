@@ -344,6 +344,11 @@ fn eight_addresses_cannot_use_up_the_shared_budget() {
         let mut t = stamped_world(0.001, 40);
         t.w =
             t.w.with_stampless_failure_limit(RateLimiter::new(0.001, per_client).unwrap());
+        if per_client == 1_000_000 {
+            // the control has no per-client measure at all: no client ever loses its standing
+            t.w =
+                t.w.with_stampless_standing_limit(RateLimiter::new(0.001, per_client).unwrap());
+        }
         let (r, s, tid) = t.req(0, "a");
         let seal = t.seal(&[0, 1, 2], &s, 0, &tid);
         for n in 0..400u32 {
@@ -395,4 +400,44 @@ fn forgeries_and_bad_authorisations_take_nothing_from_the_budget_genuine_seals_u
         assert!(got.is_err());
     }
     assert!(t.w.spend(&with(&r, seal)).0.is_ok()); // the one token was still there
+}
+
+/// The twin of `test_one_refusal_moves_a_client_to_the_repeat_budget_for_an_hour`: after one refusal a
+/// client also needs the smaller budget, which here holds one token that is already taken.
+#[test]
+fn a_client_with_a_refusal_is_served_only_above_the_reserve() {
+    let mut t = stamped_world(0.001, 100);
+    // one check more than the reserve (`STAMPLESS_CHECK_RESERVE`): the forgery takes it
+    t.w =
+        t.w.with_stampless_check_limit(RateLimiter::new(0.001, 65).unwrap())
+            .with_stampless_standing_limit(RateLimiter::new(0.001, 1).unwrap())
+            .with_stampless_failure_limit(RateLimiter::new(0.001, 2).unwrap());
+    let (r, s, tid) = t.req(0, "a");
+    let seal = t.seal(&[0, 1, 2], &s, 0, &tid);
+    let bad = with(&r, forge(&seal, 1));
+    assert!(unstamped(&t.w.spend_for(&bad, Some("me")).0)); // its standing is gone
+    let good = with(&r, seal);
+    for _ in 0..5 {
+        // no work, so no failure is charged either: the same answer each time
+        assert!(unstamped(&t.w.spend_for(&good, Some("me")).0));
+    }
+    assert!(t.w.record(&s).is_none());
+    assert!(t.w.spend_for(&good, Some("honest")).0.is_ok()); // good standing: into the reserve
+}
+
+#[test]
+fn a_success_keeps_a_clients_good_standing() {
+    let mut t = stamped_world(0.001, 100);
+    t.w =
+        t.w.with_stampless_check_limit(RateLimiter::new(0.001, 8).unwrap()) // all reserve
+            .with_stampless_standing_limit(RateLimiter::new(0.001, 1).unwrap());
+    for salt in ["one", "two", "three"] {
+        // in turn after the first success: none of them could be served with a refusal to the name
+        let (r, s, tid) = spend_request(&t.owner, &t.cid, salt, 0, EXPIRES, "a");
+        let seal = t.seal(&[0, 1, 2], &s, 0, &tid);
+        assert!(
+            t.w.spend_for(&with(&r, seal), Some("me")).0.is_ok(),
+            "{salt}"
+        );
+    }
 }

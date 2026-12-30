@@ -13,7 +13,8 @@ import sigil.proofs as proofs
 from sigil.ratelimit import RateLimiter
 from sigil.server import STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE
 from sigil.witness import (STAMPLESS_BURST, STAMPLESS_CHECK_BURST, STAMPLESS_CHECK_RATE, STAMPLESS_FAIL_BURST,
-                           STAMPLESS_FAIL_RATE, STAMPLESS_RATE, Rejected)
+                           STAMPLESS_CHECK_RESERVE, STAMPLESS_FAIL_RATE, STAMPLESS_RATE,
+                           STAMPLESS_STANDING_BURST, STAMPLESS_STANDING_RATE, Rejected)
 from tests.test_stamp_repair import World
 
 
@@ -28,6 +29,8 @@ class Flood:
         self.m.stampless = RateLimiter(STAMPLESS_RATE, STAMPLESS_BURST, clock=clock)
         self.m.stampless_failures = (RateLimiter(STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST, clock=clock)
                                      if per_client_failures else RateLimiter(1e9, 10**9, clock=clock))
+        self.m.stampless_standing = (RateLimiter(STAMPLESS_STANDING_RATE, STAMPLESS_STANDING_BURST, clock=clock)
+                                     if per_client_failures else RateLimiter(1e9, 10**9, clock=clock))  # as before
         self.attempts = RateLimiter(STAMPLESS_CLIENT_RATE, STAMPLESS_CLIENT_BURST, clock=clock)  # the daemon's
         self.attackers, self.n, self.verified = attackers, 0, 0
         self.real = proofs.verify_vote
@@ -85,19 +88,55 @@ class SharedBudget(unittest.TestCase):
         # with it: each address gets STAMPLESS_FAIL_RATE (one a minute)
         self.assertLessEqual(steady_after, 8 * (int(600 * STAMPLESS_FAIL_RATE) + 1))
 
-    def test_what_it_now_takes_to_use_the_budget_up(self):
-        """The bound is per address: saturating 32 checks a second needs 32 / STAMPLESS_FAIL_RATE = 1920."""
-        for attackers, saturates in ((240, False), (2400, True)):
+    def test_addresses_that_keep_sending_no_longer_use_the_budget_up(self):
+        """Every address is refused once and is then served only while more than ``STAMPLESS_CHECK_RESERVE`` checks
+        are left: however many take turns, the honest client with no refusal to its name finds the reserve. Before,
+        2400 addresses (32 / STAMPLESS_FAIL_RATE = 1920) used up all 32 checks a second."""
+        for attackers, fills in ((240, False), (2400, True)):
             with self.subTest(attackers=attackers):
                 f = Flood(attackers)
-                f.run(90)
+                f.run(240)                         # every address has had its first refusal by now
                 steady = f.run(60)                 # one verification per forged seal
                 self.assertLessEqual(steady, STAMPLESS_CHECK_RATE * 60 + STAMPLESS_CHECK_BURST)
-                self.assertEqual(steady >= 0.95 * STAMPLESS_CHECK_RATE * 60, saturates, steady)
+                self.assertEqual(steady >= 0.95 * STAMPLESS_CHECK_RATE * 60, fills, steady)
                 f.now += 2.0
                 for a in range(attackers):         # the honest repair right after a full round of them
                     f.send(f"10.0.0.{a}", f.forged())
-                self.assertEqual(isinstance(f.send("198.51.100.1", f.w.evidence()), dict), not saturates)
+                self.assertIsInstance(f.send("198.51.100.1", f.w.evidence()), dict)
+
+    def test_what_it_now_takes_is_new_addresses(self):
+        """An address never refused before is indistinguishable from an honest one and may take from the reserve:
+        n new ones a second take n first checks from it, so it takes n = 32, the whole refill (before: 8)."""
+        for per_second, admitted in ((10, True), (28, True), (40, False)):
+            with self.subTest(per_second=per_second):
+                f = Flood(1)
+                got, n = [], 0
+                for round_ in range(60):
+                    f.now += 1.0
+                    for _ in range(per_second):
+                        n += 1
+                        for _ in range(STAMPLESS_FAIL_BURST):    # what one new address gets verified
+                            f.send(f"new-{n}", f.forged())
+                    if round_ >= 40:                             # after the burst is gone, behind all of this second's
+                        got.append(isinstance(f.send(f"honest-{round_}", f.w.evidence()), dict))
+                        f.m.records.pop(f.w.sigil, None)         # unbound again: the next sample repairs afresh
+                self.assertEqual(sum(got), len(got) if admitted else 0)
+
+    def test_one_refusal_keeps_a_client_out_of_the_reserve_for_an_hour(self):
+        f = Flood(1, check_limit=(0.001, STAMPLESS_CHECK_RESERVE + 1))
+        self.assertEqual(f.send("c", f.forged()), "missing or spent stamp")      # its standing is gone
+        checks = f.m.stampless_checks.admit
+        with mock.patch.object(f.m.stampless_checks, "admit", side_effect=checks) as asked:
+            self.assertEqual(f.send("c", f.w.evidence()), "missing or spent stamp")
+            self.assertEqual(asked.call_args.kwargs, {"keep": STAMPLESS_CHECK_RESERVE})
+        self.assertEqual([f.m.stampless_failures.admit("c") for _ in range(STAMPLESS_FAIL_BURST - 1)],
+                         [0] * (STAMPLESS_FAIL_BURST - 1))                       # ... and no failure charged for it
+        self.assertEqual(f.send("honest", f.w.evidence())["tid"], f.w.tid)       # good standing: into the reserve
+        f.m.records.pop(f.w.sigil)
+        self.assertEqual(f.send("honest", f.w.evidence())["tid"], f.w.tid)       # and success kept its standing
+        f.m.records.pop(f.w.sigil)
+        f.now += 3600.0                                                          # 3.6 checks refilled meanwhile
+        self.assertEqual(f.send("c", f.w.evidence())["tid"], f.w.tid)            # an hour later: forgiven
 
     def test_a_repeated_bad_seal_costs_one_verification(self):
         f = Flood(1)
@@ -125,13 +164,14 @@ class SharedBudget(unittest.TestCase):
 
     def test_a_client_is_not_charged_for_work_the_witness_did_not_do_or_that_succeeded(self):
         f = Flood(1)
-        for name in ("stampless_checks", "stampless"):   # either shared budget, empty
+        for name in ("stampless_checks", "stampless"):   # either shared budget, empty (and no standing lost)
             with self.subTest(empty=name):
                 setattr(f.m, name, RateLimiter(0.001, 1, clock=lambda: f.now))
                 getattr(f.m, name).admit("")
                 for _ in range(STAMPLESS_FAIL_BURST + 1):
                     self.assertEqual(f.send(f"honest-{name}", f.w.evidence()), "missing or spent stamp")
                 self.assertEqual(f.m.stampless_failures.admit(f"honest-{name}"), 0)
+                self.assertEqual(f.m.stampless_standing.admit(f"honest-{name}"), 0)
                 setattr(f.m, name, RateLimiter(100, 100, clock=lambda: f.now))
         f.attempts = RateLimiter(1000, 1000, clock=lambda: f.now)
         for _ in range(STAMPLESS_FAIL_BURST - 1):

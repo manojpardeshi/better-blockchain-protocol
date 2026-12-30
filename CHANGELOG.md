@@ -46,11 +46,19 @@ All notable changes to this project are documented in this file. The format is b
   Rust, no wire change). Evidence that failed verification is remembered and not verified again, and a client's refused
   verifications are limited to 4, then one a minute. Forged seals and authorisations are checked under a budget of their
   own (32 per second, the first bad signatures ending the check); the 4 per second for binding are drawn on only by a
-  request a quorum really signed. Using the checks up needs about 1920 addresses (8 before the per-client limit, 240
-  with it alone). A genuine seal with a bad authorisation is still "malformed request or lock not satisfied".
+  request a quorum really signed. A client that has been refused within the hour is served only while 64 checks
+  are left in that budget, so no number of addresses that keep sending can use it up; delaying a client that was not
+  refused takes about 32 new addresses a second (before: 8 addresses; with the per-client limit alone 240). The price:
+  a client that was refused competes with the flood (PAID_STAMPS 17). A genuine seal with a bad authorisation is still "malformed request or lock not satisfied".
 - **The free starter stamps are not asked for over plain http off loopback** (PAID_STAMPS 15.7). Whoever is on that path
   can swap the blinded values and keep the stamps, and no desk can tell. Behaviour change: `buy-stamps --starter` to an
   `http://` desk on another host now needs `--allow-insecure-starter`. No wire change.
+- **A desk is paid only for the constellation asked for** (PAID_STAMPS 15.1; buyer only, no wire change). The rule that
+  a desk's witness be in the charter used the constellation the witness named: a path attacker over plain http whose
+  own constellation's charter the wallet had seen in a dossier could answer with a genuine, signed advertisement of
+  theirs and be paid.
+- **Unsigned desks are reported, and can be refused** (`buy-stamps` / `refund-stamps --require-signed-desk`, off by
+  default; `desk_warnings` in the result and `warning:` on stderr).
 - **A desk can stop refunding payments that commit to no refund key** (`deskd run --require-refund-key`, off by
   default; PAID_STAMPS 15.6). Buyers from before the refund key then get stamps for such a payment but no refund.
 
