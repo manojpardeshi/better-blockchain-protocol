@@ -77,6 +77,19 @@ STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST = 1.0 / 60, 4
 STAMPLESS_REFUSED_KEPT = 4096   # seals (with their authorisation) that failed verification, not verified again
 
 
+# What a build does, as a witness or standby member of it announces in /v0/info (WIRE.md "Features").
+# "checkpoint": it understands charter checkpoints (SPEC §5.7); a driver puts a checkpoint in a charter only if
+# every member that must adopt or stand by for it announces this, since an older version would ignore the set.
+# "evidence": STATUS carries the owner authorisations (§5.3). The rest are protections an operator can look for
+# (``sigil.protections``): "release-certificates" (UNHELD, EXPIRE and their effect on a handover, §5.8),
+# "committee-certificates" (a certificate counts only with every standby member's signature), "mirror-expiry"
+# (MIRROR stores no expired authorisation without a seal, §5.5), "bounded-evidence" (handed-over evidence is
+# stored and returned in bounded form, so padding cannot silence the member, §5.3, §5.4) and "canonical-forms"
+# (one accepted spelling of every value, WIRE.md). The Rust witness announces the same list.
+FEATURES = ["checkpoint", "evidence", "release-certificates", "committee-certificates", "mirror-expiry",
+            "bounded-evidence", "canonical-forms"]
+
+
 def _encoding(x):
     """``enc(x)``, or a key unique to ``x`` if it has none (in-process callers only)."""
     try:
@@ -350,6 +363,17 @@ def compact_evidence(sigil: str, entries: list, dead: set) -> list:
     return [e for _rank, e in out.values()]
 
 
+def reply_auths(sigil: str, found: dict) -> dict:
+    """The authorisations of ``found`` that a STATUS reply may carry, each in bounded form: only those of
+    at most MAX_AUTH_BYTES, which is all a SPEND or MIRROR takes, so a reply of MAX_STATUS_AUTHS of them
+    stays under what a client reads (SPEC §5.3 "Reply size"). A larger one has signed parts that are too
+    large: it came from a handover, which has no size limit, or from a store an earlier build wrote. It is
+    left out (the binding is still reported, as one without evidence), since sending it would make the
+    whole reply too large to read and the member count as silent."""
+    bounded = {k: bounded_auth(sigil, a) for k, a in found.items()}
+    return {k: a for k, a in bounded.items() if _too_big(a, MAX_AUTH_BYTES) is False}
+
+
 def status_auths(sigil: str, rec: "Record", gen: int) -> list:
     """The evidence a STATUS for generation ``gen`` returns (SPEC §5.3): for the transitions the
     record reports at ``gen`` (its binding if it is at ``gen``, every candidate if it is contested,
@@ -396,10 +420,10 @@ def status_auths(sigil: str, rec: "Record", gen: int) -> list:
         k = _bind_key(sigil, e)
         if k in reported and k not in found:
             found[k] = e["auth"]
-    have = [k for k in reported if k in found]
+    fits = reply_auths(sigil, found)
+    have = [k for k in reported if k in fits]
     chosen = sorted(have, key=lambda k: k not in voted)[:MAX_STATUS_AUTHS]     # stable: our votes first
-    # A record stored by an earlier build may hold an entry of any size: never send it as it is.
-    return [{"gen": g, "tid": t, "auth": bounded_auth(sigil, found[(g, t)])} for g, t in have if (g, t) in chosen]
+    return [{"gen": g, "tid": t, "auth": fits[(g, t)]} for g, t in have if (g, t) in chosen]
 
 
 class Evidence:
@@ -505,6 +529,7 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
 
 
 class Witness:
+    features = FEATURES
     def __init__(self, kp: KeyPair, registry: Registry, clock, *, stamp_mint: StampMint | None = None,
                  store: WitnessStore | None = None):
         self.kp = kp
