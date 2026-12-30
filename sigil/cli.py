@@ -379,6 +379,12 @@ def _unsigned_desk(args) -> bool:
     return args.allow_unsigned_desk
 
 
+def _desk_warnings(out: dict) -> dict:
+    for message in out.get("desk_warnings", ()):
+        print(f"warning: {message}", file=sys.stderr)
+    return out
+
+
 def cmd_buy_stamps(args):
     """Pay every stamp-selling witness's desk with one payment (``sigil/stampdesk_client.py`` has the logic)."""
     from .stampdesk_client import buy_stamps
@@ -386,11 +392,12 @@ def cmd_buy_stamps(args):
         raise CliError("count must be positive")
     w = _load(args)
     save = lambda: wallet_store.save(w, args.wallet)  # noqa: E731
-    return buy_stamps(w, save, args.cid, args.count, max_price=args.max_price, starter=args.starter,
+    return _desk_warnings(buy_stamps(w, save, args.cid, args.count, max_price=args.max_price, starter=args.starter,
                       exact=args.exact, change_home=args.change_home, resume_only=args.resume,
                       top_up=args.top_up, allow_unsigned_desk=_unsigned_desk(args),
                       require_fresh_desk=args.require_fresh_desk, allow_stale_desk=args.allow_stale_desk,
-                      allow_insecure_starter=args.allow_insecure_starter)
+                      allow_insecure_starter=args.allow_insecure_starter,
+                      require_signed_desk=args.require_signed_desk))
 
 
 def cmd_refund_stamps(args):
@@ -398,8 +405,8 @@ def cmd_refund_stamps(args):
     from .stampdesk_client import refund_stamps
     w = _load(args)
     save = lambda: wallet_store.save(w, args.wallet)  # noqa: E731
-    return refund_stamps(w, save, args.cid, purchase_id=args.purchase_id, allow_unsigned_desk=_unsigned_desk(args),
-                         change_home=args.change_home)
+    return _desk_warnings(refund_stamps(w, save, args.cid, purchase_id=args.purchase_id, allow_unsigned_desk=_unsigned_desk(args),
+                         change_home=args.change_home, require_signed_desk=args.require_signed_desk))
 def cmd_export_desk_evidence(args):
     """Write the evidence that desks were paid for orders still undelivered (``sigil/desk_evidence.py``)."""
     from .desk_evidence import export
@@ -1006,6 +1013,9 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--allow-unsigned-desk", action="store_true",
                    help="accept a desk advertisement the witness did not sign even over plain http from a non-loopback "
                         "address (a witness from before signed adverts; anyone on the path can then swap the desk)")
+    s.add_argument("--require-signed-desk", action="store_true",
+                   help="ask nothing of a desk whose advertisement its witness did not sign, even over https or on "
+                        "loopback (without this, such a desk is used there, with a warning)")
     g = s.add_mutually_exclusive_group()
     g.add_argument("--require-fresh-desk", action="store_true",
                    help="pay only on an advertisement the witness signs for a fresh nonce of ours (refuses a witness "
@@ -1022,6 +1032,7 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--change-home", help="constellation of the refund address (must be trusted by the desk and this wallet; "
                    "default: the wallet's home if the desk trusts it, else one the desk trusts)")
     s.add_argument("--allow-unsigned-desk", action="store_true", help="as for buy-stamps")
+    s.add_argument("--require-signed-desk", action="store_true", help="as for buy-stamps")
     s = sub.add_parser("export-desk-evidence", help="write proof that desks were paid for stamp orders not delivered")
     s.set_defaults(fn=cmd_export_desk_evidence)
     s.add_argument("--out", required=True)

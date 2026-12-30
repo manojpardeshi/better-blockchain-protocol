@@ -120,6 +120,10 @@ MUTANTS = {
     "advert3_expiry_ignored": ("ADVERT-3", _module_function("sigil.advert", "check_advert",
                                                             "if now >= expires:", "if False:"),
                                A + "Replay.test_a_captured_advert_is_refused_once_it_has_expired"),
+    "advert4_desk_of_the_constellation_the_witness_names": ("ADVERT-1", _m(
+        "sigil.stampdesk_client.Buyer", "advert_problem",
+        "want = cid if cid is not None else witness.info_cid", "want = witness.info_cid"),
+        "tests.test_desk_constellation.OtherConstellation.test_a_signed_desk_of_another_constellation_is_not_paid"),
     "refund1_delivered_refundable": ("REFUND-1", _m("sigil.desk.Desk", "refund", 'if row["state"] == "delivered":',
                                                     "if False:"),
                                      RF + "Refunds.test_a_delivered_purchase_is_not_refunded_and_still_re_delivers"),
