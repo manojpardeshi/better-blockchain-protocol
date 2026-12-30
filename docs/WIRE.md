@@ -26,7 +26,8 @@ A wallet trusts by default only its home and the constellations its directory na
 | POST | `/v0/release` | `{sigil, proof}` (SPEC §5.2) | new generation (int) |
 | POST | `/v0/status` | `{sigil, gen?}` (SPEC §5.3; `gen` an integer in [0, 2⁶²), `null` counts as absent, anything else is `bad_request`) | `{gen, tid, votes}`, and with `gen` also `auths: [{gen, tid, auth}]` (below); `rejected` ("witness not active") from a witness that has not joined a charter version (awaiting ADOPT), whose "unbound" would otherwise read as a member's answer |
 | POST | `/v0/unheld` | `{request}`: a SPEND request plus `version`, whose authorisation has expired (SPEC §5.8) | `{witness, sig}`: the signature over `{constellation, version, sigil, gen, tid, expires}` under the domain `"unheld"` (a standby member signs `"unmirrored"`); `rejected` if the member holds the binding, is frozen or not of that version, or the authorisation has not expired |
-| POST | `/v0/expire` | `{sigil, certificate}`: a release certificate `{kind: "expired", version, gen, tid, expires, sigs, standby}` (SPEC §5.8), at most 64 KiB | `true` once it is in the log; `rejected` for a certificate that does not verify, is of another version, or past 64 per sigil |
+| POST | `/v0/expire` | `{sigil, certificate}`: a release certificate `{kind: "expired", version, gen, tid, expires, sigs, standby}`, or its final form with `"stored": true` (SPEC §5.8), at most 64 KiB | `true` once it is in the log; `rejected` for a certificate that does not verify, is of another version, or past 64 per sigil |
+| POST | `/v0/receipt` | `{sigil, certificate}`: a **bare** release certificate, stored as by `expire` (SPEC §5.8) | `{witness, sig}`: the signature over `{constellation, version, sigil, gen, tid, expires}` under the domain `"stored"` (a standby member signs `"stored_mirror"`); `rejected` as `expire`, and for a final certificate |
 | POST | `/v0/sell_stamp` (admin) | `{blinded: hex}` | blind signature (hex); an operator call, authorised by the admin token or by the scoped stamp token ("Stamps are sold through a desk") |
 | POST | `/v0/heartbeat` | `{challenge}`: a string of 1 to 128 characters (SPEC §5.5) | `{constellation, version, witness, challenge, sig}`; only an active, unfrozen witness answers |
 | POST | `/v0/settle` | `{settlement}`: a settlement certificate `{header, inputs: [{parcel: {home, lock, salt}, seal}]}` (SPEC §3.12, §5.7), at most 512 KiB encoded, every seal from its home's current version | `{settled: [sigil, …]}`: the inputs living here that the witness held bound to exactly the certificate's binding, now settled (rate limited like every public call) |
@@ -117,6 +118,7 @@ Header names are matched without regard to case, and blanks and tabs around a va
 | `checkpoint` | understands charter checkpoints (SPEC §5.7) | ignores the set of a charter that has one |
 | `evidence` | returns STATUS `auths` (SPEC §5.3) | its reports have no evidence |
 | `release-certificates` | UNHELD, EXPIRE, and drops what a certificate voids at a handover (SPEC §5.8) | a released payment can be brought back into a later version |
+| `release-receipts` | RECEIPT, the veto, and drops a binding only on a final certificate (SPEC §5.8) | two seals of one coin through a certificate only some members stored |
 | `committee-certificates` | takes a certificate only with every standby member's signature (SPEC §5.8) | a certificate short of one can void a binding it alone holds |
 | `mirror-expiry` | MIRROR stores no expired authorisation without a seal (SPEC §5.5); matters for standby members | a successor can seal a payment reported as failed |
 | `bounded-evidence` | stores and returns handed-over evidence in bounded form, never an authorisation over 32 KiB (SPEC §5.3, §5.4) | a padded handover makes its STATUS too large to read |
@@ -124,7 +126,7 @@ Header names are matched without regard to case, and blanks and tabs around a va
 
 A reader ignores strings it does not know. A daemon without the key, or with a non-list, has none of them. A build of an earlier commit that had a protection but did not announce it reads as lacking it. The list is the daemon's own claim: a faulty one can say anything.
 
-`cli --wallet DIR --directory FILE check-home CID` learns the newest charter, asks every member and standby member of its current version, and prints for each what it lacks, and for each protection how many lack it. A protection is `exposed` when more than *f* members, or *f*ₖ standby members, lack it, and the home is `exposed` when any is; with 1 to *f* members lacking `release-certificates` it `blocks_release` instead (the wallet keeps the pledge, SPEC §5.8). One that does not answer counts as lacking everything. The reference wallet logs a warning, and the CLI prints `release_warnings`, when it releases a payment with no certificate. It says nothing about old wallets, which release with none whatever the home runs.
+`cli --wallet DIR --directory FILE check-home CID` learns the newest charter, asks every member and standby member of its current version, and prints for each what it lacks, and for each protection how many lack it. A protection is `exposed` when more than *f* members, or *f*ₖ standby members, lack it, and the home is `exposed` when any is; with 1 to *f* members lacking `release-certificates` or `release-receipts` it `blocks_release` instead (the wallet keeps the pledge, SPEC §5.8). One that does not answer counts as lacking everything. The reference wallet logs a warning, and the CLI prints `release_warnings`, when it releases a payment with no certificate, or with only a bare one. It says nothing about old wallets, which release with none whatever the home runs.
 
 ### Size limits on what an owner signs
 
@@ -181,18 +183,21 @@ A standby member of a successor committee (SPEC §5.5) is served like a witness 
 
 `RemoteNetwork(directory, committees={cid: [standby URL, …]})` sends acks with every payment. `RemoteNetwork.succeed(cid, new_urls, admin_token, committee_urls=…, dead_man=…)` drives a dead-man takeover in two phases: it first reads `dead` from each standby member's `/v0/info` and sends SUCCEED only if a quorum reports the version dead (a member that signs fences at once, so a minority must never be asked alone; a successor body some member signed must be completed, never abandoned); then each standby member signs the next charter only if the dead-man condition holds for it; with a quorum, the new chain is gossiped, the new members adopt the signers' mirror logs, and the new committee (if any) enters standby with the same handover. `RemoteNetwork.rotate` of a version with a committee also asks the committee to co-sign, passing the members' signatures as the request. A charter's `successor` clause is set at genesis with `witnessd genesis --committee K … --dead-man S` (both daemons).
 
-**Release certificates: mixed builds** (SPEC §5.8). The two calls are new, and a log entry of kind `expired` is new; nothing else changes. A daemon from before them answers `bad_request` "unknown method 'unheld'", drops `expired` entries it is handed, and takes the authorisation they would void.
+**Release certificates: mixed builds** (SPEC §5.8). The calls `unheld`, `expire` and `receipt` and the log entry `expired` are new. A daemon from before certificates answers `bad_request` "unknown method 'unheld'", drops `expired` entries it is handed, and takes the authorisation they would void. A daemon of the **first certificate builds** (up to commit aa632b5) has `unheld` and `expire` but no `receipt`: it refuses a final certificate, does not veto, and **drops bindings on a bare certificate**, however few stored it.
 
-| wallet | members and standby members | a released payment replayed by a faulty member |
-|---|---|---|
-| new | all new | refused |
-| new | daemons of the first certificate build (they accept a certificate signed by only a quorum of the committee) | refused. A holder that skips the STATUS check can, against those daemons, void a binding only a standby member holds: **upgrade them** |
-| first certificate build | all new | refused; where a standby member gave no statement the pledge is kept (its certificate with only a quorum is rejected) |
-| new | 1 to *f* old members (or 1 to *f*ₖ old standby members) | nothing is released: the holder keeps the pledge until they are upgraded (an old member cannot be told from a faulty one that stays silent, and a certificate needs every member) |
-| new | at least *f*+1 old members, or *f*ₖ+1 old standby members | released as before, with no certificate: **exposed** (the wallet warns; `check-home` shows it beforehand) |
-| old | any | released as before, with no certificate: **exposed** |
+| wallet | members and standby members | a released payment replayed by a faulty member | two seals of one coin through a partly stored certificate (hostile owner) |
+|---|---|---|---|
+| new | all new | refused; dropped from later versions | no (SPEC §5.8: argued and model-checked) |
+| new | 1 to *f* (or *f*ₖ) without `receipt`, or without `unheld` | nothing is released: the holder keeps the pledge until they are upgraded (an old member cannot be told from a faulty one that stays silent, and a certificate needs every member) | not expected by quorum overlap (argued, not modelled) |
+| new | at least *f*+1 members, or *f*ₖ+1 standby members, without `receipt` | released with the bare certificate (the wallet warns): refused by every new member (veto), dropped only by the old ones; a new member that inherits it keeps the sigil bound and votes nothing | **possible: upgrade them** |
+| new | at least *f*+1 members, or *f*ₖ+1 standby members, without `unheld` | released as before, with no certificate: **exposed** (the wallet warns) | no certificate is made |
+| first certificate build (a quorum of the committee signs) | all new | refused (veto); never final, so a replay is carried and leaves the sigil bound with nobody voting it. Where a standby member gave no statement the pledge is kept (its certificate with only a quorum is rejected) | no (as above) |
+| second certificate build (every standby member signs) | all new | as the first, without the last sentence | no (as above) |
+| before certificates | any | released as before, with no certificate: **exposed** | as the members' row |
 
-A certificate only protects handovers into members that understand it, so upgrade every witness and standby member, then the wallets. A new daemon takes a certificate only with **every** standby member's signature; one already stored with fewer is ignored, so it no longer protects that release.
+Daemons of the first certificate build also accept a certificate signed by only a quorum of the committee: a holder that skips the STATUS check can, against those daemons, void a binding only a standby member holds. `cli check-home` shows all of this beforehand ("Features").
+
+**Stores written by the first certificate builds** need no conversion: the certificates in them are bare ones. An upgraded member carries them and vetoes what they name, and drops nothing on them: a binding they used to drop stays dropped where an old build already dropped it, and a later replay of it is held but never voted. A certificate only protects handovers into members that understand it, so upgrade every witness and standby member, then the wallets. The first of those builds also accepted a certificate signed by only a quorum of the committee: a holder that skips the STATUS check can, against such a daemon, void a binding only a standby member holds. An upgraded daemon ignores such a certificate.
 
 ## Transport security
 

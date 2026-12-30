@@ -40,12 +40,12 @@ from .charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, c
 from .crypto import KeyPair
 from .encoding import canonical
 from .model import ack_payload, release_payload, transition_id
-from .proofs import RELEASE_STANDBY, proves_dead, release_cert_key, verify_heartbeat
+from .proofs import RELEASE_STANDBY, STORED_STANDBY, proves_dead, release_cert_key, verify_heartbeat
 from .store import WitnessStore, charter_entries, restore_charters
-from .witness import (MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_RELEASE_CERTS,
-                      MAX_STATUS_AUTHS, MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises,
-                      certs_of, classify_evidence, compact_evidence, covered, release_request,
-                      seals_binding, reply_auths, FEATURES)
+from .witness import (MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_STATUS_AUTHS,
+                      MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises, classify_evidence,
+                      compact_evidence, covered, release_request, seals_binding, reply_auths, vetoed,
+                      with_certificate, FEATURES)
 
 # Distinct transitions a member mirrors per (sigil, generation). An honest owner binds
 # one transition per generation, and re-pledges another only after the first expired
@@ -307,14 +307,28 @@ class Standby:
             if (int(self.clock()) > auth["unlock"]["expires"]
                     and not seals_binding(req.get("seal"), self.registry, self.cid, self.version, sigil, gen, tid)):
                 raise Rejected("authorisation expired")
+            self._veto(req, sigil, gen, tid, auth)
             log = self.mirror.get(sigil, []) + [{"kind": "bind", "gen": gen, "auth": auth}]
             self._persist(("mirror", f"{self.version}|{sigil}", log))  # durable before the ack leaves
             self.mirror[sigil] = log
             self._add_mirrored(sigil, gen, tid)
+        elif self._veto(req, sigil, gen, tid, auth):
+            log = self.mirror.get(sigil, []) + [{"kind": "bind", "gen": gen, "auth": auth}]
+            self._persist(("mirror", f"{self.version}|{sigil}", log))
+            self.mirror[sigil] = log
         a = {"constellation": self.cid, "version": self.version, "member": self.pk,
              "sigil": sigil, "gen": gen, "tid": tid}
         a["sig"] = self.kp.sign("mirror", ack_payload(a))
         return a
+
+    def _veto(self, req: dict, sigil: str, gen: int, tid: str, auth: dict) -> bool:
+        """The veto (SPEC §5.8): no ack for what a certificate in our mirror log released. True: this later
+        authorisation of it must be stored before the ack, or a later hand-over could drop the binding the ack
+        lets a member vote."""
+        refuse, record = vetoed(sigil, self.mirror.get(sigil, []), gen, tid, auth["unlock"]["expires"])
+        if refuse and not seals_binding(req.get("seal"), self.registry, self.cid, self.version, sigil, gen, tid):
+            raise Rejected("released by a certificate we hold")
+        return record
 
     def note_release(self, sigil: str, entry: dict) -> bool:
         """Store a release entry whose death proof verifies, for a binding we hold.
@@ -371,14 +385,20 @@ class Standby:
         if key is None or cert["version"] != self.version:
             raise Rejected("invalid release certificate")
         log = self.mirror.get(sigil, [])
-        if covered(log, *key):
+        if covered(log, *key, final=cert.get("stored") is True):
             return True
-        if certs_of(log) >= MAX_RELEASE_CERTS:
-            raise Rejected("too many release certificates for this sigil")
-        log = log + [cert]
+        log = with_certificate(log, cert, *key)
         self._persist(("mirror", f"{self.version}|{sigil}", log))
         self.mirror[sigil] = log
         return True
+
+    def receipt(self, sigil: str, cert: dict) -> dict:
+        """Store a bare release certificate and sign that we did (see ``Witness.receipt``)."""
+        if not isinstance(cert, dict) or "stored" in cert:
+            raise Rejected("invalid release certificate")
+        self.expire(sigil, cert)
+        body = release_payload(self.cid, self.version, sigil, cert["gen"], cert["tid"], cert["expires"])
+        return {"witness": self.pk, "sig": self.kp.sign(STORED_STANDBY, body)}
 
     # ------------------------------------------------------------ the dead man
 

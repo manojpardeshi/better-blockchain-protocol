@@ -49,6 +49,11 @@ def build(out: str) -> dict:
             if git("archive", "--format=tar", "-o", tar, commit, "rust") != 0:
                 sys.exit(f"old witness: cannot export {commit}")
             shutil.unpack_archive(tar, src, "tar")
+            # The builds share a target directory and ``git archive`` dates the files at the commit: cargo would
+            # take a tree older than the last build for already built and hand back the previous pin's binary.
+            for base, _dirs, files in os.walk(src):
+                for name in files:
+                    os.utime(os.path.join(base, name))
             subprocess.run(["cargo", "build", "--release", "--locked", "-p", BINARY, "--manifest-path",
                             os.path.join(src, "rust", "Cargo.toml")],
                            env=dict(os.environ, CARGO_TARGET_DIR=target), check=True)

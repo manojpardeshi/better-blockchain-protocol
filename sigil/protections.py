@@ -13,6 +13,8 @@ from .witness import FEATURES
 # holder's release (SPEC §5.8); "committee" rows concern only a home with a successor committee.
 PROTECTIONS = {
     "release-certificates": ("all", "a released payment can be brought back into a later version (SPEC §5.8)"),
+    "release-receipts": ("all", "a release certificate that only some members stored can lead to two seals of one "
+                                "coin in a later version (SPEC §5.8)"),
     "committee-certificates": ("committee", "a release certificate short of a standby member's signature is "
                                             "honoured, and can void a binding an honest one holds (SPEC §5.8)"),
     "mirror-expiry": ("standby", "an expired authorisation is mirrored, so a successor can seal a payment "
@@ -70,7 +72,7 @@ def home_report(network, cid: str) -> dict:
         exposed = any(lacking[r] > bound[r] for r in roles)
         protections[name] = {"lacking_members": lacking.get("member", 0), "lacking_standby": lacking.get("standby", 0),
                              "exposed": exposed, "risk": risk}
-        if name == "release-certificates":
+        if name in ("release-certificates", "release-receipts"):
             protections[name]["blocks_release"] = not exposed and any(lacking.values())
     return {"constellation": cid, "version": charter["version"], "f": bound["member"],
             "committee_f": bound["standby"] if committee else None, "members": members,

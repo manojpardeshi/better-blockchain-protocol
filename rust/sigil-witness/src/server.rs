@@ -596,6 +596,13 @@ async fn call(
             }
             (Err(r), _) | (_, Err(r)) => Err(r),
         },
+        "receipt" => match (field(&body, "sigil"), field(&body, "certificate")) {
+            (Ok(x), Ok(c)) => {
+                let (sigil, cert) = (x.clone(), c.clone());
+                blocking(move || w.receipt(&sigil, &cert)).await
+            }
+            (Err(r), _) | (_, Err(r)) => Err(r),
+        },
         "settle" => match field(&body, "settlement") {
             Ok(c) => {
                 let c = c.clone();
@@ -769,6 +776,13 @@ async fn sb_call(
             (Ok(x), Ok(c)) => {
                 let (sigil, cert) = (x.clone(), c.clone());
                 blocking(move || s.expire(&sigil, &cert)).await
+            }
+            (Err(r), _) | (_, Err(r)) => Err(r),
+        },
+        "receipt" => match (field(&body, "sigil"), field(&body, "certificate")) {
+            (Ok(x), Ok(c)) => {
+                let (sigil, cert) = (x.clone(), c.clone());
+                blocking(move || s.receipt(&sigil, &cert)).await
             }
             (Err(r), _) | (_, Err(r)) => Err(r),
         },

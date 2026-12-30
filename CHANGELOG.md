@@ -32,7 +32,7 @@ All notable changes to this project are documented in this file. The format is b
   Its binding is now reported without evidence. The wallet refuses to sign such an authorisation.
 - **Old daemons in a home can be seen** (WIRE.md "Features"): `/v0/info` lists the protections of the build,
   `cli check-home CID` says which members and standby members lack which, and whether the home is exposed, and the
-  wallet warns when it releases a payment with no release certificate. Daemons of earlier builds show as lacking them.
+  wallet warns when it releases a payment with no release certificate. Daemons of earlier builds show as lacking them (`release-receipts` marks the builds that can still end in two seals of one coin).
 - **The Python and Rust witnesses accept and refuse the same spellings** (WIRE.md "Canonical forms"; wire-visible).
   They differed, so one request could split a quorum of mixed daemons: the reference accepted blanks inside hex
   (signatures, keys, preimages), release proofs and votes whose generation or version was `1.0` or `false`,
@@ -46,13 +46,15 @@ All notable changes to this project are documented in this file. The format is b
   someone locked to an upper-case or blank-padded key or preimage hash cannot be spent.
 - **A faulty member can no longer revive a released payment in a later version** (SPEC §5.8; Python and Rust). It could put the expired
   authorisation back into its FREEZE snapshot or mirror log; the next version then held, and a replay completed, a payment the holder had been told
-  failed. A release now leaves a certificate, signed by every member of the home and of its successor committee, at all of them; handovers carry it and
-  drop what it names, unless a seal shows it was bound by a quorum. A binding one honest member holds is still inherited (that member refuses to
-  sign). New calls `unheld` and `expire` and log entry `expired` (WIRE.md). **Upgrade every witness and standby member, then wallets:** a new
-  wallet keeps a pledge while 1 to *f* members are older, and releases without a certificate (exposed) when *f*+1 are. A release now needs every
-  member's and standby member's signature, so one that refuses holds it, as one that does not answer already did.
-  (All of the committee, not a quorum: anyone who can sign for one key of the lock can ask for statements, and a quorum
-  could be collected around the one standby member that had mirrored the payment, which a successor would then drop.)
+  failed. A release now leaves a certificate, signed by every member of the home and of its successor committee, at all of them; handovers carry it,
+  and whoever carries it votes for nothing it released. Once every one of them has also signed that it stored it (a **final** certificate), later
+  versions drop the replayed binding, unless a seal shows it was bound by a quorum. A binding one honest member holds is still inherited (that
+  member refuses to sign). New calls `unheld`, `receipt` and `expire` and log entry `expired` (WIRE.md). A release now needs every member's and
+  standby member's signature, so one that refuses holds it, as one that does not answer already did.
+- **A release certificate stored in part could lead to two seals of one coin** (found in the first, unreleased, certificate builds: any certificate,
+  however few had stored it, dropped bindings from honest logs). One faulty witness of four and a hostile owner were enough. Only a final
+  certificate drops now; a bare one only vetoes. **Upgrade every witness and standby member, then wallets:** a member still on those builds drops on
+  a bare certificate.
 - **A stamp refund cannot be redirected over plain http** (PAID_STAMPS 15.6). The payment's commitment list now also
   holds a fresh refund key of the buyer's per order; the desk refunds such an order only on a request that key signed.
   Additive: older desks ignore the extra entries, older buyers are refunded as before.

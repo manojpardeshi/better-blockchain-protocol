@@ -8,7 +8,8 @@ Each mutation must match exactly once, so a refactor cannot silently disarm it.
   never reach the store and a SIGKILL makes the witness forget what it voted.
 * ``noawait``: SPEND replies without waiting for its batch to be durable, and commits take 15 ms
   (an fsync's latency), so a SIGKILL between reply and commit loses a vote a client holds.
-* ``noexpiry``: SPEND newly binds on an expired authorisation (SPEC §5.1 step 4).
+* ``noexpiry``: SPEND newly binds on an expired authorisation (SPEC §5.1 step 4), and ignores the veto of
+  release certificates, which would refuse the same request (§5.8).
 
 Building takes a few minutes the first time (``workdir/target`` is reused afterwards), so
 the tests that use these run only with ``SIGIL_CHAOS_RUST_MUTANTS=1``.
@@ -30,7 +31,8 @@ MUTATIONS = {
                  "let _ = seq; // MUTANT: answer before the commit"),
                 ("src/store.rs", "    txn.commit()?;\n    crate::failpoint!(\"commit:after_commit\");\n    Ok(())",
                  "    std::thread::sleep(std::time::Duration::from_millis(15));\n    txn.commit()?;\n    Ok(())")],
-    "noexpiry": ("src/witness.rs", "let needs_seal = now > expires || stampless;", "let needs_seal = stampless;"),
+    "noexpiry": [("src/witness.rs", "let needs_seal = now > expires || stampless;", "let needs_seal = stampless;"),
+                 ("src/witness.rs", "if refuse && !late_ok {", "if false && refuse && !late_ok {")],
 }
 
 

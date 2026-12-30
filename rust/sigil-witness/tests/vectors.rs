@@ -381,6 +381,7 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
                 "note_release" => m.note_release(&a[0], &a[1]).0,
                 "unheld" => m.unheld(&a[0]).0,
                 "expire" => m.expire(&a[0], &a[1]).0,
+                "receipt" => m.receipt(&a[0], &a[1]).0,
                 "observe" => Ok(Json::Bool(m.observe(&a[0], a[1].as_str().unwrap()))),
                 "dead" => Ok(Json::Bool(m.dead())),
                 "succeed" => m.succeed(&a[0], a.get(1), a.get(2)).0,
@@ -400,6 +401,7 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
             "release" => w.release(&a[0], &a[1]).0,
             "unheld" => w.unheld(&a[0]).0,
             "expire" => w.expire(&a[0], &a[1]).0,
+            "receipt" => w.receipt(&a[0], &a[1]).0,
             "status" => w.status_at(&a[0], a.get(1)).0,
             "heartbeat" => w.heartbeat(&a[0]).0,
             "freeze" => w.freeze_with(&a[0], a.get(1)).0,
@@ -564,8 +566,9 @@ fn succession_script_matches_reference() {
     assert!(n > 100, "{n} steps");
 }
 
-/// Release certificates (SPEC §5.8): UNHELD and EXPIRE with every refusal, and an ADOPT in which a
-/// replayed authorisation of a released transition is dropped, a later one and a sealed one are not.
+/// Release certificates (SPEC §5.8): UNHELD, EXPIRE and RECEIPT with every refusal, the veto, and an ADOPT
+/// in which a final certificate drops a replayed authorisation (not a later one, nor a sealed one) and a
+/// bare one is only carried.
 #[test]
 fn release_certificate_script_matches_reference() {
     let v = vectors();

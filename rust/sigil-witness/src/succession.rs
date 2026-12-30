@@ -39,14 +39,15 @@ use crate::gossip::{check_message, CowRegistry, GossipStore};
 use crate::json::{obj, Json};
 use crate::model::{ack_payload, release_payload, transition_id};
 use crate::proofs::{
-    proves_dead, release_cert_key, verify_heartbeat, verify_seal, RELEASE_STANDBY,
+    proves_dead, release_cert_key, verify_heartbeat, verify_seal, RELEASE_STANDBY, STORED_STANDBY,
 };
 use crate::store::{charter_entries, charter_entry, restore_charters, Entry, Loaded, Store};
 use crate::witness::checkpoint_for;
 use crate::witness::{
     authorises, bind_key, certs_of, classify_evidence, compact_evidence, covered, features,
-    release_request, reply_auth, Clock, Error, Outcome, MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN,
-    MAX_PROOF_BYTES, MAX_RELEASE_CERTS, MAX_SEAL_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
+    release_request, reply_auth, stored_payload, vetoed, with_certificate, Clock, Error, Outcome,
+    MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_PROOF_BYTES, MAX_SEAL_BYTES, MAX_STATUS_AUTHS,
+    MAX_STATUS_SCAN,
 };
 
 /// Distinct transitions a member mirrors per (sigil, generation) (`succession.MAX_MIRROR_TIDS`).
@@ -527,13 +528,32 @@ impl Standby {
             .expect("authorised unlock has an integer expiry");
         // The seal's signatures are checked outside the lock too, and only for an authorisation
         // that has expired or expires within this second (a later clock then refuses: retry).
-        let sealed =
-            (self.clock)() >= expires && self.seals_binding(req, &cid, version, &sigil, gen, &tid);
+        // A seal also outranks the veto of a certificate we hold (SPEC §5.8).
+        let holds_cert = self
+            .state
+            .lock()
+            .expect("state lock")
+            .mirror
+            .get(&sigil)
+            .is_some_and(|log| certs_of(log) > 0);
+        let sealed = ((self.clock)() >= expires || holds_cert)
+            && self.seals_binding(req, &cid, version, &sigil, gen, &tid);
         let mut st = self.state.lock().expect("state lock");
         if Self::active(&st)? != (cid.clone(), version) {
             return rejected("not standing by for this constellation version"); // moved on since we looked
         }
-        if !st.mirrored.contains(&(sigil.clone(), gen, tid.clone())) {
+        // The veto (SPEC §5.8): no ack for what a certificate in our mirror log released; a later
+        // authorisation of it is stored before the ack, or a later handover could drop the binding the ack
+        // lets a member vote.
+        let held = st.mirrored.contains(&(sigil.clone(), gen, tid.clone()));
+        let (refuse, record) = vetoed(
+            &sigil,
+            st.mirror.get(&sigil).map_or(&[][..], Vec::as_slice),
+            gen,
+            &tid,
+            expires,
+        );
+        if !held {
             // A binding already stored is acknowledged again whatever these say: it costs nothing.
             if gen >= MAX_GEN {
                 return rejected("generation limit reached for this sigil");
@@ -546,6 +566,11 @@ impl Standby {
             if (self.clock)() > expires && !sealed {
                 return rejected("authorisation expired");
             }
+        }
+        if refuse && !sealed {
+            return rejected("released by a certificate we hold");
+        }
+        if !held || record {
             let mut log = st.mirror.get(&sigil).cloned().unwrap_or_default();
             log.push(obj([
                 ("kind", "bind".into()),
@@ -633,13 +658,16 @@ impl Standby {
             return rejected("not standing by for this constellation version");
         }
         let mut log = st.mirror.get(sigil).cloned().unwrap_or_default();
-        if covered(&log, gen, &tid, expires) {
+        if covered(
+            &log,
+            gen,
+            &tid,
+            expires,
+            matches!(cert.get("stored"), Some(Json::Bool(true))),
+        ) {
             return Ok(Json::Bool(true));
         }
-        if certs_of(&log) >= MAX_RELEASE_CERTS {
-            return rejected("too many release certificates for this sigil");
-        }
-        log.push(cert.clone());
+        with_certificate(&mut log, cert, gen, &tid, expires)?;
         self.store.submit(vec![(
             "mirror".into(),
             format!("{version}|{sigil}"),
@@ -647,6 +675,25 @@ impl Standby {
         )]);
         st.mirror.insert(sigil.to_string(), log);
         Ok(Json::Bool(true))
+    }
+
+    /// `standby.receipt` (SPEC §5.8): store a bare release certificate and sign that we did.
+    pub fn receipt(&self, sigil: &Json, cert: &Json) -> Outcome {
+        let r = self.receipt_inner(sigil, cert);
+        (r, self.store.last_submitted())
+    }
+
+    fn receipt_inner(&self, sigil: &Json, cert: &Json) -> Result<Json, Error> {
+        if cert.as_obj().is_none_or(|m| m.contains_key("stored")) {
+            return rejected("invalid release certificate");
+        }
+        self.expire_inner(sigil, cert)?;
+        let (cid, _) = Self::active(&self.state.lock().expect("state lock"))?;
+        let body = stored_payload(&cid, sigil, cert);
+        Ok(obj([
+            ("witness", Json::str(&self.pk)),
+            ("sig", Json::str(self.kp.sign(STORED_STANDBY, &body))),
+        ]))
     }
 
     pub fn note_release(&self, sigil: &Json, entry: &Json) -> Outcome {

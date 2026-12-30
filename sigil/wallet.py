@@ -18,7 +18,7 @@ from .crypto import KeyPair, verify
 from .exposure import cap_for, held_at
 from .locks import keys_in, sign_unlock
 from .network import Network
-from .proofs import (RELEASE_STANDBY, RELEASE_WITNESS, proves_dead, release_cert_key, verify_ack, verify_equivocation,
+from .proofs import (RELEASE_STANDBY, RELEASE_WITNESS, STORED_STANDBY, STORED_WITNESS, proves_dead, release_cert_key, verify_ack, verify_equivocation,
                      verify_seal, verify_vote)
 from .stamps import buy_stamp
 from .validate import Dossier, InvalidDossier, TrustPolicy, Verifier, check_transfer_values
@@ -174,6 +174,7 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
 
 
 UNCERTIFIED = "uncertified"   # ``Wallet._certify``: release the pledge without a release certificate
+BARE = "bare"                 # ``Wallet._certify``: release it on a bare certificate, which never becomes final
 STAMP_LOW = 3          # a pool this small (or smaller) after a spend is reported as low
 BACKOFF_MAX = 8        # requests skipped at most, per member, after repeated failures in one recovery pass
 
@@ -609,25 +610,30 @@ class Wallet:
         return {"sigil": sigil, "header": pending["header"], "home": parcel["home"], "lock": parcel["lock"],
                 "salt": parcel["salt"], "unlock": unlock}
 
-    def _warn_uncertified(self, home: str) -> None:
-        """Say, once per home, that a release went through the exposed path (SPEC §5.8 item 7)."""
+    def _warn_uncertified(self, home: str, bare: bool = False) -> None:
+        """Say, once per home, that a release went through the exposed path (SPEC §5.8, "Not covered")."""
         if home in self.release_warnings:
             return
+        if bare:
+            what, risk = "no final release certificate", "two seals of one coin are possible through them"
+        else:
+            what, risk = "no release certificate", "a faulty one could bring the released payment back into a later version"
         msg = self.release_warnings[home] = (
-            f"released a payment at home {home[:12]} with no release certificate: more members or standby members "
-            "than the home tolerates run a build without them, so a faulty one could bring the released payment "
-            "back into a later version. Upgrade them (cli check-home lists which)")
+            f"released a payment at home {home[:12]} with {what}: more members or standby members than the home "
+            f"tolerates run a build without them, so {risk}. Upgrade them (cli check-home lists which)")
         log.warning("%s", msg)
 
     def _certify(self, h: dict, sigil: str, pledge: tuple, charter: dict, members: dict, standby: dict):
         """Leave a release certificate with the home before forgetting a pledge (SPEC §4 rule 3, §5.8), so that
         nobody can bring the transition back into a later version by handing its authorisation over.
 
-        Needs a statement from every member of the home and of its successor committee, and every one of them to
-        store the certificate. Returns False to keep the pledge, True once the certificate is stored, and
-        ``UNCERTIFIED`` to release without one. A home of older daemons (at least f + 1 of the members, or of the committee,
-        do not know the call, which f faulty ones cannot fake) keeps no certificate: the release goes through
-        as it did before, with the replay a faulty member could then make (docs/VERIFICATION.md §1e).
+        Needs a statement from every member of the home and of its successor committee, then every one of them to
+        store the certificate and sign that it did, then every one of them to store the **final** certificate made
+        of those receipts (the one that lets later versions drop a replayed binding). Returns False to keep the
+        pledge, True once the final certificate is stored everywhere, and ``UNCERTIFIED`` or ``BARE`` to release
+        with less. A home of older daemons (at least f + 1 of the members, or of the committee, do not know the
+        call, which f faulty ones cannot fake) keeps no certificate (``UNCERTIFIED``) or only a bare one
+        (``BARE``): the release goes through with the exposure that leaves (docs/VERIFICATION.md §1e).
         """
         gen, tid, expires = pledge
         home, version = h["parcel"]["home"], charter["version"]
@@ -673,11 +679,42 @@ class Wallet:
                 "sigs": sigs, "standby": standby_sigs}
         if release_cert_key(sigil, cert, home, self.network.registry) is None:
             return False   # a member or too much of the committee gave no statement: keep the pledge
+        def store(group: dict, domain: str) -> tuple[dict, set] | None:
+            """EXPIRE the bare certificate at every entry claiming each key (one that only says it stored must
+            not stand in), with a receipt where the daemon signs one: ``(receipts, keys without)``, or None."""
+            got, unknown = {}, set()
+            for pk, ws in group.items():
+                for w in ws:
+                    try:
+                        try:
+                            if not hasattr(w, "receipt"):
+                                raise Unsupported("unknown method")
+                            st = w.receipt(sigil, cert)
+                        except Unsupported:
+                            unknown.add(pk)
+                            w.expire(sigil, cert)
+                            continue
+                        if not verify(pk, domain, body, st["sig"]):
+                            return None
+                        got[pk] = st["sig"]
+                    except (Rejected, OSError, KeyError, TypeError, ValueError):
+                        return None
+            return got, unknown
+
+        stored = store(members, STORED_WITNESS)
+        standby_stored = None if stored is None else store(committee, STORED_STANDBY)
+        if standby_stored is None:
+            return False
+        if stored[1] or standby_stored[1]:
+            return BARE if old(members, stored[1]) or old(committee, standby_stored[1]) else False
+        final = dict(cert, stored=True, sigs=stored[0], standby=standby_stored[0])
+        if release_cert_key(sigil, final, home, self.network.registry) is None:
+            return False
         for group in (members, committee):
             for ws in group.values():
-                for w in ws:   # every entry claiming the key: one that only says it stored must not stand in
+                for w in ws:
                     try:
-                        w.expire(sigil, cert)
+                        w.expire(sigil, final)
                     except (Rejected, OSError, KeyError, TypeError, ValueError):
                         return False
         return True
@@ -1761,8 +1798,8 @@ class Wallet:
         if self.pledged.get(sigil) != pledge:
             return False
         del self.pledged[sigil]
-        if certified == UNCERTIFIED:
-            self._warn_uncertified(home)
+        if certified in (UNCERTIFIED, BARE):
+            self._warn_uncertified(home, bare=certified == BARE)
         # Remember what was released and under which charter: the members answered "no binding" and
         # none can newly bind it (expiry + skew), so a later report of it by a few members is not
         # evidence of an honest binding (``_bound_elsewhere``). It survives a rotation or succession: the

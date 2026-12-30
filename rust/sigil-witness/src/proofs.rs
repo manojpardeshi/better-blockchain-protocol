@@ -475,11 +475,17 @@ pub fn acked_by(
 /// Signing domains of a release certificate (SPEC §5.8): a member's and a standby member's statement.
 pub const RELEASE_WITNESS: &str = "unheld";
 pub const RELEASE_STANDBY: &str = "unmirrored";
+/// ... and of their storage receipts, which make a certificate final.
+pub const STORED_WITNESS: &str = "stored";
+pub const STORED_STANDBY: &str = "stored_mirror";
 
 /// `release_cert_key`: `(gen, tid, expires)` if `entry` is a valid release certificate of `sigil` in
 /// `cid`: every member of the charter version it names signed it, and so did **every** member of that
 /// version's successor committee if it has one; every signature verifies and no other key is listed. All,
 /// not a quorum: a standby member left out may be the only one that holds the binding (SPEC §5.8).
+///
+/// Two forms: a **bare** certificate carries the UNHELD statements; a **final** one says `"stored": true`
+/// and carries, over the same payload, every signer's receipt of having stored the bare one.
 pub fn release_cert_key(
     sigil: &str,
     entry: &Json,
@@ -512,13 +518,17 @@ pub fn release_cert_key(
     {
         return None;
     }
+    let (by_member, by_standby) = match entry.get("stored") {
+        None => (RELEASE_WITNESS, RELEASE_STANDBY),
+        Some(Json::Bool(true)) => (STORED_WITNESS, STORED_STANDBY),
+        Some(_) => return None,
+    };
     let body = release_payload(cid, version, sigil, gen, tid, expires);
     let all = |m: &crate::json::Map, tag: &str| {
         m.iter()
             .all(|(pk, s)| s.as_str().is_some_and(|s| verify(pk, tag, &body, s)))
     };
-    (all(sigs, RELEASE_WITNESS) && all(standby, RELEASE_STANDBY))
-        .then(|| (gen, tid.to_string(), expires))
+    (all(sigs, by_member) && all(standby, by_standby)).then(|| (gen, tid.to_string(), expires))
 }
 
 /// `unverifiable_death`: does `proof` pass every check of [`proves_dead`] that needs no charter,

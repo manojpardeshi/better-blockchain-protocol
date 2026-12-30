@@ -18,10 +18,14 @@ from .model import ack_payload, heartbeat_payload, release_payload, sigil_of, tr
 
 # A release certificate (SPEC §5.8): the log entry that keeps a released pledge from coming back.
 RELEASE_WITNESS, RELEASE_STANDBY = "unheld", "unmirrored"   # signing domains of a member's and a standby's statement
+STORED_WITNESS, STORED_STANDBY = "stored", "stored_mirror"  # ... and of their storage receipts (a final certificate)
 
 
 def release_cert_key(sigil: str, entry, cid: str, registry: Registry) -> tuple | None:
     """``(gen, tid, expires)`` if ``entry`` is a valid release certificate of ``sigil`` in ``cid``, else None.
+
+    Two forms (SPEC §5.8): a **bare** certificate carries the UNHELD statements; a **final** one says
+    ``"stored": true`` and carries, over the same payload, every signer's receipt of having stored the bare one.
 
     Valid: every member of the charter version it names signed it, and so did **every** member of that version's
     successor committee if it has one; every signature verifies and no other key is listed. All, not a quorum:
@@ -33,6 +37,10 @@ def release_cert_key(sigil: str, entry, cid: str, registry: Registry) -> tuple |
                 type(x) is int and 0 <= x < 1 << 62 for x in (version, gen, expires)):
             return None
         sigs, standby = entry["sigs"], entry["standby"]
+        if "stored" in entry and entry["stored"] is not True:
+            return None
+        by_member, by_standby = ((STORED_WITNESS, STORED_STANDBY) if "stored" in entry
+                                 else (RELEASE_WITNESS, RELEASE_STANDBY))
         charter = registry.charter(cid, version)
         if charter is None or not isinstance(sigs, dict) or not isinstance(standby, dict):
             return None
@@ -42,9 +50,9 @@ def release_cert_key(sigil: str, entry, cid: str, registry: Registry) -> tuple |
         if set(sigs) != members or set(standby) != committee:
             return None
         body = release_payload(cid, version, sigil, gen, tid, expires)
-        if not all(verify(pk, RELEASE_WITNESS, body, sig) for pk, sig in sigs.items()):
+        if not all(verify(pk, by_member, body, sig) for pk, sig in sigs.items()):
             return None
-        if not all(verify(pk, RELEASE_STANDBY, body, sig) for pk, sig in standby.items()):
+        if not all(verify(pk, by_standby, body, sig) for pk, sig in standby.items()):
             return None
         return gen, tid, expires
     except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
