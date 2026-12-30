@@ -271,10 +271,75 @@ MUTANTS = {
         "the parser opens one container more than the limit",
         "kani:json_step_advances_and_keeps_the_invariant",
     ),
+    "exponent-without-digits": (
+        "json.rs",
+        "        if end == i + 1 + sign {",
+        "        if end == 0 {",
+        "the number scanner accepts an exponent with no digits",
+        "kani:json_number_end_of_any_length",
+    ),
+    "hex4-length-check-short": (
+        "json.rs",
+        "if i + 4 > s.len() {",
+        "if i + 3 > s.len() {",
+        "the length check before the \\u digits is one byte short",
+        "kani:json_escape_of_any_length",
+    ),
+    "byte-skipped-after-an-escape": (
+        "json.rs",
+        "                out.escaped(c);\n                i = end;",
+        "                out.escaped(c);\n                i = end + 1;",
+        "the string scanner drops the byte after an escape, which may be inside a character",
+        "kani:json_string_body_of_any_length",
+    ),
+    "literal-takes-one-more": (
+        "json.rs",
+        "return Ok(Some((i + word.len(), Expect::AfterValue)));",
+        "return Ok(Some((i + word.len() + 1, Expect::AfterValue)));",
+        "null, true and false take the byte after them, which may be past the input",
+        "kani:json_step_of_any_length",
+    ),
+    "loop-overshoots": (
+        "json.rs",
+        "        (i, expect) = next;",
+        "        (i, expect) = (next.0 + 1, next.1);",
+        "the parser loop goes on one byte after where the step ended",
+        "kani:json_drive_of_any_length",
+    ),
+    "seal-without-a-list-is-empty": (
+        "proofs.rs",
+        'let entries = V::list(s, "votes")?;',
+        'let entries = V::list(s, "votes").unwrap_or(&[]);',
+        "a seal with no list of votes reads as a seal of no votes",
+        "kani:votes_of_seal_whole_entries_0",
+    ),
+    "seal-vote-ignores-the-entry": (
+        "proofs.rs",
+        "|e| Some(V::of(seal_entry_vote(&common, e.object()?)?)),",
+        "|e| e.object().map(|_| V::of(common.clone())),",
+        "any object is read as a vote of the seal's fields alone",
+        "kani:votes_of_seal_whole_entries_1",
+    ),
+    "seal-reads-one-entry": (
+        "proofs.rs",
+        "        entries,\n        |e| Some(V::of(",
+        "        &entries[..entries.len().min(1)],\n        |e| Some(V::of(",
+        "only the first entry of a seal is read",
+        "kani:votes_of_seal_whole_entries_2",
+    ),
 }
 
 
 EQUIVALENT = {"conflict-revotes"}
+
+
+def kani_flags(harness):
+    """The flags kani.sh gives some harnesses (flags_for there)."""
+    if harness.endswith("_of_any_length"):
+        return ["-Z", "loop-contracts", "--cbmc-args", "--object-bits", "8"]
+    if harness.startswith("votes_of_seal_whole_"):
+        return ["--cbmc-args", "--object-bits", "12", "--max-field-sensitivity-array-size", "4096"]
+    return []
 
 
 def run(name, work, target_dir, no_model=False):
@@ -291,7 +356,7 @@ def run(name, work, target_dir, no_model=False):
     t = time.time()
     kani = test[0].removeprefix("kani:") if test and test[0].startswith("kani:") else None
     command = (
-        ["cargo", "kani", "--harness", f"kani_proofs::{kani}", "--exact"]
+        ["cargo", "kani", "--harness", f"kani_proofs::{kani}", "--exact", *kani_flags(kani)]
         if kani
         else ["cargo", "test", "--release", "--test", test[0] if test else "refinement_bfs", "--", "--nocapture"]
     )

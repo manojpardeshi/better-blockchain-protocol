@@ -1196,12 +1196,13 @@ fn parse_unicode_escape_finds_bug_1() {
 // ------------------------------------------------------------ JSON parser, step by step (real)
 //
 // `json::parse` is `drive`, the loop of `step`, into the sink that builds the `Json`. `step` does
-// not recurse and builds nothing itself, so it can be checked from ANY state, and the loop
-// follows by induction (docs/VERIFY_RUST.md states it). Inputs are any bytes in which every
-// UTF-8 continuation byte follows a non-ASCII byte: a superset of valid UTF-8, in which every
-// position that does not hold a continuation byte is where a `str` may be cut.
+// not recurse and builds nothing itself, so it can be checked from ANY state. These are on a few
+// bytes; further down the step and the loop are checked on input of any length. Inputs are any
+// bytes in which every UTF-8 continuation byte follows a non-ASCII byte: a superset of valid
+// UTF-8, in which every position that does not hold a continuation byte is where a `str` may be
+// cut.
 
-use sigil_witness::json::{escape, number_end, step, string_body, Expect, Sink};
+use sigil_witness::json::{escape, number_end, state_ok, step, string_body, Expect, Sink};
 
 fn any_text<const N: usize>() -> ([u8; N], usize) {
     let buf: [u8; N] = kani::any();
@@ -1333,17 +1334,6 @@ fn json_string_body_ends_after_a_quote() {
             assert!(i <= f.at && f.at <= len)
         }
     }
-}
-
-/// What holds between two steps: the states inside a container have one open, of their kind,
-/// and no more than `max_depth + 1` are open.
-fn state_ok(expect: Expect, sink: &Depth, max_depth: usize) -> bool {
-    let inside = match expect {
-        Expect::FirstElement => sink.depth > 0 && !sink.object,
-        Expect::FirstKey | Expect::Key | Expect::Colon => sink.depth > 0 && sink.object,
-        Expect::Value | Expect::AfterValue => true,
-    };
-    inside && sink.depth <= max_depth.saturating_add(1)
 }
 
 fn any_expect() -> Expect {
@@ -2001,5 +1991,431 @@ fn plain_run_end_stops_at_an_ascii_byte() {
     assert!(j == len || (stop(s[j]) && s[j].is_ascii()));
     for k in i..j {
         assert!(!stop(s[k]));
+    }
+}
+
+// ------------------------------------------- the parser on input of any length (real)
+//
+// The harnesses above check the steps on a few bytes. These check them, and the loop `drive`, on
+// input of ANY length up to `ANY_LEN` bytes, with Kani's loop contracts (`-Z loop-contracts`; the
+// invariants are written on the loops in json.rs and are checked, not assumed). Each function is
+// checked with the ones it calls replaced by a model that asserts what the callee requires and
+// assumes what the callee's own harness asserts. The predicates below are shared between the two.
+
+use sigil_witness::json::{drive, Fail};
+
+/// Far more than the server reads (the request limit is 1 MiB).
+const ANY_LEN: usize = 1 << 40;
+
+/// Any bytes, of any length up to [`ANY_LEN`]. Not necessarily UTF-8: the code under test slices
+/// the `str` only, and [`assume_utf8_fact`] states what it needs of UTF-8 there.
+fn any_str<'a>() -> &'a str {
+    let len: usize = kani::any();
+    kani::assume(len <= ANY_LEN);
+    let layout = std::alloc::Layout::array::<u8>(len + 1).unwrap();
+    let ptr = unsafe { std::alloc::alloc(layout) };
+    kani::assume(!ptr.is_null());
+    unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len)) }
+}
+
+/// Stub of `json::utf8_fact`: true of every `str`, so the assumption narrows nothing real.
+fn assume_utf8_fact(src: &str, i: usize) {
+    let s = src.as_bytes();
+    if i > 0 && i < s.len() && s[i - 1] < 0x80 {
+        kani::assume(s[i] & 0xc0 != 0x80);
+    }
+}
+
+/// A failure is at or after the start and inside the input.
+fn failed_inside(len: usize, i: usize, f: &Fail) -> bool {
+    i <= f.at && f.at <= len
+}
+
+/// A token ended: further on, inside the input, just after an ASCII byte (so, in a `str`, on a
+/// character boundary).
+fn ended(s: &[u8], i: usize, j: usize) -> bool {
+    i < j && j <= s.len() && s[j - 1] < 0x80
+}
+
+fn number_post(s: &[u8], i: usize, r: &Result<(usize, bool), Fail>) -> bool {
+    match r {
+        Ok((j, _)) => ended(s, i, *j) && s[*j - 1].is_ascii_digit(),
+        Err(f) => failed_inside(s.len(), i, f),
+    }
+}
+
+fn string_post(s: &[u8], i: usize, r: &Result<usize, Fail>) -> bool {
+    match r {
+        Ok(end) => ended(s, i, *end) && s[*end - 1] == b'"',
+        Err(f) => failed_inside(s.len(), i, f),
+    }
+}
+
+fn step_post(
+    s: &[u8],
+    i: usize,
+    expect: Expect,
+    max_depth: usize,
+    (before, sink): (usize, &impl Sink),
+    r: &Result<Option<(usize, Expect)>, Fail>,
+) -> bool {
+    let after = sink.depth();
+    // One token opens or closes at most one container.
+    let depth = after <= before.saturating_add(1) && before <= after.saturating_add(1);
+    depth
+        && match r {
+            Ok(Some((j, next))) => ended(s, i, *j) && state_ok(*next, sink, max_depth),
+            Ok(None) => expect == Expect::AfterValue && after == 0,
+            Err(f) => failed_inside(s.len(), i, f),
+        }
+}
+
+fn any_fail() -> Fail {
+    // No control flow reads the message.
+    Fail {
+        what: "",
+        at: kani::any(),
+    }
+}
+
+/// `number_end` for any input and start in it: it ends further on, inside the input, just after a
+/// digit, or fails inside it. Also covers the loop of `digits_end`.
+#[kani::proof]
+#[kani::unwind(2)]
+fn json_number_end_of_any_length() {
+    let s = any_str().as_bytes();
+    let i: usize = kani::any();
+    kani::assume(i <= s.len());
+    let r = number_end(s, i);
+    assert!(number_post(s, i, &r));
+    kani::cover!(matches!(r, Ok((j, true)) if j - i > 1000), "a long float");
+}
+
+/// `escape` for any input and start in it: no panic; it ends just after an ASCII byte or fails
+/// inside the input.
+#[kani::proof]
+#[kani::unwind(8)]
+#[kani::stub(sigil_witness::json::utf8_fact, assume_utf8_fact)]
+fn json_escape_of_any_length() {
+    let s = any_str();
+    let i: usize = kani::any();
+    kani::assume(i <= s.len());
+    let r = escape(s, i);
+    assert!(escape_post(s.as_bytes(), i, &r));
+    kani::cover!(
+        matches!(r, Ok((c, _)) if c > '\u{ffff}'),
+        "a surrogate pair"
+    );
+}
+
+/// `string_body`, with its loop and that of `plain_run_end`, from just after any ASCII byte of
+/// any input: no panic (so every slice of the `str` is on character boundaries); it ends just
+/// past a `"` or fails inside the input, and opens and closes nothing.
+#[kani::proof]
+#[kani::unwind(8)]
+#[kani::stub(sigil_witness::json::utf8_fact, assume_utf8_fact)]
+#[kani::stub(sigil_witness::json::escape, escape_model)]
+fn json_string_body_of_any_length() {
+    let s = any_str();
+    let i: usize = kani::any();
+    kani::assume(1 <= i && i <= s.len() && s.as_bytes()[i - 1] < 0x80);
+    let mut sink = Depth {
+        depth: kani::any(),
+        object: kani::any(),
+    };
+    let before = (sink.depth, sink.object);
+    let r = string_body(s, i, &mut sink);
+    assert!(string_post(s.as_bytes(), i, &r));
+    assert_eq!((sink.depth, sink.object), before);
+    kani::cover!(matches!(r, Ok(end) if end - i > 1000), "a long string");
+}
+
+fn escape_post(s: &[u8], i: usize, r: &Result<(char, usize), Fail>) -> bool {
+    match r {
+        Ok((_, end)) => ended(s, i, *end),
+        Err(f) => failed_inside(s.len(), i, f),
+    }
+}
+
+fn escape_model(src: &str, i: usize) -> Result<(char, usize), Fail> {
+    let s = src.as_bytes();
+    assert!(i <= s.len());
+    let r = if kani::any() {
+        Ok((kani::any(), kani::any()))
+    } else {
+        Err(any_fail())
+    };
+    kani::assume(escape_post(s, i, &r));
+    r
+}
+
+fn number_model(s: &[u8], i: usize) -> Result<(usize, bool), Fail> {
+    assert!(i <= s.len());
+    let r = if kani::any() {
+        Ok((kani::any(), kani::any()))
+    } else {
+        Err(any_fail())
+    };
+    kani::assume(number_post(s, i, &r));
+    r
+}
+
+fn string_model(src: &str, i: usize, _out: &mut impl Sink) -> Result<usize, Fail> {
+    let s = src.as_bytes();
+    assert!(1 <= i && i <= s.len() && s[i - 1] < 0x80);
+    let r = if kani::any() {
+        Ok(kani::any())
+    } else {
+        Err(any_fail())
+    };
+    kani::assume(string_post(s, i, &r));
+    r
+}
+
+/// One step from ANY state satisfying the invariant, at any position of input of any length, with
+/// any depth limit and any number of containers open: no panic; `step_post`. `number_end` and
+/// `string_body` are their models (the two harnesses above discharge them).
+#[kani::proof]
+#[kani::unwind(8)]
+#[kani::stub(sigil_witness::json::utf8_fact, assume_utf8_fact)]
+#[kani::stub(sigil_witness::json::number_end, number_model)]
+#[kani::stub(sigil_witness::json::string_body, string_model)]
+fn json_step_of_any_length() {
+    let s = any_str();
+    let i: usize = kani::any();
+    kani::assume(i <= s.len());
+    let max_depth: usize = kani::any();
+    let mut sink = Depth {
+        depth: kani::any(),
+        object: kani::any(),
+    };
+    kani::assume(sink.depth < usize::MAX);
+    let expect = any_expect();
+    kani::assume(state_ok(expect, &sink, max_depth));
+    let (before, object) = (sink.depth, sink.object);
+    let r = step(s, i, expect, max_depth, &mut sink);
+    // A step that leaves the depth as it was leaves the innermost container as it was
+    // (`step_model` changes the sink by one `open` or `close`, or not at all).
+    assert!(sink.depth != before || before == 0 || sink.object == object);
+    assert!(step_post(
+        s.as_bytes(),
+        i,
+        expect,
+        max_depth,
+        (before, &sink),
+        &r
+    ));
+    kani::cover!(sink.depth > before, "a container opened");
+    kani::cover!(sink.depth < before, "a container closed");
+    kani::cover!(matches!(r, Ok(Some((j, _))) if j - i > 1000), "a long step");
+}
+
+/// Model of `step`: it asserts what `json_step_of_any_length` assumes and assumes what that
+/// harness asserts. It changes the sink as a step may: by at most one `open` or `close`.
+fn step_model(
+    src: &str,
+    i: usize,
+    expect: Expect,
+    max_depth: usize,
+    out: &mut impl Sink,
+) -> Result<Option<(usize, Expect)>, Fail> {
+    let s = src.as_bytes();
+    assert!(i <= s.len() && state_ok(expect, out, max_depth));
+    let before = out.depth();
+    // Only a havocked state reaches this: the loop is checked from any turn, not only the first.
+    kani::cover!(before > 1000 && i > 1000, "a turn deep in a long input");
+    match kani::any::<u8>() % 3 {
+        0 => {}
+        1 => {
+            kani::assume(before < usize::MAX);
+            out.open(kani::any());
+        }
+        _ => {
+            kani::assume(before > 0);
+            out.close();
+        }
+    }
+    let r = match kani::any::<u8>() % 3 {
+        0 => Ok(Some((kani::any(), any_expect()))),
+        1 => Ok(None),
+        _ => Err(any_fail()),
+    };
+    kani::assume(step_post(s, i, expect, max_depth, (before, out), &r));
+    r
+}
+
+/// The loop of the parser, over input of any length with any depth limit: by the loop invariant
+/// (`i <= src.len() && state_ok(..)`), every call of `step` is from a state it accepts, and the
+/// loop ends only with a failure inside the input or with the text complete at the top level.
+/// `step` is its model. That the loop terminates is not part of this check: each turn that goes
+/// on moves strictly forward (`step_post`), and `i <= src.len()`.
+#[kani::proof]
+#[kani::stub(sigil_witness::json::step, step_model)]
+fn json_drive_of_any_length() {
+    let s = any_str();
+    let mut sink = Depth {
+        depth: 0,
+        object: false,
+    };
+    let r = drive(s, kani::any(), &mut sink);
+    kani::cover!(r.is_ok() && s.len() > 1000, "a long text is accepted");
+    kani::cover!(r.is_err(), "a text is refused");
+    match r {
+        Ok(()) => assert!(sink.depth == 0),
+        Err(f) => assert!(f.at <= s.len()),
+    }
+}
+
+// ------------------------------------------- votes_of_seal as one function, over a model value
+
+use sigil_witness::proofs::{votes_of_seal_in, SealValue};
+
+/// An object over [`KEYS`], which for a seal may also hold a list under `votes`.
+#[derive(Clone, Default)]
+struct ModelSeal {
+    fields: ArrayObject,
+    votes: Option<&'static [ModelValue]>,
+}
+
+impl sigil_witness::proofs::Fields for ModelSeal {
+    type Value = u8;
+    fn field(&self, key: &str) -> Option<&u8> {
+        self.fields.field(key)
+    }
+    fn count(&self) -> usize {
+        self.fields.count()
+    }
+    fn set(&mut self, key: &str, value: u8) {
+        self.fields.set(key, value)
+    }
+    fn each(&self) -> impl Iterator<Item = (&str, &u8)> {
+        self.fields.each()
+    }
+}
+
+/// A seal, an entry or a vote: an object, or anything else.
+struct ModelValue(Option<ModelSeal>);
+
+impl SealValue for ModelValue {
+    type Object = ModelSeal;
+    fn object(&self) -> Option<&ModelSeal> {
+        self.0.as_ref()
+    }
+    fn list<'a>(object: &'a ModelSeal, key: &str) -> Option<&'a [ModelValue]> {
+        assert!(key == "votes");
+        object.votes
+    }
+    fn of(object: ModelSeal) -> ModelValue {
+        ModelValue(Some(object))
+    }
+}
+
+/// The key shapes a seal or an entry takes in the harnesses below: which keys are there is
+/// concrete (the field rule over every key set is `seal_entry_never_overrides_a_seal_field`;
+/// with symbolic presence CBMC does not get through this composition), the values are symbolic.
+#[derive(Clone, Copy, PartialEq)]
+enum Shape {
+    NotAnObject,
+    /// Exactly the keys a vote entry must have: `witness`, `time`, `sig`.
+    Entry,
+    /// An entry without `sig`.
+    Short,
+    /// An entry that also names a `tid`: the override the reference allowed.
+    Override,
+    /// The five common fields of a seal.
+    Seal,
+    /// A seal without `tid`.
+    SealShort,
+}
+
+fn object(shape: Shape) -> Option<ModelSeal> {
+    let keys: &[usize] = match shape {
+        Shape::NotAnObject => return None,
+        Shape::Entry => &[5, 6, 7],
+        Shape::Short => &[5, 6],
+        Shape::Override => &[4, 5, 6, 7],
+        Shape::Seal => &[0, 1, 2, 3, 4],
+        Shape::SealShort => &[0, 1, 2, 3],
+    };
+    let mut fields = ArrayObject::default();
+    for &k in keys {
+        fields.0[k] = Some(kani::any());
+    }
+    Some(ModelSeal {
+        fields,
+        votes: None,
+    })
+}
+
+/// One run of `votes_of_seal_in`, which `votes_of_seal` is, over a seal of the given shape, with
+/// or without a list, and entries of the given shapes.
+fn check_votes_of_seal_whole<const N: usize>(shape: Shape, has_list: bool, shapes: [Shape; N]) {
+    let entries: &'static [ModelValue; N] =
+        Box::leak(Box::new(shapes.map(|s| ModelValue(object(s)))));
+    let mut seal = object(shape);
+    if let Some(s) = seal.as_mut() {
+        s.votes = if has_list { Some(&entries[..]) } else { None };
+    }
+    let seal = ModelValue(seal);
+    let got = votes_of_seal_in(&seal);
+    let want = shape == Shape::Seal && has_list && shapes.iter().all(|s| *s == Shape::Entry);
+    assert_eq!(got.is_some(), want);
+    let Some(votes) = got else { return };
+    kani::cover!(true, "a seal is read");
+    assert_eq!(votes.len(), N);
+    let seal = seal.0.as_ref().unwrap();
+    for i in 0..N {
+        let vote = votes[i].0.as_ref().unwrap();
+        let entry = entries[i].0.as_ref().unwrap();
+        for k in 0..KEYS.len() {
+            let want = match k {
+                0..=4 => seal.fields.0[k],
+                5..=7 => entry.fields.0[k],
+                _ => None,
+            };
+            assert_eq!(vote.fields.0[k], want);
+        }
+    }
+}
+
+const ENTRY_SHAPES: [Shape; 4] = [
+    Shape::NotAnObject,
+    Shape::Entry,
+    Shape::Short,
+    Shape::Override,
+];
+
+/// What is no seal (no object, a common field missing, no list), and seals of 0 entries.
+#[kani::proof]
+#[kani::unwind(15)]
+#[kani::stub(std::ptr::drop_in_place, leak_in_place)]
+fn votes_of_seal_whole_entries_0() {
+    check_votes_of_seal_whole(Shape::NotAnObject, true, []);
+    check_votes_of_seal_whole(Shape::SealShort, true, [Shape::Entry]);
+    check_votes_of_seal_whole(Shape::Seal, false, [Shape::Entry]);
+    check_votes_of_seal_whole(Shape::Seal, true, []);
+}
+
+/// Seals of 1 entry, of every shape.
+#[kani::proof]
+#[kani::unwind(15)]
+#[kani::stub(std::ptr::drop_in_place, leak_in_place)]
+fn votes_of_seal_whole_entries_1() {
+    for a in ENTRY_SHAPES {
+        check_votes_of_seal_whole(Shape::Seal, true, [a]);
+    }
+}
+
+/// Seals of 2 entries: each shape beside a good entry, on either side (two bad entries add no
+/// case, as `collect_votes` stops at the first; all pairs in one harness is several times slower).
+#[kani::proof]
+#[kani::unwind(15)]
+#[kani::stub(std::ptr::drop_in_place, leak_in_place)]
+fn votes_of_seal_whole_entries_2() {
+    for a in ENTRY_SHAPES {
+        check_votes_of_seal_whole(Shape::Seal, true, [a, Shape::Entry]);
+        if a != Shape::Entry {
+            check_votes_of_seal_whole(Shape::Seal, true, [Shape::Entry, a]);
+        }
     }
 }
