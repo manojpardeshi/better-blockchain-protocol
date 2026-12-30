@@ -7,7 +7,8 @@ The real ``sigil.witnessd`` runs with one method of the real ``Witness`` patched
 
 * ``nopersist``: records are never written to the store (votes and bindings live only in
   memory), so a SIGKILL makes the witness forget what it voted. SPEC §5 durability.
-* ``noexpiry``: SPEND newly binds a sigil on an expired authorisation. SPEC §5.1 step 4.
+* ``noexpiry``: SPEND newly binds a sigil on an expired authorisation. SPEC §5.1 step 4. A wallet releases such
+  a payment with a release certificate, whose holders refuse it too (§5.8), so the mutant ignores that veto as well.
 * ``lateanyseal``: the late bind (SPEC §5.1 step 4a) accepts any ``seal`` key as evidence, a valid seal or not
   (S6b must catch it: the harness verifies the seal of every request itself).
 * ``nostampmemory``: a redeemed stamp is forgotten at once, so the same stamp pays for any number of requests
@@ -18,8 +19,8 @@ The real ``sigil.witnessd`` runs with one method of the real ``Witness`` patched
   ``internal`` (HTTP 500) reply can be diagnosed; ``SIGIL_CHAOS_TRACE=1`` runs every Python
   witness and standby member this way.
 
-``mutate_spend_source`` applies a one-line source mutation to ``Witness._spend`` and checks
-that it matched exactly once, so a refactor of the product cannot silently disarm a mutant.
+``mutate_spend_source`` applies one-line source mutations to ``Witness._spend`` and checks
+that each matched exactly once, so a refactor of the product cannot silently disarm a mutant.
 """
 
 import inspect
@@ -32,13 +33,18 @@ from sigil import witnessd
 EXPIRY_CHECK = 'expired = int(self.clock()) > auth["unlock"]["expires"]'
 
 
-def mutate_spend_source(old: str, new: str) -> None:
+VETO_CHECK = "if refuse and not self._sealed_for(req, sigil, gen, tid):"
+
+
+def mutate_spend_source(*edits: tuple) -> None:
     # the validation body of SPEND is ``_spend`` (``spend`` wraps it with the stamp burn)
     src = textwrap.dedent(inspect.getsource(witness_mod.Witness._spend))
-    if src.count(old) != 1:
-        raise SystemExit(f"mutant: {old!r} occurs {src.count(old)} times in Witness._spend")
+    for old, new in edits:
+        if src.count(old) != 1:
+            raise SystemExit(f"mutant: {old!r} occurs {src.count(old)} times in Witness._spend")
+        src = src.replace(old, new)
     ns: dict = {}
-    exec(compile(src.replace(old, new), witness_mod.__file__, "exec"), vars(witness_mod), ns)
+    exec(compile(src, witness_mod.__file__, "exec"), vars(witness_mod), ns)
     witness_mod.Witness._spend = ns["_spend"]
 
 
@@ -52,7 +58,7 @@ def nopersist() -> None:
 
 
 def noexpiry() -> None:
-    mutate_spend_source(EXPIRY_CHECK, "expired = False")
+    mutate_spend_source((EXPIRY_CHECK, "expired = False"), (VETO_CHECK, "if False:"))
 
 
 def lateanyseal() -> None:

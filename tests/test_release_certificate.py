@@ -182,9 +182,9 @@ class ABindingHeldByOneHonestMemberStillCompletes(unittest.TestCase):
         keys = {w.pk: w.kp for w in p.members()}              # (every key: more than f faulty, to build them)
 
         def signed(**kw):
-            c = p.cert({}, **kw)
+            c = dict(p.cert({}, **kw), stored=True)          # the final form: only it drops anything
             body = model.release_payload(p.X, c["version"], p.sigil, c["gen"], c["tid"], c["expires"])
-            c["sigs"] = {pk: kp.sign("unheld", body) for pk, kp in keys.items()}
+            c["sigs"] = {pk: kp.sign("stored", body) for pk, kp in keys.items()}
             return c
         bind = p.bind_entry()
         for cert in (signed(tid="ab" * 32), signed(gen=1), signed(expires=p.req["unlock"]["expires"] - 1)):
@@ -193,6 +193,13 @@ class ABindingHeldByOneHonestMemberStillCompletes(unittest.TestCase):
         ev = classify_evidence(p.sigil, [bind, signed()], p.X, p.net.registry)
         self.assertNotIn((0, p.tid), ev.binds)
         self.assertEqual([e["kind"] for e in ev.log], ["expired"])
+        bare = {k: v for k, v in signed().items() if k != "stored"}
+        body = model.release_payload(p.X, 0, p.sigil, 0, p.tid, bare["expires"])
+        bare["sigs"] = {pk: kp.sign("unheld", body) for pk, kp in keys.items()}
+        self.assertIsNotNone(release_cert_key(p.sigil, bare, p.X, p.net.registry))
+        ev = classify_evidence(p.sigil, [bind, bare], p.X, p.net.registry)
+        self.assertIn((0, p.tid), ev.binds)                   # carried and vetoed on, never a drop
+        self.assertEqual([e["kind"] for e in ev.log], ["bind", "expired"])
         # A seal of the transition outranks any certificate: it was bound by a quorum after all.
         votes = [w._vote(p.sigil, 0, p.tid) for w in p.members()]
         seal = {"kind": "seal", "gen": 0, "tid": p.tid, "seal": model.seal_from_votes(votes)}

@@ -500,6 +500,8 @@ class WitnessServer:
                 return w.unheld(body["request"])
             if method == "expire":
                 return w.expire(body["sigil"], body["certificate"])
+            if method == "receipt":
+                return w.receipt(body["sigil"], body["certificate"])
             if method == "status":
                 # Without ``gen`` exactly the call of before (a witness object that takes none still serves).
                 if body.get("gen") is None:
@@ -645,6 +647,8 @@ class StandbyServer(WitnessServer):
                 return s.unheld(body["request"])
             if method == "expire":
                 return s.expire(body["sigil"], body["certificate"])
+            if method == "receipt":
+                return s.receipt(body["sigil"], body["certificate"])
             if method == "status":
                 if body.get("gen") is None:
                     return s.status(body["sigil"])
@@ -1126,6 +1130,13 @@ class RemoteWitness:
         if self._call("expire", {"sigil": sigil, "certificate": cert}) is not True:
             raise self._malformed("expire")
         return True
+
+    def receipt(self, sigil: str, cert: dict) -> dict:
+        """Store a release certificate and answer ``{witness, sig}`` (SPEC §5.8); the caller verifies it."""
+        st = self._call("receipt", {"sigil": sigil, "certificate": cert})
+        if not (isinstance(st, dict) and isinstance(st.get("witness"), str) and isinstance(st.get("sig"), str)):
+            raise self._malformed("receipt")
+        return st
 
     def status(self, sigil: str, gen: int | None = None) -> dict:
         # A reply of the wrong shape counts as no answer, and votes that are not well-formed vote

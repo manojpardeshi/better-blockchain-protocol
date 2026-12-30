@@ -99,6 +99,10 @@ OLD_WITNESS = {
     "36cfa65bf31d1428d540b7ee03ac44e042ad2e61": [
         "tests.integration.test_release_certificate_daemons.AHomeOfOlderDaemons",
     ],
+    # Before storage receipts and the final form of a release certificate (SPEC 5.8).
+    "2a7a2d8b1d0ab0e8e4626de3c5f2087dcb3e4ae3": [
+        "tests.integration.test_release_certificate_daemons.AHomeOfDaemonsWithoutReceipts",
+    ],
     # Before the charter's evidence flag.
     "9bf00b432e90247e98dbe8c286e1f90475c4c666": [
         "tests.integration.test_evidence_charter.AgainstAnOlderDaemon",
