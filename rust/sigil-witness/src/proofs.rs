@@ -285,18 +285,48 @@ pub fn collect_votes<E, V>(
     Some(())
 }
 
-/// `votes_of_seal`, refusing entries that are not exactly `{witness, time, sig}`.
-pub fn votes_of_seal(seal: &Json) -> Option<Vec<Json>> {
-    let s = seal.as_obj()?;
+/// What [`votes_of_seal_in`] needs of a JSON value. [`Json`] is the shipped one; the Kani
+/// harness gives it a small model (`Json` and `Map` are out of its reach).
+pub trait SealValue: Sized {
+    type Object: Fields;
+    /// The object this value is, if it is one.
+    fn object(&self) -> Option<&Self::Object>;
+    /// The list `object` holds under `key`, if it holds one there.
+    fn list<'a>(object: &'a Self::Object, key: &str) -> Option<&'a [Self]>;
+    /// The value that is `object`.
+    fn of(object: Self::Object) -> Self;
+}
+
+impl SealValue for Json {
+    type Object = Map;
+    fn object(&self) -> Option<&Map> {
+        self.as_obj()
+    }
+    fn list<'a>(object: &'a Map, key: &str) -> Option<&'a [Json]> {
+        object.get(key)?.as_arr().map(Vec::as_slice)
+    }
+    fn of(object: Map) -> Json {
+        Json::Obj(object)
+    }
+}
+
+/// [`votes_of_seal`], over any [`SealValue`].
+pub fn votes_of_seal_in<V: SealValue>(seal: &V) -> Option<Vec<V>> {
+    let s = seal.object()?;
     let common = seal_common(s)?;
-    let entries = s.get("votes")?.as_arr()?;
+    let entries = V::list(s, "votes")?;
     let mut out = Vec::with_capacity(entries.len());
     collect_votes(
         entries,
-        |e| Some(Json::Obj(seal_entry_vote(&common, e.as_obj()?)?)),
+        |e| Some(V::of(seal_entry_vote(&common, e.object()?)?)),
         |v| out.push(v),
     )?;
     Some(out)
+}
+
+/// `votes_of_seal`, refusing entries that are not exactly `{witness, time, sig}`.
+pub fn votes_of_seal(seal: &Json) -> Option<Vec<Json>> {
+    votes_of_seal_in(seal)
 }
 
 /// The verdict of [`verify_seal`]: the seal gave votes, the tally of them succeeded with
