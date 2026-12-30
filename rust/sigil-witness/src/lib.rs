@@ -12,6 +12,9 @@
 //!   standby member calls (heartbeats);
 //! * [`ratelimit`]: admission control (per-client token buckets, connection caps).
 
+// Loop contracts (json.rs) are attributes on loops; only Kani builds see them.
+#![cfg_attr(kani, feature(stmt_expr_attributes, proc_macro_hygiene))]
+
 pub mod charter;
 pub mod client;
 pub mod config;

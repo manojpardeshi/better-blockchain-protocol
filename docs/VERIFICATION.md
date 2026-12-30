@@ -1803,8 +1803,9 @@ The results above concern the **witness protocol and its abstract model** under
   a *transcription* of the SPEND and RELEASE record logic refines the TLA+ steps; an exhaustive
   search of a small world checks that the shipped code behaves like it; harnesses on pure parts of
   the shipped code check the contested RELEASE and lone-survivor rules against the TLA+ guards,
-  `verify_seal` by composition and the JSON parser step by step (bounded inputs, with stated glue
-  and induction outside). FREEZE, ADOPT, stamps, gossip, the standby member, the server and
+  `verify_seal` by composition, and the JSON parser step by step and its loop (input of any length up
+  to 2^40 bytes, with loop contracts; the values it builds, `from_utf8` and the pairing of the callee
+  models with their harnesses are outside). FREEZE, ADOPT, stamps, gossip, the standby member, the server and
   persistence are checked only by tests: Rust tests, golden vectors and interop runs against the
   Python reference, and fuzzing of the parsers and record operations.
 * **Liveness / availability**: only *safety* is addressed. Nothing here proves

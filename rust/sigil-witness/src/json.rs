@@ -454,6 +454,7 @@ pub fn parse_str(input: &str) -> Result<Json, ParseError> {
 /// byte at or after `i`, else the end of `s`. Those bytes are ASCII, so in UTF-8 the result is a
 /// character boundary whenever `i` is one.
 pub fn plain_run_end(s: &[u8], mut i: usize) -> usize {
+    #[cfg_attr(kani, kani::loop_invariant(i >= on_entry(i) && i <= s.len()))]
     while i < s.len() && s[i] != b'"' && s[i] != b'\\' && s[i] >= 0x20 {
         i += 1;
     }
@@ -509,6 +510,9 @@ fn error(what: &str, at: usize) -> ParseError {
 
 /// Past the JSON whitespace at `i`.
 pub fn ws_end(s: &[u8], mut i: usize) -> usize {
+    #[cfg_attr(kani, kani::loop_invariant(
+        i >= on_entry(i) && i <= s.len() && (i == on_entry(i) || s[i - 1] < 0x80)
+    ))]
     while i < s.len() && matches!(s[i], b' ' | b'\t' | b'\n' | b'\r') {
         i += 1;
     }
@@ -517,6 +521,9 @@ pub fn ws_end(s: &[u8], mut i: usize) -> usize {
 
 /// Past the digits at `i`.
 fn digits_end(s: &[u8], mut i: usize) -> usize {
+    #[cfg_attr(kani, kani::loop_invariant(
+        i >= on_entry(i) && i <= s.len() && (i == on_entry(i) || s[i - 1].is_ascii_digit())
+    ))]
     while i < s.len() && s[i].is_ascii_digit() {
         i += 1;
     }
@@ -633,12 +640,22 @@ pub trait Sink {
     fn end_string(&mut self, key: bool);
 }
 
+/// Does nothing. In a `str` the byte after an ASCII byte never continues a character, so when
+/// `src[i - 1]` is ASCII, `i` is a character boundary. The Kani harnesses over inputs of any
+/// length (whose input is any bytes) stub this to assume exactly that before `src` is sliced
+/// at `i`.
+pub fn utf8_fact(_src: &str, _i: usize) {}
+
 /// The string whose opening quote is just before `i`, into `out`; returns the position after
 /// the closing quote. Every turn of the loop takes a run and an escape, or ends.
 pub fn string_body(src: &str, mut i: usize, out: &mut impl Sink) -> Result<usize, Fail> {
     let s = src.as_bytes();
+    #[cfg_attr(kani, kani::loop_invariant(
+        i >= on_entry(i) && i <= s.len() && i >= 1 && s[i - 1] < 0x80
+    ))]
     loop {
         let start = i;
+        utf8_fact(src, start);
         i = plain_run_end(s, i);
         out.run(&src[start..i]);
         match s.get(i) {
@@ -722,6 +739,7 @@ pub fn step(
                 }
                 Some(c) if c == b'-' || c.is_ascii_digit() => {
                     let (end, float) = number_end(s, i)?;
+                    utf8_fact(src, end);
                     out.number(&src[i..end], float)
                         .map_err(|what| Fail { what, at: end })?;
                     Ok(Some((end, Expect::AfterValue)))
@@ -777,10 +795,32 @@ pub fn step(
     }
 }
 
+/// What holds between two steps of the parser: the states inside a container have one open, of
+/// their kind, and no more than `max_depth + 1` are open. The loop invariant of [`drive`], for
+/// Kani only.
+#[cfg(kani)]
+pub fn state_ok(expect: Expect, out: &impl Sink, max_depth: usize) -> bool {
+    let depth = out.depth();
+    let inside = match expect {
+        Expect::FirstElement => depth > 0 && !out.in_object(),
+        Expect::FirstKey | Expect::Key | Expect::Colon => depth > 0 && out.in_object(),
+        Expect::Value | Expect::AfterValue => true,
+    };
+    inside && depth <= max_depth.saturating_add(1)
+}
+
 /// The parser: [`step`] from the start of `src` until the text is complete or a step fails.
 pub fn drive(src: &str, max_depth: usize, out: &mut impl Sink) -> Result<(), Fail> {
     let (mut i, mut expect) = (0, Expect::Value);
+    #[cfg_attr(kani, kani::loop_invariant(
+        // (Kani makes `expect` any byte before it assumes this: it must still be a variant.)
+        i <= src.len()
+            && (expect as u8) <= Expect::AfterValue as u8
+            && state_ok(expect, out, max_depth)
+    ))]
     while let Some(next) = step(src, i, expect, max_depth, out)? {
+        // With the invariant `i <= src.len()`, this is why the loop ends (Kani checks it).
+        debug_assert!(next.0 > i, "a step moves forward");
         (i, expect) = next;
     }
     Ok(())
