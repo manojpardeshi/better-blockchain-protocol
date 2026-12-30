@@ -218,6 +218,11 @@ class ChaosCluster(Cluster):
                 raise TimeoutError(f"{self.witnesses[i]['name']} did not come up")
             time.sleep(0.02)
 
+    def pid(self, i: int):
+        """The pid of ``i``'s process, or "?" once it is gone (a restart pops it meanwhile)."""
+        p = self.procs.get(i)
+        return p.pid if p is not None else "?"
+
     def alive(self, i: int) -> bool:
         p = self.procs.get(i)
         return p is not None and p.poll() is None

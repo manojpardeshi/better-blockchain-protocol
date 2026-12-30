@@ -88,7 +88,12 @@ fn frozen_true_and_records_without_candidates_load() {
         let (store, loaded) = Store::open(&path).unwrap();
         assert_eq!((loaded.frozen, loaded.frozen_for.is_none()), (frozen, true));
         let w = Witness::open(KeyPair::from_py_seed(b"w0"), reg.clone(), &cid, store, loaded, system_clock()).unwrap();
-        assert_eq!(w.status(&Json::str(&sigil)).0.unwrap(), status, "same STATUS from the legacy record");
+        // The same record; the reply also says whether the witness froze (issue #81).
+        let mut expected = status.clone();
+        if let Json::Obj(m) = &mut expected {
+            m.insert("frozen".to_string(), Json::Bool(frozen));
+        }
+        assert_eq!(w.status(&Json::str(&sigil)).0.unwrap(), expected, "same STATUS from the legacy record");
         if frozen {
             assert!(matches!(w.spend(&r1).0, Err(Error::Rejected(_))), "a legacy frozen store never votes");
         } else {

@@ -1036,7 +1036,7 @@ class ChaosRun:
                 how = c.fill_disk(i)
                 if how:
                     self.faults[f"disk-full-{how}"] += 1
-                    self.log(f"disk full ({how}) on {c.witnesses[i]['name']} pid {c.procs[i].pid}")
+                    self.log(f"disk full ({how}) on {c.witnesses[i]['name']} pid {c.pid(i)}")
 
                     def free(i=i):
                         c.free_disk(i)

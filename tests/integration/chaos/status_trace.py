@@ -57,6 +57,9 @@ class ReleaseTraceNetwork(RemoteNetwork):
             except Rejected as exc:
                 row["error"] = type(exc).__name__
                 raise
+            # The state the reply reports (SPEC §5.3): rule 3 counts only the version checked.
+            row.update(reply_version=reply.get("version"),
+                       handed_over=reply.get("fenced" if role == "standby" else "frozen"))
             if role == "standby":
                 row.update(binding_count=len(reply["bindings"]),
                            matching_binding=[gen, tid] in reply["bindings"])

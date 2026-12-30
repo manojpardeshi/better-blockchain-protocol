@@ -25,6 +25,7 @@
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
 #   MC_deep*   -> SigilDeep.tla     MC_wallet* -> MC_wallet.tla (SigilWallet)
+#   MC_walletrot* -> MC_walletrot.tla (SigilWalletRot: a stale view across a rotation)
 #   MC_rotp_witness* -> MC_rotpw.tla   MC_rotp* -> MC_rotp.tla (SigilRotProofs)
 #   MC_ckpt*   -> MC_ckpt.tla (compaction on SigilRotProofs, three versions)
 #   MC_succ_witness* -> MC_succw.tla   MC_succ_c* -> MC_succ3.tla
@@ -44,16 +45,28 @@ TLA_VERSION="1.7.4"
 TLA_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TLA_URL="https://github.com/tlaplus/tlaplus/releases/download/v${TLA_VERSION}/tla2tools.jar"
 
-# tlapm 1.6.0-pre, linux x86_64 (bundles Zenon, Z3 and Isabelle/TLA+). This is
-# a rolling pre-release whose tarball is rebuilt in place, and tlapm has no
-# newer immutable release, so the pin is a specific build: when upstream
-# rebuilds it, the download fails the hash check and the run FAILS (it never
-# silently skips the proofs). Re-check every proof (SigilProofs, SigilRotProofs,
-# SigilSuccProofs) with the new build, then update the hash here and the cache
-# keys in .github/workflows/test.yml (docs/VERIFICATION.md §6 has the policy).
+# tlapm 1.6.0-pre, linux x86_64 (bundles Zenon, Z3 and Isabelle/TLA+). Upstream
+# publishes it only as a rolling pre-release whose tarball is rebuilt in place
+# (tlapm has no immutable 1.6 release), so this repo VENDORS one exact build as
+# a release asset of its own and pins it by SHA-256. The vendored copy is the
+# primary source; upstream is a fallback that only helps while it still serves
+# the same bytes. Every candidate must match TLAPM_SHA256 or it is discarded, so
+# nothing unverified ever runs, and if none matches the run FAILS (it never
+# silently skips the proofs). This build was fetched from upstream on
+# 2026-11-21 and is the one every proof was checked with; later upstream builds
+# fail some obligations (docs/VERIFICATION.md §6). To re-vendor, follow §6:
+# re-check every proof (SigilProofs, SigilRotProofs, SigilSuccProofs) and the
+# MC_proofs*/MC_ckpt* configs with the new build, upload it as a new release
+# asset, then update the tag/hash here and the cache keys in
+# .github/workflows/test.yml.
 TLAPM_VERSION="1.6.0-pre"
 TLAPM_SHA256="99db29f119cb6f43ffed653b212ba2d005e5bf8e242c53468876cb0d08da6bcc"
-TLAPM_URL="https://github.com/tlaplus/tlapm/releases/download/${TLAPM_VERSION}/tlapm-${TLAPM_VERSION}-x86_64-linux-gnu.tar.gz"
+TLAPM_ASSET="tlapm-${TLAPM_VERSION}-x86_64-linux-gnu.tar.gz"
+TLAPM_VENDOR_TAG="tlapm-${TLAPM_VERSION}-${TLAPM_SHA256:0:12}"
+TLAPM_URLS=(
+    "https://github.com/manojpardeshi/better-blockchain-protocol/releases/download/${TLAPM_VENDOR_TAG}/${TLAPM_ASSET}"
+    "https://github.com/tlaplus/tlapm/releases/download/${TLAPM_VERSION}/${TLAPM_ASSET}"
+)
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CACHE="${TLA_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/sigil-tla}"
@@ -87,11 +100,20 @@ trap 'rm -rf "$WORK"' EXIT
 ensure_tlapm() {
     [[ -x "$TLAPM" ]] && return 0
     local tgz="$CACHE/tlapm-${TLAPM_VERSION}-${TLAPM_SHA256:0:12}.tar.gz"
-    echo "Downloading tlapm ${TLAPM_VERSION}"
-    curl -fsSL --retry 3 -o "$tgz.part" "$TLAPM_URL" || return 1
-    local got; got="$(sha256 "$tgz.part")"
-    if [[ "$got" != "$TLAPM_SHA256" ]]; then
-        echo "SHA-256 mismatch for tlapm: got $got" >&2; rm -f "$tgz.part"; return 1
+    local url got ok=0
+    for url in "${TLAPM_URLS[@]}"; do
+        echo "Downloading tlapm ${TLAPM_VERSION} from $url"
+        rm -f "$tgz.part"
+        if ! curl -fsSL --retry 3 -o "$tgz.part" "$url"; then
+            echo "  download failed; trying the next source" >&2; continue
+        fi
+        got="$(sha256 "$tgz.part")"
+        if [[ "$got" == "$TLAPM_SHA256" ]]; then ok=1; break; fi
+        echo "  SHA-256 mismatch for tlapm: got $got, want $TLAPM_SHA256; discarded" >&2
+    done
+    if [[ "$ok" != 1 ]]; then
+        echo "No source served the pinned tlapm build (SHA-256 $TLAPM_SHA256)" >&2
+        rm -f "$tgz.part"; return 1
     fi
     mv "$tgz.part" "$tgz"
     mkdir -p "$TLAPM_DIR"
@@ -179,6 +201,7 @@ else
              MC_wallet_gen_mutant.cfg MC_wallet_pending_mutant.cfg MC_wallet_abort_mutant.cfg
              MC_wallet_crash_mutant.cfg MC_wallet_expiry_mutant.cfg MC_wallet_status_mutant.cfg
              MC_wallet_noproof_mutant.cfg MC_wallet_witness.cfg MC_wallet_witness2.cfg
+             MC_walletrot.cfg MC_walletrot_stale_mutant.cfg MC_walletrot_mirror_mutant.cfg MC_walletrot_witness.cfg MC_walletrot_witness2.cfg
              ${SIGIL_TLC_EXTRA:-})
 fi
 
@@ -195,6 +218,7 @@ module_for() {   # map a config name to its TLA module
         MC_rot*)    echo MC_rot.tla ;;
         MC_expiry*) echo SigilExpiry.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;
+        MC_walletrot*) echo MC_walletrot.tla ;;
         MC_wallet*) echo MC_wallet.tla ;;
         *)          echo MC.tla ;;
     esac

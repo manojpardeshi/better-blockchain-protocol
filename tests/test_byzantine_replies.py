@@ -266,9 +266,9 @@ class ClientCalls(unittest.TestCase):
         c = RemoteWitness(self.wproxy.url, 5)
         self.assertEqual(c.pk, self.sim.all_witnesses(self.X)[0].pk)
         self.assertIsNotNone(c.stamps)
-        self.assertEqual(c.status("ab" * 32), {"gen": 0, "tid": None, "votes": []})
+        self.assertEqual(c.status("ab" * 32), {"gen": 0, "tid": None, "votes": [], "version": 0, "frozen": False})
         self.assertIn(self.X, c.charters())
-        self.assertEqual(RemoteStandby(self.sproxy.url, 5).status("ab"), {"bindings": []})
+        self.assertEqual(RemoteStandby(self.sproxy.url, 5).status("ab"), {"bindings": [], "version": 0, "fenced": False})
 
 
 class Streams(unittest.TestCase):
