@@ -66,6 +66,7 @@ PARTS = {
         "tests.integration.test_stamp_desk",
         "tests.integration.test_stamp_key_restart",
         "tests.integration.test_stamp_pacing",
+        "tests.integration.test_stampless_standing",
         "tests.integration.test_status_bounds",
         "tests.integration.test_status_truncation",
         "tests.integration.test_store_compat",
