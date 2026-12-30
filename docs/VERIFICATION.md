@@ -1219,6 +1219,34 @@ not reproduced; each attempt's error is now kept. The integration test `test_adm
 is load-sensitive (a ratio of throttled to served requests): it failed on the base head too when the machine was busy; not
 changed.
 
+**Three unreproduced entries tried again (head `2a7a2d8`, product code unchanged by the runs; both witness kinds, as each
+seed draws them; one machine, 4 cores shared with other work, load average 15 to 40, up to six chaos loops at once). 59 runs, 25 of them on plain seed 3: far fewer than the earlier rounds, so these add conditions (load, the pinned second), not statistical weight.**
+The question added this time: a CI flake had been an authorisation of 2 s that expired when it was signed late in a
+wall-clock second (its expiry is a whole second) and a frozen member was waited out twice. A probe (`sitecustomize`
+in every process, not in the repository) delayed **every** owner authorisation to 0.92 of a second.
+
+| Runs | Mode | Seeds (times) | Second pinned late | SIGKILLs |
+|---:|---|---|---|---:|
+| 23 | plain | 3 (15), 2 (4), 4 (4) | no | 1,659 |
+| 19 | plain | 3 (10), 2 (5), 4 (4) | yes | 1,725 |
+| 7 | `--tls --stamps --bonds` | 1 (3), 9, 29, 10, 101 | no | 2,060 |
+| 3 | `--tls --stamps --bonds` | 1, 9, 10 | yes | 479 |
+| 3 | `--stamps` | 101, 10, 1 | no | 297 |
+| 4 | `--bonds` | 9, 29, 1, 101 | no | 182 |
+
+* **`STAMPS-paid-order-lost` (the original hit): still not reproduced; cause not found.** Seeds 1 (the original), 10 and
+  101 (the other two instances of the signature, fixed before). Nothing with that signature. The pinned second is an unlikely
+  explanation (inferred): a quote lives 900 s and an unfinished order is resumed again and again.
+* **`bond-unclaimed`: still not reproduced.** Seeds 9 and 29 (the two earlier instances with a known cause) and 1 and 101.
+  Inferred: a claim that expires is made again by the settle loop, so one short-lived authorisation cannot leave the bond
+  unclaimed. The one instance of the rule-3a `--bonds` runs stays unexplained.
+* **`final-payment-failed` at plain seed 3: still not reproduced; cause not found.** The workload's authorisations live 4 s
+  (skew 3 s), and the final payment is made after every fault is healed, so a member waited out is not expected there
+  (inferred); with the second pinned late, nothing changed.
+* None of the three is shown to be explained by a later fix. The seeds fix the schedule of faults and operations, not the
+  timing of processes, so "same seed" does not replay a run. 0 violations, 0 `uncertain` (S6) entries and 0 anomalies in
+  all of these; the liveness entries were `known:` ones.
+
 **Opt-in chaos modes** (`chaos/mode_tls.py`, `mode_stamps.py`, `mode_bonds.py`; `--tls`, `--stamps`, `--bonds`,
 combinable, default off so every seed of a plain run keeps its meaning; none is drawn by `Config.random`, and each mode
 has its own seeded RNG so enabling one does not reshuffle the faults of the others). They add what the plain runs left

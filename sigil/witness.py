@@ -74,6 +74,11 @@ STAMPLESS_RATE, STAMPLESS_BURST = 4.0, 32
 # What one client may have refused after the witness did the work (the daemon names the client): a few at
 # once, then one a minute. Using the budget for checks up so takes 1920 addresses.
 STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST = 1.0 / 60, 4
+# A client that has had a request refused after the witness did the work (within an hour: one token, refilled
+# slowly) takes from the budget for checks only while more than the reserve is in it: what the reserve's worth
+# of refill brings goes to clients with no refusal to their name first (PAID_STAMPS section 17).
+STAMPLESS_STANDING_RATE, STAMPLESS_STANDING_BURST = 1.0 / 3600, 1
+STAMPLESS_CHECK_RESERVE = 64
 STAMPLESS_REFUSED_KEPT = 4096   # seals (with their authorisation) that failed verification, not verified again
 
 
@@ -577,6 +582,8 @@ class Witness:
         self.stampless_checks = RateLimiter(STAMPLESS_CHECK_RATE, STAMPLESS_CHECK_BURST)
         self.stampless = RateLimiter(STAMPLESS_RATE, STAMPLESS_BURST)
         self.stampless_failures = RateLimiter(STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST)
+        self.stampless_standing = RateLimiter(STAMPLESS_STANDING_RATE, STAMPLESS_STANDING_BURST)
+        self._stampless_stood = False          # did the request being served take its client's good standing
         self.stampless_client = None            # who asks, set by a rate-limiting daemon around ``spend``
         self._stampless_refused: dict = {}      # insertion-ordered: the digests of refused evidence
         self._stampless_key = None              # that of the request being served
@@ -681,7 +688,7 @@ class Witness:
         # the evidence of a full-quorum seal, which ``_spend`` then verifies.
         burn: list = []
         stampless = False
-        self._stampless_key = None
+        self._stampless_key, self._stampless_stood = None, False
         if self.stamps is not None:
             if self.stamps.redeem(req.get("stamp")):
                 burn.append(("stamp", req["stamp"]["serial"], True))
@@ -730,8 +737,9 @@ class Witness:
         signature: the seal must be shaped like a quorum of distinct members of our version sealing exactly the
         request's transition, the sigil must be unbound here, and the same evidence must not have failed before.
         Then, against the client's budget for failures (given back unless the request is refused) and the budget
-        for checks: a quorum of the seal's signatures, then the owner's authorisation. Only a request that
-        passes both takes a token from the budget for binding."""
+        for checks (a client with a refusal in the last hour only while more than the reserve is in it): a quorum
+        of the seal's signatures, then the owner's authorisation. Only a request that passes both takes a token
+        from the budget for binding."""
         seal, sigil = req.get("seal"), req.get("sigil")
         if not (isinstance(seal, dict) and isinstance(sigil, str) and req.get("home") == self.cid):
             return False
@@ -765,7 +773,12 @@ class Witness:
         client = self.stampless_client
         if client is not None and self.stampless_failures.admit(client):
             return False
-        if self.stampless_checks.admit(""):
+        # Good standing is taken now and given back with the failure token: unless this request is refused.
+        keep = 0
+        if client is not None:
+            self._stampless_stood = not self.stampless_standing.admit(client)
+            keep = 0 if self._stampless_stood else STAMPLESS_CHECK_RESERVE
+        if self.stampless_checks.admit("", keep=keep):
             self._stampless_refund()      # the shared budget is empty: no work is done for this client
             return False
         self._stampless_key = key
@@ -785,6 +798,9 @@ class Witness:
     def _stampless_refund(self) -> None:
         if self.stampless_client is not None:
             self.stampless_failures.refund(self.stampless_client)
+            if self._stampless_stood:
+                self.stampless_standing.refund(self.stampless_client)
+                self._stampless_stood = False
 
     def _stampless_refuse_evidence(self) -> None:
         """The evidence of the request being served does not verify: never verify it again. Only for checks

@@ -865,6 +865,20 @@ pub const STAMPLESS_BURST: u32 = 32;
 /// client): a few at once, then one a minute (`witness.STAMPLESS_FAIL_RATE`, `STAMPLESS_FAIL_BURST`).
 pub const STAMPLESS_FAIL_RATE: f64 = 1.0 / 60.0;
 pub const STAMPLESS_FAIL_BURST: u32 = 4;
+/// A client that has had a request refused after the witness did the work (within an hour: one
+/// token, refilled slowly) takes from the budget for checks only while more than the reserve is
+/// in it (`witness.STAMPLESS_STANDING_RATE`, `witness.STAMPLESS_CHECK_RESERVE`, PAID_STAMPS 17).
+pub const STAMPLESS_STANDING_RATE: f64 = 1.0 / 3600.0;
+pub const STAMPLESS_STANDING_BURST: u32 = 1;
+pub const STAMPLESS_CHECK_RESERVE: u32 = 64;
+
+/// An unstamped request that passed [`Witness::stampless_candidate`].
+struct Unstamped {
+    /// The digest of its evidence.
+    evidence: String,
+    /// Did it take its client's good standing, to be given back if it is bound?
+    stood: bool,
+}
 /// Seals (with their authorisation) that failed verification, remembered and not verified again.
 pub const STAMPLESS_REFUSED_KEPT: usize = 4096;
 
@@ -963,6 +977,8 @@ pub struct Witness {
     stampless: RateLimiter,
     /// Each client's budget for such requests that end refused after the work was done.
     stampless_failures: RateLimiter,
+    /// One token per client without a refusal ([`STAMPLESS_STANDING_RATE`]).
+    stampless_standing: RateLimiter,
     stampless_refused: Mutex<RefusedEvidence>,
     /// The stamp desk `/v0/info` advertises (`witnessd run --desk-config`).
     desk: Option<Json>,
@@ -1118,6 +1134,8 @@ impl Witness {
             stampless: RateLimiter::new(STAMPLESS_RATE, STAMPLESS_BURST).expect("valid limit"),
             stampless_failures: RateLimiter::new(STAMPLESS_FAIL_RATE, STAMPLESS_FAIL_BURST)
                 .expect("valid limit"),
+            stampless_standing: RateLimiter::new(STAMPLESS_STANDING_RATE, STAMPLESS_STANDING_BURST)
+                .expect("valid limit"),
             stampless_refused: Mutex::default(),
             desk: None,
             redeemed: Mutex::new(loaded.stamps),
@@ -1151,6 +1169,12 @@ impl Witness {
     /// Replace the budget of one client's refused unstamped requests (tests).
     pub fn with_stampless_failure_limit(mut self, limit: RateLimiter) -> Witness {
         self.stampless_failures = limit;
+        self
+    }
+
+    /// Replace the record of which clients have had a request refused (tests).
+    pub fn with_stampless_standing_limit(mut self, standing: RateLimiter) -> Witness {
+        self.stampless_standing = standing;
         self
     }
 
@@ -1270,7 +1294,7 @@ impl Witness {
         let mut stamp: Option<String> = None;
         // The one request taken without a stamp (SPEC §5.1 step 4b): it carries none and would
         // newly bind on the evidence of a full-quorum seal, which `spend_body` then verifies.
-        let mut stampless: Option<String> = None; // the digest of its evidence
+        let mut stampless: Option<Unstamped> = None;
         if let Some(key) = &self.stamps {
             match self.redeem(key, req.get("stamp")) {
                 Some(serial) => {
@@ -1296,9 +1320,13 @@ impl Witness {
                 None => return rejected("missing or spent stamp"),
             }
         }
-        let out = self.spend_body(req, &cid, version, &mut stamp, stampless.as_deref());
-        if let (Some(_), Ok(_), Some(c)) = (&stampless, &out, client) {
+        let evidence = stampless.as_ref().map(|s| s.evidence.as_str());
+        let out = self.spend_body(req, &cid, version, &mut stamp, evidence);
+        if let (Some(s), Ok(_), Some(c)) = (&stampless, &out, client) {
             self.stampless_failures.refund(c); // success costs the client nothing
+            if s.stood {
+                self.stampless_standing.refund(c);
+            }
         }
         if let Some(serial) = stamp.filter(|_| keep_stamp_burns()) {
             self.store.submit(vec![stamp_entry(serial)]); // no new vote: the burn stands alone
@@ -1500,15 +1528,16 @@ impl Witness {
     /// Without any signature: the seal is shaped like a quorum of distinct members of our version
     /// sealing exactly the request's transition, the sigil is unbound here, and the same evidence has
     /// not failed before. Then, against the client's budget for failures and the budget for checks: a
-    /// quorum of the seal's signatures, then the owner's authorisation. Only a request that passes
-    /// both takes a token from the budget for binding. Returns the digest of the evidence.
+    /// quorum of the seal's signatures, then the owner's authorisation (a client with a refusal in
+    /// the last hour only while more than the reserve is in the budget for checks). Only a request that passes both
+    /// takes a token from the budget for binding.
     fn stampless_candidate(
         &self,
         req: &Json,
         cid: &str,
         version: i128,
         client: Option<&str>,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<Unstamped>, Error> {
         let Some(seal) = req.get("seal").filter(|s| matches!(s, Json::Obj(_))) else {
             return Ok(None);
         };
@@ -1579,12 +1608,23 @@ impl Witness {
         if client.is_some_and(|c| self.stampless_failures.admit(c) != 0) {
             return Ok(None);
         }
+        // Good standing is taken now and given back with the failure token: unless this request
+        // is refused.
+        let stood = client.is_some_and(|c| self.stampless_standing.admit(c) == 0);
+        let keep = if client.is_some() && !stood {
+            STAMPLESS_CHECK_RESERVE
+        } else {
+            0
+        };
         let no_work = || {
             if let Some(c) = client {
                 self.stampless_failures.refund(c); // no work is done for this client
+                if stood {
+                    self.stampless_standing.refund(c);
+                }
             }
         };
-        if self.stampless_checks.admit("") != 0 {
+        if self.stampless_checks.admit_keeping("", keep) != 0 {
             no_work();
             return Ok(None);
         }
@@ -1606,7 +1646,10 @@ impl Witness {
             no_work();
             return Ok(None);
         }
-        Ok(Some(key))
+        Ok(Some(Unstamped {
+            evidence: key,
+            stood,
+        }))
     }
 
     /// Does `req.seal` show `(sigil, gen, tid)` sealed by a quorum of our own charter version

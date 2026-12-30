@@ -150,17 +150,18 @@ class RateLimiter:
         self._buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()
         self._lock = threading.Lock()
 
-    def admit(self, key: str, now: float | None = None) -> int:
-        """Take one token for ``key``. Returns 0 if admitted, else the seconds to wait."""
+    def admit(self, key: str, now: float | None = None, *, keep: int = 0) -> int:
+        """Take one token for ``key``, if that leaves at least ``keep`` of them (for those asked with a smaller
+        ``keep``). Returns 0 if admitted, else the seconds to wait."""
         with self._lock:
             now = self.clock() if now is None else now
             tokens, last = self._buckets.pop(key, (self.burst, now))
             tokens = min(self.burst, tokens + max(0.0, now - last) * self.rate)
             wait = 0
-            if tokens >= 1.0:
+            if tokens >= 1.0 + keep:
                 tokens -= 1.0
             else:
-                wait = max(1, math.ceil((1.0 - tokens) / self.rate))
+                wait = max(1, math.ceil((1.0 + keep - tokens) / self.rate))
             self._buckets[key] = (tokens, now)
             while len(self._buckets) > self.max_clients:
                 self._buckets.popitem(last=False)
