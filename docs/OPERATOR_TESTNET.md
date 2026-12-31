@@ -550,6 +550,25 @@ The first receipt must show the expected asset and amount. The second must
 show `"already": true` and `"received": []`. Compare the final balances with
 the recorded balances to confirm one debit and one credit for that amount.
 
+### A payment released but not final
+
+`cli releases` (with `--directory`) lists the releases that are not finished.
+`releasing` or `pledged` needs nothing: the next payment command retries the
+release, or signs the same transaction again and completes it. A coin shown
+`stuck` was released without a final certificate (older daemons), and a replay
+has since left it bound: every member refuses to vote the old authorisation
+and no other spend is accepted. `cli complete-released TID --out FILE` signs
+the same transaction again and completes it. **That pays the payee**: agree
+with them first, and give them the file. The wallet keeps what this needs only
+for releases made by this version onwards.
+
+### A home with many sigils
+
+`cli check-home CID --admin-token FILE` estimates the next hand-over against
+the 256 MiB an adopter accepts, and warns from half of it. A rotation or
+takeover over the limit is refused before anything is frozen
+(docs/design/HANDOVER_SIZE.md).
+
 ### Recover a partial rotation
 
 If `RemoteNetwork.rotate` reports that too few current witnesses or standby

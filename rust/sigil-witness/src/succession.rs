@@ -45,9 +45,9 @@ use crate::store::{charter_entries, charter_entry, restore_charters, Entry, Load
 use crate::witness::checkpoint_for;
 use crate::witness::{
     authorises, bind_key, certs_of, classify_evidence, compact_evidence, covered, features,
-    release_request, reply_auth, stored_payload, vetoed, with_certificate, Clock, Error, Outcome,
-    MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_PROOF_BYTES, MAX_SEAL_BYTES, MAX_STATUS_AUTHS,
-    MAX_STATUS_SCAN,
+    release_request, reply_auth, stored_payload, vetoed, with_certificate, Clock, Error,
+    HandoverSize, Outcome, MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_PROOF_BYTES,
+    MAX_SEAL_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
 };
 
 /// Distinct transitions a member mirrors per (sigil, generation) (`succession.MAX_MIRROR_TIDS`).
@@ -1107,6 +1107,25 @@ impl Standby {
         }
         let seq = self.store.last_submitted();
         (Ok(out), seq)
+    }
+
+    /// HANDOVER_SIZE: what SUCCEED would hand over (`succession.handover_size`).
+    pub fn handover_size(&self, checkpoint: Option<&Json>) -> Outcome {
+        let st = self.state.lock().expect("state lock");
+        if st.member.is_none() {
+            return (rejected("not standing by"), 0);
+        }
+        let mut size = match HandoverSize::new(checkpoint) {
+            Ok(s) => s,
+            Err(e) => return (Err(e), 0),
+        };
+        for (sigil, log) in st.mirror.iter() {
+            size.add(sigil, log.iter());
+        }
+        (
+            Ok(size.reply(st.fenced_for.is_some())),
+            self.store.last_submitted(),
+        )
     }
 
     /// SETTLED (SPEC §5.7): a standby member only knows its version's checkpoint.

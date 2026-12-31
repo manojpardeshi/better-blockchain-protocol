@@ -297,6 +297,8 @@ def save(wallet: Wallet, wallet_dir: str) -> None:
         "spent": sorted(wallet.spent),
         "aborted": wallet.aborted,
         "released": wallet.released,
+        "releasing": wallet.releasing,
+        "unfinished": wallet.unfinished,
         "evidence_required": sorted(wallet.evidence_required),
         "stamps": {pk: list(v) for pk, v in wallet.stamps.items() if v},
         "stamp_orders": wallet.stamp_orders,
@@ -347,6 +349,14 @@ def _restore_released(raw) -> OrderedDict:
                 if isinstance(t, str) and isinstance(ch, str):
                     out.setdefault(s, {}).setdefault(int(g), {})[t] = ch
     return out
+
+
+_PROGRESS = {"pledge": list, "version": int, "cert": dict, "receipts": dict, "standby_receipts": dict,
+             "attempts": int, "next_try": int, "waiting": bool, "error": str, "since": (int, type(None))}
+
+
+def _is_progress(p) -> bool:
+    return isinstance(p, dict) and all(k in p and isinstance(p[k], t) for k, t in _PROGRESS.items())
 
 
 def _restore(wallet_dir: str, network, state: dict, passphrase: str | None = None, keys: bool = True) -> Wallet:
@@ -432,6 +442,14 @@ def _restore(wallet_dir: str, network, state: dict, passphrase: str | None = Non
     w.kill_switches = set(state.get("kill_switches", []))
     w.aborted = state.get("aborted", {})
     w.released = _restore_released(state.get("released", {}))
+    # Wallets saved before release progress have neither; anything malformed is forgotten, which only means
+    # a release starts over.
+    progress = state.get("releasing", {})
+    w.releasing = {s: p for s, p in progress.items() if _is_progress(p)} if isinstance(progress, dict) else {}
+    unfinished = state.get("unfinished", {})
+    w.unfinished = OrderedDict(
+        (t, r) for t, r in unfinished.items() if isinstance(r, dict) and {"header", "body"} <= set(r)
+    ) if isinstance(unfinished, dict) else OrderedDict()
     er = state.get("evidence_required", [])   # a wallet saved before STATUS evidence has none
     w.evidence_required = {c for c in er if isinstance(c, str)} if isinstance(er, list) else set()
     w.stamps = defaultdict(list, {pk: list(v) for pk, v in state["stamps"].items()})

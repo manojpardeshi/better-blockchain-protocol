@@ -364,8 +364,8 @@ def compact_evidence(sigil: str, entries: list, dead: set) -> list:
     version would carry. So after verification: one ``bind`` per ``(gen, tid)``, the one expiring
     last (a release certificate voids by expiry, §5.8, so the latest expiry stands for all), then
     the shortest, as ``bounded_auth``; one verified ``release`` per tid and cited charter
-    versions, one ``seal`` per ``(gen, tid, version)`` and one ``vote`` per
-    ``(witness, version, gen, tid)``, each the shortest. Each keeps only the keys of its kind,
+    versions, one ``seal`` per ``(gen, tid, version)``, each the shortest, and one ``vote`` per
+    ``(witness, gen, tid)``, the latest version's. Each keeps only the keys of its kind,
     and the place of the first of its meaning. Release certificates (already one per
     transition) and releases nobody here can verify (``dead`` has no such tid; capped by
     MAX_UNVERIFIED_RELEASES) are left as they are."""
@@ -388,8 +388,12 @@ def compact_evidence(sigil: str, entries: list, dead: set) -> list:
             new = {k: e[k] for k in ("kind", "gen", "tid", "seal") if k in e}
         elif kind == "vote":
             v = minimal_vote(e["vote"])
-            meaning = (kind, v["witness"], v["version"], v["gen"], v["tid"])
+            # Not the version: a re-used key voting an inherited binding in version after version would
+            # add one vote each. Which key, at which generation, for what is all a later adopter's
+            # abstention reads (``adopt``); the latest version's vote stands for the earlier ones.
+            meaning = (kind, v["witness"], v["gen"], v["tid"])
             new = {"kind": kind, "vote": v}
+            rank = (-v["version"],)
         else:
             meaning, new = (None, _encoding(e)), e
         enc = _encoding(new)
@@ -568,6 +572,26 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
             useful.add(id(e))
     ev.kept = [e for e in log if id(e) in useful]
     return ev
+
+
+def handover_size(logs, checkpoint) -> dict:
+    """``{sigils, bytes, vote_bytes}`` of the snapshot holding ``logs`` (``(sigil, entries)`` pairs) but for
+    the sigils ``checkpoint`` (a list of ``[sigil, gen, tid]``) names."""
+    if checkpoint is not None and not isinstance(checkpoint, list):
+        raise ValueError("checkpoint must be a list")
+    skip = {e[0] for e in checkpoint or () if isinstance(e, list) and e and isinstance(e[0], str)}
+    sigils = size = votes = 0
+    for sigil, log in logs:
+        if sigil in skip:
+            continue
+        sigils += 1
+        size += len(canonical(sigil)) + 3
+        for e in log:
+            n = len(canonical(e)) + 1
+            size += n
+            if isinstance(e, dict) and e.get("kind") == "vote":
+                votes += n
+    return {"sigils": sigils, "bytes": size, "vote_bytes": votes}
 
 
 class Witness:
@@ -1236,6 +1260,14 @@ class Witness:
                 if mine:
                     snapshot[s] = mine
         return sign_charter(self.kp, next_charter), snapshot
+
+    def handover_size(self, checkpoint: list | None = None) -> dict:
+        """HANDOVER_SIZE: what FREEZE would hand over, leaving out ``checkpoint``'s sigils, without freezing
+        (WIRE.md): ``{sigils, bytes, vote_bytes, retired}``. Sizes are of canonical encodings."""
+        if self.cid is None:
+            raise Rejected("witness not active")
+        logs = ((s, list(r.log) + [{"kind": "vote", "vote": v} for v in r.votes]) for s, r in self.records.items())
+        return dict(handover_size(logs, checkpoint), retired=self.frozen)
 
     def adopt(self, cid: str, version: int, snapshots: list, checkpoint: list | None = None) -> None:
         """Join a new charter version, inheriting predecessors' bindings.
