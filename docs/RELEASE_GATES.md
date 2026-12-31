@@ -70,6 +70,7 @@ rotation-proof
 succession-proof
 wallet-proof
 late-bind-proof
+certificate-check
 rust
 macos
 integration (chaos-core)
@@ -78,10 +79,15 @@ integration (e2e)
 containers
 ```
 
-`formal`, `rotation-proof`, `succession-proof`, `wallet-proof` and `late-bind-proof` each check different
-proofs and TLC configs, so all five must be required for a merge to mean the formal models were checked.
-`late-bind-proof` was split out of `formal`: a branch protection rule that lists only the older four no
-longer requires the late-bind proofs until it is added.
+`formal`, `rotation-proof`, `succession-proof`, `wallet-proof`, `late-bind-proof` and `certificate-check` each
+check different proofs or TLC configs, so all six must be required for a merge to mean the formal models were
+checked. `certificate-check` is new: **a repository admin must add it to the required checks**. `late-bind-proof`
+was split out of `formal` earlier and needs the same if the branch protection rule does not list it yet.
+
+**Open safety defect** (release certificates, SPEC §5.8): an input of a transition can be spent twice after a final
+certificate drops a sealed, dead binding at a member that cannot verify the death proof
+(`formal/repro_cert_dead_drop.py`). A green `certificate-check` does not mean this is fixed: its
+`MC_lrotm_defect*_witness` configs pass by finding the violation.
 
 Scheduled or started by hand only, so **do not require them** (a pull request would wait for them for ever):
 `chaos` (`chaos.yml`), and `fuzz`, `bfs`, `kani` (`nightly-verify.yml`).

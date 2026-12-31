@@ -11,9 +11,10 @@
 #   SIGIL_SUCC_PROOF=1 formal/check.sh      only the succession proof and its TLC instances
 #   SIGIL_WALLET_PROOF=1 formal/check.sh    only the wallet-guard proof and its TLC instances
 #   SIGIL_LATE_PROOF=1 formal/check.sh      only the late-bind-under-rotation proofs and their TLC instances
-# The default run and the four opt-in modes share no proof and no TLC config: CI runs each in its own job
-# (formal, rotation-proof, succession-proof, wallet-proof, late-bind-proof), and all five together are the
-# whole check. Every run ends with the time each step took, longest first.
+#   SIGIL_CERT_CHECK=1 formal/check.sh      only the further release-certificate TLC instances (no proof)
+# The default run and the five opt-in modes share no proof and no TLC config: CI runs each in its own job
+# (formal, rotation-proof, succession-proof, wallet-proof, late-bind-proof, certificate-check), and all six
+# together are the whole check. Every run ends with the time each step took, longest first.
 #
 # Two tools:
 #   * TLAPS (tlapm) machine-checks formal/SigilProofs.tla: an UNBOUNDED proof
@@ -44,6 +45,8 @@
 #              (SigilLateRotAll: the proved restricted machine, three versions)
 #   MC_lrotc*  -> MC_lrotc.tla (certificates with a holder that follows no release rule)
 #   MC_lrotd*  -> MC_lrotd.tla (certificates with late adopters, three versions, partial or late store)
+#   MC_lrote*  -> MC_lrote.tla   MC_lrotf* -> MC_lrotf.tla (old daemons)   MC_lrotg* -> MC_lrotg.tla (stuck coin)
+#   MC_lrotm*  -> MC_lrotm.tla (a dead two-input transition)   MC_lrote_big.cfg is opt-in (SIGIL_TLC_EXTRA)
 #   MC_lrot*   -> SigilLateRot.tla (the late bind with rotation and succession)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
@@ -151,7 +154,7 @@ prove() {   # machine-check one TLAPS proof module
 # proofs and instances instead of the default ones (CI runs each in its own job;
 # several may be set together).
 opt_in=0
-for flag in "${SIGIL_ROT_PROOF:-0}" "${SIGIL_SUCC_PROOF:-0}" "${SIGIL_WALLET_PROOF:-0}" "${SIGIL_LATE_PROOF:-0}"; do
+for flag in "${SIGIL_ROT_PROOF:-0}" "${SIGIL_SUCC_PROOF:-0}" "${SIGIL_WALLET_PROOF:-0}" "${SIGIL_LATE_PROOF:-0}" "${SIGIL_CERT_CHECK:-0}"; do
     if [[ "$flag" == "1" ]]; then opt_in=1; fi
 done
 if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
@@ -247,6 +250,21 @@ elif [[ $opt_in == 1 ]]; then
                   MC_lrotd_stopgap_mutant.cfg MC_lrotd_noveto_mutant.cfg MC_lrotd_nocarry_mutant.cfg
                   MC_lrotd_somefinal_mutant.cfg MC_lrotd_witness_attack.cfg MC_lrotd_witness_spent.cfg)
     fi
+    if [[ "${SIGIL_CERT_CHECK:-0}" == "1" ]]; then
+        # Release certificates, further instances (CI job certificate-check; slow, TLC only):
+        #   MC_lrote  a multi-member middle version with late adopters AND a successor committee
+        #   MC_lrotf  members on old daemons: up to f per version P1 and P2 hold, f + 1 break them
+        #   MC_lrotg  the stuck coin, and signing again
+        #   MC_lrotm  a dead two-input transition. MC_lrotm_defect*_witness are a KNOWN DEFECT of the
+        #             current rule: a member that cannot verify the death proof drops a sealed binding
+        #             (double spend; formal/repro_cert_dead_drop.py).
+        CONFIGS+=(MC_lrote.cfg MC_lrote_witness.cfg
+                  MC_lrotf.cfg MC_lrotf_pre.cfg MC_lrotf_pre2.cfg MC_lrotf_old2_mutant.cfg MC_lrotf_pre2_mutant.cfg
+                  MC_lrotf_witness.cfg
+                  MC_lrotg.cfg MC_lrotg_witness.cfg
+                  MC_lrotm.cfg MC_lrotm_nocert.cfg MC_lrotm_witness.cfg MC_lrotm_witness_spend.cfg
+                  MC_lrotm_defect_witness.cfg MC_lrotm_defect_standby_witness.cfg)
+    fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
 else
     CONFIGS=(MC.cfg MC_all.cfg MC_lazy.cfg MC_mutant.cfg
@@ -289,6 +307,10 @@ module_for() {   # map a config name to its TLA module
         MC_late*)   echo MC_late.tla ;;
         MC_lrotp_witness*) echo MC_lrotpw.tla ;;
         MC_lrotp*)  echo MC_lrotp.tla ;;
+        MC_lrotm*)  echo MC_lrotm.tla ;;
+        MC_lrotg*)  echo MC_lrotg.tla ;;
+        MC_lrotf*)  echo MC_lrotf.tla ;;
+        MC_lrote*)  echo MC_lrote.tla ;;
         MC_lrotd*)  echo MC_lrotd.tla ;;
         MC_lrotc*)  echo MC_lrotc.tla ;;
         MC_lrot*)   echo SigilLateRot.tla ;;

@@ -436,6 +436,14 @@ statement `ReleasedNeverSealed` stays model-checked there (two versions; false w
 
 **A certificate takes effect in two ways (SPEC §5.8), and no holder is trusted to follow a release rule.**
 
+**Known defect (open): the drop loses one seal per sigil** when an adopter or standby member cannot verify the death
+proof of a **sealed, dead** two-input transition: its members certify it, the final certificate drops the sealed bind,
+a rival is sealed, and the other input of the rival is then spent twice. No faulty witness is needed. Reproduced on the
+Python code (`PYTHONPATH=. python formal/repro_cert_dead_drop.py`, exit 1; exit 0 with `--all-know` or `--no-cert`) and
+in TLC (`MC_lrotm_defect_witness`, rotation: `DeathProofsSound` violated; `MC_lrotm_defect_standby_witness`, committee:
+`OneSealAcrossVersions` violated). Rust has the same condition (read, not run). The statements below about the drop
+hold only for instances without this shape.
+
 *Proved, unbounded* (`formal/SigilCertVeto.tla`, TLAPS, 812 obligations, `SIGIL_LATE_PROOF=1`): `VetoNeverSealed`: a
 certificate that every honest member and every honest standby member of its version stored before it froze or fenced is
 never followed by a seal of what it names, in that version or any later one, for any number of versions, members, standby
@@ -444,9 +452,8 @@ released pledge. The abstraction: no bind entries (a member votes anything the v
 storing may be partial, late or absent; the signers' condition is that they serve the version and hold no vote there.
 A seal from a version *before* the certificate's is excluded by the inheritance theorem of §1c, not by this module.
 
-*Not proved unbounded:* that the **drop** (final certificates only) keeps one seal per coin. The argument is SPEC §5.8
-point 3 (a final certificate is made of receipts, so the premise above holds, so nothing it drops is or can be sealed);
-it is checked by TLC on small instances:
+*Not proved unbounded:* that the **drop** (final certificates only) keeps one seal per coin. SPEC §5.8 point 3 argued it
+and is wrong for a dead transition (above). Without that shape it is checked by TLC on small instances only:
 
 * `formal/MC_lrotc.tla`: anyone who can sign a request collects `UNHELD` statements at any time, with no STATUS sweep and
   no wait for the committee, and stores the certificate at whichever members still take it, or at none. A certificate
@@ -472,11 +479,29 @@ it is checked by TLC on small instances:
   (`MC_lrotc_forged` holds `VoidedNeverWithSeal`; `_noseal_mutant`, `_forged_mutant` are refuted). Partial or forged
   certificates and receipts are rejected by `release_cert_key` in the code; the models take that as given.
 
+Further instances (`SIGIL_CERT_CHECK=1 formal/check.sh`, CI job `certificate-check`, TLC only):
+
+* `MC_lrote`: `MC_lrotd`'s members with a successor committee at version 1 (one honest standby member and z): late
+  adopters, late standby entry, mirrors, fences, and version 2 formed by rotation or succession. `Safety`,
+  `OneSealAcrossVersions`, `DeathProofsSound` (vacuous: no death), `StoredNeverSealed`, `VoidedNeverSealed` hold.
+  `MC_lrote_big` (committee of four) is opt-in and **has not finished**: stopped after about 670,000 states
+  (65,000 distinct) without a violation.
+* `MC_lrotf`: members on old daemons, three versions of four with one faulty key each, in v1 and v2 one old member
+  (first certificate build, or before certificates): P1 (`OneSealAcrossVersions`) and P2 (`StoredNeverSealed`) hold.
+  Two first-build members in v2 break P1 (`_old2_mutant`); two from before certificates break P2 (`_pre2_mutant`) and
+  keep P1 (`_pre2`). So the threshold in these instances is f = 1; "up to f at every size" is argued by counting, not
+  checked. Old members in the releasing version are not modelled (no certificate can be final there).
+* `MC_lrotg`: the stuck coin is reachable (every member of v1 holds Ta bound and vetoes it) and stays so while the
+  owner does not sign again; once it does, every member can vote and, with fair scheduling, Ta is sealed.
+* `MC_lrotm`: the dead two-input transition. With every adopter able to verify the death proof all invariants hold;
+  `_nocert` shows that without certificates unable adopters are harmless; `_defect*_witness` are the known defect.
+
 The code: `tests/test_certificate_double_seal.py` (the double seal by rotation and by a takeover with a late standby
 member, the veto, the final form; all fail on the previous rule) and daemon tests in
 `tests/integration/test_release_certificate_daemons.py` (Rust, Python, mixed homes).
 
-*What it does not cover.* Clocks and skew (`SigilExpiry.tla`, single version; the standby member's clock is assumed to
+*What it does not cover.* A TLAPS proof of one seal per sigil with certificates (none: the plan was stopped by the
+defect). Clocks and skew (`SigilExpiry.tla`, single version; the standby member's clock is assumed to
 lag the holder's by at most `skew`, as a witness's is), signing a released transition again, more than one coin or
 generation per instance, checkpoint compaction together with the late bind, and the code itself (tests).
 
@@ -544,6 +569,12 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_lrotd`, `_late_store`, `_partial` | `MC_lrotd.tla` | certificates with a late adopter, three versions, partial or late store (§1e) | v0 = {a,b,c,z}, v1 = {d,e,g,z}, v2 = {k} | hold | 1,857; 63; 128 |
 | `MC_lrotd_{oldrule,oldrule_late_store,oldrule_partial,stopgap,noveto,nocarry,somefinal}_mutant`, `_witness_{attack,spent}` | `MC_lrotd.tla` | the previous rule / no drop and no veto / no veto / certificates not carried / one stored copy drops; probes | as above | **violated (expected)** | — |
 | `MC_lrotc_witness_{voided,late_store}` | `MC_lrotc.tla` | a handover removes a binding; a late-stored certificate drops an already voted binding | as above | **violated (expected: reachable)** | — |
+| `MC_lrote`, `_witness` | `MC_lrote.tla` | late adopters and a successor committee over a multi-member v1 (SPEC §5.8) | v0, v1 n=4, committee at v1 of one honest key and z, v2 n=1 | hold / reached | 11,678 |
+| `MC_lrotf`, `_pre`, `_pre2` | `MC_lrotf.tla` | one old member in v1 and in v2 (`_pre2`: P1 with two in v2) | three versions n=4, f=1 | hold | 84,091 / 74,647 / 35,829 |
+| `MC_lrotf_{old2,pre2}_mutant`, `_witness` | `MC_lrotf.tla` | two (f+1) old members in v2 | as above | **violated (expected)** | n/a |
+| `MC_lrotg`, `_witness` | `MC_lrotg.tla` | the stuck coin and signing again (safety and liveness) | v0, v1 n=4 | hold / reached | 8,330 |
+| `MC_lrotm`, `_nocert`, `_witness`, `_witness_spend` | `MC_lrotm.tla` | a dead two-input transition, adopters able to verify (`_nocert`: unable, no certificate) | v0 n=4, v1, v2, v3 n=1, committee n=1 | hold / reached | 11,712 (`MC_lrotm`) |
+| `MC_lrotm_defect_witness`, `_defect_standby_witness` | `MC_lrotm.tla` | **known defect**: an adopter or standby member that cannot verify the death proof | as above | **violated: the current rule is unsafe** | n/a |
 | `MC_late_witness`, `MC_late_witness_stuck` | `SigilLate.tla` | probes: with the rule the stuck state is escapable (`NotRepaired` violated); the stuck state is reachable at all (`NotStuck` violated) | same | **violated (expected)** | — |
 | `MC_deep` | `SigilDeep.tla` | **deep confirmation** (SPEC §9): `f+1` current-charter confirmations ⇒ the binding is real, against a retired-key forgery; and the true binding is always confirmable | current n=4 f=1, threshold 2 | hold | 4 |
 | `MC_deep_mutant` | `SigilDeep.tla` | threshold `f` instead of `f+1` | same | **violated (expected)** | — |
@@ -1796,6 +1827,7 @@ say nothing about this reduction (`classify_entry` and `select_evidence` are unc
 
 ## 5. What is **not** verified (the honest gaps)
 
+* **One seal per sigil under release certificates is not proved, and the current rule breaks it** (SPEC §5.8, §1e): a known, unfixed double spend.
 The results above concern the **witness protocol and its abstract model** under
 **idealised cryptography**. None of the following is verified:
 
@@ -1875,7 +1907,7 @@ bugs reproduced and fixed (§4b).
 ```sh
 # TLAPS unbounded proof + all bounded TLC models with mutation tests (~8 min):
 formal/check.sh
-# The four opt-in modes below run only their own proofs and instances, none of the default run's.
+# The five opt-in modes below run only their own proofs and instances, none of the default run's.
 # the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
 SIGIL_ROT_PROOF=1 formal/check.sh
 SIGIL_SUCC_PROOF=1 formal/check.sh
@@ -1883,6 +1915,8 @@ SIGIL_SUCC_PROOF=1 formal/check.sh
 # MC_lrot*, MC_lrotp* and MC_lrotc*; ~20 min); its slow instances are opt-in:
 SIGIL_LATE_PROOF=1 formal/check.sh
 SIGIL_LATE_PROOF=1 SIGIL_TLC_EXTRA="MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg MC_lrotp_2t.cfg" formal/check.sh
+# further release-certificate instances, TLC only (MC_lrote*, MC_lrotf*, MC_lrotg*, MC_lrotm*):
+SIGIL_CERT_CHECK=1 formal/check.sh
 # the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
 SIGIL_WALLET_PROOF=1 formal/check.sh
 # just the proof:
