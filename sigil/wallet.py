@@ -145,9 +145,10 @@ def _may_hold(st: dict, gen: int, tid: str) -> bool:
     """May the witness that answered STATUS ``st`` hold ``tid`` at ``gen`` (SPEC §4 rule 3)?
 
     A contested record (SPEC §5.4) does not name its candidates: ``tid`` may be one of
-    them, and be bound and sealed once the others are proven dead.
+    them, and be bound and sealed once the others are proven dead. Its generation is never
+    below a candidate's, so one contested below ``gen`` does not hold ``tid``.
     """
-    return (st["tid"] == CONTESTED or (st["gen"] == gen and st["tid"] == tid)
+    return ((st["tid"] == CONTESTED and st["gen"] >= gen) or (st["gen"] == gen and st["tid"] == tid)
             or any(v["gen"] == gen and v["tid"] == tid for v in st["votes"]))
 
 
@@ -1042,6 +1043,10 @@ class Wallet:
         A successor that inherited both an aborted binding and the one at ``gen`` made the
         record contested, at ``gen`` or above: only our death proof of the first settles it.
         The home's successor committee is told again too, so that no successor gets there.
+        It is told at every attempt, on purpose: a standby member's STATUS does not list
+        releases, and a member that stored one loses it if it enters standby for the next
+        version with snapshots that miss it, so "already told" cannot be known here. A member
+        that holds the release answers False and stores nothing.
         """
         last = self.aborted.get(sigil)
         dead = [] if last is None else [a for a in last.get("earlier", []) + [last] if a["gen"] < gen]

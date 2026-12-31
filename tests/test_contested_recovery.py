@@ -7,6 +7,9 @@ record is CONTESTED (SPEC §5.4). The owner holds A's death proof, so the coin m
 stuck: RELEASE of A leaves B the top of the evidence, exactly as if ADOPT had seen it.
 """
 
+import itertools
+import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +17,7 @@ from sigil import locks, model
 from sigil.charter import Registry, charter_body, charter_hash, constellation_id, sign_charter
 from sigil.crypto import KeyPair
 from sigil.network import Network
+from sigil.store import WitnessStore
 from sigil.succession import Standby
 from sigil.swap import propose_swap
 from sigil.wallet import SealFailed, Wallet
@@ -155,6 +159,23 @@ class PaymentAfterAnAbort(unittest.TestCase):
         self.assertFalse(self.alice.unpledge_if_unbound(self.s))
         self.assertEqual(self.alice.pledged[self.s][1], b)
 
+    def test_a_record_contested_below_the_pledge_does_not_hold_it(self):
+        """A contested record's generation is at least each candidate's (SPEC §5.4), so a reply
+        below the pledge's generation cannot have the pledged transition as a candidate."""
+        self.home(committee=False)
+        ws = self.net.witnesses(self.X)
+        self.bind_swap(ws)
+        self.abort_swap(gen=1)
+        self.pay_at([])          # a pledge at generation 1 that no member ever saw
+        self.expire()
+        real = type(ws[0]).status
+
+        def contested_at(gen):
+            return lambda w, sigil: {**real(w, sigil), "gen": gen, "tid": CONTESTED}
+        for gen, free in ((2, False), (1, False), (0, True)):
+            with self.subTest(contested_at=gen), patch.object(type(ws[0]), "status", contested_at(gen)):
+                self.assertEqual(self.alice.unpledge_if_unbound(self.s), free)
+
 
 class LoneCandidate(unittest.TestCase):
     """RELEASE of a contested record reaches the record ADOPT makes from the same evidence."""
@@ -250,6 +271,99 @@ class LoneCandidate(unittest.TestCase):
         self.assertEqual((w.records[self.s].tid, w.records[self.s].abstain), (model.transition_id(live), True))
         with self.assertRaises(Rejected):
             w.spend(self.req(live, self.s, self.ps))
+
+    def test_a_contested_generation_is_never_below_a_candidate(self):
+        """What SPEC §4 rule 3 reads from a contested reply: after ADOPT and after every kill."""
+        killers = [self.proof]
+        for i in range(1, 4):
+            px, x = self.mk(f"x{i}")
+            votes = [w.spend(self.req(self.hdr([(x, 0)], "1"), x, px)) for w in self.ws]
+            killers.append((x, {"kind": "seal", "sigil": x, "gen": 0, "parcel": px,
+                                "seal": model.seal_from_votes(votes)}))
+        killers[0] = (self.x, self.proof)
+        seen = 0
+        for gens in itertools.product(range(3), repeat=3):
+            hs = [self.hdr([(self.s, g), (killers[i][0], 0)], str(i + 2)) for i, g in enumerate(gens)]
+            for order in itertools.permutations(range(3)):
+                w = self.adopt(*map(self.bind, hs))
+                for i in order:
+                    rec = w.records[self.s]
+                    if rec.tid != CONTESTED:
+                        break
+                    seen += 1
+                    self.assertTrue(all(rec.gen >= g for g, _t, _h in rec.candidates), (gens, order))
+                    w.release(self.s, killers[i][1])
+        self.assertGreater(seen, 300)
+
+    # ---- records written before RELEASE bound a lone candidate
+
+    def restarted(self, w, *gone, path):
+        """Store ``w``'s record as a witness from before the lone rule left it once the
+        ``gone`` candidates were released, and restart on that store."""
+        rec = w.records[self.s].copy()
+        for h in gone:
+            t = model.transition_id(h)
+            g = next(g for g, u, _h in rec.candidates if u == t)
+            rec.log.append({"kind": "release", "gen": g, "tid": t, "header": h, "proof": self.proof})
+            rec.candidates = [c for c in rec.candidates if c[1] != t]
+            rec.gen = max(rec.gen, g + 1)
+        self.assertEqual(rec.tid, CONTESTED)
+        store = WitnessStore(path)
+        old = Witness(w.kp, self.reg, self.clock, store=store)
+        old.join(self.X, 1)
+        old._persist(old._rec(self.s, rec))
+        store.close()
+        return Witness(w.kp, self.reg, self.clock, store=WitnessStore(path)), rec
+
+    def test_a_stranded_record_is_bound_when_it_is_loaded(self):
+        """A witness from before the rule had already used A's death proof: no RELEASE can
+        name B again, so only the restart after the upgrade can settle the record."""
+        dead, live = self.dead(0, "2"), self.hdr([(self.s, 1)], "3")
+        tid = model.transition_id(live)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "w.db")
+            w, stored = self.restarted(self.adopt(self.bind(dead), self.bind(live)), dead, path=path)
+            rec = w.records[self.s]
+            self.assertEqual((rec.gen, rec.tid, rec.header, rec.candidates, rec.abstain), (1, tid, live, [], False))
+            self.assertEqual(rec.log, stored.log)       # what FREEZE hands over is unchanged
+            self.assertEqual(w.spend(self.req(live, self.s, self.ps))["tid"], tid)
+            with self.assertRaises(Conflict):
+                w.spend(self.req(self.hdr([(self.s, 1)], "4"), self.s, self.ps))
+            w.store.close()
+            w = Witness(w.kp, self.reg, self.clock, store=WitnessStore(path))
+            self.assertEqual((w.records[self.s].tid, len(w.records[self.s].votes)), (tid, 1))
+            w.store.close()
+
+    def test_a_stranded_record_with_an_own_vote_there_is_loaded_in_abstention(self):
+        dead, live, other = self.dead(0, "2"), self.hdr([(self.s, 1)], "3"), self.hdr([(self.s, 1)], "5")
+        with tempfile.TemporaryDirectory() as d:
+            w, _ = self.restarted(self.adopt(self.bind(dead), self.bind(live), self.vote_entry(other), key=0),
+                                  dead, path=os.path.join(d, "w.db"))
+            self.assertEqual((w.records[self.s].tid, w.records[self.s].abstain), (model.transition_id(live), True))
+            with self.assertRaises(Rejected):
+                w.spend(self.req(live, self.s, self.ps))
+            w.store.close()
+
+    def test_loading_keeps_a_record_that_adopt_left_contested(self):
+        """ADOPT leaves a single candidate contested only for a dead binding at or above it (then
+        the record's generation is past it) or an own vote above it: the guard fails on both."""
+        live, later = self.hdr([(self.s, 1)], "3"), self.hdr([(self.s, 2)], "5")
+
+        def released(h, gen):
+            return {"kind": "release", "gen": gen, "tid": model.transition_id(h), "header": h, "proof": self.proof}
+        sib, above = self.dead(1, "2"), self.dead(2, "2")
+        cases = {
+            "dead sibling": (self.adopt(self.bind(sib), self.bind(live), released(sib, 1)), 2),
+            "dead binding above": (self.adopt(self.bind(above), self.bind(live), released(above, 2)), 3),
+            "own vote above": (self.adopt(self.bind(live), self.vote_entry(later), key=0), 1),
+            "two live": (self.adopt(self.bind(live), self.bind(self.hdr([(self.s, 0)], "6"))), 1),
+        }
+        for name, (w, gen) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                got, stored = self.restarted(w, path=os.path.join(d, "w.db"))
+                self.assertEqual(got.records[self.s], stored)
+                self.assertEqual((stored.gen, stored.tid), (gen, CONTESTED))
+                got.store.close()
 
 
 if __name__ == "__main__":

@@ -252,6 +252,12 @@ class Witness:
         self.frozen = bool(state["frozen"])
         self.frozen_for = state["frozen"] if isinstance(state["frozen"], str) else None
         self.records = {s: Record(**r) for s, r in state["records"].items()}
+        # A witness from before RELEASE bound a lone candidate left it contested, having used
+        # the only proof that names it. Nothing is written: the stored record gives the same
+        # answer on every load, and the next change of the record stores it.
+        for rec in self.records.values():
+            if rec.tid == CONTESTED:
+                self._bind_lone(rec)
         if self.stamps is not None:
             self.stamps.mark_redeemed(state["stamps"])
 
@@ -441,20 +447,29 @@ class Witness:
             rec.log.append({"kind": "seal", "gen": g, "tid": t, "seal": proof["seal"]})
             rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
             rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
-        elif (lone := self._lone_candidate(rec)) is not None:
-            # Exactly the record ADOPT makes when the evidence already holds this release
-            # (SPEC §5.4), so a release that missed the handover leaves nothing stuck: the
-            # owner's later binding could be neither voted nor proven dead while contested.
-            g, t, h = lone
-            rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
-            rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
-        elif not rec.candidates:
+        elif not self._bind_lone(rec) and not rec.candidates:
             rec.tid = None
             if rec.votes:  # a re-used key skips every generation it voted at (abstention)
                 rec.gen = max(rec.gen, max(v["gen"] for v in rec.votes) + 1)
         self._persist(self._rec(sigil, rec))
         self.records[sigil] = rec
         return rec.gen
+
+    @classmethod
+    def _bind_lone(cls, rec: Record) -> bool:
+        """Bind contested ``rec`` to its lone candidate, if it has one (SPEC §5.2).
+
+        Exactly the record ADOPT makes when the evidence already holds the releases
+        (SPEC §5.4), so a release that missed the handover leaves nothing stuck: the
+        owner's later binding could be neither voted nor proven dead while contested.
+        """
+        lone = cls._lone_candidate(rec)
+        if lone is None:
+            return False
+        g, t, h = lone
+        rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
+        rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
+        return True
 
     @staticmethod
     def _lone_candidate(rec: Record):
@@ -463,6 +478,8 @@ class Witness:
         ``rec.gen`` is at least every kept binding's generation, and one past every dead
         one's, so ``rec.gen <= g`` says that every other binding was below ``g``. A dead
         sibling at ``g`` or above leaves the record contested: it may have been sealed there.
+        ADOPT leaves one candidate contested only for such a binding or for an own vote above
+        ``g``, and stores both, so no record it left contested on purpose passes here.
         """
         if len(rec.candidates) != 1:
             return None

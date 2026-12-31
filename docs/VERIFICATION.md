@@ -81,7 +81,7 @@ module is non-vacuous and that its invariant holds on reachable states.
 
 `SigilRotProofs.tla` proves the same safety theorems **under charter rotation**,
 for any number of charter versions (keys may be re-used across versions),
-witnesses per version, sigils, transitions and generations: **3,467 proof
+witnesses per version, sigils, transitions and generations: **3,468 proof
 obligations, all checked by tlapm 1.6.0-pre with `--strict`**, none omitted.
 Run it with `SIGIL_ROT_PROOF=1 formal/check.sh`, which also runs its TLC
 instances (CI job `rotation-proof`); it takes tens of minutes, so the default
@@ -130,7 +130,8 @@ the Bugs 3/4 instance, is opt-in via `SIGIL_TLC_EXTRA` as it takes over 20 minut
 (recovery after rotation, abstention, contested release, lone inheritance,
 seal settlement and settlement on the top of the evidence are all reachable) and that each condition of the rule is
 needed: removing the own-vote condition, the seal-settlement condition or the
-`top <= g + 1` guard, or the top-of-the-evidence guard of W12, or using the first sibling rule, is caught.
+`top <= g + 1` guard, or the top-of-the-evidence guard of W12 (all of it, or only its strictness at the
+candidate's own generation), or using the first sibling rule, is caught.
 
 ### 1c. Safety under constellation succession, unbounded (`formal/SigilSuccProofs.tla`)
 
@@ -138,7 +139,7 @@ needed: removing the own-vote condition, the seal-settlement condition or the
 constellation succession** (dead-man takeover, [SPEC §5.5](SPEC.md)), for any
 number of charter versions, witnesses per version, successor-committee members,
 sigils, transitions and generations, with keys re-used across versions and
-committees: **4,208 proof obligations, all checked by tlapm 1.6.0-pre with
+committees: **4,209 proof obligations, all checked by tlapm 1.6.0-pre with
 `--strict`**, none omitted, in about 16 minutes (970–994 s) from an empty
 fingerprint cache on 4 cores; the whole `SIGIL_SUCC_PROOF=1 formal/check.sh`
 run, with the base proof and the TLC instances, takes about 19 minutes.
@@ -211,8 +212,9 @@ TLC instances of the proved spec (`MC_succ*.cfg`, formal/README.md): instances A
 committee, then its succession; 8,196 states) hold; removing mirror before vote,
 the fence, the committee quorum of a succession, or the history a committee
 must stand by with, is each caught; and probes show lone inheritance, contested
-records, late votes by the old quorum, successor seals and recovery through a
-succession are reachable. Instance B (`MC_succ.cfg`) is opt-in: it does not
+records, settlement of one on the top of its evidence without a seal (W12), late
+votes by the old quorum, successor seals and recovery through a succession are
+reachable. Instance B (`MC_succ.cfg`) is opt-in: it does not
 finish within the CI budget.
 
 The proof found one problem, in itself: the first complete draft stated four
@@ -285,7 +287,7 @@ from TLC 1.8.0 on 4 cores. All of these run from `formal/check.sh`.
 | `MC_rot_sibling4` | `MC_rot.tla` | as above, plus `Tg = {(s,1)}` (recovery spend at gen 1) | same + Tg | hold | 172,997 |
 | `MC_rot_sibling_v1_mutant` | `MC_rot.tla` | the first sibling rule (`AdoptMode = "sibling_v1"`) on an instance where a sealed generation lies above a lone binding | Ty, Tb, Tu, Tg | **violated (expected)**, Bugs 3/4 | — |
 | `MC_rot_sibling_top` | `MC_rot.tla` | the implemented rule (top of the evidence) on the same instance | Ty, Tb, Tu, Tg | opt-in (`SIGIL_TLC_EXTRA`): the state space exceeds the CI budget; `MC_rotp_cex` checks this instance in the proved spec, and `SigilRotProofs.tla` proves the rule for every instance | — |
-| `MC_rot_sibling_witness`, `…_witness2`, `…_witness3` | `MC_rot.tla` | non-vacuity: Tg completes after rotation; a contested record is released; a contested record is settled by a seal | same + Tg | **violated (expected)** | — |
+| `MC_rot_sibling_witness`, `…_witness2`, `…_witness3` | `MC_rot.tla` | non-vacuity: Tg completes after rotation; a contested record is released; a contested record is settled by a seal where the seal is needed (`ResolveLone` does not apply; with the seal branch removed the probe holds over all 34,023 states) | same + Tg | **violated (expected)** | — |
 | `MC_ckpt` | `MC_ckpt.tla` (on `SigilRotProofs` via `MC_rotp`) | **compaction** (SPEC §5.7): settlement on completion certificates, an adversarial driver choosing any checkpoint set per charter, the signer rules at FREEZE, checkpointed sigils left out of snapshots and adopted from the set; Safety, cross-version Lemma 1, sound death proofs, honest non-equivocation, `CkSound`, `StatusSound` (what STATUS reports for a settled or checkpointed record is a real complete binding) and `SettledHeld` (SETTLE never changes a binding) | 3 versions (v0 n=4 q=3 with eager Byz, v1 and v2 n=1), sigil s, Ta={(s,0)}, Tg={(s,1)}, gens 0..1 | hold | 3,808 (depth 19) |
 | `MC_ckpt_reuse` | `MC_ckpt.tla` | as `MC_ckpt`, with h1's key re-used in all three versions (it adopts with its own earlier votes) | v0 = {h1,h2,h3,z}, v1 = v2 = {h1} | hold | 5,666 (depth 17) |
 | `MC_ckpt_ks` *(opt-in)*, `MC_ckpt_sib` *(opt-in)* | `MC_ckpt.tla` | as `MC_ckpt`, on the kill-switch instance (Tb={(s,0),(x,0)}, Ty={(x,0)}) and on the four-transition rotation instance | sigils s, x | opt-in (`SIGIL_TLC_EXTRA`): more than 1.2 M distinct states after 18 min with no violation, not run to completion | — |
@@ -688,9 +690,20 @@ specs have it as `ResolveLone` in `ResolveContested` (`SigilRotProofs.tla`,
 `SigilSuccProofs.tla`, both re-checked); `MC_rotp_lone_mutant` drops the guard
 and is caught. The wallet presents all its death proofs of the coin to contested
 members, and to the committee again before the next binding is mirrored.
-Rule 3 now counts a contested reply as a possible binding (`SigilWalletRot.tla`,
-`Clean1`; that model has one generation, so the resolution itself is covered by
+`MC_rotp_lone_sibling_mutant` drops only the strictness at the candidate's own
+generation and is caught too.
+Rule 3 now counts a contested reply at the pledge's generation or above as a
+possible binding (a contested record's generation is never below a candidate's,
+so one below it cannot hold the pledge; `SigilWalletRot.tla`, `Clean1`; that model has one generation, so the resolution itself is covered by
 the tests, not by it).
+
+A witness upgraded from before this rule may already have released A and hold B as
+a lone candidate, which no RELEASE names any more. So the same check runs on every
+contested record a witness loads from its store. It cannot touch a record ADOPT
+left contested on purpose: with one candidate at *g* alive, ADOPT does that only
+for another binding at or above *g*, which is then dead and puts the record's
+generation above *g*, or for an own vote above *g*, and both are stored in the
+record. The log is unchanged, so FREEZE hands over the same evidence.
 
 *Still stuck:* two live bindings at the *same* generation, neither sealed. An
 honest owner gets there only if rule 3 released a pledge a Byzantine member hid
@@ -698,8 +711,14 @@ honest owner gets there only if rule 3 released a pledge a Byzantine member hid
 B that *sealed* before a handover in which every signer missed A's release: B's
 seal does not kill A, a candidate at a lower generation, so RELEASE refuses it,
 and the payer forgets A's death proof once B is final. Receivers then cannot
-deep-confirm B. Telling the committee again before B is mirrored makes this need
-two lost rounds; closing it needs a further rule, not decided here.
+deep-confirm B. In a home with a successor committee the payer tells the committee
+again before B is mirrored, so for a takeover both that round and the one at the
+abort must be lost. Without a committee one outage is enough: a single member that
+bound A is down during the abort and the payment, and a rotation follows. No
+further witness rule is needed: A's death proof, presented after the handover,
+binds B at every member and deep confirmation passes (checked by hand on the
+rotation case). What is missing is on the wallet's side, where the proof is dropped
+when B is final; keeping it, or carrying it in the dossier, is not implemented.
 
 **W11: release on a stale view of the home (issue #81).** The December 7
 nightly chaos run (seed 3, `d85ee10`) reported S6: four distinct honest
