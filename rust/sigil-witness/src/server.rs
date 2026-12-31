@@ -79,11 +79,12 @@ use crate::witness::{Error, Outcome, Witness};
 pub const MAX_BODY: usize = 1 << 20;
 /// ADOPT carries every predecessor's evidence.
 pub const MAX_ADMIN_BODY: usize = 256 << 20;
-pub const ADMIN_METHODS: [&str; 4] = ["freeze", "adopt", "settled", "sell_stamp"];
+pub const ADMIN_METHODS: [&str; 5] = ["freeze", "adopt", "settled", "handover_size", "sell_stamp"];
 /// The operator calls the scoped stamp token authorises.
 pub const SCOPED_METHODS: [&str; 1] = ["sell_stamp"];
 /// A standby member's operator calls (SPEC §5.5).
-pub const STANDBY_ADMIN_METHODS: [&str; 4] = ["standby", "succeed", "probe", "settled"];
+pub const STANDBY_ADMIN_METHODS: [&str; 5] =
+    ["standby", "succeed", "probe", "settled", "handover_size"];
 
 pub fn reply(code: StatusCode, v: &Json) -> Response {
     (
@@ -612,6 +613,10 @@ async fn call(
             Err(r) => Err(r),
         },
         "settled" => Ok((Ok(w.settled_records()), 0)),
+        "handover_size" => {
+            let ck = body.get("checkpoint").cloned();
+            blocking(move || w.handover_size(ck.as_ref())).await
+        }
         "heartbeat" => field(&body, "challenge").map(|c| w.heartbeat(c)),
         "sell_stamp" => field(&body, "blinded").map(|b| w.sell_stamp(b)),
         "gossip" => blocking(move || w.gossip(&body)).await,
@@ -787,6 +792,10 @@ async fn sb_call(
             (Err(r), _) | (_, Err(r)) => Err(r),
         },
         "settled" => Ok((Ok(s.settled_records()), 0)),
+        "handover_size" => {
+            let ck = body.get("checkpoint").cloned();
+            blocking(move || s.handover_size(ck.as_ref())).await
+        }
         "standby" => {
             let checked = field(&body, "constellation")
                 .and_then(|_| field(&body, "version"))
