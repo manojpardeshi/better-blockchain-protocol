@@ -53,6 +53,7 @@ PARTS = {
         "tests.integration.test_late_bind_daemons",
         "tests.integration.test_late_standby_daemons",
         "tests.integration.test_release_certificate_daemons",
+        "tests.integration.test_release_progress_daemons",
         "tests.integration.test_listener_redteam",
         "tests.integration.test_operator_cli_smoke",
         "tests.integration.test_payments_cli",

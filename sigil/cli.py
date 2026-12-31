@@ -15,6 +15,8 @@ Commands (all print JSON on stdout):
     balance [ASSET]                      saved balances (of one asset, or all; offline)
     assets                               saved assets held, with names (offline)
     pending [--handoffs]                 list pending IDs or completed CLI payments awaiting handoff
+    releases                             releases not finished yet, and coins a replay has left stuck
+    complete-released TID --out FILE     sign a released payment again and PAY it (the way out of a stuck coin)
     pay ADDRESS_FILE ASSET AMOUNT --out PAYMENT_FILE
                                          seal a payment; writes the file the payee needs
     recover-payment TID --out NEW_FILE    retry a saved pay or write its completed handoff
@@ -534,6 +536,24 @@ def cmd_recover_payment(args):
     return {"tid": tid, "out": args.out}
 
 
+def cmd_releases(args):
+    """Releases that are not finished: what holds them up, and whether a coin is stuck."""
+    w = _load(args, keys=False)
+    return {"releases": w.release_report()}
+
+
+def cmd_complete_released(args):
+    w = _load(args)
+    if os.path.lexists(args.out):
+        raise CliError("output already exists; choose a new payment file")
+    try:
+        w.complete_released(args.tid)
+    finally:
+        wallet_store.save(w, args.wallet)  # the pledge (and a consumed stamp) outlive a failure
+    _deliver_payment(w, args, args.tid, replace=False)
+    return {"tid": args.tid, "out": args.out}
+
+
 def cmd_receive(args):
     w = _load(args)
     limits = w.policy.limits
@@ -953,7 +973,7 @@ def cmd_exposure(args):
     return out
 
 
-STATE_CHANGING = {"address", "bond-address", "unbond", "issue", "mint", "pay", "recover-payment", "receive", "trust", "buy-stamps", "refund-stamps",
+STATE_CHANGING = {"address", "bond-address", "unbond", "issue", "mint", "pay", "recover-payment", "complete-released", "receive", "trust", "buy-stamps", "refund-stamps",
                   "encrypt-keys", "change-passphrase", "backup", "gossip", "bonds", "claim-bond", "exposure", "evidence"}
 
 
@@ -997,6 +1017,11 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--out", required=True)
     s = sub.add_parser("recover-payment", help="retry a pending CLI payment or export its completed handoff offline")
     s.set_defaults(fn=cmd_recover_payment)
+    s.add_argument("tid"); s.add_argument("--out", required=True)
+    s = sub.add_parser("releases", help="list pledges being released and released payments without a final certificate")
+    s.set_defaults(fn=cmd_releases)
+    s = sub.add_parser("complete-released", help="sign a released payment again and PAY it: the way out of a stuck coin")
+    s.set_defaults(fn=cmd_complete_released)
     s.add_argument("tid"); s.add_argument("--out", required=True)
     s = sub.add_parser("receive"); s.set_defaults(fn=cmd_receive)
     s.add_argument("payment"); s.add_argument("--deep", action="store_true")

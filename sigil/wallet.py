@@ -175,6 +175,7 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
 
 UNCERTIFIED = "uncertified"   # ``Wallet._certify``: release the pledge without a release certificate
 BARE = "bare"                 # ``Wallet._certify``: release it on a bare certificate, which never becomes final
+RETRY_BASE = 5         # seconds before a release that only silent members held up is tried again (doubles)
 STAMP_LOW = 3          # a pool this small (or smaller) after a spend is reported as low
 BACKOFF_MAX = 8        # requests skipped at most, per member, after repeated failures in one recovery pass
 
@@ -328,6 +329,7 @@ class Wallet:
     # How many death proofs of spent sigils the wallet keeps (``represent_releases``).
     ABORTED_KEPT = 256
     RELEASED_KEPT = 1024   # sigils whose released authorisations are remembered (``_bound_elsewhere``)
+    UNFINISHED_KEPT = 64   # transitions released without a final certificate, kept so they can still be completed
     REFRESH_GEN = MAX_GEN - 4
     VOTE_INDEX_MAX = 100_000  # votes remembered to spot equivocation (oldest dropped first)
 
@@ -397,6 +399,15 @@ class Wallet:
         # home -> warning: a pledge was released there with no release certificate, because too many
         # members or standby members run a build without them (memory only; the CLI prints it).
         self.release_warnings: dict[str, str] = {}
+        # sigil -> progress of a release that reached a complete bare certificate and is not final yet (SPEC
+        # §5.8): {"pledge", "version", "cert", "receipts", "standby_receipts", "attempts", "since",
+        # "next_try", "waiting", "error"}. Persisted, so an interrupted release resumes. Losing it only
+        # means starting the release over.
+        self.releasing: dict[str, dict] = {}
+        # tid -> {"header", "body", "extra", "others"} of a transition whose pledge was released with no final
+        # certificate: a replay can then leave its coin bound to it for good, and completing it is the only
+        # way out (``complete_released``). Persisted.
+        self.unfinished: OrderedDict[str, dict] = OrderedDict()
         # Reports a member made that its own evidence disproves (bounded, newest last, memory only).
         self.false_reports: list[dict] = []
         # Called after every authorisation, before any witness sees it: save the
@@ -671,53 +682,202 @@ class Wallet:
                 return st["sig"]
             return call
 
-        sigs, old_members = ask(members, statement(RELEASE_WITNESS))
-        standby_sigs, old_committee = ask(committee, statement(RELEASE_STANDBY))
-        if old(members, old_members) or old(committee, old_committee):
-            return UNCERTIFIED
-        cert = {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
-                "sigs": sigs, "standby": standby_sigs}
-        if release_cert_key(sigil, cert, home, self.network.registry) is None:
-            return False   # a member or too much of the committee gave no statement: keep the pledge
-        def store(group: dict, domain: str) -> tuple[dict, set] | None:
+        prog = self._progress(sigil, pledge)
+        if (prog is not None and prog["version"] == version
+                and release_cert_key(sigil, prog["cert"], home, self.network.registry) == (gen, tid, expires)):
+            cert = prog["cert"]     # resumed: every member and standby member has already signed it
+        else:
+            sigs, old_members = ask(members, statement(RELEASE_WITNESS))
+            standby_sigs, old_committee = ask(committee, statement(RELEASE_STANDBY))
+            if old(members, old_members) or old(committee, old_committee):
+                return UNCERTIFIED
+            cert = {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
+                    "sigs": sigs, "standby": standby_sigs}
+            if release_cert_key(sigil, cert, home, self.network.registry) is None:
+                return False   # a member or too much of the committee gave no statement: keep the pledge
+            prog = self.releasing[sigil] = {
+                "pledge": list(pledge), "version": version, "cert": cert, "receipts": {}, "standby_receipts": {},
+                "attempts": 0, "since": None, "next_try": 0, "waiting": False, "error": ""}
+            self._checkpoint_release()
+        failed: dict[str, bool] = {}   # member key -> whether it was only silent
+
+        def attempt(pk: str, call) -> bool:
+            try:
+                call()
+                return True
+            except (Rejected, OSError, KeyError, TypeError, ValueError) as e:
+                failed[pk] = isinstance(e, OSError) or _is_unreachable(e)
+                return False
+
+        def store(group: dict, domain: str, got: dict) -> set:
             """EXPIRE the bare certificate at every entry claiming each key (one that only says it stored must
-            not stand in), with a receipt where the daemon signs one: ``(receipts, keys without)``, or None."""
-            got, unknown = {}, set()
+            not stand in), with a receipt where the daemon signs one, added to ``got``; returns the keys whose
+            daemon signs none. A receipt we already hold is proof that the member stored it."""
+            unknown: set = set()
+
+            def one(pk, w):
+                try:
+                    if not hasattr(w, "receipt"):
+                        raise Unsupported("unknown method")
+                    st = w.receipt(sigil, cert)
+                except Unsupported:
+                    unknown.add(pk)
+                    w.expire(sigil, cert)
+                    return
+                if not verify(pk, domain, body, st["sig"]):
+                    raise Rejected("invalid storage receipt")
+                got[pk] = st["sig"]
+
+            for pk, ws in group.items():
+                if pk in got and verify(pk, domain, body, got[pk]):
+                    continue
+                got.pop(pk, None)
+                for w in ws:
+                    if not attempt(pk, lambda: one(pk, w)):
+                        got.pop(pk, None)   # another entry claiming this key failed
+                        break
+            return unknown
+
+        unknown_members = store(members, STORED_WITNESS, prog["receipts"])
+        unknown_standby = store(committee, STORED_STANDBY, prog["standby_receipts"])
+        if failed:
+            return self._release_held_up(prog, failed, "storing the certificate")
+        if unknown_members or unknown_standby:
+            if old(members, unknown_members) or old(committee, unknown_standby):
+                return BARE
+            return self._release_held_up(prog, {pk: False for pk in unknown_members | unknown_standby},
+                                         "signing a storage receipt")
+        final = dict(cert, stored=True, sigs={pk: prog["receipts"][pk] for pk in members},
+                     standby={pk: prog["standby_receipts"][pk] for pk in committee})
+        if release_cert_key(sigil, final, home, self.network.registry) is None:
+            return self._release_held_up(prog, {}, "forming the final certificate")
+        for group in (members, committee):
             for pk, ws in group.items():
                 for w in ws:
-                    try:
-                        try:
-                            if not hasattr(w, "receipt"):
-                                raise Unsupported("unknown method")
-                            st = w.receipt(sigil, cert)
-                        except Unsupported:
-                            unknown.add(pk)
-                            w.expire(sigil, cert)
-                            continue
-                        if not verify(pk, domain, body, st["sig"]):
-                            return None
-                        got[pk] = st["sig"]
-                    except (Rejected, OSError, KeyError, TypeError, ValueError):
-                        return None
-            return got, unknown
-
-        stored = store(members, STORED_WITNESS)
-        standby_stored = None if stored is None else store(committee, STORED_STANDBY)
-        if standby_stored is None:
-            return False
-        if stored[1] or standby_stored[1]:
-            return BARE if old(members, stored[1]) or old(committee, standby_stored[1]) else False
-        final = dict(cert, stored=True, sigs=stored[0], standby=standby_stored[0])
-        if release_cert_key(sigil, final, home, self.network.registry) is None:
-            return False
-        for group in (members, committee):
-            for ws in group.values():
-                for w in ws:
-                    try:
-                        w.expire(sigil, final)
-                    except (Rejected, OSError, KeyError, TypeError, ValueError):
-                        return False
+                    attempt(pk, lambda: w.expire(sigil, final))
+        if failed:
+            return self._release_held_up(prog, failed, "storing the final certificate")
         return True
+
+    def _progress(self, sigil: str, pledge: tuple) -> dict | None:
+        """The saved release progress of ``sigil``, only if it is about exactly the standing ``pledge``."""
+        prog = self.releasing.get(sigil)
+        return prog if prog is not None and tuple(prog["pledge"]) == tuple(pledge) else None
+
+    def _release_held_up(self, prog: dict, failed: dict, step: str) -> bool:
+        """Record why a release is not final yet (returns False: the pledge is kept). ``failed`` maps the
+        member keys that failed to whether they were only silent."""
+        now = int(self.clock())
+        prog["attempts"] += 1
+        prog["waiting"] = bool(failed) and all(failed.values())
+        if prog["since"] is None:
+            prog["since"] = now
+        prog["next_try"] = now + min(RETRY_BASE << min(prog["attempts"] - 1, 16), self._retry_window() // 4)
+        prog["error"] = f"{step} failed at " + ", ".join(
+            f"{pk[:12]} ({'silent' if quiet else 'refused'})" for pk, quiet in sorted(failed.items()))
+        self._checkpoint_release()
+        return False
+
+    def _retry_window(self) -> int:
+        """How long a release that only silent members hold up is retried before the transition is signed
+        again and completed instead (SPEC §4 rule 1)."""
+        return min(self.pledge_ttl, 600)
+
+    def _release_waiting(self, sigil: str, now: int) -> bool:
+        pledge = self.pledged.get(sigil)
+        prog = None if pledge is None else self._progress(sigil, pledge)
+        if not (prog and prog["waiting"] and now - prog["since"] < self._retry_window()):
+            return False
+        # A certificate of a version the home has left can no longer become final: nothing to wait for.
+        h = next((h for h in self.holdings.values() if h["sigil"] == sigil), None)
+        charter = None if h is None else self.network.registry.latest(h["parcel"]["home"])
+        return charter is not None and charter["version"] == prog["version"]
+
+    def _release_deferred(self, sigil: str, now: int) -> bool:
+        """Is a waiting release of ``sigil`` not yet due for its next try?"""
+        return self._release_waiting(sigil, now) and now < self.releasing[sigil]["next_try"]
+
+    def _checkpoint_release(self) -> None:
+        """Save the release progress now. Best effort: without it the release only starts over."""
+        if self.on_pledge is not None:
+            try:
+                self.on_pledge(self)
+            except OSError as e:
+                log.warning("could not save release progress: %s", e)
+
+    def release_report(self) -> list:
+        """The releases that are not finished: pledges held up, and released transitions that never got a final
+        certificate (``stuck`` if the home would refuse to spend the coin on anything else). Reads only."""
+        now, out = int(self.clock()), []
+        for s, (gen, tid, expires) in self.pledged.items():
+            if now <= expires + self.max_skew:
+                continue
+            prog = self._progress(s, (gen, tid, expires))
+            entry = {"sigil": s, "tid": tid, "state": "releasing" if prog else "pledged",
+                     "remedy": "none needed: the next payment command retries the release, or signs the same "
+                               "transaction again and completes it"}
+            if prog:
+                entry.update(attempts=prog["attempts"], error=prog["error"],
+                             receipts=len(prog["receipts"]) + len(prog["standby_receipts"]),
+                             needed=len(prog["cert"]["sigs"]) + len(prog["cert"]["standby"]))
+            out.append(entry)
+        held = {h["sigil"]: h for h in self.holdings.values()}
+        for tid, rec in self.unfinished.items():
+            for s, gen in rec["header"]["inputs"]:
+                h = held.get(s)
+                if h is None or h["gen"] != gen or s in self.pledged:
+                    continue
+                keys, members = self._members(h["parcel"]["home"])
+                bound = set()
+                for pk, ws in members.items():
+                    for w in ws:
+                        st = self._status(w, s)
+                        if st is not None and ((st["gen"] == gen and st["tid"] in (tid, CONTESTED)) or any(
+                                v["gen"] == gen and v["tid"] == tid for v in st["votes"])):
+                            bound.add(pk)
+                stuck = bool(bound) and self._bound_elsewhere(h, "0" * 64)   # would any other spend be refused?
+                out.append({
+                    "sigil": s, "tid": tid, "state": "stuck" if stuck else "released-not-final",
+                    "bound": len(bound), "members": len(keys),
+                    "remedy": (f"complete-released {tid} --out FILE (signs the same transaction again and PAYS it)"
+                               if stuck else "none needed: the coin can be spent")})
+        return out
+
+    def complete_released(self, tid: str) -> str:
+        """Sign a released transition again and complete it: the way out of a coin left bound to it (SPEC §5.8,
+        "What it does not do" 3). This **makes the payment** the release had given up on, so it is only ever
+        done when asked. A later authorisation is one no certificate covers; every other check of ``authorise``
+        applies (never a second transition for a sigil we hold a live pledge or binding of)."""
+        rec = self.unfinished.get(tid)
+        if rec is None:
+            raise ValueError("no released, unfinished transaction with this ID")
+        header, body = rec["header"], rec["body"]
+        held = {h["sigil"]: h for h in self.holdings.values()}
+        for s, g in header["inputs"]:
+            if s in held and held[s]["gen"] != g:
+                raise ValueError("a coin of this transaction has moved on: it can no longer be completed")
+            if s in self.pledged and self.pledged[s][1] != tid:
+                raise ValueError("refusing to equivocate: sigil already pledged")
+        if not any(s in held for s, _g in header["inputs"]):
+            raise ValueError("we no longer hold a coin of this transaction")
+        if self._missing_unlocks(rec):
+            raise ValueError("another party's unlock is missing: that party must complete the transaction")
+        had = tid in self.pending
+        if not had:
+            self.pending[tid] = {"header": header, "body": body, "extra": rec.get("extra"),
+                                 **({"others": rec["others"]} if "others" in rec else {})}
+        self.outgoing_payments.add(tid)
+        try:
+            unlocks = {**rec.get("others", {}), **self.authorise(header, body, rec.get("extra"), release_kill=True)}
+        except ValueError:
+            if not had:
+                self.pending.pop(tid, None)
+            raise
+        self.seal(header, body, unlocks, again=True)   # on failure the pledge stands and is recovered as usual
+        self.finalise(header, body, unlocks)
+        self.completed.append(tid)
+        self.unfinished.pop(tid, None)
+        return tid
 
     @staticmethod
     def _serves(w, home: str, version: int) -> bool:
@@ -1001,6 +1161,8 @@ class Wallet:
                     if s not in self.pledged:
                         freed.append(s)
                 continue
+            if self._release_deferred(s, now):
+                continue
             if self.unpledge_if_unbound(s):
                 # Only once no input is pledged to it any more: another input of the same
                 # transition may still be bound (e.g. a swap whose kill switch never reached a
@@ -1008,6 +1170,8 @@ class Wallet:
                 if not any(p[1] == tid for p in self.pledged.values()):
                     self.pending.pop(tid, None)
                 freed.append(s)
+            elif self._release_waiting(s, now):
+                continue   # only silent members stand between us and a final certificate: ask them again first
             elif tid in self.pending:
                 self._settle(tid)
                 if s not in self.pledged:
@@ -1623,6 +1787,11 @@ class Wallet:
             # ``spent`` keeps it from being credited): its pledge has nothing left to guard.
             self.pledged.pop(s, None)
             self.released.pop(s, None)
+            self.releasing.pop(s, None)
+        # A coin of an unfinished release was consumed (by it or by another spend): nothing left to complete.
+        for t, rec in list(self.unfinished.items()):
+            if any(s in self.spent for s, _g in rec["header"]["inputs"]):
+                del self.unfinished[t]
         for i, o in enumerate(body["outputs"]):
             if model.sigil_of(o) in self.issued:
                 r = model.ref(tid, i)
@@ -1710,6 +1879,7 @@ class Wallet:
         if int(self.clock()) <= expires + self.max_skew:
             return False  # a request still in flight could bind it
         home = h["parcel"]["home"]
+        prog = self._progress(sigil, pledge)   # ``waiting`` stays set only if nothing but silence stops us
         # A wallet that missed a rotation would ask the retired members, which answer "nothing
         # bound" for what the current ones voted: learn the newest charter before the sweep.
         # A refresh that fails changes nothing here: the sweep below also refuses while any
@@ -1735,7 +1905,7 @@ class Wallet:
             st = self._status(w, sigil)
             if st is not None and ((st["gen"] == gen and st["tid"] == tid) or any(
                     v["gen"] == gen and v["tid"] == tid for v in st["votes"])):
-                return False
+                return self._release_blocked(prog)
         for ws in members.values():
             for w in ws:  # every entry claiming the key must answer, and none may hold it
                 if w.pk in self.network.down or not self._serves(w, home, charter["version"]):
@@ -1744,10 +1914,10 @@ class Wallet:
                 if st is None:
                     return False  # unreachable: it might hold a vote
                 if st["tid"] == CONTESTED:
-                    return False  # it holds the binding as a candidate (SPEC §5.4), not shown here
+                    return self._release_blocked(prog)  # it holds the binding as a candidate (SPEC §5.4), not shown here
                 if (st["gen"] == gen and st["tid"] == tid) or any(
                         v["gen"] == gen and v["tid"] == tid for v in st["votes"]):
-                    return False
+                    return self._release_blocked(prog)
         # A binding the successor committee mirrored is inherited by the members of a
         # successor if the home is taken over (SPEC §5.4/§5.5): it is not dead either.
         committee = charter.get("successor")
@@ -1771,7 +1941,7 @@ class Wallet:
                     if mine and not any(verify_status_auth(sigil, gen, tid, a) for a in mine):
                         self._note_false_report(m, sigil, gen, tid, "a mirrored binding whose authorisation does not verify")
                         continue
-                    return False
+                    return self._release_blocked(prog)
         # Nothing holds it. Say so durably, at every member, before we forget it: otherwise a faulty member
         # could hand the authorisation to a later version, which would adopt it and seal it.
         entries = [] if committee is None else list(self.network.committee(home))
@@ -1798,8 +1968,15 @@ class Wallet:
         if self.pledged.get(sigil) != pledge:
             return False
         del self.pledged[sigil]
+        self.releasing.pop(sigil, None)
         if certified in (UNCERTIFIED, BARE):
             self._warn_uncertified(home, bare=certified == BARE)
+            p = self.pending.get(tid)
+            if p is not None:
+                self.unfinished[tid] = {k: p[k] for k in ("header", "body", "extra", "others") if k in p}
+                self.unfinished.move_to_end(tid)
+                while len(self.unfinished) > self.UNFINISHED_KEPT:
+                    self.unfinished.popitem(last=False)
         # Remember what was released and under which charter: the members answered "no binding" and
         # none can newly bind it (expiry + skew), so a later report of it by a few members is not
         # evidence of an honest binding (``_bound_elsewhere``). It survives a rotation or succession: the
@@ -1810,6 +1987,13 @@ class Wallet:
         while len(self.released) > self.RELEASED_KEPT:
             self.released.popitem(last=False)
         return True
+
+    @staticmethod
+    def _release_blocked(prog: dict | None) -> bool:
+        """A member holds the binding: waiting for silent members is over (returns False, "keep the pledge")."""
+        if prog is not None:
+            prog["waiting"] = False
+        return False
 
     # -------------------------------------------------------------- recovery
 
@@ -1858,6 +2042,8 @@ class Wallet:
                 continue  # changed while we asked the members: judge it again next time
             h["gen"] = pledge[0] + 1
             del self.pledged[s]
+            self.releasing.pop(s, None)
+            self.unfinished.pop(tid, None)
             self.aborted[s] = {"gen": pledge[0], "tid": tid, "proof": proof}
             released.append(s)
         if not any(p[1] == tid for p in self.pledged.values()):
