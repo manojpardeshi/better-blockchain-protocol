@@ -6,6 +6,14 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Security
+- **TLS certificate, key and CA files are judged alike by both daemons** (WIRE.md "Files"). **Check yours before
+  upgrading:** a daemon now refuses to start with an expired server certificate, more than one private key in the key
+  file, a key type other than RSA 2048/3072/4096, ECDSA P-256/P-384 or Ed25519, PEM with a byte order mark,
+  indentation, headers or broken blocks, `TRUSTED CERTIFICATE` blocks, or a CA bundle with no certificate in date.
+  Certificates of a CA bundle that are not in date are left out.
+- **An operator's large request body is time-bounded** (WIRE.md "Request framing"): 30 s per read and
+  30 s + length / 64 KiB/s in all, in both daemons. The Rust witness waited without limit.
+- **Reverse proxy:** a tested nginx configuration and its pitfalls are in OPERATOR_TESTNET.md.
 - **Both witnesses read HTTP requests by one strict rule** (WIRE.md "Request framing"; wire-visible). The Python
   daemons ignored `Transfer-Encoding`, ran a body cut short of its `Content-Length`, ran a request whose headers were
   cut off, and took folded header lines; the Rust witness decoded chunked bodies and served pipelined requests. Now
