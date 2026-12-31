@@ -9,7 +9,6 @@ use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
@@ -76,23 +75,36 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+pub(crate) fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 /// Trust roots from a CA bundle: the path of a PEM file, or PEM text itself (anything containing
-/// `-----BEGIN`), as the Python clients accept it.
+/// `-----BEGIN`), as the Python clients accept it (docs/WIRE.md "Files"). Certificates that are not
+/// in date are left out; a bundle with anything broken in it, or with none in date, is refused.
 fn roots_from_ca(ca: &str) -> Result<RootCertStore, String> {
-    let certs = if ca.contains("-----BEGIN") {
-        CertificateDer::pem_slice_iter(ca.as_bytes())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("CA bundle: {e}"))?
+    let (name, data) = if ca.contains("-----BEGIN") {
+        ("CA bundle", ca.as_bytes().to_vec())
     } else {
-        CertificateDer::pem_file_iter(ca)
-            .map_err(|e| format!("{ca}: {e}"))?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| format!("{ca}: {e}"))?
+        (ca, crate::config::read_file(ca, None)?)
     };
+    let fail = |e: String| format!("{name}: {e}");
+    let now = unix_now();
     let mut roots = RootCertStore::empty();
-    let (added, _) = roots.add_parsable_certificates(certs);
-    if added == 0 {
-        return Err(format!("{ca}: no PEM certificate found"));
+    for der in crate::config::pem_certificates(&data).map_err(fail)? {
+        let broken = || fail("a CERTIFICATE block holds no certificate".into());
+        let (not_before, not_after) =
+            crate::config::certificate_validity(&der).ok_or_else(broken)?;
+        let mut one = RootCertStore::empty();
+        one.add(CertificateDer::from(der)).map_err(|_| broken())?;
+        if not_before <= now && now <= not_after {
+            roots.roots.append(&mut one.roots);
+        }
+    }
+    if roots.is_empty() {
+        return Err(fail("no certificate in the bundle is in date".into()));
     }
     Ok(roots)
 }

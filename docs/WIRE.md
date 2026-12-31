@@ -377,7 +377,14 @@ A witness may publish the witness bonds that back it (docs/design/BONDS.md). The
 | desk config (`--desk-config`) | JSON `{url, pk, asset, amount, max_batch}` and nothing else: an `http(s)://` URL with no trailing slash, 64 lowercase hex, a non-empty string, a positive integer, an integer in 1..1024 |
 | registry (`--registry`) | JSON object of charter lists (above); every chain is verified |
 
-Token, key, public key, stamp key and desk config files are at most 64 KiB. TLS files are PEM: the certificate file has `CERTIFICATE` blocks and the key is **not encrypted** (no daemon asks for a passphrase). Text around the PEM blocks is left to each TLS library. The signed bonds document (`--bonds`) is read on every request, not at start: it is served if it is a JSON object (portable, at most 64 deep, at most 4 MiB), else `GET /v0/bonds` answers `null`.
+Token, key, public key, stamp key and desk config files are at most 64 KiB. TLS files are judged by the rules below. The signed bonds document (`--bonds`) is read on every request, not at start: it is served if it is a JSON object (portable, at most 64 deep, at most 4 MiB), else `GET /v0/bonds` answers `null`.
+
+**TLS files** (`--tls-cert`, `--tls-key`, `--ca-file`, a directory's `"ca"`). OpenSSL (Python) and rustls (Rust) read PEM and keys differently, so both daemons judge the files themselves first and refuse at start, naming the file (`sigil/configfiles.py`, `rust/sigil-witness/src/config.rs`; `tests/tls_file_cases.json` is the table both are tested with).
+
+* **PEM.** A `-----BEGIN X-----` line starts in the first column and is complete, and every block is closed; a byte order mark, indentation, CR-only line endings or a cut-off block are refused. Inside a block there are only lines of base64: no headers, blank lines or blanks. LF and CRLF, blanks at the end of a line and any text between blocks are accepted. A `TRUSTED CERTIFICATE` or `X509 CERTIFICATE` block is refused.
+* **`--tls-cert`.** `CERTIFICATE` blocks, each a well-formed certificate, the server's first and then its chain. A server certificate that has **expired** is refused (no client would take it); one that is not yet valid is accepted, so a clock that is a little behind does not stop a restart. Other blocks are ignored, so one file may hold certificate and key.
+* **`--tls-key`.** Exactly one private key block (`PRIVATE KEY`, `RSA PRIVATE KEY` or `EC PRIVATE KEY`; other blocks such as `EC PARAMETERS` or certificates are ignored), **not encrypted** (no daemon asks for a passphrase), matching the server certificate. RSA of 2048, 3072 or 4096 bits, ECDSA P-256 or P-384, or Ed25519: what both libraries sign with.
+* **CA bundle.** `CERTIFICATE` blocks, each well formed. Those not in date are left out, and a bundle with none in date is refused. It is **read once**, when the daemon starts (a standby's `--ca-file`) or the client first uses it: after renewing a CA, restart. A certificate that expires while a process runs is still refused by the Python clients at each handshake; the Rust prober, which takes only a trust anchor's name and key, goes on accepting it until it restarts.
 
 ## Reference implementation
 

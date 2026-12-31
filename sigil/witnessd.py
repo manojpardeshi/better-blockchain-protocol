@@ -507,7 +507,7 @@ def _admin_note(server) -> str:
 def standby(args) -> None:
     check_transport(args)
     if args.ca_file is not None:
-        tls_client_context(args.ca_file)  # a bad bundle stops the start, not the first probe
+        tls_client_context(args.ca_file)  # read once, now: a bad bundle stops the start, not the first probe
     token = load_admin_token(args.admin_token)
     m = build_standby(args.key, args.registry, args.constellation, args.store, args.wait,
                       args.require_existing_store)

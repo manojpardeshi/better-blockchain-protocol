@@ -6,13 +6,21 @@ operator mistake that shows only later, so anything outside the form is refused 
 holds the cases both are tested with. No message quotes a file's content: most of these are secrets.
 """
 
+import base64
+import datetime
 import json
+import re
+
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
 
 from .encoding import is_hash, portable
 
 MAX_SECRET_FILE = 64 << 10   # a key, stamp key, token, public key or desk config
 MAX_TOKEN = 4096
 MAX_STAMP_BITS = 8192
+RSA_TLS_BITS = (2048, 3072, 4096)   # what both TLS libraries sign with
 
 TOKEN_FORM = "a token file is one line of 1 to 4096 visible ASCII characters (no blanks), then at most one newline"
 KEY_FORM = 'a key file is {"seed": 64 lowercase hex digits, "pk": 64 lowercase hex digits}, "pk" optional, nothing else'
@@ -131,3 +139,108 @@ def load(path: str, parse, cap: int | None = MAX_SECRET_FILE):
         return parse(data)
     except ValueError as e:
         raise ValueError(f"{path}: {e}") from None
+
+
+# ------------------------------------------------------------------- TLS files
+
+_PEM_BEGIN = re.compile(rb"-----BEGIN ([A-Z0-9 ]+)-----")
+_PEM_BODY = re.compile(rb"[A-Za-z0-9+/]*={0,2}")
+_KEY_LABELS = ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY")
+_OTHER_CERT_LABELS = ("TRUSTED CERTIFICATE", "X509 CERTIFICATE")   # OpenSSL takes them, rustls does not
+KEY_TYPES = "RSA of 2048, 3072 or 4096 bits, ECDSA P-256 or P-384, or Ed25519"
+
+
+def pem_blocks(data: bytes) -> list:
+    """``[(label, DER)]`` of the PEM blocks in ``data``; text around them is ignored.
+
+    Strict where OpenSSL and rustls differ (WIRE.md "Files"): a boundary starts its line and is
+    complete, every block is closed, and inside one there are only lines of base64 (no headers,
+    blank lines or blanks). ``ValueError``."""
+    out, label, body = [], None, []
+    for line in data.split(b"\n"):
+        line = line.rstrip(b" \t\r")
+        if label is None:
+            if b"-----BEGIN" in line or line.startswith(b"-----END"):
+                m = _PEM_BEGIN.fullmatch(line)
+                if m is None:
+                    raise ValueError("malformed PEM boundary (a byte order mark, indentation or CR line endings?)")
+                label, body = m[1].decode(), []
+        elif line == b"-----END " + label.encode() + b"-----":
+            text = b"".join(body)
+            if not text or len(text) % 4 or not _PEM_BODY.fullmatch(text):
+                raise ValueError(f"a {label} block is not base64")
+            out.append((label, base64.b64decode(text)))
+            label = None
+        elif b":" in line:   # the headers of a legacy encrypted key
+            raise ValueError("an encrypted private key is not supported" if b"ENCRYPTED" in line
+                             else "PEM headers are not supported")
+        elif not line or line.startswith(b"-----") or b" " in line or b"\t" in line or b"\r" in line:
+            raise ValueError(f"a {label} block is cut off or is not base64")
+        else:
+            body.append(line)
+    if label is not None:
+        raise ValueError(f"a {label} block is cut off")
+    return out
+
+
+def _certificates(data: bytes) -> list:
+    out, other = [], None
+    for label, der in pem_blocks(data):
+        if label in _OTHER_CERT_LABELS:
+            other = f"a {label} block is not supported: give CERTIFICATE blocks"
+        if label == "CERTIFICATE":
+            try:
+                out.append(x509.load_der_x509_certificate(der))
+            except ValueError:
+                raise ValueError("a CERTIFICATE block holds no certificate") from None
+    if not out:
+        raise ValueError("no PEM certificate found" + (f": {other}" if other else ""))
+    if other:
+        raise ValueError(other)
+    return out
+
+
+def _validity(cert) -> tuple:
+    """``(not before, not after)``, aware (``*_utc`` came with cryptography 42)."""
+    utc = datetime.timezone.utc
+    before = getattr(cert, "not_valid_before_utc", None) or cert.not_valid_before.replace(tzinfo=utc)
+    after = getattr(cert, "not_valid_after_utc", None) or cert.not_valid_after.replace(tzinfo=utc)
+    return before, after
+
+
+def check_server_certificates(data: bytes) -> None:
+    """A ``--tls-cert`` file: the server's certificate first (not expired), then its chain."""
+    leaf = _certificates(data)[0]
+    after = _validity(leaf)[1]
+    if after < datetime.datetime.now(datetime.timezone.utc):
+        raise ValueError(f"the certificate expired on {after:%Y-%m-%d}")
+
+
+def check_server_key(data: bytes) -> None:
+    """A ``--tls-key`` file: exactly one unencrypted private key of a type both daemons sign with."""
+    keys = [(label, der) for label, der in pem_blocks(data) if label.endswith("PRIVATE KEY")]
+    if any(label == "ENCRYPTED PRIVATE KEY" for label, _ in keys):
+        raise ValueError("an encrypted private key is not supported")
+    if len(keys) != 1:
+        raise ValueError("no PEM private key found" if not keys else "more than one private key")
+    label, der = keys[0]
+    unsupported = f"unsupported private key (give {KEY_TYPES})"
+    if label not in _KEY_LABELS:
+        raise ValueError(unsupported)
+    try:
+        key = serialization.load_der_private_key(der, password=None)
+    except Exception:   # ValueError, TypeError or cryptography's UnsupportedAlgorithm
+        raise ValueError(unsupported) from None
+    if not (isinstance(key, ed25519.Ed25519PrivateKey)
+            or isinstance(key, rsa.RSAPrivateKey) and key.key_size in RSA_TLS_BITS
+            or isinstance(key, ec.EllipticCurvePrivateKey) and key.curve.name in ("secp256r1", "secp384r1")):
+        raise ValueError(unsupported)
+
+
+def ca_certificates(data: bytes) -> str:
+    """A CA bundle: the PEM of its certificates that are in date. ``ValueError`` if there is none."""
+    now = datetime.datetime.now(datetime.timezone.utc)
+    current = [c for c in _certificates(data) if _validity(c)[0] <= now <= _validity(c)[1]]
+    if not current:
+        raise ValueError("no certificate in the bundle is in date")
+    return "".join(c.public_bytes(serialization.Encoding.PEM).decode() for c in current)

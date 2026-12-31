@@ -67,6 +67,7 @@ use axum::Router;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 pub use tokio_rustls::TlsAcceptor;
 
+use crate::config;
 use crate::framing;
 use crate::json::{obj, parse, parse_with_depth, Json, MAX_DEPTH};
 use crate::ratelimit::{
@@ -986,22 +987,40 @@ where
 }
 
 /// A rustls acceptor for the PEM certificate chain in `cert` and the private key in `key`
-/// (PKCS#8, PKCS#1 or SEC1): TLS 1.2 at the least, no client certificates, HTTP/1.1 only.
+/// (PKCS#8, PKCS#1 or SEC1): TLS 1.2 at the least, no client certificates, HTTP/1.1 only. The
+/// files are judged as the reference judges them (docs/WIRE.md "Files",
+/// `tests/tls_file_cases.json`): the first certificate is the server's and has not expired, and
+/// the key file holds exactly one unencrypted key.
 pub fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
-    use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-    let certs = CertificateDer::pem_file_iter(cert)
-        .map_err(|e| format!("{cert}: {e}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("{cert}: {e}"))?;
-    if certs.is_empty() {
-        return Err(format!("{cert}: no PEM certificate found"));
+    use rustls_pki_types::{PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
+    let in_file = |path: &str, e: String| format!("{path}: {e}");
+    let certs: Vec<CertificateDer<'static>> =
+        config::pem_certificates(&config::read_file(cert, None)?)
+            .map_err(|e| in_file(cert, e))?
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+    for (i, c) in certs.iter().enumerate() {
+        let validity = config::certificate_validity(c);
+        let parses = tokio_rustls::rustls::RootCertStore::empty().add(c.clone());
+        let (Some((_, not_after)), Ok(())) = (validity, parses) else {
+            return Err(in_file(
+                cert,
+                "a CERTIFICATE block holds no certificate".into(),
+            ));
+        };
+        if i == 0 && not_after < crate::client::unix_now() {
+            return Err(in_file(cert, "the certificate expired".into()));
+        }
     }
-    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| {
-        format!(
-            "{key}: no unencrypted PEM private key found (an encrypted one is not supported): {e}"
-        )
-    })?;
+    let (label, der) =
+        config::pem_private_key(&config::read_file(key, None)?).map_err(|e| in_file(key, e))?;
+    let der = match label.as_str() {
+        "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)),
+        "EC PRIVATE KEY" => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)),
+        _ => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)),
+    };
     #[allow(deprecated)]
     // the ring provider's own default list; the PQ-capable defaults need aws-lc
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
@@ -1012,8 +1031,14 @@ pub fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
         ])
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("{cert}: {e}"))?;
+        .with_single_cert(certs, der)
+        .map_err(|e| match e {
+            tokio_rustls::rustls::Error::General(_) => format!(
+                "{key}: unsupported private key (give {}): {e}",
+                config::TLS_KEY_TYPES
+            ),
+            e => format!("{cert}, {key}: {e}"),
+        })?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
