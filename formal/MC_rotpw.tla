@@ -16,9 +16,10 @@ Step(k, P(_, _)) == { <<k, p[1], p[2]>> : p \in { q \in Honest \X Sigils : P(q[1
 Events ==
     \* a contested record is released (every candidate proven dead)
     Step("crel",      LAMBDA w, s : Same(w) /\ bnd[w][s] = Contested /\ bnd'[w][s] = NoTid)
-    \* a contested record is settled by a seal (W9)
+    \* a contested record is settled by a seal (W9), where ResolveLone does not apply
     \cup Step("resolve",   LAMBDA w, s : Same(w) /\ bnd[w][s] = Contested /\ bnd'[w][s] \in Tids
-                                       /\ Sealed(s, gen'[w][s], bnd'[w][s]))
+                                       /\ Sealed(s, gen'[w][s], bnd'[w][s])
+                                       /\ ~ResolveLone(w, s, <<gen'[w][s], bnd'[w][s]>>))
     \* a contested record binds its last candidate, the top of the evidence, unsealed (#85)
     \cup Step("top", LAMBDA w, s : Same(w) /\ bnd[w][s] = Contested /\ bnd'[w][s] \in Tids
                                   /\ ~Sealed(s, gen'[w][s], bnd'[w][s]))

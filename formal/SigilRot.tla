@@ -278,8 +278,17 @@ TgNeverCompletes == ~(adopted /\ "Tg" \in Tids /\ Complete("Tg"))
 NoContestedRelease ==
     ~(adopted /\ \E w \in Honest1, s \in Sigils :
         AdoptRec(s).tid = CONTESTED /\ bound[1][w][s] = NoTid)
-\* ...and a CONTESTED record really is settled by a seal (ResolveContested).
+\* ...and a CONTESTED record really is settled by a seal (ResolveContested, the
+\* Sealed branch). The record is bound to one of its candidates b at b's own
+\* generation (a record released first sits above every candidate, so this is
+\* not a later Spend), and the branch without a seal cannot have done it: the
+\* record was adopted past b, or another candidate stood at b's generation or
+\* above, so `top <= b[1]` is false.
 NoContestedResolve ==
     ~(adopted /\ \E w \in Honest1, s \in Sigils :
-        AdoptRec(s).tid = CONTESTED /\ bound[1][w][s] \in Tids)
+        LET r == AdoptRec(s)
+            b == <<gen[1][w][s], bound[1][w][s]>>
+        IN /\ r.tid = CONTESTED
+           /\ b \in r.cand
+           /\ r.g > b[1] \/ \E c \in r.cand \ {b} : c[1] >= b[1])
 ================================================================================
