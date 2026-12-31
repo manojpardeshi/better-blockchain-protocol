@@ -79,6 +79,74 @@ witness (TLS, admin listener, supervised restarts) start from the
    members still have a quorum. If they do not, stop and investigate; the
    protocol does not promise recovery from a lost quorum.
 
+## A reverse proxy in front
+
+A daemon serves **one request per connection**, takes a `POST` only with a
+`Content-Length`, refuses every `Transfer-Encoding` (also chunked) and every
+method but `GET` and `POST` ([request framing](WIRE.md#request-framing)). A
+proxy must therefore send it whole, length-declared requests. This nginx
+configuration does, and `tests/integration/test_reverse_proxy.py` runs it, as
+written here, with a wallet payment against Python and Rust witnesses (nginx
+1.24). Start the witness on loopback:
+
+```sh
+sigil-witness run ... --host 127.0.0.1 --port 7000 \
+  --trusted-proxy 127.0.0.1/32 --rate-limit 20 --admin-port 7001 --admin-token /etc/sigil/admin.token
+```
+
+and put one `server` block in front of each witness (inside `http { }`):
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name w1.example.org;
+    ssl_certificate     /etc/sigil/w1.chain.pem;
+    ssl_certificate_key /etc/sigil/w1.key.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    client_max_body_size    1m;     # the daemon's limit for a public call
+    client_body_timeout     30s;
+    proxy_request_buffering on;     # read the whole body, then send it with a Content-Length
+    proxy_set_header        Host $host;
+    proxy_set_header        X-Forwarded-For $remote_addr;
+
+    location / {
+        proxy_pass http://127.0.0.1:7000;
+    }
+}
+```
+
+The operator calls (`--admin-port`) stay off the public address. If they must
+pass through nginx, give them their own `server` block on a private address,
+with `proxy_pass http://127.0.0.1:7001;`, `client_max_body_size 256m;` (an
+ADOPT carries every predecessor's evidence; nginx buffers it on disk) and
+`proxy_read_timeout 300s;`.
+
+Pitfalls:
+
+* **Do not switch request buffering off.** With `proxy_request_buffering off;`
+  and `proxy_http_version 1.1;` nginx passes a chunked request whose body is
+  still arriving on as chunked, and the daemon answers `400`
+  "Transfer-Encoding is not supported". Sigil
+  clients always send a `Content-Length`, so this shows only with other
+  clients. Other proxies must likewise be told to buffer, or to keep the
+  length.
+* **Set `--rate-limit` yourself.** A daemon on a loopback address has no rate
+  limit unless asked for one, and behind a proxy every daemon is on loopback.
+* **Set `--trusted-proxy`** to the proxy's address. Without it every client is
+  the proxy: they share one rate budget and, with a rate limit, 16 open
+  connections. The proxy must set `X-Forwarded-For` to the real peer, as above,
+  and be the only route to the daemon.
+* **Health checks use `GET /v0/info`.** `HEAD` and `OPTIONS` are answered `405`.
+* **nginx's default body limit (1 MiB) refuses a large ADOPT** with `413`
+  before the daemon sees it: hence the `256m` in the operator block.
+* **Connection reuse to the daemon gains nothing:** it closes after each reply
+  (`Connection: close`). An `upstream` block needs no `keepalive`.
+* **Across hosts**, the link from proxy to daemon needs its own protection: a
+  daemon refuses plain HTTP on a non-loopback address unless `--insecure-http`
+  is given, so give it a certificate and use `proxy_pass https://` with
+  `proxy_ssl_verify on;`, or run both on one host. (Not tested here.)
+
 ## Bootstrap one witness
 
 The steps below use the Python reference daemon. Operators run these on their
