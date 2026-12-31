@@ -1110,9 +1110,12 @@ class Findings(ChaosCase):
         """
         from sigil.server import RemoteNetwork
         from .cluster import TOKEN
-        run = self.scenario(kinds="mixed", committee=True, dead_man=3)
+        # The two restarted members' new window must still be open when SUCCEED is asked, so it is long enough
+        # for a loaded machine, and everything slow (starting the successor's members) happens before.
+        run = self.scenario(kinds="mixed", committee=True, dead_man=8)
         c, cid = run.c, run.cids[0]
         home = c.indices(cid)
+        new_urls = run._start_new(c.add_members(cid, ["rust", "python", "rust", "python"]))
         for i in home:
             c.probes[i].faults.partition = "refuse"
         time.sleep(run.cfg.dead_man + 1.5)
@@ -1120,7 +1123,6 @@ class Findings(ChaosCase):
         for i in ks[:2]:          # these two start a new observation window
             c.kill(i)
             self.assertTrue(c.restart(i))
-        new_urls = run._start_new(c.add_members(cid, ["rust", "python", "rust", "python"]))
         net = RemoteNetwork({cid: list(run.directory[cid])}, committees={cid: list(run.committees[cid])},
                             timeout=5)
         with self.assertRaises(RuntimeError):
