@@ -50,6 +50,7 @@ PARTS = {
         "tests.integration.test_evidence_charter",
         "tests.integration.test_gossip",
         "tests.integration.test_handover_adversary",
+        "tests.integration.test_handover_daemons",
         "tests.integration.test_late_bind_daemons",
         "tests.integration.test_late_standby_daemons",
         "tests.integration.test_release_certificate_daemons",

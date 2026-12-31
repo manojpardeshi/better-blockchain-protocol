@@ -57,7 +57,7 @@ import tarfile
 import tempfile
 import time
 
-from . import locks, model, wallet_store
+from . import configfiles, locks, model, wallet_store
 from .durability import fsync_parent
 from .network import Network
 from .protections import home_report
@@ -365,7 +365,13 @@ def cmd_check_home(args):
     net = _network(args.directory)
     if args.cid not in net.registry:
         raise CliError("constellation not in the directory (or its charter could not be verified)")
-    return home_report(net, args.cid)
+    result = home_report(net, args.cid)
+    if args.admin_token is not None:
+        token = configfiles.load(args.admin_token, configfiles.parse_token)
+        result["handover"] = net.handover_report(args.cid, token)
+        if result["handover"]["warning"]:
+            print(f"warning: {result['handover']['warning']}", file=sys.stderr)
+    return result
 
 
 def cmd_evidence(args):
@@ -1029,6 +1035,8 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("trust"); s.set_defaults(fn=cmd_trust); s.add_argument("cid")
     s = sub.add_parser("check-home", help="ask every member of a home which protections its build lacks")
     s.set_defaults(fn=cmd_check_home); s.add_argument("cid")
+    s.add_argument("--admin-token", metavar="FILE",
+                   help="operator token: also say how large the next hand-over is, against the limit")
     s = sub.add_parser("evidence", help="require STATUS evidence of a constellation (SPEC 4 rule 3b): only once every one of its "
                        "members runs a build that returns it; with no option, print the constellations required")
     s.set_defaults(fn=cmd_evidence)

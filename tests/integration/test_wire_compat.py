@@ -352,7 +352,7 @@ class WireCompatTests(unittest.TestCase):
                              ("/v0/expire", ["sigil", "certificate"]), ("/v0/receipt", ["sigil", "certificate"])):
             r.generic(P, W, path, fields)
         for path, fields in (("/v0/freeze", ["charter"]), ("/v0/adopt", ["constellation", "version", "snapshots"]),
-                             ("/v0/settled", [])):
+                             ("/v0/settled", []), ("/v0/handover_size", ["checkpoint"])):
             r.generic(P, W, path, fields, self.token, admin=True)
         # sell_stamp is an operator call: the generic cases, on a witness with stamps and without.
         r.generic(P, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
@@ -363,7 +363,8 @@ class WireCompatTests(unittest.TestCase):
                              ("/v0/receipt", ["sigil", "certificate"])):
             r.generic(SB, S, path, fields)
         for path, fields in (("/v0/standby", ["constellation", "version", "snapshots"]),
-                             ("/v0/succeed", ["charter", "sigs"]), ("/v0/probe", ["urls"]), ("/v0/settled", [])):
+                             ("/v0/succeed", ["charter", "sigs"]), ("/v0/probe", ["urls"]), ("/v0/settled", []),
+                             ("/v0/handover_size", ["checkpoint"])):
             r.generic(SB, S, path, fields, self.token, admin=True)
         # --- SPEND: every field of a request missing or of the wrong type
         p0, s0 = self.parcel("aa" * 16)
@@ -460,6 +461,12 @@ class WireCompatTests(unittest.TestCase):
         r.send("status settled with gen", P, W, "/v0/status", {"sigil": sz, "gen": 0}, expect=200)
         r.send("settled list", P, W, "/v0/settled", {}, headers=tok, expect=200)
         r.send("standby settled list", SB, S, "/v0/settled", {}, headers=tok, expect=200)
+        # --- HANDOVER_SIZE: the size of what FREEZE or SUCCEED would hand over, byte for byte alike.
+        for t, role in ((P, W), (SB, S)):
+            for name, body in (("no checkpoint", {}), ("empty checkpoint", {"checkpoint": []}),
+                               ("a checkpoint", {"checkpoint": [[sz, 0, tz], [5], [], 7]}),
+                               ("checkpoint not a list", {"checkpoint": {"a": 1}})):
+                r.send(f"{role} handover_size {name}", t, role, "/v0/handover_size", body, headers=tok)
         # --- HEARTBEAT
         for ch, name in (("hello", "valid"), ("", "empty"), ("c" * 128, "128 chars"), ("c" * 129, "129 chars"),
                          ("é", "non-ascii")):

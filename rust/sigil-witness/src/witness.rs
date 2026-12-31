@@ -102,6 +102,60 @@ fn rejected<T>(msg: &str) -> Result<T, Error> {
     Err(Error::Rejected(msg.to_string()))
 }
 
+/// The size of a hand-over, sigil by sigil (`witness.handover_size`): canonical encodings, the
+/// checkpoint's sigils left out.
+pub(crate) struct HandoverSize {
+    skip: HashSet<String>,
+    sigils: i128,
+    bytes: i128,
+    votes: i128,
+}
+
+impl HandoverSize {
+    pub(crate) fn new(checkpoint: Option<&Json>) -> Result<Self, Error> {
+        let entries: &[Json] = match checkpoint {
+            None | Some(Json::Null) => &[],
+            Some(c) => c
+                .as_arr()
+                .ok_or_else(|| Error::BadRequest("checkpoint must be a list".into()))?,
+        };
+        let skip = entries
+            .iter()
+            .filter_map(|e| Some(e.as_arr()?.first()?.as_str()?.to_string()))
+            .collect();
+        Ok(Self {
+            skip,
+            sigils: 0,
+            bytes: 0,
+            votes: 0,
+        })
+    }
+
+    pub(crate) fn add<'a>(&mut self, sigil: &str, log: impl Iterator<Item = &'a Json>) {
+        if self.skip.contains(sigil) {
+            return;
+        }
+        self.sigils += 1;
+        self.bytes += Json::str(sigil).canonical().len() as i128 + 3;
+        for e in log {
+            let n = e.canonical().len() as i128 + 1;
+            self.bytes += n;
+            if e.get("kind").and_then(Json::as_str) == Some("vote") {
+                self.votes += n;
+            }
+        }
+    }
+
+    pub(crate) fn reply(&self, retired: bool) -> Json {
+        obj([
+            ("sigils", Json::Int(self.sigils)),
+            ("bytes", Json::Int(self.bytes)),
+            ("vote_bytes", Json::Int(self.votes)),
+            ("retired", Json::Bool(retired)),
+        ])
+    }
+}
+
 /// A CONTESTED record's live candidate binding `(gen, tid, header)`, still to be proven dead.
 pub type Candidate = (i128, String, Json);
 
@@ -616,7 +670,7 @@ fn citation(proof: &Json) -> Json {
 /// Verified handover entries, each meaning once and in bounded form (`witness.compact_evidence`,
 /// SPEC §5.4): one `bind` per `(gen, tid)`, the one expiring last (§5.8), then the shortest, as
 /// [`bounded_auth`]; one verified `release` per tid and cited charter versions, one `seal` per
-/// `(gen, tid, version)` and one `vote` per `(witness, version, gen, tid)`, each the shortest.
+/// `(gen, tid, version)`, each the shortest, and one `vote` per `(witness, gen, tid)`, the latest version's.
 /// Each keeps only the keys of its kind, and the place of the first of its meaning. Release
 /// certificates and releases nobody here can verify (`dead` has no such tid) are left as they are.
 pub(crate) fn compact_evidence(
@@ -672,10 +726,12 @@ pub(crate) fn compact_evidence(
             }
             Some("vote") => {
                 let v = minimal_vote(e.get("vote").unwrap_or(&null));
+                // Not the version (`witness.compact_evidence`): the latest version's vote of one
+                // key for one transition stands for the earlier ones.
+                first = -v.get("version").and_then(Json::as_int).unwrap_or(0);
                 let meaning = vec![
                     "vote".into(),
                     part(&v, "witness"),
-                    part(&v, "version"),
                     part(&v, "gen"),
                     part(&v, "tid"),
                 ];
@@ -2063,6 +2119,29 @@ impl Witness {
             ("settled", Json::Arr(settled)),
             ("checkpointed", Json::Arr(checkpointed)),
         ])
+    }
+
+    /// HANDOVER_SIZE (`witness.handover_size`, an operator call): what FREEZE would hand over, leaving
+    /// out `checkpoint`'s sigils, without freezing: `{sigils, bytes, vote_bytes, retired}`.
+    pub fn handover_size(&self, checkpoint: Option<&Json>) -> Outcome {
+        let st = self.state.lock().expect("state lock");
+        if st.member.is_none() {
+            return (rejected("witness not active"), 0);
+        }
+        let mut size = HandoverSize::new(checkpoint);
+        let size = match size.as_mut() {
+            Ok(s) => s,
+            Err(e) => return (Err(e.clone()), 0),
+        };
+        for (sigil, r) in st.records.iter() {
+            let votes: Vec<Json> = r
+                .votes
+                .iter()
+                .map(|v| obj([("kind", "vote".into()), ("vote", v.clone())]))
+                .collect();
+            size.add(sigil, r.log.iter().chain(votes.iter()));
+        }
+        (Ok(size.reply(st.frozen)), self.store.last_submitted())
     }
 
     /// STATUS without evidence: `{gen, tid, votes}` (a request with no `gen`).
