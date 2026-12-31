@@ -56,7 +56,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, HttpBody};
 use axum::extract::{ConnectInfo, Path, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -457,6 +457,35 @@ async fn blocking(f: impl FnOnce() -> Outcome + Send + 'static) -> Result<Outcom
     tokio::task::spawn_blocking(f).await.map_err(|_| internal())
 }
 
+/// Read an authorised operator's body: every read within [`IDLE_TIMEOUT`], all of it within
+/// [`framing::large_body_deadline`] of the declared length. `Err(())`: too slow; `Ok(Err(()))`:
+/// it ended early or is over `limit`.
+async fn read_large(
+    mut body: Body,
+    limit: usize,
+    length: usize,
+) -> Result<Result<Vec<u8>, ()>, ()> {
+    let end = tokio::time::Instant::now() + framing::large_body_deadline(IDLE_TIMEOUT, length);
+    let mut data = Vec::new(); // grown as it arrives: the declared length reserves nothing
+    loop {
+        let next = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx));
+        let until = end.min(tokio::time::Instant::now() + IDLE_TIMEOUT);
+        match tokio::time::timeout_at(until, next).await {
+            Err(_) => return Err(()),
+            Ok(None) => return Ok(Ok(data)),
+            Ok(Some(Err(_))) => return Ok(Err(())),
+            Ok(Some(Ok(frame))) => {
+                if let Ok(chunk) = frame.into_data() {
+                    if data.len() + chunk.len() > limit {
+                        return Ok(Err(()));
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+            }
+        }
+    }
+}
+
 /// Check the token of an operator call (before its body is read), then read and parse the body:
 /// a JSON object of at most [`MAX_BODY`] bytes ([`MAX_ADMIN_BODY`] for an operator call).
 async fn read_body(
@@ -469,11 +498,11 @@ async fn read_body(
     if admin {
         check_admin(method, tokens.0, tokens.1, headers)?;
     }
-    // A client that stops sending is dropped, never waited on forever (an authorised operator
-    // sending ADOPT evidence is given all the time it needs). `sell_stamp` carries one number.
+    // A client that stops sending is dropped, never waited on forever. An authorised operator's
+    // evidence is given more time, in proportion to its length (`framing::large_body_deadline`).
+    // `sell_stamp` carries one number.
     let big = admin && !SCOPED_METHODS.contains(&method);
     let limit = if big { MAX_ADMIN_BODY } else { MAX_BODY };
-    let patience = if big { Duration::MAX } else { IDLE_TIMEOUT };
     // The head's check left at most ten ASCII digits.
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -482,7 +511,19 @@ async fn read_body(
     if declared.is_some_and(|n| n > limit) {
         return Err(bad_request("body too large"));
     }
-    let bytes = match tokio::time::timeout(patience, to_bytes(body, limit)).await {
+    let read = async {
+        if big {
+            // Without a Content-Length (no wire request: the head's check requires one) the
+            // limit stands in for it.
+            read_large(body, limit, declared.unwrap_or(limit)).await
+        } else {
+            tokio::time::timeout(IDLE_TIMEOUT, to_bytes(body, limit))
+                .await
+                .map(|r| r.map(Vec::from).map_err(drop))
+                .map_err(drop)
+        }
+    };
+    let bytes = match read.await {
         Ok(Ok(b)) => b,
         // Within the limit, what fails is a body that ends before its Content-Length.
         Ok(Err(_)) if declared.is_some() => {
