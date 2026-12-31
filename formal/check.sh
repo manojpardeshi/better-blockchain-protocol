@@ -34,6 +34,8 @@
 #     any version (under the guards its header lists).
 #     SigilCertVeto.tla (SIGIL_LATE_PROOF=1, seconds) proves, for every size, that a release certificate
 #     stored by every honest member and standby of its version is never followed by a seal (the veto).
+#     SigilCertHistory.tla (same mode, seconds) proves, for every size, that such a certificate never names a
+#     transition that any version sealed, given that nobody signs for a binding its log ever held.
 #   * TLC exhaustively checks the bounded models (the original witness model,
 #     the proof's own non-vacuity instance, charter rotation, owner-signed
 #     expiry, deep confirmation and the wallet state machine) on small
@@ -47,6 +49,7 @@
 #   MC_lrotd*  -> MC_lrotd.tla (certificates with late adopters, three versions, partial or late store)
 #   MC_lrote*  -> MC_lrote.tla   MC_lrotf* -> MC_lrotf.tla (old daemons)   MC_lrotg* -> MC_lrotg.tla (stuck coin)
 #   MC_lrotm*  -> MC_lrotm.tla (a dead two-input transition)   MC_lrote_big.cfg is opt-in (SIGIL_TLC_EXTRA)
+#   MC_certh*  -> MC_certh.tla (SigilCertHistory: the signers' history rule)
 #   MC_lrot*   -> SigilLateRot.tla (the late bind with rotation and succession)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
@@ -166,6 +169,7 @@ if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
             prove SigilLateRotProofs.tla
             prove SigilLateRotAll.tla
             prove SigilCertVeto.tla
+            prove SigilCertHistory.tla
         fi
         if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
             prove SigilRotProofs.tla
@@ -255,15 +259,16 @@ elif [[ $opt_in == 1 ]]; then
         #   MC_lrote  a multi-member middle version with late adopters AND a successor committee
         #   MC_lrotf  members on old daemons: up to f per version P1 and P2 hold, f + 1 break them
         #   MC_lrotg  the stuck coin, and signing again
-        #   MC_lrotm  a dead two-input transition. MC_lrotm_defect*_witness are a KNOWN DEFECT of the
-        #             current rule: a member that cannot verify the death proof drops a sealed binding
-        #             (double spend; formal/repro_cert_dead_drop.py).
+        #   MC_lrotm  a dead two-input transition, members unable to verify its death proof, one old
+        #             signer; MC_lrotm_anyhistory*_mutant sign as before (double spend).
         CONFIGS+=(MC_lrote.cfg MC_lrote_witness.cfg
                   MC_lrotf.cfg MC_lrotf_pre.cfg MC_lrotf_pre2.cfg MC_lrotf_old2_mutant.cfg MC_lrotf_pre2_mutant.cfg
                   MC_lrotf_witness.cfg
                   MC_lrotg.cfg MC_lrotg_witness.cfg
                   MC_lrotm.cfg MC_lrotm_nocert.cfg MC_lrotm_witness.cfg MC_lrotm_witness_spend.cfg
-                  MC_lrotm_defect_witness.cfg MC_lrotm_defect_standby_witness.cfg)
+                  MC_lrotm_blind.cfg MC_lrotm_blind_standby.cfg MC_lrotm_old.cfg
+                  MC_lrotm_anyhistory_mutant.cfg MC_lrotm_anyhistory_standby_mutant.cfg
+                  MC_certh.cfg MC_certh_nohistory_mutant.cfg MC_certh_witness.cfg MC_certh_witness_sealed.cfg)
     fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
 else
@@ -307,6 +312,7 @@ module_for() {   # map a config name to its TLA module
         MC_late*)   echo MC_late.tla ;;
         MC_lrotp_witness*) echo MC_lrotpw.tla ;;
         MC_lrotp*)  echo MC_lrotp.tla ;;
+        MC_certh*)  echo MC_certh.tla ;;
         MC_lrotm*)  echo MC_lrotm.tla ;;
         MC_lrotg*)  echo MC_lrotg.tla ;;
         MC_lrotf*)  echo MC_lrotf.tla ;;
@@ -325,9 +331,9 @@ for cfg in "${CONFIGS[@]}"; do
     name="$(basename "$cfg" .cfg)"
     case "$cfg" in /*) cfgpath="$cfg" ;; *) cfgpath="$HERE/$cfg" ;; esac
     module="$(module_for "$name")"
-    # MC_proofs*, MC_rotp*, MC_ckpt*, MC_succ* and MC_lrot* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
+    # MC_proofs*, MC_rotp*, MC_ckpt*, MC_succ*, MC_lrot* and MC_certh* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
     libarg=()
-    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* || "$name" == MC_walletp* || "$name" == MC_lrot* ]]; then
+    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* || "$name" == MC_walletp* || "$name" == MC_lrot* || "$name" == MC_certh* ]]; then
         if [[ -d "$STDLIB" ]] || ensure_tlapm; then
             libarg=("-DTLA-Library=$STDLIB")
         else

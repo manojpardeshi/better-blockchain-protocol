@@ -42,7 +42,7 @@ use crate::succession::well_formed_body;
 pub const CONTESTED: &str = "!contested";
 
 /// What a member announces in `/v0/info` (`witness.FEATURES`, WIRE.md "Features").
-pub const FEATURES: [&str; 8] = [
+pub const FEATURES: [&str; 9] = [
     "checkpoint",
     "evidence",
     "release-certificates",
@@ -51,6 +51,7 @@ pub const FEATURES: [&str; 8] = [
     "mirror-expiry",
     "bounded-evidence",
     "canonical-forms",
+    "certificate-history",
 ];
 
 /// [`FEATURES`] as `/v0/info` carries it.
@@ -329,6 +330,14 @@ pub(crate) fn with_certificate(
     }
     log.push(cert.clone());
     Ok(())
+}
+
+/// `witness.ever_bound`: has `log` ever held a binding of `(gen, tid)`, held still or since released by a
+/// death proof? A member signs no release statement for one (SPEC §5.8): a certificate of a sealed, dead
+/// transition would let a member that cannot verify the death proof drop the sealed binding.
+pub(crate) fn ever_bound(sigil: &str, log: &[Json], gen: i128, tid: &str) -> bool {
+    log.iter()
+        .any(|e| bind_key(sigil, e).is_some_and(|(g, t)| g == gen && t == tid))
 }
 
 /// The veto of release certificates (`witness.vetoed`, SPEC §5.8), for a new vote (or mirror ack) on an
@@ -1701,6 +1710,7 @@ impl Witness {
             if (rec.gen == gen && rec.tid.as_deref() == Some(tid.as_str()))
                 || rec.candidates.iter().any(|c| c.0 == gen && c.1 == tid)
                 || rec.votes.iter().any(|v| vote_key(v) == key)
+                || ever_bound(&sigil, &rec.log, gen, &tid)
             {
                 return rejected("this witness holds the binding");
             }
@@ -1762,6 +1772,20 @@ impl Witness {
             return rejected("invalid release certificate");
         }
         self.expire_inner(sigil, cert)?;
+        // As `witness.receipt`: no receipt for a binding our log ever held.
+        {
+            let st = self.state.lock().expect("state lock");
+            let held = sigil.as_str().and_then(|s| Some((s, st.records.get(s)?)));
+            let named = cert
+                .get("gen")
+                .and_then(Json::as_int)
+                .zip(cert.get("tid").and_then(Json::as_str));
+            if let (Some((s, rec)), Some((gen, tid))) = (held, named) {
+                if ever_bound(s, &rec.log, gen, tid) {
+                    return rejected("this witness holds the binding");
+                }
+            }
+        }
         let Some((cid, _)) = self.state.lock().expect("state lock").active() else {
             return rejected("witness not active");
         };

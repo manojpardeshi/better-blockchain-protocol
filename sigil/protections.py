@@ -10,7 +10,8 @@ from .charter import faults
 from .witness import FEATURES
 
 # feature -> (which members it matters on, what a home without it is exposed to). "certificates" rows concern a
-# holder's release (SPEC §5.8); "committee" rows concern only a home with a successor committee.
+# holder's release (SPEC §5.8); "committee" rows concern only a home with a successor committee. "member" rows
+# are about witnesses only: every build of a standby member already behaves so.
 PROTECTIONS = {
     "release-certificates": ("all", "a released payment can be brought back into a later version (SPEC §5.8)"),
     "release-receipts": ("all", "a release certificate that only some members stored can lead to two seals of one "
@@ -19,6 +20,8 @@ PROTECTIONS = {
                                             "honoured, and can void a binding an honest one holds (SPEC §5.8)"),
     "mirror-expiry": ("standby", "an expired authorisation is mirrored, so a successor can seal a payment "
                                  "reported as failed (SPEC §5.5)"),
+    "certificate-history": ("member", "a release certificate of a dead payment can let another of its inputs be "
+                                      "spent twice (SPEC §5.8)"),
     "bounded-evidence": ("all", "a padded handover makes STATUS too large to read, and the member counts as "
                                 "silent (SPEC §5.3)"),
     "canonical-forms": ("all", "spellings that other members refuse are accepted, so one request can split "
@@ -65,9 +68,9 @@ def home_report(network, cid: str) -> dict:
     bound = {"member": faults(len(keys)), "standby": faults(len(committee)) if committee else 0}
     protections = {}
     for name, (where, risk) in PROTECTIONS.items():
-        if where != "all" and not committee:
+        if where in ("committee", "standby") and not committee:
             continue
-        roles = ["standby"] if where == "standby" else ["member", "standby"]
+        roles = [where] if where in ("standby", "member") else ["member", "standby"]
         lacking = {r: sum(name in m for m in missing[r]) for r in roles}
         exposed = any(lacking[r] > bound[r] for r in roles)
         protections[name] = {"lacking_members": lacking.get("member", 0), "lacking_standby": lacking.get("standby", 0),

@@ -8,10 +8,15 @@ the new member vote the released payment.
 And one seal per coin (formal/MC_lrotd.tla): three versions, a member of the second that adopts after the
 certificate was stored at one member, a hostile owner, and one faulty key.
 
+And a dead payment that a member ever held is certified by nobody, so members that cannot verify why it died
+keep it bound and the coin is never sealed twice (formal/SigilCertHistory.tla).
+
 With ``SIGIL_OLD_WITNESS_BIN``: a home of older daemons still releases. From before the certificate (commit
-36cfa65), or from before storage receipts (commit 2a7a2d8), where only the bare certificate is stored.
+36cfa65), or from before storage receipts (commit 2a7a2d8), where only the bare certificate is stored. A home of members from before the history rule
+(commit f5ddf57) is still exposed; one upgraded member in the certificate's version is enough.
 """
 
+import json
 import os
 import unittest
 from unittest import mock
@@ -50,6 +55,156 @@ class Case(IntegrationCase):
             RemoteStandby(c.urls(ks)[mirror]).mirror_bind(dict(req, version=0))
         wait_until(alice.pledged[sigil][2] + SKEW + 1.5, "the authorisation to expire")
         return S, idx, ks, net, alice, sigil, tid, req
+
+
+class DeadPayment(IntegrationCase):
+    """Homes x and y, nobody faulty. A spends a coin of x and one of y; x seals A, y seals a rival for its coin,
+    so A is dead and x's members release it with that proof. The home rotates to v1 (which knows y) and then
+    to v2, whose members know nothing of y and so cannot verify the release that was handed to them."""
+
+    def scene(self, v0: list, v1: list, v2: list, *, old: int = 0):
+        """Up to the point where v1 serves. ``old``: how many members of v1 are ``rust_old``."""
+        c = self.c
+        S, ix = c.constellation("x", v0, start=False)
+        Y, iy = c.constellation("y", v0, start=False)
+        c.start_all(ix + iy)
+        net = self.net({S: c.urls(ix), Y: c.urls(iy)})
+        alice, bob = Wallet("alice", net, S, pledge_ttl=TTL, max_skew=SKEW), Wallet("bob", net, S)
+        alice._bound_elsewhere = lambda *a: False             # hostile: signs two spends of one coin
+        usd = alice.issue("USD", 100)
+        eur, gbp = alice.issue("EUR", 100, home=Y), alice.issue("GBP", 100, home=Y)
+        s, s2 = (next(h["sigil"] for h in alice.holdings.values() if h["parcel"]["asset"] == a) for a in (usd, eur))
+
+        def sign(*assets):
+            alice.pledged.clear()
+            refs, outs = [], []
+            for a in assets:
+                r, o = alice.payment_outputs(a, 100, bob.address())
+                refs, outs = refs + r, outs + o
+            header, body, tid = alice.prepare(refs, outs)
+            unlocks, reqs = alice.authorise(header, body), {}
+            for ref in body["inputs"]:
+                p = alice.dossier.output(ref)
+                sigil = model.sigil_of(p)
+                reqs[sigil] = {"sigil": sigil, "header": header, "home": p["home"], "lock": p["lock"],
+                               "salt": p["salt"], "unlock": unlocks[sigil]}
+            return tid, body, reqs
+
+        tid_a, _body, a = sign(usd, eur)
+        _tid_u, body_u, u = sign(eur)
+        x0 = [RemoteWitness(url) for url in c.urls(ix)]
+        for w in x0[:3]:
+            w.spend(a[s])
+        seal_u = model.seal_from_votes([RemoteWitness(url).spend(u[s2]) for url in c.urls(iy)[:3]])
+        self.assertTrue(verify_seal(seal_u, net.registry))
+        death = {"kind": "seal", "sigil": s2, "gen": 0, "parcel": alice.dossier.output(body_u["inputs"][0]),
+                 "seal": seal_u}
+        for w in x0[:3]:
+            self.assertEqual(w.release(s, death), 1)
+        wait_until(a[s]["unlock"]["expires"] + SKEW + 1.5, "A's authorisation to expire")
+
+        driver = self.net({S: c.urls(ix)})                    # knows x only, so it never passes y's chain on
+        new1, new2 = c.add_members(S, v1, c.admin()), c.add_members(S, v2, c.admin())
+        for i in new1[:old]:
+            c.witnesses[i]["kind"] = "rust_old"
+        c.start_all(new1)
+        with open(c.registry) as f:
+            chains = json.load(f)
+        full, c.registry = c.registry, c.registry + ".blind"  # v2 is started without y's chain
+        with open(c.registry, "w") as f:
+            json.dump({S: chains[S]}, f)
+        c.start_all(new2)
+        c.registry = full
+        for i in new1 + new2:
+            c.witnesses[i]["pending"] = False
+        driver.rotate(S, c.urls(new1), c.token)
+
+        def onward():
+            driver.rotate(S, c.urls(new2), c.token)
+            return [RemoteWitness(url) for url in c.urls(new2)]
+
+        def second_spend():
+            return sign(usd, gbp)[2][s]
+
+        return {"S": S, "Y": Y, "net": net, "alice": alice, "s": s, "usd": usd, "tid": tid_a, "req": a[s],
+                "death": death, "v1": [RemoteWitness(url) for url in c.urls(new1)], "onward": onward,
+                "second_spend": second_spend, "sign": sign, "driver": driver}
+
+    def certify(self, t: dict) -> int:
+        """Ask every member of v1 for a certificate of the dead A, and finish it if all sign. Returns how many
+        did."""
+        req, sigs = dict(t["req"], version=1), {}
+        for w in t["v1"]:
+            try:
+                sigs[w.pk] = w.unheld(req)["sig"]
+            except Rejected as e:
+                self.assertIn("holds the binding", str(e))
+        if len(sigs) == 4:
+            cert = {"kind": "expired", "version": 1, "gen": 0, "tid": t["tid"], "expires": req["unlock"]["expires"],
+                    "sigs": sigs, "standby": {}}
+            receipts = {w.pk: w.receipt(t["s"], cert)["sig"] for w in t["v1"]}
+            for w in t["v1"]:
+                w.expire(t["s"], dict(cert, stored=True, sigs=receipts))
+        return len(sigs)
+
+    def run_kept(self, v0: list, v1: list, v2: list):
+        t = self.scene(v0, v1, v2)
+        self.assertEqual(self.certify(t), 0, "a member signed for a binding its log held")
+        fresh = t["onward"]()
+        with self.assertRaises(Rejected):                     # they really cannot verify the release ...
+            fresh[0].release(t["s"], t["death"])
+        req_r = t["second_spend"]()
+        for w in fresh:
+            self.assertEqual(w.status(t["s"])["tid"], t["tid"], "the dead A was dropped")
+            with self.assertRaises(Rejected):
+                w.spend(req_r)
+        # ... and once they can, the coin moves on.
+        for w in fresh:
+            w.gossip({"charters": {t["Y"]: t["net"].registry.chain(t["Y"])}})
+            self.assertEqual(w.release(t["s"], t["death"]), 1)
+        alice = t["alice"]
+        next(h for h in alice.holdings.values() if h["sigil"] == t["s"])["gen"] = 1
+        moved = t["sign"](t["usd"])[2][t["s"]]
+        seal = model.seal_from_votes([w.spend(moved) for w in fresh])
+        self.assertTrue(verify_seal(seal, t["driver"].registry))     # the net that knows the new version
+
+    def test_rust_daemons(self):
+        self.run_kept(["rust"] * 4, ["rust"] * 4, ["rust"] * 4)
+
+    def test_python_daemons(self):
+        self.run_kept(["python"] * 4, ["python"] * 4, ["python"] * 4)
+
+    def test_mixed_daemons(self):
+        other = ["python", "rust", "python", "rust"]
+        self.run_kept(MIXED, other, MIXED)
+        self.doCleanups()
+        self.setUp()
+        self.run_kept(other, MIXED, other)
+
+
+@unittest.skipUnless(os.environ.get("SIGIL_OLD_WITNESS_BIN"),
+                     "set SIGIL_OLD_WITNESS_BIN to a Rust witness built before the certificate history rule "
+                     "(commit f5ddf57)")
+class AHomeFromBeforeTheHistoryRule(DeadPayment):
+    test_rust_daemons = test_python_daemons = test_mixed_daemons = None
+
+    def test_a_version_of_older_members_is_exposed(self):
+        t = self.scene(["rust"] * 4, ["rust"] * 4, ["rust"] * 4, old=4)
+        self.assertEqual(self.certify(t), 4)
+        fresh = t["onward"]()
+        req_r = t["second_spend"]()
+        seal = model.seal_from_votes([w.spend(req_r) for w in fresh])     # the coin's second seal
+        self.assertTrue(verify_seal(seal, t["driver"].registry))
+
+    def test_one_upgraded_member_protects_the_version(self):
+        t = self.scene(["rust"] * 4, ["rust"] * 4, ["rust"] * 4, old=3)
+        self.assertEqual(self.certify(t), 3)
+        fresh = t["onward"]()
+        req_r = t["second_spend"]()
+        for w in fresh:
+            self.assertEqual(w.status(t["s"])["tid"], t["tid"])
+            with self.assertRaises(Rejected):
+                w.spend(req_r)
 
 
 class ReleaseCertificateDaemons(Case):

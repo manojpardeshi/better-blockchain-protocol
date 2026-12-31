@@ -2,23 +2,25 @@
 (* RELEASE CERTIFICATES AND A DEAD TRANSITION WITH TWO INPUTS (SPEC 5.8),   *)
 (* configs MC_lrotm*.cfg.                                                   *)
 (*                                                                         *)
-(* A KNOWN DEFECT OF THE CURRENT RULE IS SHOWN HERE                        *)
-(* (MC_lrotm_defect*_witness.cfg; on the code:                             *)
-(* formal/repro_cert_dead_drop.py).                                        *)
-(*                                                                         *)
 (* Ta spends s and s2; Tu spends s2 and Tr spends s.  Ta can be SEALED on  *)
 (* s and still die (a seal of Tu on s2).  Members that then release s hold  *)
-(* nothing of (s, 0, Ta), so they may sign a certificate for it, and that   *)
-(* certificate may become final.  A later handover then drops the bind of  *)
-(* (s, 0, Ta) unless its evidence holds a seal of it or A DEATH PROOF THE  *)
-(* ADOPTER VERIFIES (witness.classify_evidence).  An adopter or standby    *)
-(* member that does not know the charter the proof cites (here s2's home)  *)
-(* cannot verify it: it drops the bind and the release entry with it, and  *)
-(* binds Tr at the generation Ta was sealed at.  The seal of Ta is then a  *)
-(* valid death proof of the sealed Tr: Lemma 2 (DeathProofsSound) is lost, *)
-(* and with it an input of Tr can be spent twice.  Blind: the members that *)
-(* cannot verify the proof.  Without certificates the same blind members   *)
-(* keep Ta bound, which is safe (MC_lrotm_nocert.cfg).                     *)
+(* nothing of (s, 0, Ta).  A later handover drops the bind of (s, 0, Ta)    *)
+(* under a final certificate unless its evidence holds a seal of it or A    *)
+(* DEATH PROOF THE ADOPTER VERIFIES (witness.classify_evidence).  An        *)
+(* adopter or standby member that does not know the charter the proof cites *)
+(* (here s2's home) cannot verify it.  Blind: the members that cannot.      *)
+(*                                                                         *)
+(* THE RULE (NeverLogged): a member signs no certificate statement for a    *)
+(* binding its own log has ever held, so no certificate names a transition  *)
+(* that any version sealed, and nothing an adopter can or cannot verify     *)
+(* matters.  Under THE RULE BEFORE (HistoryOK <- AnyHistory: a member signs *)
+(* when it merely holds nothing now) the releasing members certify Ta, the  *)
+(* certificate drops the SEALED bind at a blind member, Tr is bound at the  *)
+(* generation Ta was sealed at, and the seal of Ta is then a valid death    *)
+(* proof of the sealed Tr: Lemma 2 (DeathProofsSound) is lost, and with it  *)
+(* an input of Tr can be spent twice (MC_lrotm_anyhistory*_mutant.cfg).     *)
+(* Without certificates the same blind members keep Ta bound, which is safe *)
+(* (MC_lrotm_nocert.cfg).                                                   *)
 (* Standby members' mirror logs do carry release entries (succession.py     *)
 (* enter); MC_lrotc's standby actions take none, so this module has its own *)
 (* (md[v][m]: the deaths standby member m holds for v).                     *)
@@ -26,12 +28,15 @@
 (*   v0 = {a,b,c,z} (z Byzantine, f = 1) -> v1 = {h} -> v2 = {k}, committee  *)
 (*   {m} -> (succession) v3 = {p}                                           *)
 (*                                                                         *)
+(* MC_lrotm_old.cfg: v1 = {h, e}, h on a build of THE RULE BEFORE.  A       *)
+(* certificate takes every member, so one upgraded member is enough.        *)
+(*                                                                         *)
 (* Narrowed to the order of the handovers; inside it every vote, release,   *)
 (* quorum, certificate and store order.                                     *)
 (***************************************************************************)
 EXTENDS MC_lrotc
 
-CONSTANTS a, b, c, h, k, m, p, z, ta, tu, tr, Blind
+CONSTANTS a, b, c, e, h, k, m, p, z, ta, tu, tr, Blind
 
 VARIABLE md
 mvars == <<cvars, md>>
@@ -47,7 +52,12 @@ MMembers4   == [v \in MVers4 |-> CASE v = 0 -> MM0 [] v = 1 -> {h} [] v = 2 -> {
 MCommittee4 == [v \in MVers4 |-> IF v = 2 THEN {m} ELSE {}]
 MQuorum4    == [v \in MVers4 |-> Q(MMembers4[v])]
 MKQuorum4   == [v \in MVers4 |-> IF v = 2 THEN 1 ELSE 0]
-MNoCommittee4 == [v \in MVers4 |-> {}]        \* the rotation-only instance (MC_lrotm_defect_witness)
+\* v1 with a second member (MC_lrotm_old)
+MMembers4two == [v \in MVers4 |-> IF v = 1 THEN {h, e} ELSE MMembers4[v]]
+MQuorum4two  == [v \in MVers4 |-> Q(MMembers4two[v])]
+\* MC_lrotm_old: h runs a build of THE RULE BEFORE, everyone else NeverLogged
+OldH(w, s, bd) == w = h \/ NeverLogged(w, s, bd)
+MNoCommittee4 == [v \in MVers4 |-> {}]        \* the rotation-only instance (MC_lrotm_blind, _anyhistory_mutant)
 MNoKQuorum4   == [v \in MVers4 |-> 0]
 MG == 0..3
 
@@ -97,20 +107,23 @@ MNext ==
     \/ Plain(\E w \in {a, b, c} : Release(w, "s") /\ UNCHANGED <<live, released>>)
     \/ Plain(Expire(ta))
     \/ Plain(\E w \in {a, b, c} : Freeze(w) /\ UNCHANGED <<live, released>>)
-    \/ \E F \in F0 : MAdopt(h, 1, F)
-    \/ /\ Certify(ta, "s", 1, {h}, {}) /\ UNCHANGED md
-    \/ /\ \E x \in certs : StoreM(x, h)
+    \/ \E w \in Members[1], F \in F0 : MAdopt(w, 1, F)
+    \/ /\ Certify(ta, "s", 1, Members[1], {}) /\ UNCHANGED md
+    \/ /\ \E x \in certs, w \in Members[1] : StoreM(x, w)
        /\ UNCHANGED md
-    \/ Plain(Freeze(h) /\ UNCHANGED <<live, released>>)
-    \/ MAdopt(k, 2, {h})
-    \/ MStandby(m, 2, {h})
+    \/ Plain(\E w \in Members[1] : Freeze(w) /\ UNCHANGED <<live, released>>)
+    \/ MAdopt(k, 2, Members[1])
+    \/ MStandby(m, 2, Members[1])
     \/ Plain(Fence(m, 2) /\ UNCHANGED <<live, released>>)
     \/ MAdoptS(p, 3, {m})
     \/ Plain(\E x \in {k, p} : SpendL(x, "s", tr))
 MSpec == MInit /\ [][MNext]_mvars
 
-\* probes of MSpec: each must be VIOLATED
+\* what NeverLogged gives, and THE RULE BEFORE does not
 NoDeadSealedCert == ~(Sealed("s", 0, ta) /\ \E x \in certs : Final(x))
+
+\* probes of MSpec: each must be VIOLATED
+NoFinalCert == ~\E x \in certs : Final(x)
 NoSpentLate == ~(\E x \in votes : x.wit = p /\ x.trn = tr)
 MSymmetry == Permutations({a, b, c})
 =============================================================================

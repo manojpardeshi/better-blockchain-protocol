@@ -80,6 +80,18 @@ class Report(unittest.TestCase):
             self.assertTrue(r["protections"]["release-certificates"]["exposed"], kw)
         self.assertTrue(r["protections"]["mirror-expiry"]["exposed"])
 
+    def test_members_from_before_the_certificate_history_rule(self):
+        """Standby members of every build hold the rule, so only the members are counted."""
+        before = [f for f in FEATURES if f != "certificate-history"]
+        for old, exposed in ((1, False), (2, True)):
+            h = Home(self, old=old, announce=before)
+            r = home_report(h.remote, h.X)
+            row = r["protections"]["certificate-history"]
+            self.assertEqual((row["lacking_members"], row["lacking_standby"], row["exposed"]), (old, 0, exposed))
+        h = Home(self, old_standby=4)
+        r = home_report(h.remote, h.X)
+        self.assertFalse(r["protections"]["certificate-history"]["exposed"])
+
     def test_a_daemon_without_the_field_lacks_everything(self):
         h = Home(self, old=1, announce=..., committee=False)
         r = home_report(h.remote, h.X)

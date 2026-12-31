@@ -84,10 +84,9 @@ check different proofs or TLC configs, so all six must be required for a merge t
 checked. `certificate-check` is new: **a repository admin must add it to the required checks**. `late-bind-proof`
 was split out of `formal` earlier and needs the same if the branch protection rule does not list it yet.
 
-**Open safety defect** (release certificates, SPEC §5.8): an input of a transition can be spent twice after a final
-certificate drops a sealed, dead binding at a member that cannot verify the death proof
-(`formal/repro_cert_dead_drop.py`). A green `certificate-check` does not mean this is fixed: its
-`MC_lrotm_defect*_witness` configs pass by finding the violation.
+**Release certificates** (SPEC §5.8): the double spend through a certificate of a dead payment is fixed by the history
+rule. Before any network with value runs a release, upgrade at least *f*+1 members of every home (all, promptly):
+`cli check-home` lists members without `certificate-history`.
 
 Scheduled or started by hand only, so **do not require them** (a pull request would wait for them for ever):
 `chaos` (`chaos.yml`), and `fuzz`, `bfs`, `kani` (`nightly-verify.yml`).
