@@ -1553,7 +1553,14 @@ mutants are each caught: `reply_before_commit` (the handler skips the wait), `no
 `two_txns` (a batch split in two transactions), `skip_freeze_write`, `stamp_split` (burn in its own batch
 before the vote) and `stamp_not_persisted`; the init sweep catches `init_in_place` and `key_not_atomic`
 (key written in place). `release_build_has_no_failpoints` builds the daemon without the feature and
-fails if any failpoint name or `SIGIL_FP_` is in the binary. Audit result: no handler answers before the
+fails if any failpoint name or `SIGIL_FP_` is in the binary.
+Two faults of the harness itself, found while looking into one failure of the random sweep under heavy load
+(whose output was not kept, so which of them it was, if either, is not known): an abort on the writer thread
+could cut the child's record of its replies in half, which the check then failed to parse (Linux ends a
+write early when the process is killed under it: measured, 4 of 300 aborts during 600-byte appends), and the
+simulated power cut left the other threads running, so a commit under way could still write and sync after
+it. A failpoint now waits for the record being written, and nothing reaches the file after the cut
+(`an_abort_waits_for_the_answer_being_logged`, `nothing_reaches_the_disk_after_the_power_is_cut`). Audit result: no handler answers before the
 commit is durable (every wire handler waits for the last queued sequence); only `GET /v0/info`, `/v0/charters`
 and `/v0/proofs` read memory without waiting, and they carry no votes. The sweep found, and both
 implementations now fix, a stamp burned in a separate commit from the vote it paid for (a crash between
