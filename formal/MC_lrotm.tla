@@ -58,7 +58,7 @@ Deaths(v, F) == [s \in Sigils |-> UNION { sd[v][x][s] : x \in F \cap Honest }]
 MDeaths(v, T) == [s \in Sigils |-> UNION { md[v][x][s] : x \in T \cap Honest }]
 \* the deaths w verifies of those it is handed
 Seen(w, ED) == IF w \in Blind THEN [s \in Sigils |-> {}] ELSE ED
-NeverFinal(x) == FALSE                        \* no certificate is ever final (MC_lrotm_blind_nocert)
+NeverFinal(x) == FALSE                        \* no certificate is ever final (MC_lrotm_nocert)
 NoSeals == [s \in Sigils |-> {}]
 
 \* ADOPT after a rotation (w), from a quorum F of v - 1, showing any final certificates K.

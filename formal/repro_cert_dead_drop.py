@@ -4,7 +4,7 @@
     PYTHONPATH=. python formal/repro_cert_dead_drop.py --all-know    same run, every member knows y: exit 0
     PYTHONPATH=. python formal/repro_cert_dead_drop.py --no-cert     same run, no certificate: exit 0
 
-Model: formal/MC_lrotm_blind_mutant.cfg. No witness is faulty. The owner signs conflicting spends.
+Model: formal/MC_lrotm_defect_witness.cfg. No witness is faulty. The owner signs conflicting spends.
 
 1. A spends s (home x) and s2 (home y). x's version 0 seals (s, 0, A); y seals (s2, 0, U), so A is dead.
 2. Members of x release s with that proof. x rotates to fresh members (version 1): they inherit the release
