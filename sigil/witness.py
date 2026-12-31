@@ -394,8 +394,9 @@ class Witness:
         participant's parcel from being stuck when a counter-party in a
         multi-input transition equivocates on *their* input.
 
-        A CONTESTED record drops each candidate that ``proof`` kills, and is
-        released once none is left.
+        A CONTESTED record drops each candidate that ``proof`` kills. It is
+        released once none is left, and bound to the last one left if that is
+        the top of its evidence (what ADOPT does when it has the release).
         """
         if self.cid is None or self.frozen:
             raise Rejected("witness not active")
@@ -440,6 +441,13 @@ class Witness:
             rec.log.append({"kind": "seal", "gen": g, "tid": t, "seal": proof["seal"]})
             rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
             rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
+        elif (lone := self._lone_candidate(rec)) is not None:
+            # Exactly the record ADOPT makes when the evidence already holds this release
+            # (SPEC §5.4), so a release that missed the handover leaves nothing stuck: the
+            # owner's later binding could be neither voted nor proven dead while contested.
+            g, t, h = lone
+            rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
+            rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
         elif not rec.candidates:
             rec.tid = None
             if rec.votes:  # a re-used key skips every generation it voted at (abstention)
@@ -447,6 +455,19 @@ class Witness:
         self._persist(self._rec(sigil, rec))
         self.records[sigil] = rec
         return rec.gen
+
+    @staticmethod
+    def _lone_candidate(rec: Record):
+        """The one candidate left, if it is the top of the evidence (SPEC §5.4), else None.
+
+        ``rec.gen`` is at least every kept binding's generation, and one past every dead
+        one's, so ``rec.gen <= g`` says that every other binding was below ``g``. A dead
+        sibling at ``g`` or above leaves the record contested: it may have been sealed there.
+        """
+        if len(rec.candidates) != 1:
+            return None
+        g = rec.candidates[0][0]
+        return rec.candidates[0] if rec.gen <= g and all(v["gen"] <= g for v in rec.votes) else None
 
     def _sealed_candidate(self, sigil: str, rec: Record, proof: dict, killed: list):
         """The candidate ``proof`` shows sealed, if it would be the only one left.

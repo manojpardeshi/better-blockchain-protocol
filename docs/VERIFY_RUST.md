@@ -462,7 +462,7 @@ blocking pool were added after the work above. They are **tested, not verified**
   candidate-removing RELEASE. The bounded exhaustive check starts from a CONTESTED record
   without candidates, so it never exercises a successful contested RELEASE. The differential
   driver and the fuzz targets do not generate FREEZE, ADOPT, stamps or gossip. The rotation
-  safety argument for ADOPT rests on the reference's TLA+ model (`formal/MC_rot_sibling*.cfg`)
+  safety argument for ADOPT and the contested RELEASE rests on the reference's TLA+ model (`formal/MC_rot_sibling*.cfg`)
   plus the vectors that pin the Rust code to the reference; there is no mechanised link
   between the Rust ADOPT and that model.
 * **Concurrency to keep in mind:** membership, the frozen flag and the records share one

@@ -9,12 +9,14 @@ was only partly voted when the home died. Then the old quorum comes back.
 import json
 import signal
 import unittest
+from unittest.mock import patch
 
 from sigil import model
 from sigil.charter import taken_over, verify_chain
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
 from sigil.swap import propose_swap
 from sigil.wallet import SealFailed, Wallet, find_death_proof, mirror_acks, request_seal
+from sigil.witness import Rejected
 from tests.integration.harness import MIXED, IntegrationCase, manual_spend, poll
 
 DEAD_MAN = 3
@@ -206,6 +208,34 @@ class SuccessionTests(IntegrationCase):
             st = w.status(a_main)
             self.assertEqual((st["gen"], st["tid"]), (1, None), w)
         alice.pay(bob, usd, 100)
+        self.assertEqual(bob.balance(usd), 100)
+        self.check_invariants(self.wallets, headers=[header])
+
+    def test_payment_after_a_lost_release_settles_after_a_succession(self):
+        """Issue #85, over HTTP with Rust and Python members: the committee misses the release of
+        alice's aborted swap and mirrors her next payment, which only one member voted for when the
+        home died. The successor finds both bindings alive (contested at generation 1, no votes);
+        alice's ordinary settlement must still complete the payment."""
+        S, Y, net, old = self.committee_home(["rust", "python", "rust", "python"])
+        alice, bob, usd, header = self._sealed_then_betrayed(net, S, Y)
+        s = header["inputs"][0][0]
+        with patch.object(RemoteStandby, "note_release", side_effect=Rejected("lost in flight")):
+            self.assertEqual(alice.abort(header), [s])
+            alice.pledge_ttl, alice.max_skew = 1, 0
+            for i in old[1:]:
+                self.c.kill(i, signal.SIGKILL)
+            with self.assertRaises(SealFailed):
+                alice.transact(*alice.payment_outputs(usd, 100, bob.address()))
+        gen, tid, _exp = alice.pledged[s]
+        self.assertEqual(gen, 1)
+        self.kill_and_succeed(net, S, old)
+        for w in net.witnesses(S):
+            st = w.status(s)
+            self.assertEqual((st["gen"], st["tid"], st["votes"]), (1, "!contested", []), w)
+        alice.pledge_ttl = 600
+        poll(lambda: alice.release_expired_pledges() or tid in alice.dossier.transitions,
+             timeout=20, interval=0.5, what="the payment to settle")
+        bob.receive(alice.dossier.ancestry([tid]), [model.ref(tid, 0)])
         self.assertEqual(bob.balance(usd), 100)
         self.check_invariants(self.wallets, headers=[header])
 

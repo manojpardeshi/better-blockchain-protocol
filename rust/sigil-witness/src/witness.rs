@@ -627,9 +627,15 @@ impl Witness {
                     ("tid", Json::str(&t)),
                     ("seal", proof.get("seal").cloned().unwrap_or(Json::Null)),
                 ]));
-                rec.abstain = rec.votes.iter().any(|v| {
-                    v.get("gen").and_then(Json::as_int) == Some(g) && v.get("tid").and_then(Json::as_str) != Some(t.as_str())
-                });
+                rec.abstain = voted_other(&rec, g, &t);
+                rec.gen = g;
+                rec.tid = Some(t);
+                rec.header = Some(h);
+                rec.candidates.clear();
+            } else if let Some((g, t, h)) = lone_candidate(&rec) {
+                // Exactly the record ADOPT makes when the evidence already holds this release
+                // (SPEC §5.4), so a release that missed the handover leaves nothing stuck.
+                rec.abstain = voted_other(&rec, g, &t);
                 rec.gen = g;
                 rec.tid = Some(t);
                 rec.header = Some(h);
@@ -1149,6 +1155,23 @@ impl Witness {
     pub fn record_count(&self) -> usize {
         self.state.lock().expect("state lock").records.len()
     }
+}
+
+/// Did our key vote another transition than `t` at `g`?
+fn voted_other(rec: &Record, g: i128, t: &str) -> bool {
+    rec.votes
+        .iter()
+        .any(|v| v.get("gen").and_then(Json::as_int) == Some(g) && v.get("tid").and_then(Json::as_str) != Some(t))
+}
+
+/// The one candidate left of a contested record, if it is the top of the evidence (SPEC §5.4;
+/// witness.py `_lone_candidate`). `rec.gen` is at least every kept binding's generation, and
+/// one past every dead one's, so `rec.gen <= g` says that every other binding was below `g`. A
+/// dead sibling at `g` or above leaves the record contested: it may have been sealed there.
+fn lone_candidate(rec: &Record) -> Option<Candidate> {
+    let [c] = rec.candidates.as_slice() else { return None };
+    let ok = rec.gen <= c.0 && rec.votes.iter().all(|v| v.get("gen").and_then(Json::as_int).is_some_and(|vg| vg <= c.0));
+    ok.then(|| c.clone())
 }
 
 /// The candidate `proof` shows sealed, if it would be the only one left (witness.py

@@ -99,7 +99,8 @@ moves forward; it may stay unfrozen in an old version (an ex-member that keeps
 voting), FREEZE there, and ADOPT any later version it is a member of. Per sigil
 it keeps the record of `sigil/witness.py` (gen, tid or NoTid or Contested,
 candidates, abstain, the log of bind/release/seal entries) and performs SPEND,
-RELEASE, the contested RELEASE, the seal-settled contested RELEASE (W9), FREEZE
+RELEASE, the contested RELEASE, its settlement on a last candidate that is sealed
+(W9) or the top of the evidence (W12), FREEZE
 and ADOPT with own-vote abstention. ADOPT reads the union of the snapshots of
 the honest members of a freezing quorum of the previous version, plus what its
 Byzantine members may add (bind entries for any transition, release entries
@@ -126,10 +127,10 @@ proof was re-run after the change (`SIGIL_ROT_PROOF=1 formal/check.sh`).
 
 TLC instances of the proved spec (`MC_rotp*.cfg`; `MC_rotp_cex.cfg`, the proved rule on
 the Bugs 3/4 instance, is opt-in via `SIGIL_TLC_EXTRA` as it takes over 20 minutes) check that it is non-vacuous
-(recovery after rotation, abstention, contested release, lone inheritance and
-seal settlement are all reachable) and that each condition of the rule is
+(recovery after rotation, abstention, contested release, lone inheritance,
+seal settlement and settlement on the top of the evidence are all reachable) and that each condition of the rule is
 needed: removing the own-vote condition, the seal-settlement condition or the
-`top <= g + 1` guard, or using the first sibling rule, is caught.
+`top <= g + 1` guard, or the top-of-the-evidence guard of W12, or using the first sibling rule, is caught.
 
 ### 1c. Safety under constellation succession, unbounded (`formal/SigilSuccProofs.tla`)
 
@@ -634,6 +635,9 @@ the model level, and the fixed design is model-checked (`MC_wallet`,
   dossier to any current member that reports the sigil contested. Model-checked
   as `ResolveContested` in `formal/SigilRot.tla` (`MC_rot_sibling*`, with
   non-vacuity config `MC_rot_sibling_witness3`).
+* **W12.** RELEASE of a CONTESTED record binds the last candidate left when it is
+  the top of the evidence, the wallet presents its death proofs to contested
+  records, and a contested STATUS keeps a pledge (issue #85, below).
 
 | # | Severity | Where | Bug | Impact | Test |
 |---|---|---|---|---|---|
@@ -650,6 +654,7 @@ the model level, and the fixed design is model-checked (`MC_wallet`,
 | W9 | medium | wallet × witness ADOPT | a pledge legitimately released under SPEC §4 rule 3 plus one Byzantine witness's genuine (expired) bind in its FREEZE evidence makes the sigil CONTESTED after rotation, forever | deep confirmation of the legitimate payment fails forever (or the sigil is frozen if the rotation came first) | `RotationFindings` |
 | W10 | low | `Wallet.receive` | two parcels paid to one address share a sigil; both are credited | `balance` overstates; only one is spendable | `ReceiveLockTests.test_two_parcels_on_one_sigil_are_not_both_credited` |
 | W11 | high | `Wallet.unpledge_if_unbound` (SPEC §4 rule 3); `Standby.mirror_bind` | a wallet whose registry and directory are a version behind its home asks the members of a version that already handed over; they answer "unbound" from their own records while the successor bound the pledge before it expired. Also (older): a late MIRROR after a clean sweep is inherited by the next version | the wallet releases a pledge a successor quorum voted for, or that a successor later seals, and may sign a second tid at the same generation (rule 1) (issue #81, below) | `tests/test_stale_registry_release.py`, `MC_walletrot_stale_mutant`, `MC_walletrot_mirror_mutant` |
+| W12 | medium | witness RELEASE of a CONTESTED record (SPEC §5.2); `Wallet._represent_release`, `unpledge_if_unbound` | a handover that sees an aborted binding at *g* without its release, and the owner's next binding at *g*+1, makes the sigil CONTESTED. The wallet did not present its death proof (it skipped members already at *g*+1), and presenting it left the later binding a lone candidate that could be neither voted nor proven dead. Also: rule 3 read "contested" as "unbound" | the payment stays pending for ever, renewing its authorisation; or, without a committee, the wallet releases a pledge every member still holds as a live candidate (issue #85, below) | `tests/test_contested_recovery.py` |
 
 Also noted: `wallet_store.load` dropped `pledge_ttl` and `max_skew` (now
 saved); `finalise` never deletes the pledges of consumed inputs (harmless);
@@ -658,6 +663,38 @@ size, so a directory listing one member twice would let it skip a member
 (`MC_wallet_status_mutant` shows why every member must answer); and STATUS
 answers are unauthenticated, so both rule-3 releases and deep confirmation
 are only as strong as the transport.
+
+**W12: a payment contested after a handover (issue #85).** The December 8 chaos
+run ended with an ordinary payment pending at generation 1 and all four members
+of the succeeded home reporting the sigil contested, with no votes. A coin only
+reaches generation 1 when its generation-0 transition A was aborted. If every
+member or standby member whose evidence a handover uses missed that release, ADOPT
+finds A at 0 and the payment B at 1 both alive and, correctly, does not choose.
+Nothing then cleared the record: the wallet held A's death proof but re-presented
+it only to members *below* generation 1, and a RELEASE of A left B a lone
+candidate, for which no death proof can exist (nothing else is bound there) and no
+seal can be made (a contested record never votes). Each settlement pass found B
+neither unbound nor dead and re-authorised it, so its expiry moved for ever. The
+archive does not name the candidates, so that A and B were these two is an
+inference; the state reproduces exactly (`tests/test_contested_recovery.py`,
+and over HTTP in `tests/integration/test_succession.py`).
+
+The fix makes the order of evidence irrelevant: after a RELEASE, a last candidate
+that is the top of the evidence is bound, which is the record ADOPT makes when it
+has the release (`LoneOK`). It is safe for the same reason: every other logged
+binding is dead and *below* it, so no generation that may hold a seal is
+re-opened, and the own-vote and abstention conditions are ADOPT's. The proved
+specs have it as `ResolveLone` in `ResolveContested` (`SigilRotProofs.tla`,
+`SigilSuccProofs.tla`, both re-checked); `MC_rotp_lone_mutant` drops the guard
+and is caught. The wallet presents all its death proofs of the coin to contested
+members, and to the committee again before the next binding is mirrored.
+Rule 3 now counts a contested reply as a possible binding (`SigilWalletRot.tla`,
+`Clean1`; that model has one generation, so the resolution itself is covered by
+the tests, not by it).
+
+*Still stuck:* two live bindings at the *same* generation, neither sealed. An
+honest owner gets there only if rule 3 released a pledge a Byzantine member hid
+(W9) and the home handed over before the second transition sealed.
 
 **W11: release on a stale view of the home (issue #81).** The December 7
 nightly chaos run (seed 3, `d85ee10`) reported S6: four distinct honest
@@ -837,7 +874,7 @@ code, and now runs as a regression test.
 | e2e | a spent payment was re-credited while most of its home was down | `receive` fails closed: a quorum must answer, and a parcel the dossier shows consumed is refused |
 | e2e | the CLI could not spend in a home with a committee, or buy stamps | the directory takes a `committees` map; `buy-stamps` command |
 | e2e | a payment completed by a retry was never handed out | `pay` writes its payment file and lists it under `completed` |
-| e2e | an abort was lost across a succession when the committee missed the release | the wallet keeps the death proof and presents it again to members still bound below the new generation |
+| e2e | an abort was lost across a succession when the committee missed the release | the wallet keeps the death proof and presents it again to members still bound below the new generation (and, since issue #85, to contested ones and to the committee) |
 | e2e | `address --home` accepted untrusted constellations | refused; `trust` command |
 | soak | FREEZE froze for good for a malformed successor body | FREEZE checks the body can become a valid version *v*+1 (Python and Rust) |
 | soak | the Rust daemons answered `GET /v0/<name>` with an empty 405 | a JSON 404 `bad_request` |
