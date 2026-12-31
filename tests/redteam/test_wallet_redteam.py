@@ -140,7 +140,7 @@ class Wal4ReadOnlyCommands(WalletCase):
             self.run_cli(who, "init", "--home", self.X, *extra)
             self.run_cli(who, "issue", "USD", "100")
             before = self.snapshot(who)
-            for argv in (["balance"], ["assets"], ["pending"], ["export-dossier"], ["check-home", self.X]):
+            for argv in (["balance"], ["assets"], ["pending"], ["export-dossier"], ["releases"], ["check-home", self.X]):
                 with self.subTest(who=who, cmd=argv[0]):
                     self.run_cli(who, *argv, passphrase=False)
                     self.assertEqual(self.snapshot(who), before)
@@ -151,7 +151,7 @@ class Wal4ReadOnlyCommands(WalletCase):
                     self.run_cli(who, *argv, ok=False, passphrase=False)
                     self.assertEqual(self.snapshot(who), before)
         read_only = {"balance", "assets", "pending", "export-dossier", "export-desk-evidence", "verify-desk-evidence",
-                     "check-home"}
+                     "check-home", "releases"}
         self.assertEqual({a for a in cli.parser()._subparsers._group_actions[0].choices} - cli.STATE_CHANGING - {"init", "restore"},
                          read_only, "a new command must be listed as state-changing or covered here")
 

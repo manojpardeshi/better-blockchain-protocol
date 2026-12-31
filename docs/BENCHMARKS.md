@@ -84,6 +84,9 @@ rust/target/release/sigil-bench micro  [--stamp-key stamps.json]                
 rust/target/release/sigil-bench fsync  --dir /tmp
 python3 bench/bench_python.py inproc [--store] | seal | dossier --lengths 1,10,100,1000 --witnesses 31 | latency --kind rust|python
 python3 bench/bench_costs.py stampkey|corpus|stampmicro|desk|storegrowth|fillstore|auditor ...
+python3 bench/bench_connections.py --reps 5                                                # the connection-per-request figures
+python3 bench/bench_release.py --kind rust|python [--committee 4]                          # releasing a pledge
+python3 bench/bench_handover.py --sigils 1000,10000,100000                                 # size and cost of a hand-over
 ```
 
 ## Methodology
@@ -104,11 +107,10 @@ python3 bench/bench_costs.py stampkey|corpus|stampmicro|desk|storegrowth|fillsto
   the load generator `sigil-bench http` (Rust, blocking sockets) to CPUs 1-3, so a result is per
   witness core. TLS runs use a throwaway CA and `--tls-cert/--tls-key` on the witness. Every
   run uses a fresh witness and a fresh store, and counts only responses that carry the
-  requested vote; a run with failed requests aborts the suite. `c1` is one client, `c16` sixteen
-  keep-alive clients, `newconn` a new TCP (and TLS) connection per request. The `c1` and `c16`
-  figures here were measured when the witness kept connections open; it now closes each one after
-  its reply (WIRE.md "Request framing"), so a re-run measures a connection per request in every
-  mode, as `newconn` does.
+  requested vote; a run with failed requests aborts the suite. `c1` is one client, `c16` sixteen.
+  The witness closes each connection after its reply (WIRE.md "Request framing"), so **every
+  request has its own TCP (and TLS) connection** in every mode; the `newconn` runs, where the
+  client also asks for the close, measure the same thing.
 * **Witness CPU per request** is the witness process's `utime + stime` from `/proc/<pid>/stat`
   across the run, divided by the requests. Ticks are 10 ms, so a figure is exact to a few
   percent only over a run of thousands of requests. It is a better measure than requests per
@@ -159,61 +161,56 @@ disk): Rust is 1.9x Python with a durable store and 4.1x without one.
 
 ### Votes per second over HTTP and TLS (witness pinned to one core, durable, fresh store per run)
 
+> **Measured again on 2026-12-31, one connection per request, on a heavily loaded machine**: load
+> average 25 to 35 on 4 vCPUs throughout (other jobs shared it; all CPUs 100% busy). These are
+> loaded-machine numbers: compare rows of one table with each other, not with the other sections
+> of this page, and do not read them as capacity. CPU per request is also higher than on a quieter
+> machine. Raw data: [`bench/results-connections.json`](../bench/results-connections.json)
+> (`python3 bench/bench_connections.py --reps 5`, about 40 minutes at this load).
+
 Rust `sigil-witness` (redb) and Python `sigil.witnessd` (SQLite), SPEND of one input, no
-stamp (the stamp rows are in the reject-path table). Median [min to max] of 3 runs; CPU is
+stamp (the stamp rows are in the reject-path table). Median [min to max] of 5 runs; CPU is
 the witness process's microseconds per request.
 
 | Witness | Transport | Clients | Votes/s | CPU per vote |
 |---|---|---:|---:|---:|
-| Rust | HTTP | 1 | 1 147 [960 to 1 405] | 410 µs |
-| Rust | HTTP | 16 | 3 577 [2 877 to 4 351] | 202 µs |
-| Rust | HTTP | 16, new connection each | 2 551 [2 153 to 3 217] | 233 µs |
-| Rust | TLS | 1 | 873 [851 to 1 252] | 440 µs |
-| Rust | TLS | 16 | 3 262 [2 537 to 3 313] | 210 µs |
-| Rust | TLS | 16, new connection each | 527 [393 to 546] | 1 033 µs |
-| Rust `--batch-verify` | HTTP | 1 | 1 076 [949 to 1 768] | 400 µs |
-| Rust `--batch-verify` | HTTP | 16 | 3 378 [2 787 to 4 340] | 197 µs |
-| Rust `--batch-verify` | TLS | 16 | 3 369 [2 442 to 3 622] | 207 µs |
-| Python | HTTP | 1 | 419 [379 to 543] | 1 000 µs |
-| Python | HTTP | 16 | 692 [587 to 774] | 967 µs |
-| Python | TLS | 1 | 276 [258 to 308] | 1 500 µs |
-| Python | TLS | 16 | 435 [432 to 552] | 1 400 µs |
+| Rust | HTTP | 1 | 549 [427 to 624] | 620 µs |
+| Rust | HTTP | 16 | 1 547 [1 467 to 1 870] | 310 µs |
+| Rust | HTTP | 64 | 1 685 [1 375 to 1 924] | 325 µs |
+| Rust | TLS | 1 | 151 [136 to 197] | 1 580 µs |
+| Rust | TLS | 16 | 297 [256 to 322] | 1 247 µs |
+| Rust `--batch-verify` | HTTP | 1 | 515 [474 to 614] | 630 µs |
+| Rust `--batch-verify` | HTTP | 16 | 1 711 [1 550 to 1 924] | 305 µs |
+| Rust `--batch-verify` | TLS | 16 | 287 [263 to 329] | 1 247 µs |
+| Python | HTTP | 1 | 322 [281 to 360] | 1 300 µs |
+| Python | HTTP | 16 | 499 [464 to 574] | 1 117 µs |
+| Python | TLS | 1 | 199 [180 to 232] | 1 833 µs |
+| Python | TLS | 16 | 338 [292 to 381] | 1 733 µs |
 
 * **Memory store over HTTP** (`--unsafe-memory-store`, benchmarks only: no store file, a restart
   forgets every vote, and the flag is refused on a non-loopback host or next to an existing
-  store): 8 162 votes/s [7 948 to 8 260], 16 clients, one pinned core, 3 runs. In the same
-  session the durable (redb) witness did 5 106 [5 065 to 5 346] on the same configuration,
-  so the flush costs about 40 percent of the HTTP rate there. This was measured separately from
-  the table above (`bench/run_all.py`'s `http_server`/`rust` helpers, configuration
-  `rust_memory`, now back in its HTTP list), on the same loaded 4-core sandbox (load average
-  about 8), so the durable figure differs from the table's 3 577; compare only the pair.
-* **TLS costs the Rust witness little on a kept-alive connection** (3 262 against 3 577 votes/s,
-  inside the run-to-run spread) and **a full handshake about 0.8 ms of CPU** (1 033 against
-  233 µs per request when every request opens a connection): a TLS witness takes about 0.5k
-  new connections per second per core, against about 2.5k plain. Clients should keep
-  connections alive; an attacker that opens connections costs the witness 0.8 ms each and
-  itself about as much.
+  store): 2 070 [1 952 to 2 183] votes/s against 1 444 [1 145 to 1 465] for redb,
+  16 clients, 5 runs each, so the flush costs about 30 percent of the HTTP rate here.
+* **TLS is now expensive for every client**, because each request pays a full handshake: a Rust
+  TLS witness spends about 1 247 µs of CPU per vote against 310 µs over plain HTTP, and serves
+  5.2 times fewer votes per second at 16 clients. When connections were kept open (the previous
+  measurement) the two were within a few percent. An attacker that opens connections costs the
+  witness about 0.9 ms each and itself about as much.
 * **`--batch-verify` makes no difference to SPEND.** Batch verification applies to death and
-  equivocation proofs only (table below); the three figures per row are within each other's
-  spread.
+  equivocation proofs only (table below); the figures per row are within each other's spread.
 * **Committee size does not change a witness's SPEND cost** (below).
-* TLS costs the Python witness about a third of its throughput (1.0 to 1.4 ms of CPU per vote at 16 clients).
-* The classic suite (in-process 16-client runs over plain HTTP, 3 runs, fresh stores) gave the
-  same picture: Rust 1 300 [1 222 to 1 522] at 1 client, 4 308 [4 278 to 4 778] at 16,
-  5 131 [4 745 to 5 293] at 64, 3 599 [2 740 to 4 060] at 16 with a new connection each;
-  Python 547 [520 to 722] and 817 [802 to 830]. The previous page's 951, 2 916, 3 149, 537 and
-  602 came from a different session of the same image and are not comparable one for one.
 
 ### Committee size
 
-Rust and Python witnesses, plain HTTP, 16 clients, one core; median [min to max] of 2 runs.
+Rust and Python witnesses, plain HTTP, 16 clients, one core, one connection per request; median
+[min to max] of 5 runs on the loaded machine described above.
 
 | Committee size | Rust votes/s | Python votes/s |
 |---:|---:|---:|
-| 4 | 4 077 [3 982 to 4 172] | 934 [788 to 1 080] |
-| 7 | 3 413 [3 393 to 3 433] | 810 [792 to 828] |
-| 16 | 4 112 [3 889 to 4 336] | 808 [776 to 840] |
-| 31 | 3 859 [3 787 to 3 931] | 759 [687 to 830] |
+| 4 | 1 609 [1 340 to 1 632] | 493 [442 to 511] |
+| 7 | 2 096 [2 015 to 2 113] | 582 [433 to 609] |
+| 16 | 2 068 [1 442 to 2 162] | 528 [253 to 585] |
+| 31 | 1 389 [1 210 to 1 718] | 506 [443 to 545] |
 
 A witness serves its own votes; it does not talk to its peers on SPEND. The differences are
 inside the noise. Committee size changes what the wallet pays (next sections), not what a
@@ -233,6 +230,31 @@ witness pays.
 The wallet contacts witnesses sequentially and verifies every vote, so latency grows with the
 committee. These are wallet-side Python costs; a parallel client would pay about one round
 trip. The seal-only part (the witness round trips) was 6.0 ms p50 at 4 Rust witnesses.
+
+### Releasing a pledge (the certificate's three round trips)
+
+A wallet releases an expired pledge (SPEC §5.8) by asking every member and standby member, one
+request at a time: STATUS, then UNHELD (the bare certificate), RECEIPT (storage receipts) and
+EXPIRE (the final certificate). So a release is 4 requests per member, 3 of the rounds being the
+certificate's. Four members, plus four standby members in the committee rows; Python wallet,
+loopback, one connection per request; median of 5 runs of 20 releases, load average 25 to 29.
+Columns are milliseconds spent waiting in each round; the total also covers the wallet's own
+checks; nothing is written to disk (the wallet here is in memory).
+
+| Members | Requests | STATUS | UNHELD | RECEIPT | EXPIRE | Release p50 [range over runs] |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 x Rust | 16 | 8 | 13 | 21 | 21 | 101 ms [74 to 114] |
+| 4 + 4 x Rust | 32 | 19 | 28 | 53 | 47 | 218 ms [152 to 244] |
+| 4 x Python | 16 | 17 | 26 | 45 | 44 | 216 ms [183 to 234] |
+| 4 + 4 x Python | 32 | 31 | 44 | 91 | 83 | 356 ms [283 to 418] |
+
+The requests are sequential, so the cost is linear in members plus standby members; a release is
+rare (only an abandoned payment needs one) and no round trip was removed.
+
+### Size of a hand-over
+
+`bench/bench_handover.py`; the table, the limit (about 114 000 unsettled sigils at four members)
+and what the reference does about it are in [design/HANDOVER_SIZE.md](design/HANDOVER_SIZE.md).
 
 ### Seal and death-proof verification
 
@@ -297,34 +319,35 @@ PAID_STAMPS.md for what that means for price and capacity.
 
 ### The reject path: what an attacker's request costs the witness
 
-Plain HTTP unless noted, 16 clients, one core, fresh store, recorded bodies, 3 runs. CPU is the
-witness's microseconds per request. "Core ceiling" is 10^6 / CPU, the rate one core absorbs if the
-load generator could keep up; the measured rate is lower on this machine because the generator
-shares it with other jobs. The status codes were checked on every run.
+Plain HTTP unless noted, 16 clients, one core, fresh store, recorded bodies, one connection per
+request, 5 runs on the loaded machine described above (load average 29 to 32). CPU is the witness's
+microseconds per request. "Core ceiling" is 10^6 / CPU, the rate one core would absorb if the load
+generator could keep up. The status codes were checked on every run.
 
 | Request class | Reply | Rust CPU | Rust core ceiling | Rust measured req/s [min to max] | Python CPU | Python measured req/s |
 |---|---|---:|---:|---:|---:|---:|
-| valid spend with valid stamp | 200 | 352 µs | 2 840/s | 1 989 [1 590 to 2 017] | 1 260 µs | 558 |
-| replayed stamp | 403 | 36 µs | 28 000/s | 9 996 [9 312 to 10 743] | 260 µs | 1 898 |
-| no stamp | 403 | 32 µs | 31 000/s | 10 571 [9 439 to 17 058] | 260 µs | 1 984 |
-| forged stamp | 403 | 140 µs | 7 100/s | 4 790 [3 881 to 4 816] | 400 µs | 1 481 |
-| valid stamp, wrong home ("burn") | 403 | 248 µs | 4 000/s | 2 799 [2 687 to 3 416] | 660 µs | 1 042 |
-| not JSON | 400 | 20 µs | 50 000/s | 15 827 [13 385 to 19 044] | 240 µs | 2 500 |
-| over the rate limit | 429 | 20 µs | 50 000/s | 11 754 [9 921 to 16 556] | 240 µs | 2 928 |
-| no stamp, new connection each | 403 | 60 µs | 16 700/s | 5 701 [5 193 to 6 536] | 301 µs | 1 226 |
+| valid spend with valid stamp | 200 | 524 µs | 1 900/s | 980 [957 to 1 170] | 1 440 µs | 371 |
+| replayed stamp | 403 | 68 µs | 14 700/s | 3 617 [3 365 to 4 368] | 340 µs | 1 377 |
+| no stamp | 403 | 68 µs | 14 700/s | 3 722 [3 322 to 4 683] | 320 µs | 1 317 |
+| forged stamp | 403 | 184 µs | 5 400/s | 2 253 [1 738 to 2 728] | 500 µs | 1 041 |
+| valid stamp, wrong home ("burn") | 403 | 336 µs | 3 000/s | 1 475 [938 to 1 670] | 820 µs | 661 |
+| not JSON | 400 | 40 µs | 25 000/s | 4 033 [3 175 to 5 115] | 280 µs | 1 558 |
+| over the rate limit | 429 | 40 µs | 25 000/s | 4 189 [3 741 to 5 759] | 260 µs | 1 603 |
 
-* The same classes over TLS cost the Rust witness 36 to 40 µs (replay, no stamp), 144 µs
-  (forged), 240 µs (burn), 28 µs (garbage), 20 µs (429), 380 µs (valid); an unauthenticated
-  TLS handshake costs 708 µs and the rate over new TLS connections is 479/s. Python over TLS:
-  760 to 880 µs for every reject class but burn (1 160 µs), and 1 800 µs for a valid spend.
+* Over TLS every class costs the Rust witness a handshake: 892 µs (replay), 920 µs (no stamp),
+  1064 µs (forged), 1288 µs (burn), 832 µs (garbage), 908 µs (429), 1464 µs (valid), at
+  262 to 300 requests per second. Python over TLS: 880 to 1000 µs for the reject
+  classes but burn (1360 µs), and 1960 µs for a valid spend.
 * A valid stamped spend stores about 3.2 KB (Rust) or 4.3 KB (Python) permanently. A "burn"
   stores 100 B (the redeemed serial) and costs the attacker a whole stamp.
-* The rejected classes with no stamp never reach a signature check, so the **replay and
-  no-stamp paths cost the witness about a tenth of a valid spend**, and the invalid-stamp path
-  about 40%.
+* The rejected classes with no stamp never reach a signature check. Over plain HTTP the replay and
+  no-stamp paths cost the witness about a seventh of a valid spend.
 * Request and reply bytes per class are in the JSON (`bytes_in_per_request`,
   `bytes_out_per_request`): a rejected request is about 200 B in and 840 B out over plain
   HTTP.
+* [PAID_STAMPS.md](design/PAID_STAMPS.md) section 14 takes its CPU figures from the earlier,
+  less loaded run in `bench/results.json` (kept-alive connections for most rows); they were not
+  recomputed from this one.
 
 ### Stamp desk
 

@@ -41,12 +41,14 @@ from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quo
 from .crypto import verify
 from .encoding import ADMIN_DEPTH, MAX_DEPTH, is_hash, load_wire_json, portable
 from .gossip import GossipStore
+from .handover import preflight, report
 from .httpframe import BodyError, StrictHandler
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
                         STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
                         ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
 from .network import plan_checkpoint, settled_answers
 from .stamps import parse_hex
+from .succession import merge_snapshots
 from .witness import FEATURES, MAX_STATUS_AUTHS, Conflict, Rejected, Unsupported, Witness
 
 MAX_BODY = 1 << 20
@@ -55,7 +57,7 @@ MAX_RESPONSE = 16 << 20   # largest gossip snapshot a client reads from one witn
 # ``sell_stamp`` is an operator call too (docs/WIRE.md "Stamps are sold through a desk"): it is
 # the only one a scoped ``stamp_token`` authorises, so the stamp desk never holds a token that
 # can also freeze or adopt.
-ADMIN_METHODS = ("freeze", "adopt", "settled", "sell_stamp")
+ADMIN_METHODS = ("freeze", "adopt", "settled", "handover_size", "sell_stamp")
 SCOPED_METHODS = ("sell_stamp",)
 MAX_BONDS_FILE = 4 << 20  # GET /v0/bonds: the largest bonds document served or read (docs/design/BONDS.md 3.2)
 
@@ -554,6 +556,8 @@ class WitnessServer:
             return {"sig": sig, "snapshot": snapshot}
         if method == "settled":
             return w.settled_records()
+        if method == "handover_size":
+            return w.handover_size(body.get("checkpoint"))
         # adopt: once, on a witness that has not joined any charter version.
         cid, version, snapshots = body["constellation"], body["version"], body["snapshots"]
         if not isinstance(snapshots, list):
@@ -589,7 +593,7 @@ class WitnessServer:
         self.httpd.server_close()
 
 
-STANDBY_ADMIN_METHODS = ("standby", "succeed", "probe", "settled")
+STANDBY_ADMIN_METHODS = ("standby", "succeed", "probe", "settled", "handover_size")
 
 
 class StandbyServer(WitnessServer):
@@ -694,6 +698,8 @@ class StandbyServer(WitnessServer):
                 return {"sig": sig, "snapshot": snapshot}
             if method == "settled":
                 return s.settled_records()
+            if method == "handover_size":
+                return s.handover_size(body.get("checkpoint"))
         raise ValueError(f"unknown method '{method}'")
 
     def start(self) -> "StandbyServer":
@@ -1135,6 +1141,10 @@ class RemoteWitness:
         if not _is_int(gen):
             raise self._malformed("RELEASE")
         return gen
+
+    def handover_size(self, checkpoint: list | None = None) -> dict:
+        """What FREEZE (SUCCEED) would hand over (``sigil/handover.py``); the caller checks the figures."""
+        return self._call("handover_size", {"checkpoint": checkpoint or []})
 
     def unheld(self, req: dict) -> dict:
         """A release statement ``{witness, sig}`` (SPEC §5.8); the caller verifies the signature."""
@@ -1641,6 +1651,15 @@ class RemoteNetwork:
             nxt = charter_body(cur["name"], cur["version"] + 1, [w.pk for w in new], charter_hash(cur), succ,
                                checkpoint_hash(ck) if ck else None, _gate_evidence(cur, evidence, new + standbys))
             plans[plan_key] = (ck, nxt)
+        committee = cur["successor"]["committee"] if cur.get("successor") is not None else []
+        mirrors = []
+        for url in self.committees.get(cid, []) if committee else []:
+            try:
+                mirrors.append(RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url)))
+            except Rejected:
+                continue
+        # Before anything is frozen: a hand-over that does not fit one ADOPT would strand the home.
+        preflight(olds, len(cur["witnesses"]), mirrors, len(committee), ck or [], MAX_ADMIN_BODY)
         sigs, snapshots = {}, []
         for w in olds:
             try:
@@ -1707,6 +1726,13 @@ class RemoteNetwork:
                 agree.add(m.pk)
         if len(agree) < quorum(len(committee)):
             raise RuntimeError("not enough standby members agree the version is dead")
+        mirrors = []
+        for url in self.committees.get(cid, []):
+            try:
+                mirrors.append(RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url)))
+            except Rejected:
+                continue
+        preflight([], len(cur["witnesses"]), mirrors, len(committee), ck or [], MAX_ADMIN_BODY, succession=True)
         snapshots: list = []
         sigs = self._committee_sign(cid, cur, nxt, {}, snapshots, token, ck)
         if len(sigs) < quorum(len(committee)):
@@ -1720,6 +1746,23 @@ class RemoteNetwork:
             raise RuntimeError("not enough standby members agree the version is dead")
         return self._install(cid, chain, cur, nxt, sigs, snapshots, new, set(), standbys,
                              list(new_urls), list(committee_urls or []), ck)
+
+    def handover_report(self, cid: str, admin_token) -> dict:
+        """How large the next hand-over of ``cid`` would be (``sigil/handover.py``); changes nothing."""
+        token = admin_token.get if isinstance(admin_token, dict) else (lambda _url: admin_token)
+        cur = self._current(cid)[1]
+        committee = cur["successor"]["committee"] if cur.get("successor") is not None else []
+        groups = []
+        for cls, urls in ((RemoteWitness, self.urls.get(cid, [])),
+                          (RemoteStandby, self.committees.get(cid, []) if committee else [])):
+            group = []
+            for url in urls:
+                try:
+                    group.append(cls(url, self.timeout, admin_token=token(url), **self._tls(url)))
+                except Rejected:
+                    continue
+            groups.append(group)
+        return report(groups[0], len(cur["witnesses"]), groups[1], len(committee), [], MAX_ADMIN_BODY)
 
     def probe(self, cid: str, admin_token) -> int:
         """Have each standby challenge members; return a count only if all answered."""
@@ -1777,17 +1820,18 @@ class RemoteNetwork:
                 except Rejected:
                     pass
         pending = []
+        merged = [merge_snapshots(snapshots)]     # what an adopter takes from them, sent once
         for w in new:
             if w.pk in cur["witnesses"] and w.pk not in frozen:
                 pending.append(w.url)  # a re-used key must bring its own votes (SPEC §5.4)
                 continue
             try:
-                w.adopt(cid, nxt["version"], snapshots, ck)
+                w.adopt(cid, nxt["version"], merged, ck)
             except Rejected:
                 pending.append(w.url)
         for m in standbys:
             try:
-                m.enter(cid, nxt["version"], snapshots, ck)
+                m.enter(cid, nxt["version"], merged, ck)
             except Rejected:
                 pending.append(m.url)
         for url in everyone:
