@@ -171,9 +171,9 @@ elif [[ "${SIGIL_ROT_PROOF:-0}" == "1" || "${SIGIL_SUCC_PROOF:-0}" == "1" ]]; th
     if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
         # The rotation proof's TLC instances (slow; CI job rotation-proof).
         CONFIGS+=(MC_rotp.cfg MC_rotp_noown_mutant.cfg MC_rotp_resolve_mutant.cfg
-                  MC_rotp_sibling_mutant.cfg MC_rotp_top_mutant.cfg
+                  MC_rotp_sibling_mutant.cfg MC_rotp_top_mutant.cfg MC_rotp_lone_mutant.cfg
                   MC_rotp_witness.cfg MC_rotp_witness_abstain.cfg MC_rotp_witness_crel.cfg
-                  MC_rotp_witness_lone.cfg MC_rotp_witness_resolve.cfg)
+                  MC_rotp_witness_lone.cfg MC_rotp_witness_resolve.cfg MC_rotp_witness_top.cfg)
     fi
     if [[ "${SIGIL_SUCC_PROOF:-0}" == "1" ]]; then
         # The succession proof's TLC instances (CI job succession-proof): the proved

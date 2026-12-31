@@ -94,16 +94,18 @@ MaxOr0(F) == IF F = {} THEN 0 ELSE CHOOSE m \in F : \A k \in F : k <= m
 \* A CONTESTED record may also be settled by a SEAL (any version) for one of
 \* its candidates: the other candidates are dead by that seal, and binding
 \* the sealed tid at its generation creates no second seal (witness.py
-\* _sealed_candidate). Only if no later generation is passed over.
+\* _sealed_candidate). Only if no later generation is passed over. Without a
+\* seal, the last candidate left is bound if every other binding was below it
+\* (_lone_candidate): what ADOPT does when the evidence holds the releases.
 ResolveContested(w, s) ==
     /\ w \in HonestV(ver)
     /\ bound[ver][w][s] = CONTESTED
     /\ \E b \in cand[ver][w][s] :
         LET killed == { c \in cand[ver][w][s] \ {b} : DeathProof(c[2]) }
             top    == MaxOr0({gen[ver][w][s]} \cup { c[1] + 1 : c \in killed })
-        IN /\ Sealed(s, b[1], b[2])
-           /\ cand[ver][w][s] = killed \cup {b}
-           /\ top <= b[1] + 1
+        IN /\ cand[ver][w][s] = killed \cup {b}
+           /\ \/ Sealed(s, b[1], b[2]) /\ top <= b[1] + 1
+              \/ top <= b[1]
            /\ gen' = [gen EXCEPT ![ver][w][s] = b[1]]
            /\ bound' = [bound EXCEPT ![ver][w][s] = b[2]]
            /\ cand' = [cand EXCEPT ![ver][w][s] = {}]
