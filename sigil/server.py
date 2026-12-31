@@ -72,7 +72,7 @@ def tls_server_context(cert: str, key: str) -> ssl.SSLContext:
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     for path, check in ((cert, configfiles.check_server_certificates), (key, configfiles.check_server_key)):
-        data = configfiles.read_file(path, None)
+        data = configfiles.read_file(path, configfiles.MAX_TLS_FILE)
         try:
             check(data)
         except ValueError as e:
@@ -105,7 +105,7 @@ def tls_client_context(cafile: str | None = None) -> ssl.SSLContext:
             ctx = ssl.create_default_context()
         else:
             path = None if "-----BEGIN" in cafile else cafile
-            data = cafile.encode() if path is None else configfiles.read_file(path, None)
+            data = cafile.encode() if path is None else configfiles.read_file(path, configfiles.MAX_TLS_FILE)
             try:
                 roots = configfiles.ca_certificates(data)
             except ValueError as e:

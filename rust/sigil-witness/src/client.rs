@@ -88,7 +88,10 @@ fn roots_from_ca(ca: &str) -> Result<RootCertStore, String> {
     let (name, data) = if ca.contains("-----BEGIN") {
         ("CA bundle", ca.as_bytes().to_vec())
     } else {
-        (ca, crate::config::read_file(ca, None)?)
+        (
+            ca,
+            crate::config::read_file(ca, Some(crate::config::MAX_TLS_FILE))?,
+        )
     };
     let fail = |e: String| format!("{name}: {e}");
     let now = unix_now();

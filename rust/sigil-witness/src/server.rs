@@ -996,7 +996,7 @@ pub fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
     use rustls_pki_types::{PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
     let in_file = |path: &str, e: String| format!("{path}: {e}");
     let certs: Vec<CertificateDer<'static>> =
-        config::pem_certificates(&config::read_file(cert, None)?)
+        config::pem_certificates(&config::read_file(cert, Some(config::MAX_TLS_FILE))?)
             .map_err(|e| in_file(cert, e))?
             .into_iter()
             .map(CertificateDer::from)
@@ -1015,7 +1015,8 @@ pub fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
         }
     }
     let (label, der) =
-        config::pem_private_key(&config::read_file(key, None)?).map_err(|e| in_file(key, e))?;
+        config::pem_private_key(&config::read_file(key, Some(config::MAX_TLS_FILE))?)
+            .map_err(|e| in_file(key, e))?;
     let der = match label.as_str() {
         "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)),
         "EC PRIVATE KEY" => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)),

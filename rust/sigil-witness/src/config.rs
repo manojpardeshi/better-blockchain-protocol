@@ -187,6 +187,8 @@ pub fn load<T>(
 
 // ------------------------------------------------------------------- TLS files
 
+/// A certificate, key or CA file (a system CA bundle is about 200 KiB).
+pub const MAX_TLS_FILE: usize = 4 << 20;
 const TLS_KEY_LABELS: [&str; 3] = ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"];
 /// OpenSSL takes these labels, rustls does not.
 const OTHER_CERT_LABELS: [&str; 2] = ["TRUSTED CERTIFICATE", "X509 CERTIFICATE"];

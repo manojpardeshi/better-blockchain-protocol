@@ -131,6 +131,22 @@ fn certificate_key_and_ca_files() {
             }
         }
     }
+    let a = servers.get("a").unwrap();
+    let big = write(
+        &dir,
+        "big.pem",
+        &format!("{}{}", s(a, "cert"), "#".repeat(4 << 20)),
+    );
+    let key = write(&dir, "a.key", s(a, "key"));
+    for got in [
+        tls_config(Some(&big)).map(drop),
+        load_tls(&big, &key).map(drop),
+    ] {
+        assert!(
+            got.as_ref().is_err_and(|e| e.contains("file too large")),
+            "{got:?}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
     assert!(n >= 60, "{n} cases");
     assert!(bad.is_empty(), "{} differ:\n{}", bad.len(), bad.join("\n"));

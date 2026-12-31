@@ -84,6 +84,13 @@ class TlsFileTests(unittest.TestCase):
                     ctx = tls_client_context(form)
                     self.assertEqual([w for w in sorted(ALL["servers"]) if self.trusts(ctx, w)], case["trusts"])
 
+    def test_an_oversized_file(self):
+        big = write(self.dir, "big.pem", ALL["servers"]["a"]["cert"] + "#" * (4 << 20))
+        key = write(self.dir, "a.key", ALL["servers"]["a"]["key"])
+        for call in (lambda: tls_client_context(big), lambda: tls_server_context(big, key)):
+            with self.assertRaisesRegex(ValueError, "file too large"):
+                call()
+
 
 if __name__ == "__main__":
     unittest.main()

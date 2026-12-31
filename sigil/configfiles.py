@@ -19,6 +19,7 @@ from .encoding import is_hash, portable
 
 MAX_SECRET_FILE = 64 << 10   # a key, stamp key, token, public key or desk config
 MAX_TOKEN = 4096
+MAX_TLS_FILE = 4 << 20      # a certificate, key or CA file (a system CA bundle is about 200 KiB)
 MAX_STAMP_BITS = 8192
 RSA_TLS_BITS = (2048, 3072, 4096)   # what both TLS libraries sign with
 

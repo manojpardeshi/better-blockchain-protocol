@@ -377,7 +377,7 @@ A witness may publish the witness bonds that back it (docs/design/BONDS.md). The
 | desk config (`--desk-config`) | JSON `{url, pk, asset, amount, max_batch}` and nothing else: an `http(s)://` URL with no trailing slash, 64 lowercase hex, a non-empty string, a positive integer, an integer in 1..1024 |
 | registry (`--registry`) | JSON object of charter lists (above); every chain is verified |
 
-Token, key, public key, stamp key and desk config files are at most 64 KiB. TLS files are judged by the rules below. The signed bonds document (`--bonds`) is read on every request, not at start: it is served if it is a JSON object (portable, at most 64 deep, at most 4 MiB), else `GET /v0/bonds` answers `null`.
+Token, key, public key, stamp key and desk config files are at most 64 KiB; TLS files (below) at most 4 MiB. The signed bonds document (`--bonds`) is read on every request, not at start: it is served if it is a JSON object (portable, at most 64 deep, at most 4 MiB), else `GET /v0/bonds` answers `null`.
 
 **TLS files** (`--tls-cert`, `--tls-key`, `--ca-file`, a directory's `"ca"`). OpenSSL (Python) and rustls (Rust) read PEM and keys differently, so both daemons judge the files themselves first and refuse at start, naming the file (`sigil/configfiles.py`, `rust/sigil-witness/src/config.rs`; `tests/tls_file_cases.json` is the table both are tested with).
 
