@@ -3532,3 +3532,24 @@ mod stamp_format_tests {
         assert_eq!(format_entry(3).2, Json::Int(3));
     }
 }
+
+#[cfg(test)]
+mod vote_meaning_tests {
+    use super::*;
+
+    #[test]
+    fn one_vote_per_key_and_transition_the_latest_version_standing_for_the_rest() {
+        let vote = |witness: &str, version: i128| {
+            let v = obj([
+                ("witness", Json::str(witness)),
+                ("gen", Json::Int(0)),
+                ("tid", Json::str("t")),
+                ("version", Json::Int(version)),
+            ]);
+            obj([("kind", "vote".into()), ("vote", v)])
+        };
+        let entries = vec![vote("a", 0), vote("b", 0), vote("a", 2), vote("a", 1)];
+        let kept = compact_evidence("s", entries, &HashSet::new(), false);
+        assert_eq!(kept, vec![vote("a", 2), vote("b", 0)]);
+    }
+}
