@@ -597,14 +597,10 @@ class WitnessServer:
         """The answer of FREEZE or SUCCEED: ``{sig, snapshot}``, or, if the caller takes pages and the
         snapshot is larger than one, ``{sig, capture, pages}``. The pages are cut now and held; they are
         given out only while the member's state is what it was when they were cut."""
-        if target is None:
+        cut = None if target is None else paging.capture(charter_hash(charter), snapshot, target)
+        if cut is None:
             return {"sig": sig, "snapshot": snapshot}
-        logs = [(s, [canonical(e) for e in snapshot[s]]) for s in sorted(snapshot)]
-        size = sum(len(e) + 1 for _s, log in logs for e in log)
-        if size <= target:
-            return {"sig": sig, "snapshot": snapshot}
-        pages = paging.cut(logs, max(target, size // (paging.MAX_PAGES // 2)))
-        name = digest("capture", [charter_hash(charter), member.rev, len(pages)])
+        name, pages = cut
         self.paged.put({"id": name, "rev": member.rev, "pages": pages}, sum(map(len, pages)))
         return {"sig": sig, "capture": name, "pages": len(pages)}
 

@@ -271,13 +271,10 @@ pub fn hold(
         return None;
     }
     let pages = cut(logs, target.max(size / (MAX_PAGES / 2)));
+    let digests = pages.iter().map(|p| Json::str(page_digest(p))).collect();
     let name = digest(
         "capture",
-        &Json::Arr(vec![
-            Json::str(charter),
-            Json::Int(i128::from(rev)),
-            Json::Int(pages.len() as i128),
-        ]),
+        &Json::Arr(vec![Json::str(charter), Json::Arr(digests)]),
     );
     let total: u64 = pages.iter().map(|p| p.len() as u64).sum();
     let n = pages.len();

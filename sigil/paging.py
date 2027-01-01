@@ -172,6 +172,17 @@ def cut(logs, target: int) -> list:
     return out
 
 
+def capture(charter: str, snapshot: dict, target: int):
+    """``(name, pages)`` of a FREEZE or SUCCEED snapshot for successor charter ``charter`` (its hash),
+    or None if it fits one page and is answered whole."""
+    logs = [(s, [canonical(e) for e in snapshot[s]]) for s in sorted(snapshot)]
+    size = sum(len(e) + 1 for _s, log in logs for e in log)
+    if size <= target:
+        return None
+    pages = cut(logs, max(target, size // (MAX_PAGES // 2)))
+    return digest("capture", [charter, [page_digest(p) for p in pages]]), pages
+
+
 class Slot:
     """At most one of something a caller holds between requests (a staged hand-over, a snapshot held
     for paging), dropped when unused for ``idle`` seconds or older than its deadline."""
