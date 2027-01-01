@@ -44,8 +44,9 @@ from unittest.mock import Mock, patch
 from sigil import model
 from sigil.charter import Registry
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
+from sigil.swap import propose_swap
 from sigil.validate import InvalidDossier
-from sigil.wallet import SealFailed, request_seal
+from sigil.wallet import SealFailed, Wallet, request_seal
 from sigil.witness import Rejected
 
 from . import invariants
@@ -406,11 +407,11 @@ class HarnessResend(unittest.TestCase):
         """carol paid dave with a coin alice paid her; dave gives ``answers`` in turn."""
         run = ChaosRun(Config(seed=7))
         self.addCleanup(run.finish)
-        history = SimpleNamespace(transitions={"b": {}, "c": {}})
+        history = SimpleNamespace(transitions={t: {"header": {"inputs": []}} for t in "bc"})
         names = ("alice", "bob", "carol", "dave")
         run.wallets = {n: Mock(present_releases=Mock(return_value={})) for n in names}
         for n, w in run.wallets.items():
-            w.name = n
+            w.name, w.retained = n, {}
             w.hand_over.return_value = w.dossier.ancestry.return_value = history
         run.wallets["alice"].present_releases.return_value = told
         run.wallets["dave"].receive.side_effect = [InvalidDossier(a) if a else None for a in answers]
@@ -424,6 +425,7 @@ class HarnessResend(unittest.TestCase):
         run.wallets["carol"].hand_over.assert_called_once_with("c", again=True)
         run.wallets["alice"].present_releases.assert_not_called()
         self.assertEqual(run.undelivered, [])
+        self.assertEqual((run.ops["resend-retry-only"], run.ops["resend-settled-contested"]), (1, 0))
 
     def test_then_only_the_earlier_payers_in_its_history_are_asked(self):
         run, ok = self.refused(["contested", None], {"s": True})
@@ -438,6 +440,7 @@ class HarnessResend(unittest.TestCase):
                 run, ok = self.refused(answers, told)
                 self.assertFalse(ok)
                 self.assertEqual([u[2] for u in run.undelivered], ["c"])
+                self.assertEqual(run.ops["resend-retry-only"] + run.ops["resend-settled-contested"], 0)
 
 
 @unittest.skipUnless(rust_available(), "Rust witness binary missing: cargo build --release --locked in rust/")
@@ -647,6 +650,88 @@ class Scenarios(ChaosCase):
                             mallory_targeted=1.0)
         outcomes = [run.op_mallory(random.Random(k)) for k in range(4)]
         self.assertNotIn("sealed-2", outcomes)
+        self.assertEqual(self.check(run), [])
+
+
+class ContestedPayment(ChaosCase):
+    """Issue #85, the payer's side, step by step with real witnesses: alice's swap A is aborted
+    while the one member that bound it is down, her payment B to carol seals, and a rotation hands
+    over A's binding without its release. Payees deep-confirm everything here."""
+
+    def sealed(self) -> tuple:
+        run = self.scenario(kinds="mixed", deep_threshold=1, liveness_bound=4)
+        alice, bob, carol = (run.wallets[n] for n in ("alice", "bob", "carol"))
+        home = alice.home
+        x, y = run._holding_asset(alice), run._holding_asset(bob)
+        header, body, _ = propose_swap(alice, *x.popitem(), bob, next(iter(y)), 5)
+        unlocks = alice.authorise(header, body)
+        s, p = header["inputs"][0][0], alice.dossier.output(body["inputs"][0])
+        lagging = run.c.indices(home)[0]
+        RemoteWitness(run.c.real_url(lagging)).spend({
+            "sigil": s, "header": header, "home": home, "lock": p["lock"], "salt": p["salt"], "unlock": unlocks[s]})
+        run.c.kill(lagging)
+        self.assertEqual(alice.abort(header), [s])
+        refs, outputs = alice.payment_outputs(p["asset"], 5, carol.address())
+        self.assertEqual(alice.holdings[model.parcel_id(refs[0])]["gen"], 1)
+        b = run._transact(alice, refs, outputs, carol)
+        self.assertTrue(run.c.restart(lagging))
+        return run, s, b
+
+    def rotate(self, run, s) -> None:
+        home = run.wallets["alice"].home
+        pick = next(k for k in range(100) if random.Random(k).choice(run.cids) == home)
+        self.assertEqual(run.op_rotate(random.Random(pick)), "ok")
+        self.assertEqual(self.tids(run, s), ["!contested"] * 4)
+
+    def tids(self, run, s) -> list:
+        alice = run.wallets["alice"]
+        return [w.status(s)["tid"] for w in alice.network.witnesses(alice.home)]
+
+    def refused(self, run, payer: str, payee: str, tid: str) -> None:
+        self.assertFalse(run._deliver(run.wallets[payer], run.wallets[payee], tid, [model.ref(tid, 0)]))
+        self.assertEqual([u[2] for u in run.undelivered], [tid])
+
+    def after_the_handover(self) -> tuple:
+        run, s, b = self.sealed()
+        self.rotate(run, s)
+        with patch.object(Wallet, "present_releases", return_value={}):  # handed over before alice knew
+            self.refused(run, "alice", "carol", b)
+        return run, s, b
+
+    def test_a_resend_settles_it(self):
+        run, s, b = self.after_the_handover()
+        run._settle_pledges()
+        self.assertEqual((run.liveness, run.undelivered), ([], []))
+        self.assertEqual(self.tids(run, s), [b] * 4)
+        self.assertEqual({k: n for k, n in run.ops.items() if k.startswith("resend")},
+                         {"resend": 1, "resend-settled-contested": 1})
+        self.assertEqual(self.check(run), [])
+
+    def test_without_the_retained_proofs_it_is_reported(self):
+        """The control: the same schedule with a payer that forgets its proofs, as before #85."""
+        run, s, b = self.after_the_handover()
+        run.wallets["alice"].retained.clear()
+        run._settle_pledges()
+        self.assertEqual([(x["kind"], x["tid"]) for x in run.liveness], [("payment-undelivered", b)])
+        self.assertEqual(self.tids(run, s), ["!contested"] * 4)
+        self.assertEqual(run.ops["resend-settled-contested"] + run.ops["resend-retry-only"], 0)
+        self.assertEqual(self.check(run), [])
+
+    def test_an_earlier_payer_settles_what_its_payee_spent_since(self):
+        """carol took B before the rotation and pays dave after it: only alice can help."""
+        run, s, b = self.sealed()
+        carol, dave = run.wallets["carol"], run.wallets["dave"]
+        self.assertTrue(run._deliver(run.wallets["alice"], carol, b, [model.ref(b, 0)]))
+        self.rotate(run, s)
+        asset = carol.dossier.transitions[b]["body"]["outputs"][0]["asset"]
+        refs, outputs = carol.payment_outputs(asset, 5, dave.address())
+        c = run._transact(carol, refs, outputs, dave)
+        self.refused(run, "carol", "dave", c)
+        run._settle_pledges()
+        self.assertEqual((run.liveness, run.undelivered), ([], []))
+        self.assertEqual(self.tids(run, s), [b] * 4)
+        self.assertEqual({k: n for k, n in run.ops.items() if k.startswith("resend")},
+                         {"resend": 1, "resend-asked-an-earlier-payer": 1, "resend-settled-contested": 1})
         self.assertEqual(self.check(run), [])
 
 

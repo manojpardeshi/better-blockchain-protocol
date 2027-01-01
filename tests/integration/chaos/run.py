@@ -51,7 +51,7 @@ from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIn
 from sigil.swap import _pays, propose_swap
 from sigil.validate import InvalidDossier, TrustPolicy, Verifier
 from sigil.wallet import SealFailed, mirror_acks
-from sigil.witness import Conflict, Rejected
+from sigil.witness import CONTESTED, Conflict, Rejected
 
 from . import invariants
 from .payment_recovery import RecoverySealTrace
@@ -419,11 +419,44 @@ class ChaosRun:
         still refuses it, show its file to whoever paid for (or swapped) a transition in its
         history, since a coin one of them spent may be contested and only its spender holds the
         death proof that settles that (``Wallet.present_releases``, the CLI's ``resend``). Then
-        once more. Settlement only: it uses other wallets than the two named."""
+        once more. Settlement only: it uses other wallets than the two named.
+
+        A resend that succeeds is counted by what it did, as the witnesses show it: settle a
+        contested coin (``resend-settled-contested``), or only try again
+        (``resend-retry-only``), which says that the refusal had another cause."""
         self.ops["resend"] += 1
+        history = payer.dossier.ancestry([tid])
+        stuck = self._contested(payer, history)
+        ok = self._hand_over_again(payer, payee, tid, refs, history)
+        if ok:
+            settled = stuck - self._contested(payer, history) if stuck else set()
+            self.ops["resend-settled-contested" if settled else "resend-retry-only"] += 1
+        return ok
+
+    def _contested(self, asking: Wallet, history) -> set:
+        """Coins spent in ``history`` whose spender kept death proofs of them and which a deep
+        confirmation would refuse as contested: some current member reports the coin contested,
+        and no more than f report it bound to the transition that spent it."""
+        out = set()
+        spent = {s: (g, tid) for tid, tx in history.transitions.items() for s, g in tx["header"]["inputs"]}
+        kept = {s: e["home"] for w in self.wallets.values() for s, e in w.retained.items() if s in spent}
+        for s, home in kept.items():
+            answers = {}
+            for w in asking.network.witnesses(home):
+                try:
+                    st = w.status(s)
+                    answers[w.pk] = (st["gen"], st["tid"])
+                except Rejected:
+                    continue
+            vouch = sum(a == spent[s] for a in answers.values())
+            n = len(asking.network.registry.latest(home)["witnesses"])
+            if vouch <= faults(n) and any(t == CONTESTED for _g, t in answers.values()):
+                out.add(s)
+        return out
+
+    def _hand_over_again(self, payer: Wallet, payee: Wallet, tid: str, refs: list, history) -> bool:
         if self._deliver(payer, payee, tid, refs, again=True):
             return True
-        history = payer.dossier.ancestry([tid])
         spenders = {self.payee_of[t][0] for t in history.transitions if t in self.payee_of}
         spenders |= {n for a, b, *_, t in self.swaps if t in history.transitions for n in (a, b)}
         told = {}
