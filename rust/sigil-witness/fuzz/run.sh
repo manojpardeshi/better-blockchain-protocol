@@ -15,7 +15,7 @@ secs="${1:-60}"
 shift || true
 targets=("$@")
 if [ ${#targets[@]} -eq 0 ]; then
-    targets=(json_roundtrip locks_eval proofs_verify witness_ops witness_http_body server_router store_open bonds_body)
+    targets=(json_roundtrip locks_eval proofs_verify witness_ops witness_http_body server_router store_open bonds_body paging_body)
 fi
 mkdir -p logs
 status=0

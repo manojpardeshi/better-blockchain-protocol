@@ -25,8 +25,8 @@ env:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    # 8 targets x (FUZZ_SECONDS + start-up) plus two instrumented builds (about 5 minutes each
-    # on a cold runner); 8 x 120 s is about 16 minutes of fuzzing.
+    # 9 targets x (FUZZ_SECONDS + start-up) plus two instrumented builds (about 5 minutes each
+    # on a cold runner); 9 x 120 s is about 18 minutes of fuzzing.
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
