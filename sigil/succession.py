@@ -45,7 +45,7 @@ from .store import WitnessStore, charter_entries, restore_charters
 from .witness import (MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_STATUS_AUTHS,
                       MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises, classify_evidence,
                       compact_evidence, covered, handover_size, release_request, seals_binding, reply_auths, vetoed,
-                      with_certificate, FEATURES)
+                      with_certificate, FEATURES, _retired_ok)
 
 # Distinct transitions a member mirrors per (sigil, generation). An honest owner binds
 # one transition per generation, and re-pledges another only after the first expired
@@ -378,8 +378,10 @@ class Standby:
 
     def unheld(self, req: dict) -> dict:
         """Our statement for a release certificate (SPEC §5.8): the authorisation has expired by our clock and
-        our mirror log holds no binding of its transition. See ``Witness.unheld``."""
-        self._active()
+        our mirror log holds no binding of its transition. See ``Witness.unheld``: a fenced member signs it
+        only for a request that says ``retired_ok``, and stores no certificate (``expire``)."""
+        if self.cid is None or not _retired_ok(req):
+            self._active()
         sigil, gen, tid, expires = release_request(req, self.cid, self.version, self.clock)
         if (sigil, gen, tid) in self.mirrored:
             raise Rejected("this member holds the binding")

@@ -45,8 +45,8 @@ use crate::store::{charter_entries, charter_entry, restore_charters, Entry, Load
 use crate::witness::checkpoint_for;
 use crate::witness::{
     authorises, bind_key, certs_of, classify_evidence, compact_evidence, covered, features,
-    release_request, reply_auth, stored_payload, vetoed, with_certificate, Clock, Error,
-    HandoverSize, Outcome, MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_PROOF_BYTES,
+    release_request, reply_auth, retired_ok, stored_payload, vetoed, with_certificate, Clock,
+    Error, HandoverSize, Outcome, MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_PROOF_BYTES,
     MAX_SEAL_BYTES, MAX_STATUS_AUTHS, MAX_STATUS_SCAN,
 };
 
@@ -619,18 +619,25 @@ impl Standby {
     /// ack (they are not needed for safety); they let a successor see that a binding died
     /// instead of finding the record contested. Answers whether the entry was new.
     /// `standby.unheld` (SPEC §5.8): our statement for a release certificate. The authorisation has
-    /// expired by our clock and our mirror log holds no binding of its transition.
+    /// expired by our clock and our mirror log holds no binding of its transition. A fenced member signs
+    /// it only for a request that says `retired_ok`, and stores no certificate (`expire`).
     pub fn unheld(&self, req: &Json) -> Outcome {
         let r = self.unheld_inner(req);
         (r, self.store.last_submitted())
     }
 
     fn unheld_inner(&self, req: &Json) -> Result<Json, Error> {
-        let (cid, version) = Self::active(&self.state.lock().expect("state lock"))?;
+        // A request that says `retired_ok` is answered fenced or not.
+        let ok = retired_ok(req);
+        let serving = |st: &State| match st.member.clone() {
+            Some(m) if ok => Ok(m),
+            _ => Self::active(st),
+        };
+        let (cid, version) = serving(&self.state.lock().expect("state lock"))?;
         let (sigil, gen, tid, expires) =
             release_request(req, &cid, version, &self.clock, self.batch_verify)?;
         let st = self.state.lock().expect("state lock");
-        if Self::active(&st)? != (cid.clone(), version) {
+        if serving(&st)? != (cid.clone(), version) {
             return rejected("not standing by for this constellation version");
         }
         if st.mirrored.contains(&(sigil.clone(), gen, tid.clone())) {
