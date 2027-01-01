@@ -22,7 +22,7 @@ import sqlite3
 import sys
 import textwrap
 
-from sigil import KeyPair, Network, locks, model
+from sigil import KeyPair, Network, locks, model, paging
 from sigil.charter import charter_body, charter_hash
 from sigil.encoding import canonical
 from sigil.stamps import StampMint, blind, unblind
@@ -270,11 +270,29 @@ def _adopt_world(d: str) -> World:
     rival = [w.request(w.header([(ps[i][1], 0)], "c"), ps[i][1], ps[i][0]) for i in range(3)]
     w.durable(new[0], None)  # fresh store, not yet a member
     w.meta.update(cid=X, seed_of=new[0].pk, reqs=reqs, rival=rival, sigils=[p[1] for p in ps])
+    w.snapshots = snaps
     w.ops = [
         ("adopt", lambda w: _answer(lambda: (w.witness.adopt(X, 1, snaps), {"member": [X, 1]})[1])),
         ("rival spend", lambda w: _answer(lambda: w.witness.spend(rival[2]))),
     ]
     w.finish_meta(X)
+    return w
+
+
+def _paged_adopt_world(d: str) -> World:
+    """``_adopt_world``, the hand-over arriving in pages: staged in memory, committed as one ADOPT."""
+    w = _adopt_world(d)
+    X, snaps = w.meta["cid"], w.snapshots
+    merged = paging.Merged()
+    for snap in snaps:
+        merged.add(snap)
+    staged = paging.Pages(merged.pages(500))
+    assert len(staged.data) > 3
+    rival = w.meta["rival"]
+    w.ops = [
+        ("adopt in pages", lambda w: _answer(lambda: (w.witness.adopt(X, 1, staged), {"member": [X, 1]})[1])),
+        ("rival spend", lambda w: _answer(lambda: w.witness.spend(rival[2]))),
+    ]
     return w
 
 
@@ -317,7 +335,8 @@ def _answer(fn):
 
 
 SCENARIOS = {"spend": _spend_world, "release": _release_world, "settle": _settle_world,
-             "freeze": _freeze_world, "adopt": _adopt_world, "stamp": _stamp_world}
+             "freeze": _freeze_world, "adopt": _adopt_world, "paged_adopt": _paged_adopt_world,
+             "stamp": _stamp_world}
 
 
 def seed_key(scenario: str, directory: str) -> KeyPair:
@@ -372,6 +391,10 @@ MUTANTS = {
         "                  *(self._rec(s, r) for s, r in records.items()))",
         'self._persist(("member", "", [cid, version]))\n'
         "    self._persist(*charters, *(self._format_entry() if ck else []), *(self._rec(s, r) for s, r in records.items()))")),
+    # A paged hand-over committed a group of sigils at a time: a crash would leave part of it.
+    "paged_adopt_writes_per_group": ("paged_adopt", lambda: mutate_source(
+        Witness, "adopt", "records[sigil] = record\n",
+        "records[sigil] = record\n                    self._persist(self._rec(sigil, record))\n")),
     # The old order: the stamp's burn written at once, in a transaction of its own, before the vote's.
     "stamp_burn_before_vote": ("stamp", lambda: mutate_source(
         Witness, "spend", 'burn.append(("stamp", req["stamp"]["serial"], True))',

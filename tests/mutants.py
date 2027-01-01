@@ -49,6 +49,11 @@ def _both(*mutations):
     return apply
 
 
+def _admin_without_paging():
+    from sigil import paging, server
+    server.WitnessServer.admin_methods = tuple(m for m in server.ADMIN_METHODS if m not in paging.METHODS)
+
+
 def _m2(cls_path: str, method: str, edits: list):
     """Several replacements in one method (``mutate_source`` re-reads the original file, so they go in one step)."""
     def apply():
@@ -72,6 +77,7 @@ M = "tests.test_stamp_multidesk."
 A = "tests.test_desk_advert."
 RF = "tests.test_desk_refund."
 R = "tests.redteam."
+PAGED = "tests.test_paged_handover."
 CERT = "tests.test_certificate_double_seal.ADeadTransitionIsNeverCertified."
 MUTANTS = {
     # name: (finding, mutation, test that must fail)
@@ -185,6 +191,58 @@ MUTANTS = {
         "sigil.witness.Witness", "receipt",
         'if ever_bound(sigil, self.records[sigil].log, cert["gen"], cert["tid"]):', "if False:"),
         CERT + "test_no_receipt_either_for_statements_an_older_build_signed"),
+    # A hand-over in pages (docs/WIRE.md): staged whole or not at all, bound to one hand-over.
+    "paged_any_page": ("HANDOVER-PAGES", _m("sigil.paging.Staging", "page",
+                                            'if page_digest(data) != held["digests"][index]:', "if False:"),
+                       PAGED + "AllOrNothing.test_a_page_at_another_index_an_altered_page_and_a_truncated_page"),
+    "paged_commits_incomplete": ("HANDOVER-PAGES", _m(
+        "sigil.paging.Staging", "complete", 'if len(held["pages"]) != n:', 'n = len(held["pages"])\n    if False:'),
+        PAGED + "AllOrNothing.test_a_missing_page"),
+    "paged_size_not_checked": ("HANDOVER-PAGES", _m(
+        "sigil.paging.Staging", "complete", 'if held["staged"] != held["bytes"]:', "if False:"),
+        PAGED + "AllOrNothing.test_a_handover_says_its_size_and_is_held_to_it"),
+    "paged_stages_past_its_size": ("HANDOVER-PAGES", _m(
+        "sigil.paging.Staging", "page", 'if held["staged"] + len(data) > held["bytes"]:', "if False:"),
+        PAGED + "AllOrNothing.test_a_handover_says_its_size_and_is_held_to_it"),
+    "paged_page_of_any_size": ("HANDOVER-PAGES", _m(
+        "sigil.paging.Staging", "page", "if len(data) > MAX_PAGE_BYTES:", "if False:"),
+        PAGED + "AllOrNothing.test_the_limits"),
+    "paged_total_unbounded": ("HANDOVER-PAGES", _m(
+        "sigil.paging.Staging", "begin", "0 < size <= MAX_HANDOVER_BYTES", "0 < size"),
+        PAGED + "AllOrNothing.test_the_limits"),
+    "paged_keeps_the_first_handover": ("HANDOVER-PAGES", _m(
+        "sigil.paging.Staging", "begin", 'if held is None or held["id"] != name:', "if held is None:"),
+        PAGED + "AllOrNothing.test_pages_of_two_handovers_do_not_mix"),
+    "paged_any_handover_name": ("HANDOVER-PAGES", _m(
+        "sigil.paging.Staging", "_held", 'if held is None or held["id"] != name:', "if held is None:"),
+        PAGED + "AllOrNothing.test_pages_of_two_handovers_do_not_mix"),
+    "paged_staging_never_expires": ("HANDOVER-PAGES", _m(
+        "sigil.paging.Slot", "_expire", "self.value is not None and (", "False and ("),
+        PAGED + "AllOrNothing.test_an_abandoned_handover_is_dropped"),
+    "paged_any_order": ("HANDOVER-PAGES", _m(
+        "sigil.paging.Pages", "groups", "if top is not None and low < top:", "if False:"),
+        PAGED + "SameState.test_pages_out_of_sigil_order_are_not_committed"),
+    "paged_splits_a_sigil": ("HANDOVER-PAGES", _m(
+        "sigil.paging.Pages", "groups", "if s < high)", "if s <= high)"),
+        PAGED + "SameState.test_adopt_in_pages_stores_the_same_bytes_as_one_request"),
+    "paged_charter_not_checked": ("HANDOVER-PAGES", _m(
+        "sigil.server.WitnessServer", "_check_named", "if charter_hash(body) != charter:", "if False:"),
+        PAGED + "AllOrNothing.test_the_charter_and_the_membership_are_checked_before_anything_is_staged"),
+    "paged_without_the_token": ("HANDOVER-PAGES", _admin_without_paging,
+                                PAGED + "AllOrNothing.test_the_operator_token_is_needed"),
+    "paged_serves_a_stale_snapshot": ("HANDOVER-PAGES", _m(
+        "sigil.server.WitnessServer", "_paged", 'if held is not None and held["rev"] != member.rev:', "if False:"),
+        PAGED + "SnapshotPages.test_nothing_is_served_from_before_a_change"),
+    "paged_to_a_member_that_cannot": ("HANDOVER-PAGES", _m(
+        "sigil.server.RemoteNetwork", "_install",
+        'and all(paging.FEATURE in getattr(m, "features", []) for m, _ in joiners))', ")"),
+        PAGED + "Driver.test_in_one_request_if_any_new_member_does_not"),
+    "paged_limit_for_any_adopter": ("HANDOVER-PAGES", _module_function(
+        "sigil.handover", "preflight", "adopters and paged(adopters):", "adopters:"),
+        PAGED + "OldBuilds.test_the_limit_is_the_pages_only_if_every_adopter_takes_them"),
+    "cited_chains_not_given": ("CITED-CHAINS", _m(
+        "sigil.server.RemoteNetwork", "_charters_first", "self._give_chains(", "(lambda *a: None)("),
+        PAGED + "Driver.test_nothing_is_frozen_if_a_new_member_cannot_be_given_a_cited_chain"),
 }
 
 

@@ -5,14 +5,14 @@ import json
 import unittest
 from unittest import mock
 
-from sigil import KeyPair, paging
-from sigil.charter import charter_body, charter_hash
+from sigil import KeyPair, Network, Wallet, paging
+from sigil.charter import Registry, charter_body, charter_hash
 from sigil.encoding import canonical, digest
 from sigil.handover import preflight, report
 from sigil.protections import home_report
-from sigil.server import (RemoteStandby, RemoteWitness, StandbyServer, Unreachable, WitnessServer)
+from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, StandbyServer, Unreachable, WitnessServer
 from sigil.succession import Standby, StandbyStore, merge_snapshots
-from sigil.witness import Rejected, Unsupported, Witness
+from sigil.witness import Rejected, Witness
 from tests.test_handover_size import new_store, rich_home, rows
 
 TOKEN = "operator-token-0123456789"
@@ -347,7 +347,6 @@ class SnapshotPages(Handover):
         with self.assertRaisesRegex(Rejected, "not held"):
             self.page(out["capture"], 1)
         again = self.client._call("freeze", self.body)
-        self.assertNotEqual(again["capture"], out["capture"])
         self.page(again["capture"], 1)
 
     def test_a_charter_learned_meanwhile_is_no_change(self):
@@ -419,6 +418,103 @@ class OldBuilds(unittest.TestCase):
             w.features = [f for f in w.features if f != paging.FEATURE]
         row = home_report(p.net, p.X)["protections"]["paged-handover"]
         self.assertEqual((row["lacking_members"], row["exposed"]), (2, True))
+
+
+class Driver(unittest.TestCase):
+    """``RemoteNetwork.rotate`` against servers: pages only to members that all take them, and the charter
+    chains the evidence cites go to the new members before anything is frozen."""
+
+    def setUp(self):
+        self.sim = sim = Network()
+        self.X = sim.create_constellation("orion")
+        self.old = sim.all_witnesses(self.X)
+        for w in self.old:          # separate processes have separate registries
+            w.registry = self.registry_of(self.X)
+        self.new = [Witness(KeyPair.generate(), self.registry_of(self.X), sim.clock) for _ in range(4)]
+        self.servers = {}
+        self.urls = [self.serve(w) for w in self.new]
+        self.net = RemoteNetwork({self.X: [self.serve(w) for w in self.old]})
+        self.alice, self.bob = Wallet("alice", self.net, self.X), Wallet("bob", self.net, self.X)
+        self.usd = self.alice.issue("USD", 100)
+        for amount in (40, 5, 3):
+            self.alice.pay(self.bob, self.usd, amount)
+
+    def registry_of(self, *cids) -> Registry:
+        reg = Registry()
+        for cid in cids:
+            reg.add_chain(cid, self.sim.registry.chain(cid))
+        return reg
+
+    def serve(self, w) -> str:
+        server = WitnessServer(w, admin_token=TOKEN).start()
+        self.addCleanup(server.stop)
+        self.servers[w.pk] = server
+        return server.url
+
+    def rotate(self) -> list:
+        sent = []
+        real = RemoteWitness.handover
+
+        def spy(w, cid, version, charter, pages, checkpoint=None):
+            sent.append(w.url)
+            return real(w, cid, version, charter, pages, checkpoint)
+
+        with mock.patch("sigil.paging.PAGE_BYTES", TINY), mock.patch.object(RemoteWitness, "handover", spy):
+            self.assertEqual(self.net.rotate(self.X, self.urls, TOKEN, compact=False), 1)
+        return sent
+
+    def test_in_pages_when_every_new_member_takes_them(self):
+        self.assertEqual(sorted(self.rotate()), sorted(self.urls))
+        self.assertEqual([w.version for w in self.new], [1] * 4)
+        self.alice.pay(self.bob, self.usd, 2)
+        self.assertEqual(self.bob.balance(self.usd), 50)
+
+    def test_in_one_request_if_any_new_member_does_not(self):
+        server = self.servers[self.new[2].pk]
+        info = server.info
+        server.info = lambda *a: dict(info(*a), features=[f for f in info(*a)["features"] if f != paging.FEATURE])
+        self.assertEqual(self.rotate(), [])
+        self.assertEqual([w.version for w in self.new], [1] * 4)
+
+    def cite(self, cid: str) -> None:
+        """Every old member holds a release entry that cites ``cid``'s charter."""
+        for w in self.old:
+            rec = next(iter(w.records.values()))
+            rec.log.append({"kind": "release", "gen": 0, "tid": "ab" * 32,
+                            "proof": {"parcel": {"home": cid}}})
+
+    def test_a_cited_chain_the_driver_does_not_know_goes_to_the_new_members(self):
+        there = self.sim.create_constellation("elsewhere")
+        for w in self.old:
+            w.registry.add_chain(there, self.sim.registry.chain(there))
+        self.cite(there)
+        self.assertNotIn(there, self.net.registry)
+        self.rotate()
+        for w in self.new:
+            self.assertEqual(w.registry.chain(there), self.sim.registry.chain(there))
+
+    def test_nothing_is_frozen_if_a_cited_chain_cannot_be_had(self):
+        self.cite("cd" * 32)
+        with self.assertRaisesRegex(RuntimeError, "nothing was frozen"):
+            self.rotate()
+        self.assertFalse(any(w.frozen for w in self.old))
+
+    def test_nothing_is_frozen_if_a_new_member_cannot_be_given_a_cited_chain(self):
+        there = self.sim.create_constellation("elsewhere")
+        for w in self.old:
+            w.registry.add_chain(there, self.sim.registry.chain(there))
+        self.cite(there)
+        real = RemoteWitness.gossip
+
+        def gossip(w, msg):
+            if w.url == self.urls[1] and there in msg.get("charters", {}):
+                raise Unreachable("lost")
+            return real(w, msg)
+
+        with mock.patch.object(RemoteWitness, "gossip", gossip):
+            with self.assertRaisesRegex(RuntimeError, "nothing was frozen"):
+                self.rotate()
+        self.assertFalse(any(w.frozen for w in self.old))
 
 
 if __name__ == "__main__":

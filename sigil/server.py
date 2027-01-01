@@ -41,7 +41,7 @@ from . import configfiles, paging
 from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quorum, serves_evidence,
                       successor_clause)
 from .crypto import verify
-from .encoding import ADMIN_DEPTH, MAX_DEPTH, canonical, digest, is_hash, load_wire_json, portable
+from .encoding import ADMIN_DEPTH, MAX_DEPTH, is_hash, load_wire_json, portable
 from .gossip import GossipStore
 from .charter import faults
 from .handover import preflight, report
