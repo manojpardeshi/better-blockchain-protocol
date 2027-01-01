@@ -87,6 +87,10 @@ was split out of `formal` earlier and needs the same if the branch protection ru
 **Release certificates** (SPEC §5.8): the double spend through a certificate of a dead payment is fixed by the history
 rule. Before any network with value runs a release, upgrade at least *f*+1 members of every home (all, promptly):
 `cli check-home` lists members without `certificate-history`.
+A third defect in the same rule (a certificate of a later version let a late adopter of a superseded one vote a dead
+payment) is fixed by the version condition: upgrade so that at most *f* members and *f*ₖ standby members of any home
+lack `certificate-versions`. Three defects in one rule are a reason to have it reviewed by someone outside the project
+before any network with value relies on it.
 
 Scheduled or started by hand only, so **do not require them** (a pull request would wait for them for ever):
 `chaos` (`chaos.yml`), and `fuzz`, `bfs`, `kani` (`nightly-verify.yml`).

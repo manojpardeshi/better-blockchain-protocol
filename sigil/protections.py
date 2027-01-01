@@ -22,6 +22,8 @@ PROTECTIONS = {
                                  "reported as failed (SPEC §5.5)"),
     "certificate-history": ("member", "a release certificate of a dead payment can let another of its inputs be "
                                       "spent twice (SPEC §5.8)"),
+    "certificate-versions": ("all", "a member adopting a version already succeeded drops what a later version "
+                                    "certified, and can seal a payment that has a death proof (SPEC §5.8)"),
     "bounded-evidence": ("all", "a padded handover makes STATUS too large to read, and the member counts as "
                                 "silent (SPEC §5.3)"),
     "canonical-forms": ("all", "spellings that other members refuse are accepted, so one request can split "

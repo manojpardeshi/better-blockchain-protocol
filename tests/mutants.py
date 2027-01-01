@@ -73,6 +73,7 @@ A = "tests.test_desk_advert."
 RF = "tests.test_desk_refund."
 R = "tests.redteam."
 CERT = "tests.test_certificate_double_seal.ADeadTransitionIsNeverCertified."
+LATER = "tests.test_certificate_double_seal.ACertificateOfALaterVersion."
 INC = "tests.test_incomplete_rotation_release."
 MUTANTS = {
     # name: (finding, mutation, test that must fail)
@@ -170,6 +171,28 @@ MUTANTS = {
                                        R + "test_bonds_redteam.Bond4WithheldClaim"),
     # Release certificates of a dead transition (SPEC §5.8, formal/MC_lrotm_anyhistory*_mutant.cfg): the rule
     # before, under which a member signed once it held nothing.
+    # A later version's certificate read by an earlier one (SPEC §5.8, formal/MC_lroth_anyversion_mutant.cfg).
+    "certver_any_version_drops": ("CERT-2", _module_function(
+        "sigil.witness", "classify_evidence",
+        'elif below is None or e["version"] < below:', "elif True:"),
+        LATER + "test_through_a_succession"),
+    "certver_own_version_drops": ("CERT-2", _module_function(
+        "sigil.witness", "classify_evidence",
+        'e["version"] < below:', 'e["version"] <= below:'),
+        LATER + "test_versions_lower_equal_and_higher"),
+    "certver_adopt_ignores_version": ("CERT-2", _m("sigil.witness.Witness", "adopt",
+        "voter=self.pk, below=version)", "voter=self.pk)"), LATER + "test_through_a_succession"),
+    "certver_standby_ignores_version": ("CERT-2", _m("sigil.succession.Standby", "enter",
+        "members=members, below=version)", "members=members)"), LATER + "test_through_a_succession"),
+    "certver_contested_ignores_version": ("CERT-2", _m("sigil.witness.Witness", "_lone_survivor",
+        "self.registry, below=self.version)", "self.registry)"),
+        LATER + "test_a_contested_record_is_read_at_its_own_version"),
+    "certver_later_certificate_covers": ("CERT-2", _module_function(
+        "sigil.witness", "covered", 'e.get("version", version + 1) <= version', "True"),
+        LATER + "test_versions_lower_equal_and_higher"),
+    "certver_one_later_final_stands_for_all": ("CERT-2", _module_function(
+        "sigil.witness", "classify_evidence", '(*k[:2], e["version"])', "(*k[:2], 0)"),
+        LATER + "test_a_later_final_one_is_not_lost_behind_an_earlier_ones_expiry"),
     "cert1_unheld_ignores_history": ("CERT-1", _m("sigil.witness.Witness", "unheld",
                                                   "or ever_bound(sigil, rec.log, gen, tid)", "or False"),
                                      CERT + "test_by_rotation_to_members_that_cannot_verify_its_death"),

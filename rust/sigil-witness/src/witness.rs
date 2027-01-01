@@ -47,7 +47,7 @@ pub(crate) fn retired_ok(req: &Json) -> bool {
 }
 
 /// What a member announces in `/v0/info` (`witness.FEATURES`, WIRE.md "Features").
-pub const FEATURES: [&str; 10] = [
+pub const FEATURES: [&str; 11] = [
     "checkpoint",
     "evidence",
     "release-certificates",
@@ -57,6 +57,7 @@ pub const FEATURES: [&str; 10] = [
     "bounded-evidence",
     "canonical-forms",
     "certificate-history",
+    "certificate-versions",
     "frozen-statements",
 ];
 
@@ -357,13 +358,24 @@ pub(crate) fn stored_payload(cid: &str, sigil: &Json, cert: &Json) -> Json {
 }
 
 /// Does `log` already hold a release certificate of `(gen, tid)` reaching `expires`? A final one is only
-/// covered by a final one.
-pub(crate) fn covered(log: &[Json], gen: i128, tid: &str, expires: i128, final_: bool) -> bool {
+/// covered by a final one, and none by one of a version later than `version` (the new certificate's):
+/// that one drops at fewer adopters.
+pub(crate) fn covered(
+    log: &[Json],
+    gen: i128,
+    tid: &str,
+    expires: i128,
+    final_: bool,
+    version: i128,
+) -> bool {
     log.iter().any(|e| {
         cert_of(e, gen, tid)
             && e.get("expires")
                 .and_then(Json::as_int)
                 .is_some_and(|x| x >= expires)
+            && e.get("version")
+                .and_then(Json::as_int)
+                .is_some_and(|v| v <= version)
             && (!final_ || is_final(e))
     })
 }
@@ -1817,7 +1829,7 @@ impl Witness {
             return rejected("witness not active");
         }
         let mut rec = st.records.get(sigil).cloned().unwrap_or_default();
-        if covered(&rec.log, gen, &tid, expires, is_final(cert)) {
+        if covered(&rec.log, gen, &tid, expires, is_final(cert), version) {
             return Ok(Json::Bool(true));
         }
         with_certificate(&mut rec.log, cert, gen, &tid, expires)?;
@@ -1892,12 +1904,9 @@ impl Witness {
         }
         let sigil = sigil.as_str().expect("checked");
         let registry = self.registry();
-        let home = self
-            .state
-            .lock()
-            .expect("state lock")
-            .active()
-            .map(|(c, _)| c);
+        let member = self.state.lock().expect("state lock").active();
+        let version = member.as_ref().map_or(0, |(_, v)| *v); // 0: no certificate drops
+        let home = member.map(|(c, _)| c);
         // Verify against the snapshot, outside the lock, then re-check the record is unchanged.
         let contested = snapshot.tid.as_deref() == Some(CONTESTED);
         let killed: Vec<Candidate> = if contested {
@@ -1970,6 +1979,7 @@ impl Witness {
                         self.batch_verify,
                         &self.pk,
                         sigil,
+                        version,
                     )
                 },
                 rec.candidates.is_empty(),
@@ -2590,6 +2600,7 @@ impl Witness {
                 batch,
                 Some(&self.pk),
                 &HashSet::new(),
+                version,
             );
             let prior = st.records.get(&sigil);
             let mut own: OrderedMap<(i128, String), Json> = OrderedMap::new(); // votes our key cast
@@ -2984,6 +2995,7 @@ fn lone_survivor(
     batch: bool,
     pk: &str,
     sigil: &str,
+    version: i128,
 ) -> Option<Candidate> {
     let home = home?;
     if rec.candidates.len() != 1 {
@@ -2997,6 +3009,7 @@ fn lone_survivor(
         batch,
         Some(pk),
         &HashSet::new(),
+        version,
     );
     let i = lone_choice(
         ev.binds.items.iter().map(|((g, t), _)| (*g, t.as_str())),
@@ -3050,6 +3063,10 @@ pub(crate) struct Evidence {
 /// names a charter version this member does not know ([`unverifiable_death`]), within
 /// `MAX_PROOF_BYTES`; and a vote only if its sigil has a kept binding or
 /// its signer is in `members` (the version handed over: a re-used key's own votes travel).
+/// `below` is the charter version the log is read for (ADOPT, STANDBY, a contested record): a
+/// final release certificate drops bindings only there if its own version is lower (SPEC §5.8).
+/// One of that version or a later one is still carried, and its holders veto.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn classify_evidence(
     sigil: &str,
     log: Vec<Json>,
@@ -3058,6 +3075,7 @@ pub(crate) fn classify_evidence(
     batch: bool,
     voter: Option<&str>,
     members: &HashSet<String>,
+    below: i128,
 ) -> Evidence {
     let sigil_j = Json::str(sigil);
     let mut index = Index::default();
@@ -3087,6 +3105,9 @@ pub(crate) fn classify_evidence(
     // first of equals).
     let mut released: HashMap<(i128, String), (i128, usize)> = HashMap::new();
     let mut bare: HashMap<(i128, String), (i128, usize)> = HashMap::new();
+    // Final ones too new to drop here, one per certificate version: one of them must not stand for another
+    // that a later reader applies first.
+    let mut later: HashMap<(i128, String, i128), (i128, usize)> = HashMap::new();
     for (i, e) in log.iter().enumerate() {
         if e.get("kind").and_then(Json::as_str) != Some("expired")
             || e.canonical().len() > MAX_CERT_BYTES
@@ -3094,12 +3115,14 @@ pub(crate) fn classify_evidence(
             continue;
         }
         if let Some((g, t, x)) = release_cert_key(sigil, e, cid, registry) {
-            let map = if is_final(e) {
-                &mut released
+            let of = e.get("version").and_then(Json::as_int).expect("verified");
+            let best = if !is_final(e) {
+                bare.entry((g, t)).or_insert((x, i))
+            } else if of < below {
+                released.entry((g, t)).or_insert((x, i))
             } else {
-                &mut bare
+                later.entry((g, t, of)).or_insert((x, i))
             };
-            let best = map.entry((g, t)).or_insert((x, i));
             if x > best.0 {
                 *best = (x, i);
             }
@@ -3152,7 +3175,14 @@ pub(crate) fn classify_evidence(
     let further = bare
         .iter()
         .filter(|(key, (x, _))| released.get(*key).is_none_or(|(y, _)| x > y));
-    for (_, i) in released.values().chain(further.map(|(_, v)| v)) {
+    let newer = later
+        .iter()
+        .filter(|((g, t, _), (x, _))| released.get(&(*g, t.clone())).is_none_or(|(y, _)| x > y));
+    for (_, i) in released
+        .values()
+        .chain(further.map(|(_, v)| v))
+        .chain(newer.map(|(_, v)| v))
+    {
         selected[*i] = Selected {
             log: true,
             kept: true,
@@ -3592,5 +3622,25 @@ mod vote_meaning_tests {
         let entries = vec![vote("a", 0), vote("b", 0), vote("a", 2), vote("a", 1)];
         let kept = compact_evidence("s", entries, &HashSet::new(), false);
         assert_eq!(kept, vec![vote("a", 2), vote("b", 0)]);
+    }
+}
+
+#[cfg(test)]
+mod certificate_version_tests {
+    use super::*;
+
+    #[test]
+    fn a_later_versions_certificate_does_not_cover_an_earlier_one() {
+        let log = [obj([
+            ("kind", "expired".into()),
+            ("version", Json::Int(2)),
+            ("gen", Json::Int(0)),
+            ("tid", Json::str("t")),
+            ("expires", Json::Int(10)),
+            ("stored", Json::Bool(true)),
+        ])];
+        assert!(!covered(&log, 0, "t", 10, true, 1));
+        assert!(covered(&log, 0, "t", 10, true, 2));
+        assert!(covered(&log, 0, "t", 10, false, 3));
     }
 }

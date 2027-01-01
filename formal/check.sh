@@ -50,6 +50,8 @@
 #   MC_lrote*  -> MC_lrote.tla   MC_lrotf* -> MC_lrotf.tla (old daemons)   MC_lrotg* -> MC_lrotg.tla (stuck coin)
 #   MC_lrotm*  -> MC_lrotm.tla (a dead two-input transition)   MC_lrote_big.cfg is opt-in (SIGIL_TLC_EXTRA)
 #   MC_certh*  -> MC_certh.tla (SigilCertHistory: the signers' history rule)
+#   MC_lroth*  -> MC_lroth.tla (a certificate of a later version than an adopter's; SigilCertBlock.tla)
+#   MC_certh_block* -> MC_certh_block.tla (SigilCertBlock on two ids)
 #   MC_lrot*   -> SigilLateRot.tla (the late bind with rotation and succession)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
@@ -192,6 +194,7 @@ if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
             prove SigilLateRotAll.tla
             prove SigilCertVeto.tla
             prove SigilCertHistory.tla
+            prove SigilCertBlock.tla
         fi
         if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
             prove SigilRotProofs.tla
@@ -291,6 +294,12 @@ elif [[ $opt_in == 1 ]]; then
                   MC_lrotm_blind.cfg MC_lrotm_blind_standby.cfg MC_lrotm_old.cfg
                   MC_lrotm_anyhistory_mutant.cfg MC_lrotm_anyhistory_standby_mutant.cfg
                   MC_certh.cfg MC_certh_nohistory_mutant.cfg MC_certh_witness.cfg MC_certh_witness_sealed.cfg)
+        # An adopter of a superseded version and a certificate of a later one (MC_lroth.tla, SigilCertBlock.tla):
+        # only earlier versions' certificates drop; the mutants drop on any and seal a transition that has a death proof.
+        CONFIGS+=(MC_lroth.cfg MC_lroth_atmost.cfg MC_lroth_reuse.cfg MC_lroth_deeper.cfg MC_lroth_old1.cfg
+                  MC_lroth_anyversion_mutant.cfg MC_lroth_guided_mutant.cfg MC_lroth_old2_mutant.cfg
+                  MC_lroth_witness_kept.cfg MC_lroth_witness_drop.cfg
+                  MC_certh_block.cfg MC_certh_block_anyversion_mutant.cfg MC_certh_block_witness.cfg)
         #   MC_lrotz  a release while a rotation or succession is incomplete (frozen and fenced members)
         CONFIGS+=(MC_lrotz.cfg MC_lrotz_rival.cfg MC_lrotz_three.cfg MC_lrotz_succ.cfg MC_lrotz_succ_rival.cfg
                   MC_lrotz_anyfrozen_mutant.cfg MC_lrotz_onemore_mutant.cfg MC_lrotz_blindfrozen_mutant.cfg
@@ -341,6 +350,7 @@ module_for() {   # map a config name to its TLA module
         MC_late*)   echo MC_late.tla ;;
         MC_lrotp_witness*) echo MC_lrotpw.tla ;;
         MC_lrotp*)  echo MC_lrotp.tla ;;
+        MC_certh_block*) echo MC_certh_block.tla ;;
         MC_certh*)  echo MC_certh.tla ;;
         MC_lrotm*)  echo MC_lrotm.tla ;;
         MC_lrotg*)  echo MC_lrotg.tla ;;
@@ -348,6 +358,7 @@ module_for() {   # map a config name to its TLA module
         MC_lrote*)  echo MC_lrote.tla ;;
         MC_lrotd*)  echo MC_lrotd.tla ;;
         MC_lrotc*)  echo MC_lrotc.tla ;;
+        MC_lroth*)  echo MC_lroth.tla ;;
         MC_lrotz*)  echo MC_lrotz.tla ;;
         MC_lrot*)   echo SigilLateRot.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;
