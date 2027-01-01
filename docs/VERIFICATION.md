@@ -487,6 +487,31 @@ whole drop rule (argued, SPEC §5.8). Checked by TLC on small instances:
   (`MC_lrotc_forged` holds `VoidedNeverWithSeal`; `_noseal_mutant`, `_forged_mutant` are refuted). Partial or forged
   certificates and receipts are rejected by `release_cert_key` in the code; the models take that as given.
 
+**A release while a rotation is incomplete** (SPEC §5.8). `MC_lrotz.tla` is `MC_lrotc`'s machine with a holder: a
+frozen member and a fenced standby member may sign UNHELD, they store nothing, and the holder releases only when every
+honest participant without the certificate is frozen or fenced and there are at most *f* (*f*ₖ) of them. The hand-over
+then completes at any later time, with any quorum, or never. No release is ever sealed and no honest key ever votes it
+(`FrzReleasedNeverSealed`, `FrzReleasedNoHonestVote`), with all of `MC_lrotc`'s invariants. Model-checked only
+(instances below, f = f_k = 1); the TLAPS theorems assume every honest participant stored the certificate and do not
+cover it. The argument for every size is counting: a freezing quorum of *n* − *f* keys has more than *f* members that
+were not frozen at the release, so one honest one of them stored the certificate before it froze.
+
+| config | instance | expected | distinct states |
+|---|---|---|---|
+| `MC_lrotz`, `_rival` | rotation, v0 n=4 (one faulty) to v1 n=1; one or two transitions of the coin | hold | 401; 27,515 |
+| `MC_lrotz_three` | the same with a further hand-over to v2 | hold | 1,479 |
+| `MC_lrotz_succ`, `_succ_rival` | committee of four (one faulty), rotation or takeover | hold | 2,142; 205,514 |
+| `_anyfrozen_mutant`, `_onemore_mutant` | any number, or f + 1, members without the certificate | **violated** | — |
+| `_anyfenced_mutant`, `_onemorefenced_mutant` | the same for standby members | **violated** | — |
+| `_blindfrozen_mutant`, `_blindfenced_mutant` | signing without the history rule or the mirror check | **violated** | — |
+| `_witness_frozen`, `_witness_fenced`, `_witness_rival`, `_witness_succ_rival` | probes: released with a frozen (fenced) member and v1 runs; the rival is sealed afterwards | reached | — |
+
+The code: `tests/test_incomplete_rotation_release.py` and `tests/integration/test_incomplete_rotation_daemons.py`
+(Rust, Python, mixed homes; a member frozen or fenced, the release, the same hand-over completed with that member
+lying; a daemon from before, commit 5972adc, keeps the pledge). What it costs: nothing of such a release is final, so a
+faulty member that replays it into the next version leaves the coin bound to it until the owner signs it again
+(`cli complete-released`), SPEC §5.8 limitation 3.
+
 Further instances (`SIGIL_CERT_CHECK=1 formal/check.sh`, CI job `certificate-check`, TLC only):
 
 * `MC_lrote`: `MC_lrotd`'s members with a successor committee at version 1 (one honest standby member and z): late
@@ -1037,13 +1062,14 @@ liars, which could stall a release anyway by not answering.
 
 *How this composes with the other rule-3 checks.* The same release is also
 guarded by a `/v0/info` question to every member (`frozen`, `fenced`) and by
-release certificates (SPEC §4 rule 3, §5.8; S6 below), and these are stricter
-than the count above: one member that says it is retired keeps the pledge, and
-a frozen or fenced member signs no certificate. So in the code a rotation that
-froze at most *f* members and never completed does hold releases until it is
-completed; the count is a second, weaker bar that ties what each STATUS reply
-says to the release. `MC_walletrot` models the count alone, so the code's
-releases are a subset of the model's.
+release certificates (SPEC §4 rule 3, §5.8; S6 below). For a while these were
+stricter than the count: one member that said it was retired kept the pledge,
+and a frozen or fenced member signed no certificate, so a rotation that froze at
+most *f* members and never completed held releases until somebody completed it.
+Now a member that says it is retired blocks only if its STATUS reply had not
+said so (a rotation that moved on during the sweep, or an older daemon), and the
+counted ones sign their statements without storing the certificate ("A release
+while a rotation is incomplete", §1e).
 
 *A late MIRROR (review finding 1; older than #81).* The fix above still
 assumed that nothing can be inherited after a clean sweep. That was false for

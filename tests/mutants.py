@@ -73,6 +73,7 @@ A = "tests.test_desk_advert."
 RF = "tests.test_desk_refund."
 R = "tests.redteam."
 CERT = "tests.test_certificate_double_seal.ADeadTransitionIsNeverCertified."
+INC = "tests.test_incomplete_rotation_release."
 MUTANTS = {
     # name: (finding, mutation, test that must fail)
     "desk1_no_quote_lock": ("DESK-1", _m("sigil.desk.Desk", "quote", "with self._quote_lock:", "if True:"),
@@ -185,6 +186,33 @@ MUTANTS = {
         "sigil.witness.Witness", "receipt",
         'if ever_bound(sigil, self.records[sigil].log, cert["gen"], cert["tid"]):', "if False:"),
         CERT + "test_no_receipt_either_for_statements_an_older_build_signed"),
+    # A release while a rotation or takeover is incomplete (SPEC §5.8, formal/MC_lrotz*.cfg).
+    "frz1_any_number_frozen": ("FRZ-1", _m("sigil.wallet.Wallet", "unpledge_if_unbound",
+                                           "if len(frozen) > faults(len(keys)):", "if False:"),
+                               INC + "AFrozenMember.test_two_frozen_members_keep_the_pledge"),
+    "frz1_any_number_fenced": ("FRZ-1", _m("sigil.wallet.Wallet", "unpledge_if_unbound",
+                                           'if len(fenced) > faults(len(committee["committee"])):', "if False:"),
+                               INC + "AFencedStandbyMember.test_two_fenced_keep_the_pledge"),
+    "frz1_anyone_excused_from_storing": ("FRZ-1", _m("sigil.wallet.Wallet", "_certify",
+                                                     "for pk in failed if pk in retired}", "for pk in failed}"),
+                                         INC + "AFrozenMember.test_a_silent_member_beside_a_frozen_one_keeps_the_pledge"),
+    "frz1_frozen_not_excused": ("FRZ-1", _m("sigil.wallet.Wallet", "_certify",
+                                            "for pk in failed if pk in retired}", "for pk in ()}"),
+                                INC + "AFrozenMember.test_the_rotation_completes_after_the_release_and_the_coin_moves"),
+    "frz1_retired_since_status_ignored": ("FRZ-1", _m(
+        "sigil.wallet.Wallet", "unpledge_if_unbound",
+        "if said is None or (said and w.pk not in counted):", "if said is None:"),
+        "tests.test_pledge_release_currency.InconsistentAnswers.test_a_member_that_says_it_is_retired_stops_the_release"),
+    "frz1_frozen_signs_unasked": ("FRZ-1", _m("sigil.witness.Witness", "unheld",
+                                              "(self.frozen and not _retired_ok(req))", "False"),
+                                  INC + "AFrozenMember.test_statements_are_signed_only_when_asked_for"),
+    "frz1_fenced_signs_unasked": ("FRZ-1", _m("sigil.succession.Standby", "unheld",
+                                              "if self.cid is None or not _retired_ok(req):",
+                                              "if self.cid is None:"),
+                                  INC + "AFencedStandbyMember.test_release_then_the_succession_completes"),
+    "frz2_lost_pledge_never_aborted": ("FRZ-2", _m("sigil.wallet.Wallet", "_release_expired_pledges",
+                                                   "elif self._abort_unrecorded(s):", "elif False:"),
+                                       INC + "ADeadPledgeWithNoPendingEntry.test_it_is_aborted_by_the_death_proof"),
 }
 
 

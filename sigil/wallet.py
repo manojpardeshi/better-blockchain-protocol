@@ -175,6 +175,7 @@ def request_seal(network: Network, req: dict, stamp_for=None, convicted=frozense
 
 UNCERTIFIED = "uncertified"   # ``Wallet._certify``: release the pledge without a release certificate
 BARE = "bare"                 # ``Wallet._certify``: release it on a bare certificate, which never becomes final
+PARTIAL = "partial"           # ``Wallet._certify``: as BARE, because at most f members froze (f_k fenced)
 RETRY_BASE = 5         # seconds before a release that only silent members held up is tried again (doubles)
 STAMP_LOW = 3          # a pool this small (or smaller) after a spend is reported as low
 BACKOFF_MAX = 8        # requests skipped at most, per member, after repeated failures in one recovery pass
@@ -653,17 +654,24 @@ class Wallet:
             f"tolerates run a build without them, so {risk}. Upgrade them (cli check-home lists which)")
         log.warning("%s", msg)
 
-    def _certify(self, h: dict, sigil: str, pledge: tuple, charter: dict, members: dict, standby: dict):
+    def _certify(self, h: dict, sigil: str, pledge: tuple, charter: dict, members: dict, standby: dict,
+                 frozen: set, fenced: set):
         """Leave a release certificate with the home before forgetting a pledge (SPEC §4 rule 3, §5.8), so that
         nobody can bring the transition back into a later version by handing its authorisation over.
 
         Needs a statement from every member of the home and of its successor committee, then every one of them to
         store the certificate and sign that it did, then every one of them to store the **final** certificate made
         of those receipts (the one that lets later versions drop a replayed binding). Returns False to keep the
-        pledge, True once the final certificate is stored everywhere, and ``UNCERTIFIED`` or ``BARE`` to release
-        with less. A home of older daemons (at least f + 1 of the members, or of the committee, do not know the
+        pledge, True once the final certificate is stored everywhere (a frozen or fenced minority aside), and
+        ``UNCERTIFIED``, ``BARE`` or ``PARTIAL`` to release with less. A home of older daemons (at least f + 1 of the members, or of the committee, do not know the
         call, which f faulty ones cannot fake) keeps no certificate (``UNCERTIFIED``) or only a bare one
         (``BARE``): the release goes through with the exposure that leaves (docs/VERIFICATION.md §1e).
+
+        ``frozen`` and ``fenced`` are the keys that reported it in the sweep, at most f and f_k of them
+        (the caller checked). They sign their statement but store nothing any more (their snapshot may
+        be in a driver's hands), so no final certificate can be had: ``PARTIAL`` once everyone else
+        has stored the bare one. Any n - f members that freeze later include an honest one that stored
+        it before, whose snapshot carries the veto (``formal/MC_lrotz.tla``).
         """
         gen, tid, expires = pledge
         home, version = h["parcel"]["home"], charter["version"]
@@ -691,11 +699,11 @@ class Wallet:
 
         body = None if req is None else model.release_payload(home, version, sigil, gen, tid, expires)
 
-        def statement(domain: str):
+        def statement(domain: str, retired: set):
             def call(pk: str, w):
                 if req is None:
                     raise Rejected("no header for this pledge")
-                st = w.unheld(dict(req, version=version))
+                st = w.unheld(dict(req, version=version, **({"retired_ok": True} if pk in retired else {})))
                 if not verify(pk, domain, body, st["sig"]):
                     raise Rejected("invalid release statement")
                 return st["sig"]
@@ -706,8 +714,8 @@ class Wallet:
                 and release_cert_key(sigil, prog["cert"], home, self.network.registry) == (gen, tid, expires)):
             cert = prog["cert"]     # resumed: every member and standby member has already signed it
         else:
-            sigs, old_members = ask(members, statement(RELEASE_WITNESS))
-            standby_sigs, old_committee = ask(committee, statement(RELEASE_STANDBY))
+            sigs, old_members = ask(members, statement(RELEASE_WITNESS, frozen))
+            standby_sigs, old_committee = ask(committee, statement(RELEASE_STANDBY, fenced))
             if old(members, old_members) or old(committee, old_committee):
                 return UNCERTIFIED
             cert = {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
@@ -757,8 +765,16 @@ class Wallet:
                         break
             return unknown
 
+        def excuse(retired: set) -> set:
+            out = {pk for pk in failed if pk in retired}
+            for pk in out:
+                del failed[pk]
+            return out
+
         unknown_members = store(members, STORED_WITNESS, prog["receipts"])
+        excused = excuse(frozen)
         unknown_standby = store(committee, STORED_STANDBY, prog["standby_receipts"])
+        excused |= excuse(fenced - set(members))
         if failed:
             return self._release_held_up(prog, failed, "storing the certificate")
         if unknown_members or unknown_standby:
@@ -766,6 +782,8 @@ class Wallet:
                 return BARE
             return self._release_held_up(prog, {pk: False for pk in unknown_members | unknown_standby},
                                          "signing a storage receipt")
+        if excused:
+            return PARTIAL
         final = dict(cert, stored=True, sigs={pk: prog["receipts"][pk] for pk in members},
                      standby={pk: prog["standby_receipts"][pk] for pk in committee})
         if release_cert_key(sigil, final, home, self.network.registry) is None:
@@ -774,6 +792,7 @@ class Wallet:
             for pk, ws in group.items():
                 for w in ws:
                     attempt(pk, lambda: w.expire(sigil, final))
+            excuse(frozen if group is members else fenced - set(members))
         if failed:
             return self._release_held_up(prog, failed, "storing the final certificate")
         return True
@@ -1195,7 +1214,38 @@ class Wallet:
                 self._settle(tid)
                 if s not in self.pledged:
                     freed.append(s)
+            elif self._abort_unrecorded(s):
+                freed.append(s)
         return freed
+
+    def _abort_unrecorded(self, sigil: str) -> bool:
+        """A pledge with no pending entry (a wallet state that lost it) of a transition that may be dead:
+        no certificate can free it (none can be had without the header, nor for a transition a member ever
+        held), so take the header from the members that voted or mirrored it (STATUS with ``gen``, SPEC
+        §5.3) and abort it with a death proof (rule 2). True if the coin is free."""
+        pledge = self.pledged.get(sigil)
+        h = next((h for h in self.holdings.values() if h["sigil"] == sigil), None)
+        if pledge is None or h is None:
+            return False
+        gen, tid, _expires = pledge
+        home = h["parcel"]["home"]
+        entries = list(self.network.witnesses(home))
+        entries += list(self.network.committee(home)) if hasattr(self.network, "committee") else []
+        for w in entries:
+            st = self._status(w, sigil, gen)
+            auths = st.get("auths") if st is not None else None
+            for a in auths if isinstance(auths, list) else []:
+                try:
+                    header = a["auth"]["header"]
+                    if model.transition_id(header) != tid:   # the hash says it is the one we signed
+                        continue
+                except (KeyError, TypeError, ValueError, AttributeError):
+                    continue
+                try:
+                    return sigil in self.abort(header)
+                except ValueError:
+                    return False   # not provably dead (yet)
+        return False
 
     def _settle(self, tid: str) -> None:
         """Complete a pending transition, or abort it if it is provably dead."""
@@ -1955,17 +2005,16 @@ class Wallet:
                     return self._release_blocked(prog)
         # A successor is signed by a quorum (n - f keys) of this version, so more than f
         # frozen keys means the home may have moved on, and a successor's bindings are in no
-        # record of ours. (The check of ``_retired`` below is stricter: one member that says
-        # it is retired keeps the pledge. This count also covers what STATUS itself said.)
+        # record of ours. At most f is what a rotation that never completed (or not yet) leaves.
         if len(frozen) > faults(len(keys)):
             return False
         # A binding the successor committee mirrored is inherited by the members of a
         # successor if the home is taken over (SPEC §5.4/§5.5): it is not dead either.
         committee = charter.get("successor")
         committee_members: dict = {}
+        fenced = set()  # distinct standby keys reporting that they fenced
         if committee is not None:
             committee_members = {m.pk: m for m in self.network.committee(home)}
-            fenced = set()
             for pk in committee["committee"]:
                 m = committee_members.get(pk)
                 if m is None or not self._serves(m, home, charter["version"]):
@@ -1997,18 +2046,22 @@ class Wallet:
         # could hand the authorisation to a later version, which would adopt it and seal it.
         entries = [] if committee is None else list(self.network.committee(home))
         standby = {pk: [m for m in entries if m.pk == pk] for pk in committee_members}
-        certified = self._certify(h, sigil, pledge, charter, members, standby)
+        certified = self._certify(h, sigil, pledge, charter, members, standby, frozen, fenced)
         if not certified:
             return False
-        # Every answer above came from the version we believe is current. If a member says its
-        # version is retired (frozen for a successor, or a standby member fenced for one), a
-        # successor exists that we may not know: its members can hold a vote that these answers
-        # cannot show, and a member that cannot say is treated the same way. A completed rotation
-        # or succession leaves at least f + 1 honest members frozen or fenced, and every member
-        # answered, so one of them tells us whatever our registry holds (SPEC §4 rule 3).
-        asked = [w for ws in members.values() for w in ws] + list(committee_members.values())
-        if any(self._retired(w) is not False for w in asked):
-            return False
+        # Every answer above came from the version we believe is current. If a member now says its
+        # version is retired (frozen for a successor, or a standby member fenced for one) but its
+        # STATUS did not, a rotation or succession moved on during the sweep: its members can hold a
+        # vote that these answers cannot show, and a member that cannot say is treated the same way.
+        # Those whose STATUS said so are counted above: a completed rotation or succession leaves at
+        # least f + 1 honest members frozen (f_k + 1 fenced), and every member answered, so more than
+        # f (f_k) say so whatever chain our registry holds (SPEC §4 rule 3).
+        asked = [(w, frozen) for ws in members.values() for w in ws]
+        asked += [(m, fenced) for m in committee_members.values()]
+        for w, counted in asked:
+            said = self._retired(w)
+            if said is None or (said and w.pk not in counted):
+                return False
         # If the local registry advanced while gathering replies, the new charter
         # needs its own complete STATUS sweep before this pledge may be released.
         if self.network.registry.latest(home) != charter:
@@ -2020,8 +2073,9 @@ class Wallet:
             return False
         del self.pledged[sigil]
         self.releasing.pop(sigil, None)
-        if certified in (UNCERTIFIED, BARE):
-            self._warn_uncertified(home, bare=certified == BARE)
+        if certified in (UNCERTIFIED, BARE, PARTIAL):
+            if certified != PARTIAL:
+                self._warn_uncertified(home, bare=certified == BARE)
             p = self.pending.get(tid)
             if p is not None:
                 self.unfinished[tid] = {k: p[k] for k in ("header", "body", "extra", "others") if k in p}
