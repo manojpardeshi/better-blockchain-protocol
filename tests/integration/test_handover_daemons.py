@@ -6,8 +6,10 @@ the operator token says how large the next one is.
 """
 
 import json
+import os
 import sqlite3
 import subprocess
+import unittest
 from unittest import mock
 
 from sigil import model, paging, wallet_store
@@ -238,3 +240,57 @@ class HandoverDaemons(IntegrationCase):
         operator.rotate(S, c.urls(new), c.token)
         for u in c.urls(new):
             self.assertEqual(len(RemoteWitness(u).chain(T)), 2, u)
+
+
+@unittest.skipUnless(os.environ.get("SIGIL_OLD_WITNESS_BIN"),
+                     "set SIGIL_OLD_WITNESS_BIN to a Rust witness built before paged hand-overs (commit 5972adc)")
+class AHomeFromBeforePagedHandover(IntegrationCase):
+    """Mixed builds: pages only between daemons that both know them, one request with any other."""
+
+    home = HandoverDaemons.home
+
+    def make_old(self, idx) -> None:
+        for i in idx:
+            self.c.witnesses[i]["kind"] = "rust_old"
+
+    def rotate(self, old_members: bool) -> list:
+        c = self.c
+        S, idx = c.constellation("big", MIXED, committee=OTHER, dead_man=600, start=False)
+        ks = c.indices(S, role="standby")
+        if old_members:
+            self.make_old([i for i in idx if c.witnesses[i]["kind"] == "rust"])
+        c.start_all(idx + ks)
+        net = self.net({S: c.urls(idx)}, committees={S: c.urls(ks)})
+        alice, bob = Wallet("alice", net, S), Wallet("bob", net, S)
+        alice.auto_settle = False
+        usd = alice.issue("USD", 100)
+        for amount in (5, 3, 2):
+            alice.pay(bob, usd, amount)
+        new = c.add_members(S, OTHER, c.admin())
+        if not old_members:
+            self.make_old(new[1:2])
+        c.start_all(new)
+        for i in new:
+            c.witnesses[i]["pending"] = False
+        sent = []
+        real = RemoteWitness.handover
+
+        def spy(w, cid, version, charter, pages, checkpoint=None):
+            sent.append(w.url)
+            return real(w, cid, version, charter, pages, checkpoint)
+
+        with mock.patch("sigil.paging.PAGE_BYTES", 700), mock.patch.object(RemoteWitness, "handover", spy):
+            net.rotate(S, c.urls(new), c.token)
+        alice.pay(bob, usd, 4)
+        self.assertEqual(bob.balance(usd), 14)
+        for u in c.urls(new):
+            self.assertEqual(RemoteWitness(u).version, 1)
+        return [sent, c.urls(new)]
+
+    def test_old_members_hand_over_whole_and_new_ones_take_pages(self):
+        sent, new = self.rotate(old_members=True)
+        self.assertEqual(set(sent), set(new))
+
+    def test_one_old_adopter_means_one_request_for_all(self):
+        sent, _new = self.rotate(old_members=False)
+        self.assertEqual(sent, [])

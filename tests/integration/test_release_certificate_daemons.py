@@ -25,7 +25,7 @@ from sigil import model
 from sigil.charter import charter_body, charter_hash
 from sigil.proofs import release_cert_key, verify_seal
 from sigil.protections import home_report
-from sigil.server import RemoteStandby, RemoteWitness, Unsupported
+from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, Unsupported
 from sigil.wallet import Wallet
 from sigil.witness import Rejected
 from tests.integration.harness import MIXED, IntegrationCase, wait_until
@@ -104,7 +104,13 @@ class DeadPayment(IntegrationCase):
             self.assertEqual(w.release(s, death), 1)
         wait_until(a[s]["unlock"]["expires"] + SKEW + 1.5, "A's authorisation to expire")
 
-        driver = self.net({S: c.urls(ix)})                    # knows x only, so it never passes y's chain on
+        # The driver knows x only and never passes y's chain on, as one of a build from before it took cited
+        # chains from the old members to the new (or an operator rotating by hand). The history rule is about
+        # members that cannot verify the release.
+        older = mock.patch.multiple(RemoteNetwork, _charters_first=lambda *a: None, _fetch_chains=lambda *a: {})
+        older.start()
+        self.addCleanup(older.stop)
+        driver = self.net({S: c.urls(ix)})
         new1, new2 = c.add_members(S, v1, c.admin()), c.add_members(S, v2, c.admin())
         for i in new1[:old]:
             c.witnesses[i]["kind"] = "rust_old"
