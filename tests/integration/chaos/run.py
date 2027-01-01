@@ -423,23 +423,37 @@ class ChaosRun:
 
         A resend that succeeds is counted by what it did, as the witnesses show it: settle a
         contested coin (``resend-settled-contested``), or only try again
-        (``resend-retry-only``), which says that the refusal had another cause."""
+        (``resend-retry-only``), which says that the refusal had another cause. If the harness
+        fails to look, that is an anomaly and the resend is ``resend-unclassified``."""
         self.ops["resend"] += 1
-        history = payer.dossier.ancestry([tid])
-        stuck = self._contested(payer, history)
+        history = self._observe("resend", lambda: payer.dossier.ancestry([tid]))
+        if history is None:  # the payer lost it: nothing to hand over
+            self.undelivered.append((payer.name, payee.name, tid, refs))
+            return False
+        before = self._observe("resend", lambda: self._contested(payer, history))
         ok = self._hand_over_again(payer, payee, tid, refs, history)
         if ok:
-            settled = stuck - self._contested(payer, history) if stuck else set()
-            self.ops["resend-settled-contested" if settled else "resend-retry-only"] += 1
+            after = self._observe("resend", lambda: self._contested(payer, history)) if before else set()
+            self.ops["resend-unclassified" if before is None or after is None else
+                     "resend-settled-contested" if before - after else "resend-retry-only"] += 1
         return ok
 
+    def _observe(self, where: str, fn):
+        """The harness's own look at the state. Unlike ``_safe``, no exception is an expected one:
+        each is recorded as an anomaly, and the result is None."""
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            self.anomaly(where, e)
+            return None
+
     def _contested(self, asking: Wallet, history) -> set:
-        """Coins spent in ``history`` whose spender kept death proofs of them and which a deep
+        """Coins spent in ``history`` whose owner kept death proofs of them and which a deep
         confirmation would refuse as contested: some current member reports the coin contested,
         and no more than f report it bound to the transition that spent it."""
         out = set()
         spent = {s: (g, tid) for tid, tx in history.transitions.items() for s, g in tx["header"]["inputs"]}
-        kept = {s: e["home"] for w in self.wallets.values() for s, e in w.retained.items() if s in spent}
+        kept = {s: e["home"] for w in self.wallets.values() for s, e in w.kept_proofs(history).items()}
         for s, home in kept.items():
             answers = {}
             for w in asking.network.witnesses(home):

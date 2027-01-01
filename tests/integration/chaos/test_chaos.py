@@ -403,7 +403,7 @@ class HarnessLifecycle(unittest.TestCase):
 class HarnessResend(unittest.TestCase):
     """A refused payment is resent as its payers would, and stays a finding if that fails."""
 
-    def refused(self, answers: list, told: dict):
+    def refused(self, answers: list, told: dict, edit=lambda wallets: None):
         """carol paid dave with a coin alice paid her; dave gives ``answers`` in turn."""
         run = ChaosRun(Config(seed=7))
         self.addCleanup(run.finish)
@@ -411,12 +411,13 @@ class HarnessResend(unittest.TestCase):
         names = ("alice", "bob", "carol", "dave")
         run.wallets = {n: Mock(present_releases=Mock(return_value={})) for n in names}
         for n, w in run.wallets.items():
-            w.name, w.retained = n, {}
+            w.name, w.kept_proofs.return_value = n, {}
             w.hand_over.return_value = w.dossier.ancestry.return_value = history
         run.wallets["alice"].present_releases.return_value = told
         run.wallets["dave"].receive.side_effect = [InvalidDossier(a) if a else None for a in answers]
         refs = [{"tx": "c", "i": 0}]
         run.payee_of = {"b": ("alice", "carol", []), "c": ("carol", "dave", refs), "x": ("bob", "dave", [])}
+        edit(run.wallets)
         return run, run._resend(run.wallets["carol"], run.wallets["dave"], "c", refs)
 
     def test_the_payer_resends_first(self):
@@ -441,6 +442,25 @@ class HarnessResend(unittest.TestCase):
                 self.assertFalse(ok)
                 self.assertEqual([u[2] for u in run.undelivered], ["c"])
                 self.assertEqual(run.ops["resend-retry-only"] + run.ops["resend-settled-contested"], 0)
+
+    def test_a_failure_to_look_is_an_anomaly(self):
+        """Neither a crash nor silence, also for the kinds of error that wallets may raise."""
+        for error in (KeyError("c"), ValueError("c"), RuntimeError("c")):
+            def lost(wallets, error=error):
+                wallets["carol"].dossier.ancestry.side_effect = error
+
+            def unseen(wallets, error=error):
+                wallets["alice"].kept_proofs.side_effect = error
+            with self.subTest(error=error, at="ancestry"):
+                run, ok = self.refused([None], {}, lost)
+                self.assertFalse(ok)
+                self.assertEqual([u[2] for u in run.undelivered], ["c"])
+                self.assertEqual([(a["count"], a["ops"]) for a in run.anomalies], [(1, ["resend"])])
+            with self.subTest(error=error, at="contested"):
+                run, ok = self.refused([None], {}, unseen)
+                self.assertTrue(ok)
+                self.assertEqual((run.undelivered, run.ops["resend-unclassified"]), ([], 1))
+                self.assertEqual([(a["count"], a["ops"]) for a in run.anomalies], [(1, ["resend"])])
 
 
 @unittest.skipUnless(rust_available(), "Rust witness binary missing: cargo build --release --locked in rust/")

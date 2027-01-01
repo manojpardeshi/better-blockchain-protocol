@@ -5,6 +5,7 @@ here: building transitions, gathering seals, validating what you receive,
 and recovering parcels from failed multi-party transitions.
 """
 
+import random
 import secrets
 import time
 from collections import defaultdict
@@ -135,14 +136,23 @@ class _Patience:
     used up ``budget`` seconds or has not answered a STATUS. So a process can hold the call for at
     most ``budget`` plus the exchange that was running then, and it cannot use up another's time:
     a slow one never keeps the proofs from the others.
+
+    A process is its client object, one per listed address, and not the key it claims: a dead or
+    lying entry must not silence the live member whose key it shows.
     """
+
+    # What is presented first varies between calls, so that a process slow enough to use up its
+    # time early does not get stuck on the same proofs every time. No state to save, and the
+    # global generator, which a caller may have seeded, is left alone.
+    rng = random.SystemRandom()
 
     def __init__(self, budget: float):
         self.budget = budget
-        self.spent: dict[str, float] = defaultdict(float)
+        self.spent: dict = defaultdict(float)
+        self.told: dict = defaultdict(set)  # process -> constellations whose charters it was sent
 
     def left(self, w) -> bool:
-        return self.spent[w.pk] < self.budget
+        return self.spent[w] < self.budget
 
     @contextmanager
     def charge(self, w):
@@ -150,7 +160,7 @@ class _Patience:
         try:
             yield
         finally:
-            self.spent[w.pk] += time.monotonic() - began
+            self.spent[w] += time.monotonic() - began
 
     def status(self, w, sigil: str) -> dict | None:
         if not self.left(w):
@@ -158,7 +168,7 @@ class _Patience:
         with self.charge(w):
             st = _status(w, sigil)
         if st is None:
-            self.spent[w.pk] = float("inf")
+            self.spent[w] = float("inf")
         return st
 
 
@@ -706,20 +716,49 @@ class Wallet:
             self.present_releases(self.dossier.ancestry([tid]), again=again)
         return self.dossier.ancestry([tid], have=have)
 
+    def kept_proofs(self, dossier: Dossier | None = None) -> dict:
+        """The coins consumed in ``dossier`` (None: all we spent) that we kept death proofs of:
+        ``{sigil: entry}`` as in ``retained``.
+
+        Includes coins that ``dossier`` shows consumed while we still hold them: another party of
+        a swap completed it and we have not accepted it yet, so the proofs are still in
+        ``aborted``. ``dossier`` need not be verified for that. Only proofs of what we aborted
+        below the consuming generation count, and each kills just what is dead anyway. One that
+        also kills a transition still pending for us is left out: settling that one is ``abort``'s
+        business, which frees all its inputs together.
+        """
+        if dossier is None:
+            return dict(self.retained)
+        uses: dict = defaultdict(list)
+        for tid, tx in dossier.transitions.items():
+            for s, g in tx["header"]["inputs"]:
+                uses[s].append((g, tid))
+        out = {s: self.retained[s] for s in uses if s in self.retained}
+        homes = {h["sigil"]: h["parcel"]["home"] for h in self.holdings.values()}
+        for s in uses.keys() & self.aborted.keys() & homes.keys() - out.keys():
+            gen, tid = max((u for u in uses[s] if type(u[0]) is int), default=(0, None))
+            aborts = [a for a in self._death_proofs(s, gen) if not any(
+                t == a["tid"] or proves_dead(p["header"], t, a["proof"], self.network.registry)
+                for t, p in self.pending.items())]
+            if aborts:
+                out[s] = {"home": homes[s], "gen": gen, "tid": tid, "aborts": aborts, "checked": -1}
+        return out
+
     def present_releases(self, dossier: Dossier | None = None, *, again: bool = False) -> dict:
         """Present the death proofs we kept of coins we spent (SPEC §4 rule 9).
 
         A coin aborted at one generation and spent at a later one is found contested by a
         version of its home that inherits the aborted binding without its release. The seal of
         the payment does not settle that, because it does not kill a binding at another
-        generation; the death proof does. Covers the coins consumed in ``dossier`` (None: all).
+        generation; the death proof does. Covers the coins of ``kept_proofs(dossier)``.
 
         A handover is the only thing that makes a record contested, so a coin is asked about
         once per charter version of its home, until a quorum reports it bound to the payment;
         ``again`` asks regardless. Best effort and safe to repeat: nothing a member says can
         raise, and one that does not answer, or used up ``PRESENT_BUDGET`` seconds, is skipped for
-        the rest of the call. Coins not confirmed at the current version go first, so repeating
-        the call makes progress however little each member gets done.
+        the rest of the call. Coins not confirmed at the current version go first and the order is
+        otherwise random, also of a coin's proofs, so repeating the call makes progress with every
+        process that gets to a RELEASE at all (a STATUS and a gossip take it less than the budget).
 
         Returns ``{sigil: confirmed}`` for the coins asked about: whether enough members vouched
         for the payment in this call for a deep confirmation (SPEC §9).
@@ -728,12 +767,10 @@ class Wallet:
         RELEASE do not show that every later version inherits the release: that depends on whose
         logs are handed over and on which evidence the adopters can verify.
         """
-        mine = set(self.retained)
-        if dossier is not None:
-            mine &= {s for tx in dossier.transitions.values() for s, _g in tx["header"]["inputs"]}
+        mine = self.kept_proofs(dossier)
         out, rosters, patience = {}, {}, _Patience(self.PRESENT_BUDGET)
-        for s in sorted(mine, key=lambda s: (self.retained[s]["checked"], s)):
-            e = self.retained[s]
+        for s in sorted(mine, key=lambda s: (mine[s]["checked"], patience.rng.random())):
+            e = mine[s]
             home, charter = e["home"], self.network.registry.latest(e["home"])
             if charter is None or not (again or charter["version"] > e["checked"]):
                 continue
@@ -1210,21 +1247,22 @@ class Wallet:
 
     def _release_at(self, w, sigil: str, dead: list, patience: _Patience | None = None) -> None:
         """RELEASE ``sigil`` at one witness with the death proof of each of ``dead``."""
-        for a in dead:
+        for a in dead if patience is None else patience.rng.sample(dead, len(dead)):
             self._present(w, a["proof"], patience, w.release, sigil, a["proof"])
 
     def _note_release_at(self, m, sigil: str, dead: list, patience: _Patience | None = None) -> None:
         """Tell one standby member that each of ``dead`` died (it stores the release by tid)."""
-        for a in dead:
+        for a in dead if patience is None else patience.rng.sample(dead, len(dead)):
             if "header" in a:  # else aborted by a wallet that did not keep the header
                 self._present(m, a["proof"], patience, m.note_release, sigil, {
                     "kind": "release", "gen": a["gen"], "tid": a["tid"], "header": a["header"], "proof": a["proof"]})
 
     def _present(self, w, proof: dict, patience: _Patience | None, call, *args) -> None:
-        """Two exchanges, each only while ``patience`` lasts: the charters ``proof`` needs (a process
-        can only verify evidence from charters it knows), then ``call(*args)``."""
+        """Two exchanges, each only while ``patience`` lasts: the charters ``proof`` needs, unless
+        ``w`` was sent them in this call (a process can only verify evidence from charters it
+        knows), then ``call(*args)``."""
         patience = patience or _Patience(float("inf"))
-        for step in (lambda: self._share_charters(w, proof), lambda: call(*args)):
+        for step in (lambda: self._share_charters(w, proof, patience.told[w]), lambda: call(*args)):
             if not patience.left(w):
                 return
             with patience.charge(w):
@@ -1240,13 +1278,15 @@ class Wallet:
         cids |= {v.get("constellation") for v in proof.get("votes", []) if isinstance(v, dict)}
         return {c for c in cids if c}
 
-    def _share_charters(self, w, proof: dict) -> None:
-        """Hand a witness the charter chains a death proof's evidence comes from (gossip)."""
+    def _share_charters(self, w, proof: dict, told: set) -> None:
+        """Hand a witness the charter chains a death proof's evidence comes from (gossip), except
+        those in ``told``, which is updated."""
         if not hasattr(w, "gossip"):
             return  # in-process witnesses share our registry
-        chains = {c: chain for c in self._cited(proof)
+        chains = {c: chain for c in self._cited(proof) - told
                   if (chain := self.network.registry.chain(c) or self.dossier.charters.get(c))}
         if chains:
+            told.update(chains)
             try:
                 w.gossip({"charters": chains})
             except (Rejected, ValueError, KeyError, TypeError):

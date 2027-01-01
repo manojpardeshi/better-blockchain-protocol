@@ -307,7 +307,7 @@ def cmd_resend(args):
                 {s for s, _g in tx["header"]["inputs"]}  # every sigil must at least be one
         except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
             raise CliError(f"malformed payment file: {e}") from e
-    kept = {s: e["tid"] for s, e in w.retained.items()}
+    kept = {s: e["tid"] for s, e in w.kept_proofs(dossier).items()}
     try:
         confirmed = w.present_releases(dossier, again=True)
     finally:

@@ -9,18 +9,20 @@ it. Only A's death proof does, and only the owner who aborted A has it.
 
 import json
 import os
+import random
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from sigil import model, wallet_store
+from sigil import cli, model, wallet_store
 from sigil.charter import Registry
 from sigil.crypto import KeyPair
 from sigil.succession import Standby
 from sigil.swap import propose_swap
 from sigil.validate import InvalidDossier
-from sigil.wallet import Wallet, find_death_proof
+from sigil.wallet import Wallet, _Patience, find_death_proof
 from sigil.witness import CONTESTED, Rejected, Witness
 from tests.test_contested_recovery import AbortedCoin, _lost
 
@@ -253,6 +255,56 @@ class MultiParty(SealedThenContested):
         self.alice.accept_completed(self.bob.dossier, t)
         self.assertEqual(self.alice.balance(self.eur), 50)
         self.assertEqual(self.alice.retained[self.s]["tid"], t)
+
+    def test_a_resend_before_accepting_the_completed_swap(self):
+        """bob completed the swap and paid on with it. alice has not accepted it, so her proof is
+        still that of a held coin, and only the file shows that the coin is spent."""
+        a, t, _ = self.swap_after_an_abort()
+        self.rotate()
+        self.assert_contested((0, a), (1, t))
+        dossier = self.bob.dossier.ancestry([t])
+        self.assertIn(t, self.alice.pending)
+        self.assertEqual(self.alice.present_releases(again=True), {})           # no file, no evidence
+        self.assertEqual(self.alice.present_releases(self.alice.dossier, again=True), {})
+        before = json.dumps(self.alice.aborted)
+        self.assertEqual(self.reload(self.alice).present_releases(dossier, again=True), {self.s: True})
+        self.assert_bound(t)
+        self.assertEqual((json.dumps(self.alice.aborted), self.alice.retained), (before, {}))
+        self.alice.accept_completed(dossier, t)
+        self.assertEqual(self.alice.balance(self.eur), 50)
+
+    def test_the_cli_resends_before_accepting_the_completed_swap(self):
+        _a, t, _ = self.swap_after_an_abort()
+        self.rotate()
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "swap.json")
+            with open(path, "w") as f:
+                json.dump({"dossier": json.loads(self.bob.dossier.ancestry([t]).to_json()), "refs": []}, f)
+            with patch.object(cli, "_load", return_value=self.alice):
+                out = cli.cmd_resend(SimpleNamespace(payment=path, wallet=os.path.join(d, "alice")))
+        self.assertEqual(out, {"coins": [{"sigil": self.s, "tid": t, "confirmed": True}]})
+
+    def test_what_a_file_may_make_us_present(self):
+        """Nothing at or above the consuming generation, and no proof that kills what is still
+        pending for us, whatever the file claims."""
+        _a, t, _ = self.swap_after_an_abort()
+        own = self.alice.aborted[self.s]
+
+        def claims(gen):
+            return SimpleNamespace(transitions={"f" * 64: {"header": {"inputs": [[self.s, gen]]}}})
+        self.assertEqual(self.alice.kept_proofs(claims(1))[self.s]["aborts"][0]["tid"], own["tid"])
+        for gen in (0, -1, "1", None, True):
+            with self.subTest(gen=gen):
+                self.assertEqual(self.alice.kept_proofs(claims(gen)), {})
+        dead = {"header": own["header"], "body": {"inputs": []}}
+        with self.subTest("the aborted transition itself is pending (another input is not free yet)"), \
+                patch.dict(self.alice.pending, {own["tid"]: dead}):
+            self.assertEqual(self.alice.kept_proofs(claims(1)), {})
+        other = {**own["header"], "body": "ab" * 32}
+        with self.subTest("another transition the same proof kills"), \
+                patch.dict(self.alice.pending, {model.transition_id(other): {**dead, "header": other}}):
+            self.assertEqual(self.alice.kept_proofs(claims(1)), {})
+        self.assertIn(t, self.alice.pending)
 
 
 class Retention(SealedThenContested):
@@ -550,6 +602,68 @@ class Faults(SealedThenContested):
             calls += 1
         self.assertEqual(calls, 2)
         self.assert_bound(b)
+
+    def aborted_twice(self) -> str:
+        """A new committee's home where the coin is contested between two aborts and B."""
+        self.home(committee=True)
+        with patch.object(Standby, "note_release", _lost):
+            a0 = self.bind_swap(self.members())
+            self.abort_swap(gen=1)
+            a1 = self.bind_swap(self.members())
+            self.abort_swap(gen=2)
+            b = self.alice.transact(*self.alice.payment_outputs(self.usd, 50, self.carol.address()))
+        self.net.clock.advance(11)
+        self.net.succeed(self.X, [KeyPair.generate() for _ in range(4)])
+        self.assert_contested((0, a0), (1, a1), (2, b))
+        return b
+
+    def test_slow_members_get_every_proof_of_a_coin_in_time(self):
+        """With 4 s for an exchange one call gets one proof to a member (STATUS, gossip, RELEASE),
+        and with 2.6 s two only if the charters are sent once."""
+        for seconds, limit in ((2.6, 1), (4.0, 10), (4.9, 10)):
+            with self.subTest(seconds=seconds), patch.object(_Patience, "rng", random.Random(1)):
+                b = self.aborted_twice()
+                self.slowly(*self.members(), seconds=seconds)
+                calls = 0
+                while any(w.records[self.s].tid != b for w in self.members()) and calls < limit:
+                    self.alice.present_releases(again=True)
+                    calls += 1
+                self.assertEqual({w.records[self.s].tid for w in self.members()}, {b})
+                self.doCleanups()
+
+    def test_a_slow_member_gets_to_every_coin_in_time(self):
+        """The others confirmed every coin, so none is first for that reason."""
+        _a, b = self.rotated()
+        self.many_coins(10)
+        bad = self.members()[0]
+        self.slowly(bad, seconds=4.0)
+        self.alice.retained = {s: {**e, "checked": 1} for s, e in sorted(self.alice.retained.items())}
+        last = {f"{i:064x}" for i in range(10)}
+        self.assertEqual(max(last | {self.s}), self.s)
+        with patch.object(_Patience, "rng", random.Random(1)):
+            for _ in range(60):
+                self.alice.present_releases(again=True)
+        self.assertEqual(bad.records[self.s].tid, b)
+
+    def test_a_dead_entry_does_not_silence_the_member_whose_key_it_shows(self):
+        for kind, home in (("member", self.rotated), ("standby", self.committee_to_tell)):
+            with self.subTest(kind):
+                home()
+                listed = (self.net.members if kind == "member" else self.net.committees)[self.X]
+                live = listed[0]
+                listed.insert(0, Mock(pk=live.pk, status=_lost))
+                self.alice.present_releases(again=True)
+                if kind == "member":
+                    self.assertNotEqual(live.records[self.s].tid, CONTESTED)
+                else:
+                    self.assertTrue(any(e["kind"] == "release" for e in live.mirror[self.s]))
+
+    def committee_to_tell(self):
+        self.home(committee=True)
+        with patch.object(Standby, "note_release", _lost):
+            self.bind_swap(self.members())
+            self.abort_swap(gen=1)
+            self.complete()
 
     def test_a_slow_member_bounds_the_time_deep_confirm_presents_proofs(self):
         """The coin came back to alice, whose deep confirmation presents her own proof. Asking the

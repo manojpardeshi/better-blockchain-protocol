@@ -725,7 +725,9 @@ pruned (`Wallet.handed_over`, which `pay` calls once the payee accepted),
 `Wallet.present_releases` (CLI: `resend PAYMENT_FILE`) takes the payment file,
 which may be that of a later holder's payment. `deep_confirm` presents the
 confirming wallet's own proofs, which covers a coin that comes back to its spender
-and `accept_completed`. No witness or standby rule, and no format on the wire or in
+and `accept_completed`. A swap party can also resend before it accepted the swap that
+the other party completed: the proof is then still in `aborted`, and the file shows that
+the coin is spent (`Wallet.kept_proofs`). No witness or standby rule, and no format on the wire or in
 the dossier, changed. Tests: `tests/test_retained_proofs.py`; over HTTP with Rust
 and Python members in `tests/integration/test_rotation.py` and `test_succession.py`.
 
@@ -752,11 +754,16 @@ rewritten on every save. (4) Presenting proofs is bounded per process, not overa
 further exchange with a member or standby member that did not answer a STATUS or has used up
 10 s (`PRESENT_BUDGET`). An exchange takes at most 20 s at the default timeout, so each slow
 process costs at most 30 s, for any number of coins: 60 s for one member and one standby
-member. It cannot use up the time of the others. Not included: connecting, once per call, to
-listed processes that were not reached before, and the STATUS calls of `deep_confirm`
-itself (one per coin and member, as before), which have no overall bound. The price is that a
-member needing more than about 5 s for every exchange may never be given a proof. Coins
-not confirmed yet go first, so repeating a resend makes progress.
+member. A process here is an address the directory lists, whatever key it claims (one
+listed under two addresses counts twice). It cannot use up the time of the others. Not
+included: connecting, once per call, to listed processes that were not reached before,
+and the STATUS calls of `deep_confirm` itself (one per coin and member, as before),
+which have no overall bound. The price: a RELEASE is sent only if the STATUS and the
+gossip of the charters before it took less than 10 s together, so a process that always
+needs 5 s or more for an exchange is never given a proof. One just below that gets one
+proof per call. Coins not confirmed yet go first, the order is otherwise random (also of
+the proofs of one coin), and the charters are sent once per call, so repeating a resend
+gets every proof to every faster process in time, but with no fixed number of calls.
 
 **W11: release on a stale view of the home (issue #81).** The December 7
 nightly chaos run (seed 3, `d85ee10`) reported S6: four distinct honest
