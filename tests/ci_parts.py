@@ -51,6 +51,7 @@ PARTS = {
         "tests.integration.test_gossip",
         "tests.integration.test_handover_adversary",
         "tests.integration.test_handover_daemons",
+        "tests.integration.test_incomplete_rotation_daemons",
         "tests.integration.test_late_bind_daemons",
         "tests.integration.test_late_standby_daemons",
         "tests.integration.test_release_certificate_daemons",
@@ -115,6 +116,10 @@ OLD_WITNESS = {
     # Before a member refused to certify a binding its log ever held (SPEC 5.8).
     "f5ddf572bab64fc5c5c2efe52eb60c8ed25e85a6": [
         "tests.integration.test_release_certificate_daemons.AHomeFromBeforeTheHistoryRule",
+    ],
+    # Before a frozen or fenced member signed release statements (SPEC 5.8).
+    "5972adc6d41d5b9d3cdce00cfb7348c6df995b43": [
+        "tests.integration.test_incomplete_rotation_daemons.AFrozenOlderMember",
     ],
 }
 

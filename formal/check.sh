@@ -291,6 +291,12 @@ elif [[ $opt_in == 1 ]]; then
                   MC_lrotm_blind.cfg MC_lrotm_blind_standby.cfg MC_lrotm_old.cfg
                   MC_lrotm_anyhistory_mutant.cfg MC_lrotm_anyhistory_standby_mutant.cfg
                   MC_certh.cfg MC_certh_nohistory_mutant.cfg MC_certh_witness.cfg MC_certh_witness_sealed.cfg)
+        #   MC_lrotz  a release while a rotation or succession is incomplete (frozen and fenced members)
+        CONFIGS+=(MC_lrotz.cfg MC_lrotz_rival.cfg MC_lrotz_three.cfg MC_lrotz_succ.cfg MC_lrotz_succ_rival.cfg
+                  MC_lrotz_anyfrozen_mutant.cfg MC_lrotz_onemore_mutant.cfg MC_lrotz_blindfrozen_mutant.cfg
+                  MC_lrotz_anyfenced_mutant.cfg MC_lrotz_onemorefenced_mutant.cfg MC_lrotz_blindfenced_mutant.cfg
+                  MC_lrotz_witness_frozen.cfg MC_lrotz_witness_fenced.cfg MC_lrotz_witness_rival.cfg
+                  MC_lrotz_witness_succ_rival.cfg)
     fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
 else
@@ -342,6 +348,7 @@ module_for() {   # map a config name to its TLA module
         MC_lrote*)  echo MC_lrote.tla ;;
         MC_lrotd*)  echo MC_lrotd.tla ;;
         MC_lrotc*)  echo MC_lrotc.tla ;;
+        MC_lrotz*)  echo MC_lrotz.tla ;;
         MC_lrot*)   echo SigilLateRot.tla ;;
         MC_deep*)   echo SigilDeep.tla ;;
         MC_walletp*) echo MC_walletp.tla ;;
