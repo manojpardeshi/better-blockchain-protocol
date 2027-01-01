@@ -44,6 +44,7 @@ from unittest.mock import Mock, patch
 from sigil import model
 from sigil.charter import Registry
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
+from sigil.validate import InvalidDossier
 from sigil.wallet import SealFailed, request_seal
 from sigil.witness import Rejected
 
@@ -396,6 +397,47 @@ class HarnessLifecycle(unittest.TestCase):
              patch("tests.integration.chaos.run.ChaosRun") as fake_run, redirect_stdout(io.StringIO()):
             fake_run.return_value.run.return_value = result
             self.assertEqual(main(["--seeds", "11"]), 1)
+
+
+class HarnessResend(unittest.TestCase):
+    """A refused payment is resent as its payers would, and stays a finding if that fails."""
+
+    def refused(self, answers: list, told: dict):
+        """carol paid dave with a coin alice paid her; dave gives ``answers`` in turn."""
+        run = ChaosRun(Config(seed=7))
+        self.addCleanup(run.finish)
+        history = SimpleNamespace(transitions={"b": {}, "c": {}})
+        names = ("alice", "bob", "carol", "dave")
+        run.wallets = {n: Mock(present_releases=Mock(return_value={})) for n in names}
+        for n, w in run.wallets.items():
+            w.name = n
+            w.hand_over.return_value = w.dossier.ancestry.return_value = history
+        run.wallets["alice"].present_releases.return_value = told
+        run.wallets["dave"].receive.side_effect = [InvalidDossier(a) if a else None for a in answers]
+        refs = [{"tx": "c", "i": 0}]
+        run.payee_of = {"b": ("alice", "carol", []), "c": ("carol", "dave", refs), "x": ("bob", "dave", [])}
+        return run, run._resend(run.wallets["carol"], run.wallets["dave"], "c", refs)
+
+    def test_the_payer_resends_first(self):
+        run, ok = self.refused([None], {})
+        self.assertTrue(ok)
+        run.wallets["carol"].hand_over.assert_called_once_with("c", again=True)
+        run.wallets["alice"].present_releases.assert_not_called()
+        self.assertEqual(run.undelivered, [])
+
+    def test_then_only_the_earlier_payers_in_its_history_are_asked(self):
+        run, ok = self.refused(["contested", None], {"s": True})
+        self.assertTrue(ok)
+        run.wallets["alice"].present_releases.assert_called_once()
+        run.wallets["bob"].present_releases.assert_not_called()
+        self.assertEqual((run.undelivered, run.ops["resend-asked-an-earlier-payer"]), ([], 1))
+
+    def test_a_payment_still_refused_stays_undelivered_once(self):
+        for answers, told in ((["contested"], {}), (["contested", "contested"], {"s": True})):
+            with self.subTest(told=told):
+                run, ok = self.refused(answers, told)
+                self.assertFalse(ok)
+                self.assertEqual([u[2] for u in run.undelivered], ["c"])
 
 
 @unittest.skipUnless(rust_available(), "Rust witness binary missing: cargo build --release --locked in rust/")

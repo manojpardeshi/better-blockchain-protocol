@@ -393,9 +393,11 @@ class ChaosRun:
                 assets[p["asset"]] += p["amount"]
         return assets
 
-    def _deliver(self, payer: Wallet, payee: Wallet, tid: str, refs: list) -> bool:
+    def _deliver(self, payer: Wallet, payee: Wallet, tid: str, refs: list, *, again: bool = False) -> bool:
+        """Hand the payment over. ``again``: a resend, for which the payer checks every coin in
+        the history that it aborted once (``Wallet.hand_over``)."""
         try:
-            payee.receive(payer.dossier.ancestry([tid]), refs)
+            payee.receive(payer.hand_over(tid, again=again), refs)
             return True
         except (TypeError, KeyError, AttributeError, IndexError) as e:
             self.anomaly("receive", e)
@@ -411,6 +413,28 @@ class ChaosRun:
             self.undelivered.append((payer.name, payee.name, tid, refs))
             self.ops["receive-deferred"] += 1
             return False
+
+    def _resend(self, payer: Wallet, payee: Wallet, tid: str, refs: list) -> bool:
+        """What a payer does with a payment its payee refused: hand it over again and, if the payee
+        still refuses it, show its file to whoever paid for (or swapped) a transition in its
+        history, since a coin one of them spent may be contested and only its spender holds the
+        death proof that settles that (``Wallet.present_releases``, the CLI's ``resend``). Then
+        once more. Settlement only: it uses other wallets than the two named."""
+        self.ops["resend"] += 1
+        if self._deliver(payer, payee, tid, refs, again=True):
+            return True
+        history = payer.dossier.ancestry([tid])
+        spenders = {self.payee_of[t][0] for t in history.transitions if t in self.payee_of}
+        spenders |= {n for a, b, *_, t in self.swaps if t in history.transitions for n in (a, b)}
+        told = {}
+        for name in sorted(spenders - {payer.name}):
+            told.update(self._safe("resend", lambda w=self.wallets[name]: w.present_releases(history, again=True),
+                                   default={}))
+        if not told:
+            return False
+        self.ops["resend-asked-an-earlier-payer"] += 1
+        self.undelivered.pop()  # the refusal just above: this attempt decides
+        return self._deliver(payer, payee, tid, refs)
 
     def _transact(self, payer: Wallet, refs: list, outputs: list, payee: Wallet | None):
         header, body, tid = payer.prepare(refs, outputs)
@@ -1172,7 +1196,7 @@ class ChaosRun:
                     busy = True
             todo, self.undelivered = self.undelivered, []
             for payer, payee, tid, refs in todo:
-                if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
+                if not self._resend(self.wallets[payer], self.wallets[payee], tid, refs):
                     busy = True
             self._safe("settle-swaps", self._settle_swaps)
             if not busy:
@@ -1208,6 +1232,9 @@ class ChaosRun:
                     refs, outputs = w.payment_outputs(asset, 1, to.address())
                     tid = self._transact(w, refs, outputs, to)
                     ok = self._deliver(w, to, tid, [model.ref(tid, 0)])
+                    if not ok:  # its payer resends it, rather than pay a second time
+                        self.undelivered.pop()
+                        ok = self._resend(w, to, tid, [model.ref(tid, 0)])
                 except EXPECTED as e:
                     err = repr(e)
                     self._safe("final-payment", w.release_expired_pledges)
@@ -1228,7 +1255,7 @@ class ChaosRun:
         # deliveries of the final payments
         todo, self.undelivered = self.undelivered, []
         for payer, payee, tid, refs in todo:
-            if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
+            if not self._resend(self.wallets[payer], self.wallets[payee], tid, refs):
                 self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid})
 
     def _resurrected(self, w: Wallet) -> list:
