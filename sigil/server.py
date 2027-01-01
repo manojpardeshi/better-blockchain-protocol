@@ -22,6 +22,7 @@ listener; the clients verify server certificates (system trust, or ``cafile``) a
 have no option to skip that.
 """
 
+import copy
 import ipaddress
 import hmac
 import http.client
@@ -1473,8 +1474,10 @@ class RemoteWitness:
         if checkpoint:
             body["checkpoint"] = checkpoint
         # The commit works through the whole hand-over: give it as long as its size asks for.
-        self._membership("handover_commit", self._call(
-            "handover_commit", body, budget=ADMIN_DEADLINE * self.timeout + size / paging.STAGE_RATE))
+        # Nothing comes back until it is done, so the socket's own timeout must be that long too.
+        patient = copy.copy(self)
+        patient.timeout = budget = ADMIN_DEADLINE * self.timeout + size / paging.STAGE_RATE
+        self._membership("handover_commit", patient._call("handover_commit", body, budget=budget))
 
     def adopt(self, cid: str, version: int, snapshots: list, checkpoint: list | None = None) -> None:
         body = {"constellation": cid, "version": version, "snapshots": snapshots}

@@ -2,6 +2,7 @@
 holding the same evidence gives it, or adopts nothing, whatever is done to the pages on the way."""
 
 import json
+import time
 import unittest
 from unittest import mock
 
@@ -109,6 +110,22 @@ class SameState(Handover):
         _server, m = self.serve(self.member_of(store=pages), StandbyServer, RemoteStandby)
         m.handover(self.p.X, 1, charter_hash(self.nxt), self.pages)
         self.assertEqual(rows(pages), rows(one))
+
+    def test_the_client_waits_for_a_commit_slower_than_its_socket_timeout(self):
+        st = new_store(self)
+        w = self.witness(store=st)
+        real = w.adopt
+
+        def slow(*args, **kw):
+            time.sleep(1.5)
+            return real(*args, **kw)
+
+        w.adopt = slow
+        server = WitnessServer(w, admin_token=TOKEN).start()
+        self.addCleanup(server.stop)
+        client = RemoteWitness(server.url, 0.5, admin_token=TOKEN)
+        client.handover(self.p.X, 1, charter_hash(self.nxt), self.pages)
+        self.assertEqual(w.version, 1)
 
     def test_pages_out_of_sigil_order_are_not_committed(self):
         st = new_store(self)
@@ -293,7 +310,6 @@ class AllOrNothing(Handover):
             self.page(name, 1, self.pages[1])
 
     def test_the_memory_of_an_abandoned_handover_is_freed_without_another_call(self):
-        import time
         self.server.staging = paging.Staging(idle=0.2)
         self.begin()
         for _ in range(100):
