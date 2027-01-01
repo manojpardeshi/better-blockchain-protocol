@@ -402,8 +402,16 @@ impl Standby {
         let mirror: HashMap<String, Vec<Json>> = snapshot_union(snapshots)
             .into_iter()
             .filter_map(|(s, log)| {
-                let ev =
-                    classify_evidence(&s, log, cid, &registry, self.batch_verify, None, &members);
+                let ev = classify_evidence(
+                    &s,
+                    log,
+                    cid,
+                    &registry,
+                    self.batch_verify,
+                    None,
+                    &members,
+                    version,
+                );
                 let kept = compact_evidence(&s, ev.kept, &ev.dead, self.batch_verify);
                 (!kept.is_empty()).then_some((s, kept))
             })
@@ -667,6 +675,7 @@ impl Standby {
             &tid,
             expires,
             matches!(cert.get("stored"), Some(Json::Bool(true))),
+            version,
         ) {
             return Ok(Json::Bool(true));
         }

@@ -508,6 +508,34 @@ Further instances (`SIGIL_CERT_CHECK=1 formal/check.sh`, CI job `certificate-che
   `_witness_spend` are probes. Signers' RECEIPT refusal is not modelled (it only withholds a certificate).
   `MC_lrotf*` applies the history rule to its old-daemon members too; no instance of it has a dead transition.
 
+**A certificate drops only for a later version (SPEC §5.8).** The third safety defect found in the release-certificate
+rule. v0 = {a,b,c,z} splits at one generation (a votes u1, b votes u2, faulty z votes u1), which is a death proof of any
+other t there; a takeover makes v2 before any member of v1 adopted; v2 truthfully certifies u1; a member of v1 that
+adopts only then dropped u1 and voted t on mirror acks its committee had signed, so t was sealed. One faulty key.
+**Why the models and proofs above missed it:** `SigilCertHistory.tla` lets a handover drop a binding that can no longer
+be sealed (`Gone`), and u1 is one. It proves that no certificate drops what a seal rests on, not what a death proof rests
+on. Nothing in it excluded adopters of superseded versions.
+
+* *Proved, unbounded* (`formal/SigilCertBlock.tla`, TLAPS, 613 obligations, `SIGIL_LATE_PROOF=1`), `BlockerCarried`:
+  with handovers that drop only under a final certificate of an **earlier** version, if every handover out of version 0
+  holds the bind of one of a set `O` of transitions then every honest member and standby member of every later version
+  holds the bind of one of `O`. Its machine is a restriction of `SigilCertHistory.tla`'s, with two facts of the code added
+  (a holder signs no receipt; a standby member that holds a certificate mirrors no more). Not modelled: ADOPT's record
+  rule (that the holder of `u` at g votes no `t` at g), generations, checkpoints, old builds.
+* *Model-checked only* (`formal/MC_lroth*.cfg`, `SIGIL_CERT_CHECK=1`): the free machine from the split vote (v0 of four,
+  v1 = {d} with a committee of one, v2 = {p}; 85,728 distinct states) holds `Safety`, `OneSealAcrossVersions`,
+  `DeathProofsSound`, `HonestNoEquiv`, `StoredNeverSealed`, `StoredNoHonestVote`, `VoidedNeverVoted`,
+  `VoidedNeverSealed`; `_anyversion_mutant` (the rule before) is refuted; `_atmost` (`<=`) holds; `_reuse` (v1's key
+  serves v2 too) holds; `_old1` (v1 of four, one old member) holds and `_old2_mutant` (two) is refuted, as is
+  `_guided_mutant`; `_deeper` (the old drop rule, but no vote in a superseded version, which no member can know
+  reliably) holds. `MC_certh_block*.cfg` is a small instance of the proved statement, refuted with drops of any version.
+* *Argued:* that the rule holds back nothing that has to be dropped (a certificate of w applies at every version above w;
+  an honest adopter is never handed one of its own version while it adopts, since that needs its statement), that the
+  threshold for old builds is f at every size, and the composition with the rest into one seal per coin.
+* *Tests:* `ACertificateOfALaterVersion` (`tests/test_certificate_double_seal.py`), `Superseded` and
+  `AHomeFromBeforeCertificateVersions` (daemon tests, the latter against commit 5972adc), mutants `certver_*`. The
+  contested-record reading (`_lone_survivor`) is tested in Python only, and no model covers it.
+
 The code: `tests/test_certificate_double_seal.py` (the double seal by rotation and by a takeover with a late standby
 member, the veto, the final form; all fail on the previous rule) and daemon tests in
 `tests/integration/test_release_certificate_daemons.py` (Rust, Python, mixed homes).
@@ -588,6 +616,8 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_lrotm`, `_nocert`, `_witness`, `_witness_spend` | `MC_lrotm.tla` | a dead two-input transition, adopters able to verify (`_nocert`: unable, no certificate) | v0 n=4, v1, v2, v3 n=1, committee n=1 | hold / reached | 9,984 (`MC_lrotm`) |
 | `MC_lrotm_blind`, `_blind_standby`, `_old` | `MC_lrotm.tla` | adopters or committee members that cannot verify the death proof; one member of v1 without the history rule | as above | hold | 4,232; 9,984; 12,348 |
 | `MC_lrotm_anyhistory_mutant`, `_anyhistory_standby_mutant` | `MC_lrotm.tla` | a member signs whatever its log held (the rule before) | as above | **violated (expected)** | n/a |
+| `MC_lroth`, `_atmost`, `_reuse`, `_deeper`, `_old1`; `_anyversion_mutant`, `_guided_mutant`, `_old2_mutant`, `_witness_kept`, `_witness_drop` | `MC_lroth.tla` | a certificate of a later version than an adopter's (§1e) | v0 n=4, v1 n=1 or 4, committee n=1, v2 n=1 | hold / **violated (expected)** | 85,728 (`MC_lroth`) |
+| `MC_certh_block`, `_anyversion_mutant`, `_witness` | `MC_certh_block.tla` | `SigilCertBlock.tla` on two ids, certificates of v1 and v2; drops of any version; probe | v0 n=4, v1, v2 n=1, committee n=1 | hold / **violated (expected)** | 3,030; — |
 | `MC_certh`, `_nohistory_mutant`, `_witness`, `_witness_sealed` | `MC_certh.tla` | `SigilCertHistory.tla` on one id; without the history condition; probes | v0, v1, v2 n=1, committee n=1 at v1 | hold / **violated (expected)** | 55,216; — |
 | `MC_late_witness`, `MC_late_witness_stuck` | `SigilLate.tla` | probes: with the rule the stuck state is escapable (`NotRepaired` violated); the stuck state is reachable at all (`NotStuck` violated) | same | **violated (expected)** | — |
 | `MC_deep` | `SigilDeep.tla` | **deep confirmation** (SPEC §9): `f+1` current-charter confirmations ⇒ the binding is real, against a retired-key forgery; and the true binding is always confirmable | current n=4 f=1, threshold 2 | hold | 4 |
@@ -2002,7 +2032,7 @@ say nothing about this reduction (`classify_entry` and `select_evidence` are unc
 
 ## 5. What is **not** verified (the honest gaps)
 
-* **One seal per sigil under release certificates** is not proved as one theorem (SPEC §5.8, §1e): the veto and the history rule's two theorems are proved, their composition with rotation and succession is argued and model-checked on small instances. Members on builds without the history rule, and final certificates stored before an upgrade, remain exposed.
+* **One seal per sigil under release certificates** is not proved as one theorem (SPEC §5.8, §1e): the veto and the history rule's two theorems are proved, their composition with rotation and succession is argued and model-checked on small instances. Members on builds without the history rule or the version condition, and final certificates stored before an upgrade, remain exposed. Three safety defects have been found in this rule; each was outside what the models and proofs of that time stated.
 The results above concern the **witness protocol and its abstract model** under
 **idealised cryptography**. None of the following is verified:
 
@@ -2087,10 +2117,10 @@ formal/check.sh
 SIGIL_ROT_PROOF=1 formal/check.sh
 SIGIL_SUCC_PROOF=1 formal/check.sh
 # the late bind with rotation and succession, and release certificates (SigilLateRotProofs.tla, SigilLateRotAll.tla,
-# SigilCertVeto.tla, SigilCertHistory.tla, MC_lrot*, MC_lrotp* and MC_lrotc*; ~20 min); its slow instances are opt-in:
+# SigilCertVeto.tla, SigilCertHistory.tla, SigilCertBlock.tla, MC_lrot*, MC_lrotp* and MC_lrotc*; ~20 min); its slow instances are opt-in:
 SIGIL_LATE_PROOF=1 formal/check.sh
 SIGIL_LATE_PROOF=1 SIGIL_TLC_EXTRA="MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg MC_lrotp_2t.cfg" formal/check.sh
-# further release-certificate instances, TLC only (MC_lrote*, MC_lrotf*, MC_lrotg*, MC_lrotm*, MC_certh*):
+# further release-certificate instances, TLC only (MC_lrote*, MC_lrotf*, MC_lrotg*, MC_lrotm*, MC_lroth*, MC_certh*):
 SIGIL_CERT_CHECK=1 formal/check.sh
 # the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
 SIGIL_WALLET_PROOF=1 formal/check.sh

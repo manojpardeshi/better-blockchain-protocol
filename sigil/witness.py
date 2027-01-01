@@ -89,11 +89,12 @@ STAMPLESS_REFUSED_KEPT = 4096   # seals (with their authorisation) that failed v
 # (``sigil.protections``): "release-certificates" (UNHELD, EXPIRE and their effect on a handover, §5.8),
 # "committee-certificates" (a certificate counts only with every standby member's signature), "mirror-expiry"
 # (MIRROR stores no expired authorisation without a seal, §5.5), "certificate-history" (no release statement
-# or storage receipt for a binding its log ever held, §5.8), "bounded-evidence" (handed-over evidence is
+# or storage receipt for a binding its log ever held, §5.8), "certificate-versions" (a final certificate drops a
+# binding only at a version later than its own, §5.8), "bounded-evidence" (handed-over evidence is
 # stored and returned in bounded form, so padding cannot silence the member, §5.3, §5.4) and "canonical-forms"
 # (one accepted spelling of every value, WIRE.md). The Rust witness announces the same list.
 FEATURES = ["checkpoint", "evidence", "release-certificates", "release-receipts", "committee-certificates", "mirror-expiry",
-            "bounded-evidence", "canonical-forms", "certificate-history"]
+            "bounded-evidence", "canonical-forms", "certificate-history", "certificate-versions"]
 
 
 def _encoding(x):
@@ -227,11 +228,12 @@ def _cert_of(e, gen: int, tid: str) -> bool:
     return isinstance(e, dict) and e.get("kind") == "expired" and e.get("gen") == gen and e.get("tid") == tid
 
 
-def covered(log: list, gen: int, tid: str, expires: int, final: bool = False) -> bool:
+def covered(log: list, gen: int, tid: str, expires: int, final: bool, version: int) -> bool:
     """Does ``log`` already hold a release certificate of ``(gen, tid)`` reaching ``expires``? A final one is
-    only covered by a final one."""
-    return any(_cert_of(e, gen, tid) and e.get("expires", -1) >= expires and (not final or e.get("stored") is True)
-               for e in log)
+    only covered by a final one, and none by one of a version later than ``version`` (the new certificate's):
+    that one drops at fewer adopters."""
+    return any(_cert_of(e, gen, tid) and e.get("expires", -1) >= expires and e.get("version", version + 1) <= version
+               and (not final or e.get("stored") is True) for e in log)
 
 
 def with_certificate(log: list, cert: dict, gen: int, tid: str, expires: int) -> list:
@@ -487,12 +489,13 @@ class Evidence:
         self.votes: list = []                # verified votes of this constellation on the sigil
         self.log: list = []                  # verified evidence bearing on a binding, in order
         self.kept: list = []                 # ``log`` plus the verified vote entries, in order
-        self.released: dict = {}             # (gen, tid) -> (expires, entry) of verified final certificates
+        self.released: dict = {}             # (gen, tid) -> (expires, entry) of final certificates that drop here
+        self.later: dict = {}                # (gen, tid, version) -> ... of final ones too new to drop here
         self.bare: dict = {}                 # (gen, tid) -> (expires, entry) of verified bare certificates
 
 
 def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | None = None,
-                      members=None) -> Evidence:
+                      members=None, below: int | None = None) -> Evidence:
     """Verify each entry of a (deduplicated) handover log of ``sigil`` for constellation ``cid``.
 
     Bind entries count if their authorisation passes §5.1 step 3 (with no clock); release
@@ -502,6 +505,11 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
     (an honest witness logs one only for a transaction it bound), so ``log`` keeps them only
     for a transaction bound in this evidence; everything else is junk anyone could add.
     With ``voter``, only that key's votes are checked and kept (ADOPT needs only its own).
+
+    ``below`` is the charter version the log is read for (ADOPT, STANDBY, a contested record):
+    a final release certificate drops bindings only there if its own version is lower (SPEC
+    §5.8). One of that version or a later one is still carried, and its holders veto. Every
+    protocol reader passes it; None lets any final certificate drop.
 
     Without ``voter`` (STANDBY) ``kept`` also holds, for a binding it keeps and no verified release
     of, up to ``MAX_UNVERIFIED_RELEASES`` releases whose death proof passes every check that needs
@@ -517,9 +525,16 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
         if kind == "expired":
             k = release_cert_key(sigil, e, cid, registry) if _too_big(e, MAX_CERT_BYTES) is False else None
             if k is not None:
-                best = ev.released if e.get("stored") is True else ev.bare
-                if k[2] > best.get(k[:2], (-1,))[0]:
-                    best[k[:2]] = (k[2], e)
+                # Nobody in the certificate's version or after it held the transition: that says nothing
+                # of what members of an EARLIER version, adopting late, may still vote (SPEC §5.8).
+                if e.get("stored") is not True:
+                    best, key = ev.bare, k[:2]
+                elif below is None or e["version"] < below:
+                    best, key = ev.released, k[:2]
+                else:
+                    best, key = ev.later, (*k[:2], e["version"])
+                if k[2] > best.get(key, (-1,))[0]:
+                    best[key] = (k[2], e)
         elif kind == "vote":
             v = e.get("vote")
             try:
@@ -571,6 +586,7 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
     useful = {id(e) for e in ev.log}
     useful |= {id(e) for _x, e in ev.released.values()}
     useful |= {id(e) for b, (x, e) in ev.bare.items() if x > ev.released.get(b, (-1,))[0]}
+    useful |= {id(e) for (g, t, _v), (x, e) in ev.later.items() if x > ev.released.get((g, t), (-1,))[0]}
     useful |= {id(e) for t, e in releases if t in bound_tids}
     useful |= {id(e) for b, e in seals if b in ev.binds}
     ev.log = [e for e in log if id(e) in useful]
@@ -1010,7 +1026,7 @@ class Witness:
         """
         if len(rec.candidates) != 1:
             return None
-        ev = classify_evidence(sigil, rec.log, self.cid, self.registry)
+        ev = classify_evidence(sigil, rec.log, self.cid, self.registry, below=self.version)
         alive = {(g, t): h for (g, t), h in ev.binds.items() if t not in ev.dead}
         if list(alive) != [(rec.candidates[0][0], rec.candidates[0][1])]:
             return None
@@ -1076,7 +1092,7 @@ class Witness:
         if key is None or cert["version"] != self.version:
             raise Rejected("invalid release certificate")
         old = self.records.get(sigil)
-        if old is not None and covered(old.log, *key, final=cert.get("stored") is True):
+        if old is not None and covered(old.log, *key, cert.get("stored") is True, self.version):
             return True
         rec = old.copy() if old is not None else Record()
         rec.log = with_certificate(rec.log, cert, *key)
@@ -1357,7 +1373,7 @@ class Witness:
             if prior is not None:   # a re-used key keeps the release certificates it stored itself
                 have = seen[sigil]
                 log = log + [e for e in prior.log if e.get("kind") == "expired" and _encoding(e) not in have]
-            ev = classify_evidence(sigil, log, cid, self.registry, voter=self.pk)
+            ev = classify_evidence(sigil, log, cid, self.registry, voter=self.pk, below=version)
             own = {(v["gen"], v["tid"]): v for v in (prior.votes if prior else [])}  # votes our key cast
             for v in ev.votes:
                 own[(v["gen"], v["tid"])] = v

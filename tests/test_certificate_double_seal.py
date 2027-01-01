@@ -21,7 +21,7 @@ from sigil.charter import Registry, charter_body, charter_hash
 from sigil.model import release_payload
 from sigil.proofs import RELEASE_STANDBY, RELEASE_WITNESS, proves_dead, release_cert_key, verify_seal
 from sigil.succession import Standby
-from sigil.witness import Rejected, Witness
+from sigil.witness import CONTESTED, Record, Rejected, Witness, classify_evidence
 
 DEAD = 100
 
@@ -85,6 +85,20 @@ class Scene:
             snapshots.append(snap)
         self.net.registry.add_chain(self.X, chain + [{"body": nxt, "sigs": sigs}])
         return nxt["version"], snapshots
+
+    def final_certificate(self, tid, version, members):
+        """A final certificate of ``tid`` from every one of ``members``, the whole of ``version``."""
+        bare = {"kind": "expired", "version": version, "gen": 0, "tid": tid,
+                "expires": self.req[tid]["unlock"]["expires"], "standby": {},
+                "sigs": {w.pk: w.unheld(dict(self.req[tid], version=version))["sig"] for w in members}}
+        final = dict(bare, sigs={w.pk: w.receipt(self.sigil, bare)["sig"] for w in members}, stored=True)
+        assert release_cert_key(self.sigil, final, self.X, self.net.registry)
+        for w in members:
+            assert w.expire(self.sigil, final)
+        return final
+
+    def authorisation(self, tid, version):
+        return dict(self.req[tid], version=version)
 
     def member(self, kp, version, snapshots):
         w = Witness(kp, self.net.registry, self.net.clock)
@@ -499,3 +513,168 @@ class TheFinalCertificate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SupersededScene(Scene):
+    """Version 0 splits: a votes A, b votes B, faulty z votes A, and nothing is sealed. The authorisations
+    expire and the owner signs T. The three votes are a death proof of T, so T must never be sealed.
+
+    Members of a later version truthfully certify that they never held A. That says nothing about members of
+    an EARLIER version who adopt only now: A's bind there is what keeps T out."""
+
+    def __init__(self):
+        super().__init__()
+        s = self
+        s.dave = Wallet("dave", s.net, s.X)
+        s.rival()
+        zz = Witness(s.z.kp, s.net.registry, s.net.clock)
+        zz.join(s.X, 0)
+        votes = [s.a.spend(s.req[s.A[2]]), s.b.spend(s.req[s.B[2]]), zz.spend(s.req[s.A[2]])]
+        s.net.clock.advance(10_000)
+        s.T = s._payment(s.dave)
+        s._sign(s.T)
+        parcel = s.alice.dossier.output(s.A[1]["inputs"][0])
+        death = {"kind": "votes", "sigil": s.sigil, "gen": 0, "parcel": parcel, "votes": votes}
+        assert proves_dead(s.T[0], s.T[2], death, s.net.registry)
+
+
+class ACertificateOfALaterVersion(unittest.TestCase):
+    """SPEC §5.8, formal/MC_lroth.tla: a final certificate drops a binding only for who enters a LATER
+    version than its own."""
+
+    def test_through_a_succession(self):
+        """v0 -> v1 (committee K1; nobody of v1 has adopted) -> K1 takes over -> v2 certifies A. Members of v1
+        adopt only now, from a v0 quorum plus that certificate, and hold K1's mirror acks of T."""
+        s = SupersededScene()
+        A, T = s.A[2], s.T[2]
+        keys1 = [KeyPair.generate() for _ in range(4)]
+        ckeys = [KeyPair.generate() for _ in range(4)]
+        v1, (sa, sb, sc) = s.rotate((s.a, s.b, s.c), keys1,
+                                    successor={"committee": [k.pk for k in ckeys], "dead_man": DEAD})
+        k1 = [Standby(k, s.net.registry, s.net.clock) for k in ckeys]
+        for m in k1[:3]:
+            m.enter(s.X, v1, [sb, sc, {}])                    # this quorum of v0 carries B only
+        acks = [m.mirror_bind(s.authorisation(T, v1)) for m in k1[:3]]
+        for m in k1[:3]:
+            m.probe([])
+        s.net.clock.advance(DEAD + 1)
+        chain = s.net.registry.chain(s.X)
+        keys2 = [KeyPair.generate() for _ in range(4)]
+        nxt = charter_body(chain[-1]["body"]["name"], 2, [k.pk for k in keys2], charter_hash(chain[-1]["body"]))
+        sigs, snaps = {}, []
+        for m in k1[:3]:
+            sigs[m.pk], snap = m.succeed(nxt)
+            snaps.append(snap)
+        s.net.registry.add_chain(s.X, chain + [{"body": nxt, "sigs": sigs}])
+        v2 = [s.member(k, 2, snaps) for k in keys2]
+        cert = s.final_certificate(A, 2, v2)
+
+        late = [s.member(k, v1, [sa, sc, {}, {s.sigil: [cert]}]) for k in keys1]
+        for w in late:
+            self.assertEqual(w.records[s.sigil].tid, A, "a later version's certificate dropped the binding")
+        votes = []
+        for w in late:
+            with self.assertRaises(Rejected):
+                votes.append(w.spend(dict(s.req[T], mirror=acks)))
+        self.assertEqual(votes, [], "T has a death proof and got a vote")
+        # a standby member of v1 that enters only now keeps it too
+        k1[3].enter(s.X, v1, [sa, sc, {}, {s.sigil: [cert]}])
+        self.assertIn(("bind", 0), [(e["kind"], e.get("gen")) for e in k1[3].mirror[s.sigil]])
+
+    def test_versions_lower_equal_and_higher(self):
+        """Rotations only. v1 = {d, e, g, h}: d, e and g adopt without A and certify it in version 1; h adopts
+        after v2 exists, and v2 certifies it too."""
+        s = SupersededScene()
+        A, T = s.A[2], s.T[2]
+        keys1 = [KeyPair.generate() for _ in range(4)]
+        v1, (sa, sb, sc) = s.rotate((s.a, s.b, s.c), keys1)
+        bind = {s.sigil: [s.bind_entry(A)]}
+        early = [s.member(k, v1, [sb, sc, {}]) for k in keys1]
+        cert1 = s.final_certificate(A, v1, early)
+        keys2 = [KeyPair.generate() for _ in range(4)]
+        v2, snaps = s.rotate(early[:3], keys2)
+        members = [s.member(k, v2, snaps) for k in keys2]
+        cert2 = s.final_certificate(A, v2, members)
+
+        # equal and higher: the adopter of version 1 keeps A, refuses T, and hands the certificates on
+        for cert in (cert1, cert2):
+            h = s.member(keys1[3], v1, [sa, sc, {s.sigil: [cert]}])
+            self.assertEqual(h.records[s.sigil].tid, A)
+            self.assertIn(cert, h.records[s.sigil].log)
+            with self.assertRaises(Rejected):
+                h.spend(s.req[T])
+        # its own version's certificate is not "already held" because a later one is
+        self.assertTrue(h.expire(s.sigil, cert1))
+        self.assertIn(cert1, h.records[s.sigil].log)
+        # lower: who enters a later version drops A, whatever else is handed with the certificate
+        again = s.final_certificate(A, v2, members)
+        for below, dropped in ((v1, False), (v2, True), (v2 + 1, True)):
+            ev = classify_evidence(s.sigil, [*bind[s.sigil], cert1], s.X, s.net.registry, below=below)
+            self.assertEqual((0, A) not in ev.binds, dropped, below)
+        for log in ([cert2, cert1], [cert1, cert2], [again, cert1]):
+            ev = classify_evidence(s.sigil, bind[s.sigil] + log, s.X, s.net.registry, below=v2)
+            self.assertNotIn((0, A), ev.binds)
+        v3, snaps = s.rotate(members[:3], fresh := [KeyPair.generate() for _ in range(4)])
+        for k in fresh:
+            w = s.member(k, v3, [*snaps, bind, {s.sigil: [cert2]}])
+            self.assertNotEqual(w.records[s.sigil].tid, A, "the certified binding was not released")
+            self.assertNotIn(A, [c[1] for c in w.records[s.sigil].candidates])
+
+    def test_the_released_coin_moves_on(self):
+        """Nobody but a faulty old member ever handed A on. The members of version 2 release it and seal
+        another payment; a member of version 1 that adopts after that only keeps a binding nobody asks it
+        about, and who enters version 3 with the same hand-over drops it."""
+        s = Scene()
+        s.net.clock.advance(10_000)
+        A = s.A[2]
+        v1, (sa, sb, sc) = s.rotate((s.a, s.b, s.c), keys1 := [KeyPair.generate() for _ in range(4)])
+        early = [s.member(k, v1, [sb, sc]) for k in keys1[:3]]
+        v2, snaps = s.rotate(early, keys2 := [KeyPair.generate() for _ in range(4)])
+        members = [s.member(k, v2, snaps) for k in keys2]
+        cert = s.final_certificate(A, v2, members)
+        poison = {s.sigil: [s.bind_entry(A), cert]}
+        late = s.member(keys1[3], v1, [sa, sc, poison])
+        self.assertEqual(late.records[s.sigil].tid, A)
+        paid = s._payment(s.carol)
+        s._sign(paid)
+        self.assertIsNotNone(s.seal(members, paid[2]), "a released coin is stuck")
+        v3, snaps = s.rotate(members[:3], keys3 := [KeyPair.generate() for _ in range(4)])
+        for k in keys3:
+            self.assertEqual(s.member(k, v3, [*snaps, poison]).records[s.sigil].tid, paid[2])
+
+    def test_a_later_final_one_is_not_lost_behind_an_earlier_ones_expiry(self):
+        """The version 2 certificate reaches further than the version 1 one; both stay in the log, and the
+        binding that only the version 2 one covers is dropped from version 3 on, not before."""
+        s = SupersededScene()
+        A = s.A[2]
+        keys1 = [KeyPair.generate() for _ in range(4)]
+        v1, (sa, sb, sc) = s.rotate((s.a, s.b, s.c), keys1)
+        early = [s.member(k, v1, [sb, sc, {}]) for k in keys1]
+        cert1 = s.final_certificate(A, v1, early)
+        v2, snaps = s.rotate(early[:3], keys2 := [KeyPair.generate() for _ in range(4)])
+        members = [s.member(k, v2, snaps) for k in keys2]
+        s._sign(s.A)                                          # signed again: a later expiry
+        longer = s.bind_entry(A)
+        s.net.clock.advance(10_000)
+        cert2 = s.final_certificate(A, v2, members)
+        self.assertGreater(cert2["expires"], cert1["expires"])
+        for below, dropped in ((v1, False), (v2, False), (v2 + 1, True)):
+            ev = classify_evidence(s.sigil, [longer, cert1, cert2], s.X, s.net.registry, below=below)
+            self.assertEqual((0, A) not in ev.binds, dropped, below)
+            self.assertIn(cert2, ev.log)
+            if not dropped:
+                self.assertIn(cert1, ev.log)
+
+    def test_a_contested_record_is_read_at_its_own_version(self):
+        s = SupersededScene()
+        A = s.A[2]
+        v1, (sa, sb, sc) = s.rotate((s.a, s.b, s.c), keys1 := [KeyPair.generate() for _ in range(4)])
+        early = [s.member(k, v1, [sb, sc, {}]) for k in keys1]
+        v2, snaps = s.rotate(early[:3], keys2 := [KeyPair.generate() for _ in range(4)])
+        members = [s.member(k, v2, snaps) for k in keys2]
+        cert = s.final_certificate(A, v2, members)
+        rec = Record(tid=CONTESTED, log=[s.bind_entry(A), cert], candidates=[[0, A, s.A[0]]])
+        late = s.member(keys1[0], v1, [sa, sc])
+        self.assertEqual(late._lone_survivor(s.sigil, rec), (0, A, s.A[0]))
+        members[0].version = v2 + 1                           # as a member of a later version would read it
+        self.assertIsNone(members[0]._lone_survivor(s.sigil, rec))

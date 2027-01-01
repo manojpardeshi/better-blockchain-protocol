@@ -11,6 +11,10 @@ certificate was stored at one member, a hostile owner, and one faulty key.
 And a dead payment that a member ever held is certified by nobody, so members that cannot verify why it died
 keep it bound and the coin is never sealed twice (formal/SigilCertHistory.tla).
 
+And a certificate of a LATER version than an adopter's own drops nothing there (formal/MC_lroth.tla): split
+votes make a second payment dead by proof; members that adopt a superseded version only after its successors
+certified the first payment must keep it bound, or the dead one is sealed.
+
 With ``SIGIL_OLD_WITNESS_BIN``: a home of older daemons still releases. From before the certificate (commit
 36cfa65), or from before storage receipts (commit 2a7a2d8), where only the bare certificate is stored. A home of members from before the history rule
 (commit f5ddf57) is still exposed; one upgraded member in the certificate's version is enough.
@@ -18,12 +22,13 @@ With ``SIGIL_OLD_WITNESS_BIN``: a home of older daemons still releases. From bef
 
 import json
 import os
+import time
 import unittest
 from unittest import mock
 
 from sigil import model
-from sigil.charter import charter_body, charter_hash
-from sigil.proofs import release_cert_key, verify_seal
+from sigil.charter import charter_body, charter_hash, successor_clause
+from sigil.proofs import proves_dead, release_cert_key, verify_seal
 from sigil.protections import home_report
 from sigil.server import RemoteStandby, RemoteWitness, Unsupported
 from sigil.wallet import Wallet
@@ -206,6 +211,146 @@ class AHomeFromBeforeTheHistoryRule(DeadPayment):
             self.assertEqual(w.status(t["s"])["tid"], t["tid"])
             with self.assertRaises(Rejected):
                 w.spend(req_r)
+
+
+class Superseded(IntegrationCase):
+    """v0 = {a, b, c, z} with a committee K splits: a and z vote A, b votes B. Both expire and the owner signs
+    T, which those three votes prove dead. v0 rotates to v1 = {d, e, g, h}, none of which has adopted yet; K
+    mirrors T, takes over (they are silent) and v2 certifies that it never held A. Then v1 adopts, from v0's
+    logs and that certificate, and is asked to vote T with K's acks."""
+
+    def run_late(self, v0: list, standbys: list, v1: list, v2: list, *, old: int = 0, faulty: int = 0) -> int:
+        """How many members of v1 vote T. ``old`` of them are ``rust_old``; ``faulty`` more are handed a
+        hand-over without A, which is what a member that does as it likes amounts to."""
+        c, dead_man = self.c, 3
+        S, ix = c.constellation("late", v0, committee=standbys, dead_man=600, start=False)
+        iks = [i for i, w in enumerate(c.witnesses) if w.get("role") == "standby"]
+        c.start_all(ix + iks)
+        net = self.net({S: c.urls(ix)}, committees={S: c.urls(iks)})
+        alice, bob = Wallet("alice", net, S, pledge_ttl=6, max_skew=SKEW), Wallet("bob", net, S)
+        alice._bound_elsewhere = lambda *x: False             # hostile: signs several spends of one coin
+        usd = alice.issue("USD", 100)
+        sigil = next(h["sigil"] for h in alice.holdings.values())
+
+        def sign(amount):
+            alice.pledged.clear()
+            header, body, tid = alice.prepare(*alice.payment_outputs(usd, amount, bob.address()))
+            unlocks = alice.authorise(header, body)
+            parcel = alice.dossier.output(body["inputs"][0])
+            return tid, body, {"sigil": sigil, "header": header, "home": S, "lock": parcel["lock"],
+                               "salt": parcel["salt"], "unlock": unlocks[sigil]}
+
+        a, b, third, z = [RemoteWitness(u, admin_token=c.token) for u in c.urls(ix)]
+        committee = [RemoteStandby(u, admin_token=c.token) for u in c.urls(iks)]
+        (tid_a, body_a, req_a), (_tid_b, _body, req_b) = sign(10), sign(20)
+        votes = []
+        for w, req in ((a, req_a), (b, req_b), (z, req_a)):
+            acks = [m.mirror_bind(dict(req, version=0)) for m in committee[:3]]
+            votes.append(w.spend(dict(req, mirror=acks)))
+        wait_until(max(req_a["unlock"]["expires"], req_b["unlock"]["expires"]) + SKEW + 1.5, "A and B to expire")
+        alice.pledge_ttl = 120
+        tid_t, _body, req_t = sign(30)
+        death = {"kind": "votes", "sigil": sigil, "gen": 0, "parcel": alice.dossier.output(body_a["inputs"][0]),
+                 "votes": votes}
+        self.assertTrue(proves_dead(req_t["header"], tid_t, death, net.registry))
+
+        new1, new2 = c.add_members(S, v1, c.admin()), c.add_members(S, v2, c.admin())
+        for i in new1[:old]:
+            c.witnesses[i]["kind"] = "rust_old"
+        c.start_all(new1 + new2)
+        for i in new1 + new2:
+            c.witnesses[i]["pending"] = False
+        late = [RemoteWitness(u, admin_token=c.token) for u in c.urls(new1)]
+        fresh = [RemoteWitness(u, admin_token=c.token) for u in c.urls(new2)]
+        everyone = [a, b, third, z, *late, *fresh, *committee]
+
+        def charter(members, successor=None):
+            chain = net.registry.chain(S)
+            cur = chain[-1]["body"]
+            return chain, charter_body(cur["name"], cur["version"] + 1, [w.pk for w in members],
+                                       charter_hash(cur), successor)
+
+        def publish(chain, body, sigs):
+            chain = chain + [{"body": body, "sigs": sigs}]
+            net.registry.add_chain(S, chain)
+            for w in everyone:
+                w.gossip({"charters": {S: chain}})
+
+        chain, nxt = charter(late, successor_clause([m.pk for m in committee], dead_man))
+        sigs, snapshots = {}, []
+        for w in (a, b, third):
+            sigs[w.pk], snapshot = w.freeze(nxt)
+            snapshots.append(snapshot)
+        sa, sb, sc = snapshots
+        # version 0 names a committee, so its signatures are what make the rotation
+        publish(chain, nxt, {m.pk: m.succeed(nxt, sigs)[0] for m in committee[:3]})
+        for m in committee[:3]:
+            m.enter(S, 1, [sb, sc, {}])                       # this quorum of v0 carries B only
+        acks = [m.mirror_bind(dict(req_t, version=1)) for m in committee[:3]]
+        wait_until(time.time() + dead_man + 1.5, "the dead-man time")
+        chain, nxt = charter(fresh)
+        sigs, snapshots = {}, []
+        for m in committee[:3]:
+            sigs[m.pk], snapshot = m.succeed(nxt)
+            snapshots.append(snapshot)
+        publish(chain, nxt, sigs)
+        for w in fresh:
+            w.adopt(S, 2, snapshots)
+        bare = {"kind": "expired", "version": 2, "gen": 0, "tid": tid_a, "expires": req_a["unlock"]["expires"],
+                "sigs": {w.pk: w.unheld(dict(req_a, version=2))["sig"] for w in fresh}, "standby": {}}
+        cert = dict(bare, stored=True, sigs={w.pk: w.receipt(sigil, bare)["sig"] for w in fresh})
+        for w in fresh:
+            w.expire(sigil, cert)
+
+        for i, w in enumerate(late):
+            handed = [sc] if old <= i < old + faulty else [sa, sc, {}, {sigil: [cert]}]
+            w.adopt(S, 1, handed)
+            if handed != [sc] and i >= old:
+                self.assertEqual(w.status(sigil)["tid"], tid_a, "a later version's certificate dropped A")
+        # A standby member of v1 that enters only now keeps A as well: it will not certify it.
+        committee[3].enter(S, 1, [sa, sc, {}, {sigil: [cert]}])
+        with self.assertRaisesRegex(Rejected, "holds the binding"):
+            committee[3].unheld(dict(req_a, version=1))
+        voted = 0
+        for w in late:
+            try:
+                w.spend(dict(req_t, mirror=acks))
+                voted += 1
+            except Rejected:
+                pass
+        return voted
+
+    def test_rust_daemons(self):
+        self.assertEqual(self.run_late(*[["rust"] * 4] * 4), 0)
+
+    def test_python_daemons(self):
+        self.assertEqual(self.run_late(*[["python"] * 4] * 4), 0)
+
+    def test_mixed_daemons(self):
+        other = ["python", "rust", "python", "rust"]
+        self.assertEqual(self.run_late(MIXED, other, MIXED, other), 0)
+        self.doCleanups()
+        self.setUp()
+        self.assertEqual(self.run_late(other, MIXED, other, MIXED), 0)
+
+
+@unittest.skipUnless(os.environ.get("SIGIL_OLD_WITNESS_BIN"),
+                     "set SIGIL_OLD_WITNESS_BIN to a Rust witness built before certificate versions "
+                     "(commit 5972adc)")
+class AHomeFromBeforeCertificateVersions(Superseded):
+    test_rust_daemons = test_python_daemons = test_mixed_daemons = None
+
+    def test_one_older_member_beside_one_faulty_is_not_enough(self):
+        self.assertEqual(self.run_late(*[["rust"] * 4] * 4, old=1, faulty=1), 2)   # a seal takes three
+
+    def test_two_older_members_beside_one_faulty_seal_a_dead_payment(self):
+        self.assertEqual(self.run_late(*[["rust"] * 4] * 4, old=2, faulty=1), 3)
+
+    def test_they_are_reported(self):
+        S, _ix = self.c.constellation("old", ["rust_old"] * 2 + ["rust", "python"])
+        report = home_report(self.net({S: self.c.urls(_ix)}), S)
+        row = report["protections"]["certificate-versions"]
+        self.assertEqual((row["lacking_members"], row["exposed"]), (2, True))
 
 
 class ReleaseCertificateDaemons(Case):
