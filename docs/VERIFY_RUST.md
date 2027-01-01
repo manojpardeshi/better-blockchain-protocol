@@ -114,6 +114,12 @@ need `--object-bits 12` too.) They need flags that `kani.sh` (`flags_for`) and
 default of 16 they run out of memory at the 9.5 GB limit; with too few it stops with "too many addressed
 objects", so a wrong number cannot pass a harness).
 
+**The current tree: one `./kani.sh -t 1200 --completing` run of the 86, all successful, took 7,555 s
+(126 minutes)** on the same kind of machine, shared with other agents, the proofs crate's tests and the
+fuzz targets. The peak resident memory of a harness was 7.1 GB
+(`seal_entry_never_overrides_a_seal_field`), under a 9.5 GB address-space limit; the longest took
+11 minutes (`map_set_is_a_sorted_insert_2`). The nightly job's limit is now 180 minutes.
+
 **What made harnesses tractable.** CBMC loses constant propagation on heap objects, so it unrolls the
 recursive drop and clone glue of `Json` exponentially, and a `Vec` of symbolic length runs it out of
 memory. What worked: (1) pure functions extracted from `witness.rs` and `locks.rs` (no behaviour or
@@ -213,8 +219,8 @@ the answers `x.cmp(k)` can give over members sorted by unique keys, `String`'s o
 
 | Harness | Code | Bounds | Result | Time |
 |---|---|---|---|---|
-| `map_lookup_of_up_to_1024_members` | **real** `json::position`, `json::lookup` | any number of members ≤ 1,024, any place, present or not | **SUCCESSFUL**: `Ok` of the place if present, `Err` of it if not; the value of that member | 154 s, 0.4 GB |
-| `map_insert_of_up_to_32_members` | **real** `json::place` | any number of members ≤ 32, any place, present or not | **SUCCESSFUL**: any member of the old list is where it should be, the new one at its place, a replaced value returned | 47 s, 2.1 GB |
+| `map_lookup_of_up_to_1024_members` | **real** `json::position`, `json::lookup` | any number of members ≤ 1,024, any place, present or not | **SUCCESSFUL**: `Ok` of the place if present, `Err` of it if not; the value of that member | 181 s, 0.4 GB |
+| `map_insert_of_up_to_32_members` | **real** `json::place` | any number of members ≤ 32, any place, present or not | **SUCCESSFUL**: any member of the old list is where it should be, the new one at its place, a replaced value returned | 55 s, 2.1 GB |
 
 So `set` into a vote (up to 8 members) is covered, which `map_set_*` (real `String` keys, 0 to 2
 members) is not by itself. **These are bounds, not "any size":** with a larger one the lookup runs
@@ -304,10 +310,10 @@ below).
 |---|---|---|---|---|
 | `json_number_end_of_any_length` | **real** `json::number_end`, `digits_end` | any start | **SUCCESSFUL**: ends further on, inside the input, just after a digit, or fails inside it | 21 s, 0.3 GB |
 | `json_escape_of_any_length` | **real** `json::escape`, `hex4` | any start | **SUCCESSFUL**: no panic; ends further on, just after an ASCII byte, or fails inside the input | 25 s, 0.4 GB |
-| `json_string_body_of_any_length` | **real** `json::string_body`, `plain_run_end` | from just after any ASCII byte; `escape` is its contract | **SUCCESSFUL**: no panic (every slice of the `str` is on boundaries); ends just past a `"` or fails inside; opens and closes nothing | 116 s, 1.0 GB |
-| `json_step_of_any_length` | **real** `json::step`, `ws_end` | any state satisfying the invariant, any position, depth limit and number of open containers; `number_end` is its contract, `string_body` its model | **SUCCESSFUL**: no panic; fails inside the input, completes at the top level, or ends further on just after an ASCII byte with the invariant kept; at most one container opened or closed | 53 s, 0.5 GB |
-| `json_drive_of_any_length` | **real** `json::drive` | any input and depth limit; `step` is its model | **SUCCESSFUL**: the loop invariant (`i <= len`, and the state invariant `json::state_ok`) holds at every turn, so `step` is only called from states it accepts; every turn that goes on moves forward (`debug_assert!` in the loop); `Ok` only with no container open | 39 s, 0.4 GB |
-| `parse_of_any_length` | **real** `json::parse_with_depth` (`parse` is it at `MAX_DEPTH`) | any bytes of any length, any depth limit; `drive` is its model, `from_utf8` a model (assumed) | **SUCCESSFUL**: no panic: UTF-8 check, `drive`, the error and the result | 14 s, 0.5 GB |
+| `json_string_body_of_any_length` | **real** `json::string_body`, `plain_run_end` | from just after any ASCII byte; `escape` is its contract | **SUCCESSFUL**: no panic (every slice of the `str` is on boundaries); ends just past a `"` or fails inside; opens and closes nothing | 55 s, 1.1 GB |
+| `json_step_of_any_length` | **real** `json::step`, `ws_end` | any state satisfying the invariant, any position, depth limit and number of open containers; `number_end` is its contract, `string_body` its model | **SUCCESSFUL**: no panic; fails inside the input, completes at the top level, or ends further on just after an ASCII byte with the invariant kept; at most one container opened or closed | 45 s, 0.4 GB |
+| `json_drive_of_any_length` | **real** `json::drive` | any input and depth limit; `step` is its model | **SUCCESSFUL**: the loop invariant (`i <= len`, and the state invariant `json::state_ok`) holds at every turn, so `step` is only called from states it accepts; every turn that goes on moves forward (`debug_assert!` in the loop); `Ok` only with no container open | 17 s, 0.3 GB |
+| `parse_of_any_length` | **real** `json::parse_with_depth` (`parse` is it at `MAX_DEPTH`) | any bytes of any length, any depth limit; `drive` is its model, `from_utf8` a model (assumed) | **SUCCESSFUL**: no panic: UTF-8 check, `drive`, the error and the result | 11 s, 0.5 GB |
 
 **The links between a function's harness and its caller's.**
 
@@ -373,8 +379,8 @@ runs. Two more groups go further:
 
 | Harness | Bounds | Result | Time |
 |---|---|---|---|
-| `tree_any_depth_{reads,opens,closes,takes_a_scalar,takes_a_string}` | any number of containers open from 2 to 16, of which only the innermost two are initialised; the memory below holds anything | **SUCCESSFUL**: as `Depth`, so no method goes further down than the second | 24, 60, 140, 88, 132 s, ≤ 4.4 GB |
-| `tree_number_takes_a_text_of_any_length` | a number text of any length, integer or float, at the top level or in a container; `str::parse` for `i128` and `f64` any answer | **SUCCESSFUL**: no panic, nesting unchanged | 21 s, 0.7 GB |
+| `tree_any_depth_{reads,opens,closes,takes_a_scalar,takes_a_string}` | any number of containers open from 2 to 16, of which only the innermost two are initialised; the memory below holds anything | **SUCCESSFUL**: as `Depth`, so no method goes further down than the second | 26, 50, 147, 88, 126 s, ≤ 4.4 GB |
+| `tree_number_takes_a_text_of_any_length` | a number text of any length, integer or float, at the top level or in a container; `str::parse` for `i128` and `f64` any answer | **SUCCESSFUL**: no panic, nesting unchanged | 28 s, 0.7 GB |
 
 **Not covered:** more than 16 open containers (the parser allows 257, the store 273): with 300 CBMC
 ran out of memory. That no method depends on the depth beyond its two top elements is what the

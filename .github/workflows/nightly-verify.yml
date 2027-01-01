@@ -98,11 +98,11 @@ jobs:
 
   kani:
     runs-on: ubuntu-latest
-    # Measured in one `kani.sh -t 1200 --completing` run of 77 harnesses on a 4-core, 15 GB machine
-    # shared with other work (load average 6 to 20): 95 minutes including the first build, the longest
-    # harness 9 minutes, at most about 7 GB of memory. Installing Kani and downloading its bundle and
-    # toolchain adds a few. A dedicated runner should be quicker; the limit does not count on it.
-    timeout-minutes: 150
+    # Measured in one `kani.sh -t 1200 --completing` run of 86 harnesses on a 4-core, 15 GB machine
+    # shared with other work: 126 minutes including the first build, the longest harness 11 minutes,
+    # at most 7.1 GB of memory. Installing Kani and downloading its bundle and toolchain adds a few.
+    # A dedicated runner should be quicker; the limit does not count on it.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
