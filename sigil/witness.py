@@ -21,9 +21,10 @@ from dataclasses import asdict, dataclass, field
 from .charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, checkpoint_hash, quorum, sign_charter,
                       valid_checkpoint_set)
 from .crypto import KeyPair, verify
-from .encoding import canonical, digest, hash_preimage
+from .encoding import canonical, digest, hash_preimage, is_hash
 from .locks import evaluate, keys_in, unlock_message
 from .model import VOTE_FIELDS, heartbeat_payload, release_payload, sigil_of, transition_id, vote_payload
+from .paging import union_groups
 from .proofs import (RELEASE_WITNESS, STORED_WITNESS, acked_by, parse_settlement, proves_dead, release_cert_key, unverifiable_death,
                      quorum_signed, verify_equivocation, verify_seal, verify_settlement, verify_vote)
 from .ratelimit import RateLimiter
@@ -93,7 +94,8 @@ STAMPLESS_REFUSED_KEPT = 4096   # seals (with their authorisation) that failed v
 # stored and returned in bounded form, so padding cannot silence the member, §5.3, §5.4) and "canonical-forms"
 # (one accepted spelling of every value, WIRE.md). The Rust witness announces the same list.
 FEATURES = ["checkpoint", "evidence", "release-certificates", "release-receipts", "committee-certificates", "mirror-expiry",
-            "bounded-evidence", "canonical-forms", "certificate-history"]
+            "bounded-evidence", "canonical-forms", "certificate-history",
+            "paged-handover"]
 
 
 def _encoding(x):
@@ -585,24 +587,47 @@ def classify_evidence(sigil: str, log: list, cid: str, registry, voter: str | No
     return ev
 
 
-def handover_size(logs, checkpoint) -> dict:
-    """``{sigils, bytes, vote_bytes}`` of the snapshot holding ``logs`` (``(sigil, entries)`` pairs) but for
-    the sigils ``checkpoint`` (a list of ``[sigil, gen, tid]``) names."""
+MAX_CITED_HOMES = 256   # constellations HANDOVER_SIZE names (the charters release entries cite)
+
+
+def cited_homes(entry) -> set:
+    """The constellations whose charters a release entry's death proof cites; empty for any other entry."""
+    proof = entry.get("proof") if isinstance(entry, dict) and entry.get("kind") == "release" else None
+    if not isinstance(proof, dict):
+        return set()
+    out = set()
+    for x in (proof.get("parcel"), proof.get("seal")):
+        c = x.get("home", x.get("constellation")) if isinstance(x, dict) else None
+        if isinstance(c, str):
+            out.add(c)
+    for v in (proof.get("votes") if isinstance(proof.get("votes"), list) else []):
+        if isinstance(v, dict) and isinstance(v.get("constellation"), str):
+            out.add(v["constellation"])
+    return out
+
+
+def handover_size(logs, checkpoint, own: str | None = None) -> dict:
+    """``{sigils, bytes, vote_bytes, homes}`` of the snapshot holding ``logs`` (``(sigil, entries)`` pairs) but
+    for the sigils ``checkpoint`` (a list of ``[sigil, gen, tid]``) names; ``homes``: the constellations other
+    than ``own`` that its release entries cite, which a new member needs the charters of."""
     if checkpoint is not None and not isinstance(checkpoint, list):
         raise ValueError("checkpoint must be a list")
     skip = {e[0] for e in checkpoint or () if isinstance(e, list) and e and isinstance(e[0], str)}
     sigils = size = votes = 0
+    homes: set = set()
     for sigil, log in logs:
         if sigil in skip:
             continue
         sigils += 1
         size += len(canonical(sigil)) + 3
         for e in log:
+            homes |= cited_homes(e)
             n = len(canonical(e)) + 1
             size += n
             if isinstance(e, dict) and e.get("kind") == "vote":
                 votes += n
-    return {"sigils": sigils, "bytes": size, "vote_bytes": votes}
+    homes = sorted(h for h in homes if h != own and is_hash(h))[:MAX_CITED_HOMES]
+    return {"sigils": sigils, "bytes": size, "vote_bytes": votes, "homes": homes}
 
 
 class Witness:
@@ -625,6 +650,7 @@ class Witness:
         self.cid: str | None = None
         self.version: int | None = None
         self.frozen = False
+        self.rev = 0   # state changes persisted in this process (``_persist``)
         self.frozen_for: str | None = None  # hash of the one successor charter we froze for
         self.records: dict[str, Record] = {}
         self._charters_saved: dict[str, int] = {}  # cid -> chain length the store holds
@@ -659,6 +685,8 @@ class Witness:
 
     def _persist(self, *entries: tuple[str, str, object]) -> None:
         """Make ``entries`` durable (no-op without a store). Callers mutate state only afterwards."""
+        if any(kind != "charter" for kind, _key, _value in entries):
+            self.rev += 1   # what a snapshot held for paging is checked against (``sigil.paging``)
         if self.store is not None:
             self.store.append(list(entries))
 
@@ -1289,7 +1317,48 @@ class Witness:
         if self.cid is None:
             raise Rejected("witness not active")
         logs = ((s, list(r.log) + [{"kind": "vote", "vote": v} for v in r.votes]) for s, r in self.records.items())
-        return dict(handover_size(logs, checkpoint), retired=self.frozen)
+        return dict(handover_size(logs, checkpoint, self.cid), retired=self.frozen)
+
+    def _inherit(self, sigil: str, log: list, seen: set, cid: str) -> "Record | None":
+        """The record ADOPT makes of the (deduplicated) evidence ``log`` of ``sigil``, or None for none.
+        ``seen`` holds the encodings of ``log``."""
+        prior = self.records.get(sigil)
+        if prior is not None:   # a re-used key keeps the release certificates it stored itself
+            have = seen
+            log = log + [e for e in prior.log if e.get("kind") == "expired" and _encoding(e) not in have]
+        ev = classify_evidence(sigil, log, cid, self.registry, voter=self.pk)
+        own = {(v["gen"], v["tid"]): v for v in (prior.votes if prior else [])}  # votes our key cast
+        for v in ev.votes:
+            own[(v["gen"], v["tid"])] = v
+        binds, dead, sealed = ev.binds, ev.dead, ev.sealed
+        if not ev.log and not own and prior is None:
+            return None  # nothing verifiable bears on this sigil: no record (no padding carried)
+        floor = 0                       # lowest generation still usable
+        for (g, t) in binds:
+            floor = max(floor, g + 1 if t in dead else g)
+        # A death proof is a timeless fact about a transition, so it
+        # retires that binding wherever it was reported.
+        alive = {(g, t): h for (g, t), h in binds.items() if t not in dead}
+        rec = Record(gen=floor, log=compact_evidence(sigil, ev.log, dead),
+                     votes=[minimal_vote(v) for v in own.values()])
+        lone = False
+        if len(alive) == 1:
+            (g, t), = alive
+            others = [g2 for (g2, t2) in binds if (g2, t2) != (g, t)]
+            top = all(g2 <= g for g2 in others) if (g, t) in sealed else all(g2 < g for g2 in others)
+            lone = top and all(og <= g for og, _ in own)
+        if lone:
+            ((g, t), h), = alive.items()
+            rec.gen, rec.tid, rec.header = g, t, h
+            # Inheriting a binding never makes our key sign a second tid at g.
+            rec.abstain = any(og == g and ot != t for og, ot in own)
+        elif not alive and own:
+            rec.gen = max(floor, max(og for og, _ in own) + 1)  # skipping our own gens is abstention
+        elif alive:
+            # Contested: never vote; released once every candidate is proven dead.
+            rec.tid = CONTESTED
+            rec.candidates = [[g, t, h] for (g, t), h in sorted(alive.items(), key=lambda kv: kv[0])]
+        return rec
 
     def adopt(self, cid: str, version: int, snapshots: list, checkpoint: list | None = None) -> None:
         """Join a new charter version, inheriting predecessors' bindings.
@@ -1317,29 +1386,24 @@ class Witness:
         self._check_member(cid, version)
         ck = self._checkpoint_for(self.registry.charter(cid, version), checkpoint)
         records: dict[str, Record] = {}
-        evidence: dict[str, list] = {}
-        seen: dict[str, set] = {}  # per sigil, the encodings of the entries kept so far
-        for snap in snapshots:
-            if not isinstance(snap, dict):
-                continue
-            for sigil, log in snap.items():
-                if not isinstance(log, list):
+        checkpointed: dict[str, list] = {}  # the evidence of the checkpoint's own sigils
+        # The evidence is a set (``union_into``): honest predecessors hand over the same entries, and
+        # without dropping repeats each rotation would multiply a sigil's log by the number of signers.
+        # A paged hand-over comes a page at a time; every sigil is whole in one group.
+        for evidence, seen in union_groups(snapshots):
+            for sigil, log in evidence.items():
+                if sigil in ck:
+                    checkpointed[sigil] = log
                     continue
-                # The evidence is a set: honest predecessors hand over the same
-                # entries, and without dropping repeats each rotation would
-                # multiply a sigil's log by the number of signers.
-                kept, have = evidence.setdefault(sigil, []), seen.setdefault(sigil, set())
-                for e in log:
-                    if isinstance(e, dict):
-                        k = _encoding(e)
-                        if k not in have:
-                            have.add(k)
-                            kept.append(e)
+                record = self._inherit(sigil, log, seen[sigil], cid)
+                if record is not None:
+                    records[sigil] = record
+        inherited, records = records, {}
         for sigil, (g, t) in ck.items():
             # Our own vote for exactly this binding, if our key cast one (a re-used key).
             prior = self.records.get(sigil)
             mine = [v for v in (prior.votes if prior else []) if v["gen"] == g and v["tid"] == t]
-            for e in evidence.get(sigil, []):
+            for e in checkpointed.get(sigil, []):
                 v = e.get("vote") if e.get("kind") == "vote" else None
                 try:
                     if (not mine and v["witness"] == self.pk and v["sigil"] == sigil and v["constellation"] == cid
@@ -1350,46 +1414,7 @@ class Witness:
             mine = [minimal_vote(v) for v in mine[:1]]
             records[sigil] = Record(gen=g, tid=t, vote=mine[0] if mine else None, votes=mine,
                                     settled=CHECKPOINTED)
-        for sigil, log in evidence.items():
-            if sigil in ck:
-                continue
-            prior = self.records.get(sigil)
-            if prior is not None:   # a re-used key keeps the release certificates it stored itself
-                have = seen[sigil]
-                log = log + [e for e in prior.log if e.get("kind") == "expired" and _encoding(e) not in have]
-            ev = classify_evidence(sigil, log, cid, self.registry, voter=self.pk)
-            own = {(v["gen"], v["tid"]): v for v in (prior.votes if prior else [])}  # votes our key cast
-            for v in ev.votes:
-                own[(v["gen"], v["tid"])] = v
-            binds, dead, sealed = ev.binds, ev.dead, ev.sealed
-            if not ev.log and not own and prior is None:
-                continue  # nothing verifiable bears on this sigil: no record (no padding carried)
-            floor = 0                       # lowest generation still usable
-            for (g, t) in binds:
-                floor = max(floor, g + 1 if t in dead else g)
-            # A death proof is a timeless fact about a transition, so it
-            # retires that binding wherever it was reported.
-            alive = {(g, t): h for (g, t), h in binds.items() if t not in dead}
-            rec = Record(gen=floor, log=compact_evidence(sigil, ev.log, dead),
-                         votes=[minimal_vote(v) for v in own.values()])
-            lone = False
-            if len(alive) == 1:
-                (g, t), = alive
-                others = [g2 for (g2, t2) in binds if (g2, t2) != (g, t)]
-                top = all(g2 <= g for g2 in others) if (g, t) in sealed else all(g2 < g for g2 in others)
-                lone = top and all(og <= g for og, _ in own)
-            if lone:
-                ((g, t), h), = alive.items()
-                rec.gen, rec.tid, rec.header = g, t, h
-                # Inheriting a binding never makes our key sign a second tid at g.
-                rec.abstain = any(og == g and ot != t for og, ot in own)
-            elif not alive and own:
-                rec.gen = max(floor, max(og for og, _ in own) + 1)  # skipping our own gens is abstention
-            elif alive:
-                # Contested: never vote; released once every candidate is proven dead.
-                rec.tid = CONTESTED
-                rec.candidates = [[g, t, h] for (g, t), h in sorted(alive.items(), key=lambda kv: kv[0])]
-            records[sigil] = rec
+        records.update(inherited)
         # Membership and inherited records land in one atomic batch: a crash
         # must never leave us active but missing a binding. The charter chains we
         # know (our new version's among them) land with it: a restart from an older

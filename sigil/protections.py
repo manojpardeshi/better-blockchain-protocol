@@ -26,6 +26,8 @@ PROTECTIONS = {
                                 "silent (SPEC §5.3)"),
     "canonical-forms": ("all", "spellings that other members refuse are accepted, so one request can split "
                                "a quorum (WIRE.md \"Canonical forms\")"),
+    "paged-handover": ("all", "a hand-over over 256 MiB cannot be delivered, so a rotation or takeover of a large "
+                              "home is refused (docs/design/HANDOVER_SIZE.md)"),
 }
 
 

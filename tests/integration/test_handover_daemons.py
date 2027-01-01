@@ -6,16 +6,32 @@ the operator token says how large the next one is.
 """
 
 import json
+import sqlite3
+import subprocess
 from unittest import mock
 
-from sigil import wallet_store
+from sigil import model, paging, wallet_store
 from sigil.charter import charter_body, charter_hash
 from sigil.server import RemoteStandby, RemoteWitness
 from sigil.succession import merge_snapshots
-from sigil.wallet import Wallet
-from tests.integration.harness import MIXED, IntegrationCase, wait_until
+from sigil.wallet import Wallet, find_death_proof
+from tests.integration.harness import MIXED, RUST_BIN, IntegrationCase, manual_spend, wait_until
 
 OTHER = ["python", "rust", "python", "rust"]
+
+
+def stored(w: dict) -> dict:
+    """``{"kind key": canonical value}`` of a stopped daemon's store. Both keep the last value
+    written for a ``(kind, key)``: Python as the newest row of its log, Rust as its table."""
+    if w["kind"] == "rust":
+        return json.loads(subprocess.run([RUST_BIN, "dump-store", "--store", w["store"]],
+                                         check=True, capture_output=True).stdout)
+    db = sqlite3.connect(w["store"])
+    try:
+        return {f"{kind} {key}": value
+                for kind, key, value in db.execute("SELECT kind, key, value FROM log ORDER BY seq")}
+    finally:
+        db.close()
 
 
 class HandoverDaemons(IntegrationCase):
@@ -85,7 +101,8 @@ class HandoverDaemons(IntegrationCase):
         c.start_all(new)
         for i in new:
             c.witnesses[i]["pending"] = False
-        with mock.patch("sigil.server.MAX_ADMIN_BODY", 2000):
+        # Both limits: these daemons take pages, whose total has its own.
+        with mock.patch("sigil.server.MAX_ADMIN_BODY", 2000), mock.patch("sigil.paging.MAX_HANDOVER_BYTES", 2000):
             with self.assertRaisesRegex(RuntimeError, "nothing was frozen"):
                 net.rotate(S, c.urls(new), c.token, committee_urls=self.ks, dead_man=600)
         for u in c.urls(idx):
@@ -104,5 +121,120 @@ class HandoverDaemons(IntegrationCase):
         self.assertEqual(report["answered"], 8)
         self.assertGreater(report["estimated_bytes"], 2000)
         self.assertIsNone(report["warning"])
-        with mock.patch("sigil.server.MAX_ADMIN_BODY", report["estimated_bytes"]):
+        with mock.patch("sigil.paging.MAX_HANDOVER_BYTES", report["estimated_bytes"]):
             self.assertIn("next hand-over", net.handover_report(S, c.token)["warning"])
+
+    def test_separate_merged_and_paged_leave_the_same_store_in_both_languages(self):
+        """The stores themselves. Nothing is normalised beyond ``stored``: rows and value bytes are
+        compared as they are, across the three ways of sending and the two languages."""
+        c = self.c
+        S, idx, ks, net, *_ = self.home()
+        first = c.add_members(S, ["python"], c.admin())
+        key = c.witnesses[first[0]]["key"]
+        members = first + c.add_members(S, ["rust", "python", "rust", "python", "rust"], c.admin(), keys=[key] * 5)
+        standbys = c.add_standbys(S, ["python", "rust"] * 3, c.admin())
+        for i in standbys:
+            c.witnesses[i]["key"] = c.witnesses[standbys[0]]["key"]
+        c.start_all(members + standbys)
+        chain = net.registry.chain(S)
+        cur = chain[-1]["body"]
+        nxt = charter_body(cur["name"], 1, [c.expected_pk(members[0])], charter_hash(cur),
+                           {"committee": [c.expected_pk(standbys[0])], "dead_man": 600})
+        sigs, snapshots = {}, []
+        for u in c.urls(idx):
+            w = RemoteWitness(u, admin_token=c.token)
+            sigs[w.pk], snap = w.freeze(nxt)
+            snapshots.append(snap)
+        for u in self.ks:
+            m = RemoteStandby(u, admin_token=c.token)
+            sigs[m.pk], snap = m.succeed(nxt, dict(sigs))
+            snapshots.append(snap)
+        chain = chain + [{"body": nxt, "sigs": sigs}]
+        merged = paging.Merged()
+        for snap in snapshots:
+            merged.add(snap)
+        pages = merged.pages(700)
+        self.assertGreater(len(pages), 2 * len(merged.logs))
+        for group, cls in ((members, RemoteWitness), (standbys, RemoteStandby)):
+            for n, i in enumerate(group):       # python, rust: separate; then merged; then paged
+                w = cls(c.urls([i])[0], admin_token=c.token)
+                w.gossip({"charters": {S: chain}})
+                if n < 4:
+                    send = w.adopt if cls is RemoteWitness else w.enter
+                    send(S, 1, snapshots if n < 2 else [merge_snapshots(snapshots)], [])
+                else:
+                    w.handover(S, 1, charter_hash(nxt), pages, [])
+            for i in group:
+                c.kill(i)
+            stores = [stored(c.witnesses[i]) for i in group]
+            evidence = "record " if cls is RemoteWitness else "mirror "
+            self.assertTrue(any(k.startswith(evidence) for k in stores[0]), stores[0].keys())
+            for i, other in zip(group[1:], stores[1:]):
+                with self.subTest(kind=c.witnesses[i]["kind"], role=cls.__name__, mode=group.index(i) // 2):
+                    self.assertEqual(other, stores[0])
+
+    def test_the_driver_pages_a_large_handover_through_the_daemons(self):
+        c = self.c
+        S, idx, ks, net, alice, bob, usd = self.home()
+        new = c.add_members(S, OTHER, c.admin())
+        heirs = c.add_standbys(S, MIXED, c.admin())
+        c.start_all(new + heirs)
+        for i in new:
+            c.witnesses[i]["pending"] = False
+        sent = []
+        real = RemoteWitness.handover
+
+        def spy(w, cid, version, charter, pages, checkpoint=None):
+            sent.append((w.url, len(pages)))
+            return real(w, cid, version, charter, pages, checkpoint)
+
+        cur = net.registry.latest(S)
+        with mock.patch("sigil.paging.PAGE_BYTES", 700), mock.patch.object(RemoteWitness, "handover", spy):
+            net.rotate(S, c.urls(new), c.token,
+                       committee_urls=c.urls(heirs), dead_man=600)
+        self.assertEqual(net.registry.latest(S)["version"], cur["version"] + 1)
+        self.assertEqual({u for u, _ in sent}, set(c.urls(new) + c.urls(heirs)))
+        self.assertTrue(all(n > 1 for _, n in sent))
+        alice.pay(bob, usd, 4)
+        self.assertEqual(bob.balance(usd), 14)
+
+    def test_the_new_members_get_the_charter_chains_the_evidence_cites(self):
+        """A release certificate that cites another home's rotated charter: the driver, which knows
+        nothing of that home, takes its chain from the old members to the new ones."""
+        c = self.c
+        S, idx = c.constellation("here", MIXED)
+        T, _ = c.constellation("there", OTHER)
+        both = self.net({S: c.urls(idx), T: c.urls(c.indices(T))})
+        moved = c.add_members(T, MIXED, c.admin())
+        c.start_all(moved)
+        for i in moved:
+            c.witnesses[i]["pending"] = False
+        both.rotate(T, c.urls(moved), c.token)
+        alice, bob = Wallet("alice", both, S), Wallet("bob", both, S)
+        usd, eur = alice.issue("USD", 10), Wallet.issue(alice, "EUR", 10, T)
+        pairs = [alice.payment_outputs(a, 10, bob.address()) for a in (usd, eur)]
+        header, body, _unlocks, reqs = manual_spend(alice, pairs[0][0] + pairs[1][0],
+                                                    pairs[0][1] + pairs[1][1])
+        here = both.witnesses(S)
+        for w in here:
+            w.spend(next(r for r in reqs if r["home"] == S))
+        other = manual_spend(alice, pairs[1][0], pairs[1][1], memo="elsewhere")[3]
+        for w in both.witnesses(T):
+            w.spend(other[0])
+        parcels = {model.sigil_of(p): p for p in (alice.dossier.output(a[0][0]) for a in pairs)}
+        proof = find_death_proof(both, header, model.transition_id(header), parcels)
+        self.assertIsNotNone(proof)
+        sigil = next(r for r in reqs if r["home"] == S)["sigil"]
+        for w in here:
+            w.gossip({"charters": {T: both.registry.chain(T)}})
+            w.release(sigil, proof)
+
+        new = c.add_members(S, MIXED[::-1], c.admin())
+        c.start_all(new)
+        for i in new:
+            c.witnesses[i]["pending"] = False
+        operator = self.net({S: c.urls(idx)})
+        self.assertLess(len(operator.registry.chain(T)) if T in operator.registry else 0, 2)
+        operator.rotate(S, c.urls(new), c.token)
+        for u in c.urls(new):
+            self.assertEqual(len(RemoteWitness(u).chain(T)), 2, u)

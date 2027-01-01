@@ -17,6 +17,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use crate::charter::{
     charter_hash, checkpoint_hash, quorum, short, valid_checkpoint_set, Charter, Registry,
@@ -30,6 +31,7 @@ use crate::model::{
     heartbeat_payload, release_payload, sigil_of, transition_id, unlock_message, vote_payload,
     VOTE_FIELDS,
 };
+use crate::paging::{self, Source};
 use crate::proofs::{
     acked_by, parse_settlement, proves_dead, quorum_signed, release_cert_key, unverifiable_death,
     verify_equivocation, verify_seal, verify_vote, RELEASE_WITNESS, STORED_WITNESS,
@@ -42,7 +44,7 @@ use crate::succession::well_formed_body;
 pub const CONTESTED: &str = "!contested";
 
 /// What a member announces in `/v0/info` (`witness.FEATURES`, WIRE.md "Features").
-pub const FEATURES: [&str; 9] = [
+pub const FEATURES: [&str; 10] = [
     "checkpoint",
     "evidence",
     "release-certificates",
@@ -52,6 +54,7 @@ pub const FEATURES: [&str; 9] = [
     "bounded-evidence",
     "canonical-forms",
     "certificate-history",
+    "paged-handover",
 ];
 
 /// [`FEATURES`] as `/v0/info` carries it.
@@ -110,6 +113,36 @@ pub(crate) struct HandoverSize {
     sigils: i128,
     bytes: i128,
     votes: i128,
+    homes: std::collections::BTreeSet<String>,
+}
+
+/// Constellations HANDOVER_SIZE names (the charters release entries cite).
+pub const MAX_CITED_HOMES: usize = 256;
+
+/// The constellations whose charters a release entry's death proof cites (`witness.cited_homes`).
+fn cited_homes(entry: &Json) -> Vec<&str> {
+    if entry.get("kind").and_then(Json::as_str) != Some("release") {
+        return Vec::new();
+    }
+    let Some(proof) = entry.get("proof").filter(|p| p.as_obj().is_some()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for x in [proof.get("parcel"), proof.get("seal")]
+        .into_iter()
+        .flatten()
+    {
+        let c = x.get("home").or_else(|| x.get("constellation"));
+        out.extend(c.and_then(Json::as_str));
+    }
+    if let Some(votes) = proof.get("votes").and_then(Json::as_arr) {
+        out.extend(
+            votes
+                .iter()
+                .filter_map(|v| v.get("constellation").and_then(Json::as_str)),
+        );
+    }
+    out
 }
 
 impl HandoverSize {
@@ -129,6 +162,7 @@ impl HandoverSize {
             sigils: 0,
             bytes: 0,
             votes: 0,
+            homes: Default::default(),
         })
     }
 
@@ -139,6 +173,11 @@ impl HandoverSize {
         self.sigils += 1;
         self.bytes += Json::str(sigil).canonical().len() as i128 + 3;
         for e in log {
+            for home in cited_homes(e) {
+                if !self.homes.contains(home) {
+                    self.homes.insert(home.to_string());
+                }
+            }
             let n = e.canonical().len() as i128 + 1;
             self.bytes += n;
             if e.get("kind").and_then(Json::as_str) == Some("vote") {
@@ -147,8 +186,16 @@ impl HandoverSize {
         }
     }
 
-    pub(crate) fn reply(&self, retired: bool) -> Json {
+    pub(crate) fn reply(&self, retired: bool, own: &str) -> Json {
+        let homes = self
+            .homes
+            .iter()
+            .filter(|h| h.as_str() != own && crate::charter::is_hash(&Json::str(h.as_str())))
+            .take(MAX_CITED_HOMES)
+            .map(Json::str)
+            .collect();
         obj([
+            ("homes", Json::Arr(homes)),
             ("sigils", Json::Int(self.sigils)),
             ("bytes", Json::Int(self.bytes)),
             ("vote_bytes", Json::Int(self.votes)),
@@ -1034,6 +1081,8 @@ pub struct Witness {
     registry: RwLock<Arc<Registry>>,
     gossip: Mutex<GossipStore>,
     state: Mutex<State>,
+    /// The FREEZE snapshot being fetched in pages (taken under `state`'s lock, never before it).
+    paged: Mutex<Option<paging::Capture>>,
     stamps: Option<StampKey>,
     /// The budget for checking requests without a stamp (SPEC §5.1 step 4b), all clients together
     /// ([`STAMPLESS_CHECK_RATE`], [`STAMPLESS_CHECK_BURST`]).
@@ -1083,18 +1132,6 @@ impl<K: std::hash::Hash + Eq + Clone, V> OrderedMap<K, V> {
                 self.items.push((k, v));
             }
         }
-    }
-
-    fn get_mut_or_insert_with(&mut self, k: K, f: impl FnOnce() -> V) -> &mut V {
-        let i = match self.keys.get(&k) {
-            Some(&i) => i,
-            None => {
-                self.keys.insert(k.clone(), self.items.len());
-                self.items.push((k, f()));
-                self.items.len() - 1
-            }
-        };
-        &mut self.items[i].1
     }
 }
 
@@ -1187,6 +1224,7 @@ impl Witness {
             kp,
             registry: RwLock::new(Arc::new(registry)),
             gossip: Mutex::new(GossipStore::default()),
+            paged: Mutex::new(None),
             state: Mutex::new(State {
                 records,
                 member,
@@ -2149,9 +2187,9 @@ impl Witness {
     /// out `checkpoint`'s sigils, without freezing: `{sigils, bytes, vote_bytes, retired}`.
     pub fn handover_size(&self, checkpoint: Option<&Json>) -> Outcome {
         let st = self.state.lock().expect("state lock");
-        if st.member.is_none() {
+        let Some((own, _)) = st.member.as_ref() else {
             return (rejected("witness not active"), 0);
-        }
+        };
         let mut size = HandoverSize::new(checkpoint);
         let size = match size.as_mut() {
             Ok(s) => s,
@@ -2165,7 +2203,7 @@ impl Witness {
                 .collect();
             size.add(sigil, r.log.iter().chain(votes.iter()));
         }
-        (Ok(size.reply(st.frozen)), self.store.last_submitted())
+        (Ok(size.reply(st.frozen, own)), self.store.last_submitted())
     }
 
     /// STATUS without evidence: `{gen, tid, votes, version, frozen}` (a request with no `gen`).
@@ -2320,11 +2358,36 @@ impl Witness {
     /// entry matches a record we hold settled and every record we hold checkpointed is in it
     /// (SPEC §5.7), and the snapshot omits those sigils.
     pub fn freeze_with(&self, next_charter: &Json, checkpoint: Option<&Json>) -> Outcome {
-        let r = self.freeze_inner(next_charter, checkpoint);
+        self.freeze_paged(next_charter, checkpoint, None)
+    }
+
+    /// FREEZE for a caller that takes a snapshot larger than `page` bytes in pages: then the
+    /// answer is `{sig, capture, pages}` and `snapshot_page` gives them.
+    pub fn freeze_paged(
+        &self,
+        next_charter: &Json,
+        checkpoint: Option<&Json>,
+        page: Option<usize>,
+    ) -> Outcome {
+        let r = self.freeze_inner(next_charter, checkpoint, page);
         (r, self.store.last_submitted())
     }
 
-    fn freeze_inner(&self, next_charter: &Json, checkpoint: Option<&Json>) -> Result<Json, Error> {
+    /// `snapshot_page` of the snapshot the last paged FREEZE holds.
+    pub fn snapshot_page(&self, body: &Json) -> Outcome {
+        // Under the state lock, so that no change lands between the check and the answer.
+        let _st = self.state.lock().expect("state lock");
+        let mut slot = self.paged.lock().expect("paging lock");
+        let r = paging::snapshot_page(&mut slot, body, self.store.rev(), Instant::now());
+        (r, self.store.last_submitted())
+    }
+
+    fn freeze_inner(
+        &self,
+        next_charter: &Json,
+        checkpoint: Option<&Json>,
+        page: Option<usize>,
+    ) -> Result<Json, Error> {
         let mut st = self.state.lock().expect("state lock");
         let Some((cid, version)) = st.member.clone() else {
             return rejected("witness not active");
@@ -2401,35 +2464,59 @@ impl Witness {
             .get("witnesses")
             .and_then(Json::as_arr)
             .is_some_and(|ws| ws.iter().any(|w| w.as_str() == Some(self.pk.as_str())));
+        // What a sigil hands over: `None` for a checkpointed one this key has no vote for.
+        let handed = |s: &String, r: &Record| -> Option<Vec<Json>> {
+            let vote = |v: &Json| obj([("kind", "vote".into()), ("vote", v.clone())]);
+            if !ck.contains_key(s) {
+                let mut log = r.log.clone();
+                log.extend(r.votes.iter().map(vote));
+                return Some(log);
+            }
+            let want = r.tid.clone().map(|t| (r.gen, t));
+            let mine: Vec<Json> = r
+                .votes
+                .iter()
+                .filter(|v| reused && vote_key(v) == want)
+                .map(vote)
+                .collect();
+            (!mine.is_empty()).then_some(mine)
+        };
+        let sig = self.kp.sign("charter", next_charter);
+        if let Some(target) = page {
+            // Canonical bytes straight away, a sigil at a time: no second copy of the records.
+            let mut logs: Vec<(String, Vec<Vec<u8>>)> = st
+                .records
+                .iter()
+                .filter_map(|(s, r)| {
+                    let log = handed(s, r)?;
+                    Some((s.clone(), log.iter().map(Json::canonical).collect()))
+                })
+                .collect();
+            logs.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut slot = self.paged.lock().expect("paging lock");
+            if let Some((name, pages)) = paging::hold(
+                &mut slot,
+                &charter_hash(next_charter),
+                self.store.rev(),
+                &logs,
+                target,
+                Instant::now(),
+            ) {
+                return Ok(obj([
+                    ("sig", Json::str(sig)),
+                    ("capture", Json::str(name)),
+                    ("pages", Json::Int(pages as i128)),
+                ]));
+            }
+        }
         let snapshot = Json::Obj(
             st.records
                 .iter()
-                .filter_map(|(s, r)| {
-                    if !ck.contains_key(s) {
-                        let mut log = r.log.clone();
-                        log.extend(
-                            r.votes
-                                .iter()
-                                .map(|v| obj([("kind", "vote".into()), ("vote", v.clone())])),
-                        );
-                        return Some((s.clone(), Json::Arr(log)));
-                    }
-                    let want = r.tid.clone().map(|t| (r.gen, t));
-                    let mine: Vec<Json> = r
-                        .votes
-                        .iter()
-                        .filter(|v| reused && vote_key(v) == want)
-                        .map(|v| obj([("kind", "vote".into()), ("vote", v.clone())]))
-                        .collect();
-                    (!mine.is_empty()).then(|| (s.clone(), Json::Arr(mine)))
-                })
+                .filter_map(|(s, r)| handed(s, r).map(|log| (s.clone(), Json::Arr(log))))
                 .collect(),
         );
         drop(st);
-        Ok(obj([
-            ("sig", Json::str(self.kp.sign("charter", next_charter))),
-            ("snapshot", snapshot),
-        ]))
+        Ok(obj([("sig", Json::str(sig)), ("snapshot", snapshot)]))
     }
 
     /// ADOPT: join charter `version` of `cid`, inheriting the predecessors' bindings from
@@ -2448,7 +2535,8 @@ impl Witness {
         checkpoint: Option<&Json>,
     ) -> Outcome {
         let mut st = self.state.lock().expect("state lock");
-        let r = self.adopt_locked(&mut st, cid, version, snapshots, checkpoint);
+        let from = Source::Snapshots(snapshots);
+        let r = self.adopt_locked(&mut st, cid, version, from, checkpoint);
         drop(st);
         (r, self.store.last_submitted())
     }
@@ -2460,6 +2548,17 @@ impl Witness {
         cid: &Json,
         version: &Json,
         snapshots: &[Json],
+        checkpoint: Option<&Json>,
+    ) -> Outcome {
+        self.adopt_from(cid, version, Source::Snapshots(snapshots), checkpoint)
+    }
+
+    /// [`Witness::adopt_once_with`] from the snapshots of a request or the pages of a paged one.
+    pub fn adopt_from(
+        &self,
+        cid: &Json,
+        version: &Json,
+        from: Source<'_>,
         checkpoint: Option<&Json>,
     ) -> Outcome {
         let mut st = self.state.lock().expect("state lock");
@@ -2474,10 +2573,131 @@ impl Witness {
                     rejected("already a member of a charter version: ADOPT runs once, on a fresh witness")
                 }
             }
-            None => self.adopt_locked(&mut st, cid, version, snapshots, checkpoint),
+            None => self.adopt_locked(&mut st, cid, version, from, checkpoint),
         };
         drop(st);
         (r, self.store.last_submitted())
+    }
+
+    /// The record ADOPT makes of the (deduplicated) evidence `log` of `sigil`, if any; `seen`
+    /// holds the encodings of `log`.
+    fn inherit(
+        &self,
+        st: &State,
+        registry: &Registry,
+        cid: &str,
+        sigil: String,
+        mut log: Vec<Json>,
+        seen: &HashSet<Vec<u8>>,
+    ) -> Option<(String, Record)> {
+        let batch = self.batch_verify;
+        // A re-used key keeps the release certificates it stored itself.
+        if let Some(prior) = st.records.get(&sigil) {
+            log.extend(
+                prior
+                    .log
+                    .iter()
+                    .filter(|e| {
+                        e.get("kind").and_then(Json::as_str) == Some("expired")
+                            && !seen.contains(&e.canonical())
+                    })
+                    .cloned(),
+            );
+        }
+        let ev = classify_evidence(
+            &sigil,
+            log,
+            cid,
+            registry,
+            batch,
+            Some(&self.pk),
+            &HashSet::new(),
+        );
+        let prior = st.records.get(&sigil);
+        let mut own: OrderedMap<(i128, String), Json> = OrderedMap::new(); // votes our key cast
+        if let Some(prior) = prior {
+            for v in &prior.votes {
+                if let Some(k) = vote_key(v) {
+                    own.insert(k, v.clone());
+                }
+            }
+        }
+        for v in &ev.votes {
+            if let Some(k) = vote_key(v) {
+                own.insert(k, v.clone());
+            }
+        }
+        if ev.log.is_empty() && own.items.is_empty() && prior.is_none() {
+            return None; // nothing verifiable bears on this sigil: no record (no padding carried)
+        }
+        let Evidence {
+            binds,
+            dead,
+            sealed,
+            log,
+            ..
+        } = ev;
+        let floor = binds
+            .items
+            .iter()
+            .map(|((g, t), _)| if dead.contains(t) { g + 1 } else { *g })
+            .fold(0, i128::max);
+        // A death proof is a timeless fact about a transition, so it retires that binding
+        // wherever it was reported.
+        let alive: Vec<&((i128, String), Json)> = binds
+            .items
+            .iter()
+            .filter(|((_, t), _)| !dead.contains(t))
+            .collect();
+        let mut rec = Record {
+            gen: floor,
+            log: compact_evidence(&sigil, log, &dead, batch),
+            votes: own.items.iter().map(|(_, v)| minimal_vote(v)).collect(),
+            ..Default::default()
+        };
+        // Two tids bound at one generation mean the owner equivocated there, and the log
+        // cannot show which one (if either) a quorum sealed. So a lone live binding is
+        // inherited only if it had no sibling at its generation, dead or alive.
+        // A lone live binding (g, t) is inherited only if it is the top of the evidence:
+        // every other binding, dead or alive, is at a LOWER generation, and our own key
+        // never voted above g. Otherwise a later release would re-open generations already
+        // used (a second seal there, or our key voting twice), so the record is contested.
+        // A verified seal for (g, t) settles g itself (SPEC §8 Lemma 1): siblings AT g are
+        // then allowed (W9).
+        let lone =
+            alive.len() == 1 && {
+                let (g, t) = &alive[0].0;
+                let sealed_here = sealed.contains(&alive[0].0);
+                binds.items.iter().all(|((g2, t2), _)| {
+                    (g2 == g && t2 == t) || *g2 < *g || (sealed_here && *g2 <= *g)
+                }) && own.items.iter().all(|((og, _), _)| *og <= *g)
+            };
+        if lone {
+            let ((g, t), h) = alive[0];
+            rec.gen = *g;
+            rec.tid = Some(t.clone());
+            rec.header = Some(h.clone());
+            // Inheriting a binding never makes our key sign a second tid at g.
+            rec.abstain = own.items.iter().any(|((og, ot), _)| og == g && ot != t);
+        } else if alive.is_empty() && !own.items.is_empty() {
+            let top = own
+                .items
+                .iter()
+                .map(|((og, _), _)| *og)
+                .max()
+                .expect("non-empty");
+            rec.gen = floor.max(top + 1); // skipping our own generations is abstention
+        } else if !alive.is_empty() {
+            // Contested: never vote; released once every candidate is proven dead.
+            rec.tid = Some(CONTESTED.to_string());
+            let mut c: Vec<Candidate> = alive
+                .iter()
+                .map(|((g, t), h)| (*g, t.clone(), h.clone()))
+                .collect();
+            c.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+            rec.candidates = c;
+        }
+        Some((sigil, rec))
     }
 
     fn adopt_locked(
@@ -2485,7 +2705,7 @@ impl Witness {
         st: &mut State,
         cid: &Json,
         version: &Json,
-        snapshots: &[Json],
+        from: Source<'_>,
         checkpoint: Option<&Json>,
     ) -> Result<Json, Error> {
         let registry = self.registry();
@@ -2498,27 +2718,20 @@ impl Witness {
             _ => return Err(not_member()),
         };
         let ck = checkpoint_for(charter.body.get("checkpoint"), checkpoint)?;
-        let batch = self.batch_verify;
-        // Per sigil, the entries kept and the encodings seen. The evidence is a set: honest
-        // predecessors hand over the same entries, and without dropping repeats each rotation
-        // would multiply a sigil's log by the number of signers.
-        let mut evidence: OrderedMap<String, (Vec<Json>, HashSet<Vec<u8>>)> = OrderedMap::new();
-        for snap in snapshots {
-            let Some(m) = snap.as_obj() else { continue };
-            for (sigil, log) in m {
-                if let Some(log) = log.as_arr() {
-                    let (kept, seen) =
-                        evidence.get_mut_or_insert_with(sigil.clone(), Default::default);
-                    for e in log.iter().filter(|e| e.as_obj().is_some()) {
-                        if seen.insert(e.canonical()) {
-                            kept.push(e.clone());
-                        }
-                    }
+        // The evidence is a set: honest predecessors hand over the same entries, and without
+        // dropping repeats each rotation would multiply a sigil's log by the number of signers.
+        // A paged hand-over comes a page at a time; every sigil is whole in one group.
+        let mut records: Vec<(String, Record)> = Vec::new();
+        let mut checkpointed: HashMap<String, Vec<Json>> = HashMap::new();
+        from.for_each_group(|evidence| {
+            for (sigil, (log, seen)) in evidence {
+                if ck.contains_key(&sigil) {
+                    checkpointed.insert(sigil, log);
+                } else {
+                    records.extend(self.inherit(st, &registry, cid, sigil, log, &seen));
                 }
             }
-        }
-        let mut records: Vec<(String, Record)> =
-            Vec::with_capacity(evidence.items.len() + ck.len());
+        })?;
         let mut ck_sorted: Vec<(&String, &(i128, String))> = ck.iter().collect();
         ck_sorted.sort();
         for (sigil, (g, t)) in ck_sorted {
@@ -2529,8 +2742,8 @@ impl Witness {
                 .get(sigil)
                 .and_then(|p| p.votes.iter().find(|v| vote_key(v) == want).cloned());
             if mine.is_none() {
-                if let Some(i) = evidence.keys.get(sigil) {
-                    mine = evidence.items[*i].1 .0.iter().find_map(|e| {
+                if let Some(log) = checkpointed.get(sigil) {
+                    mine = log.iter().find_map(|e| {
                         let v = e
                             .get("vote")
                             .filter(|_| e.get("kind").and_then(Json::as_str) == Some("vote"))?;
@@ -2554,117 +2767,6 @@ impl Witness {
                 ..Default::default()
             };
             records.push((sigil.clone(), rec));
-        }
-        for (sigil, (mut log, seen)) in evidence.items {
-            if ck.contains_key(&sigil) {
-                continue;
-            }
-            // A re-used key keeps the release certificates it stored itself.
-            if let Some(prior) = st.records.get(&sigil) {
-                log.extend(
-                    prior
-                        .log
-                        .iter()
-                        .filter(|e| {
-                            e.get("kind").and_then(Json::as_str) == Some("expired")
-                                && !seen.contains(&e.canonical())
-                        })
-                        .cloned(),
-                );
-            }
-            let ev = classify_evidence(
-                &sigil,
-                log,
-                cid,
-                &registry,
-                batch,
-                Some(&self.pk),
-                &HashSet::new(),
-            );
-            let prior = st.records.get(&sigil);
-            let mut own: OrderedMap<(i128, String), Json> = OrderedMap::new(); // votes our key cast
-            if let Some(prior) = prior {
-                for v in &prior.votes {
-                    if let Some(k) = vote_key(v) {
-                        own.insert(k, v.clone());
-                    }
-                }
-            }
-            for v in &ev.votes {
-                if let Some(k) = vote_key(v) {
-                    own.insert(k, v.clone());
-                }
-            }
-            if ev.log.is_empty() && own.items.is_empty() && prior.is_none() {
-                continue; // nothing verifiable bears on this sigil: no record (no padding carried)
-            }
-            let Evidence {
-                binds,
-                dead,
-                sealed,
-                log,
-                ..
-            } = ev;
-            let floor = binds
-                .items
-                .iter()
-                .map(|((g, t), _)| if dead.contains(t) { g + 1 } else { *g })
-                .fold(0, i128::max);
-            // A death proof is a timeless fact about a transition, so it retires that binding
-            // wherever it was reported.
-            let alive: Vec<&((i128, String), Json)> = binds
-                .items
-                .iter()
-                .filter(|((_, t), _)| !dead.contains(t))
-                .collect();
-            let mut rec = Record {
-                gen: floor,
-                log: compact_evidence(&sigil, log, &dead, batch),
-                votes: own.items.iter().map(|(_, v)| minimal_vote(v)).collect(),
-                ..Default::default()
-            };
-            // Two tids bound at one generation mean the owner equivocated there, and the log
-            // cannot show which one (if either) a quorum sealed. So a lone live binding is
-            // inherited only if it had no sibling at its generation, dead or alive.
-            // A lone live binding (g, t) is inherited only if it is the top of the evidence:
-            // every other binding, dead or alive, is at a LOWER generation, and our own key
-            // never voted above g. Otherwise a later release would re-open generations already
-            // used (a second seal there, or our key voting twice), so the record is contested.
-            // A verified seal for (g, t) settles g itself (SPEC §8 Lemma 1): siblings AT g are
-            // then allowed (W9).
-            let lone = alive.len() == 1 && {
-                let (g, t) = &alive[0].0;
-                let sealed_here = sealed.contains(&alive[0].0);
-                binds.items.iter().all(|((g2, t2), _)| {
-                    (g2 == g && t2 == t) || *g2 < *g || (sealed_here && *g2 <= *g)
-                }) && own.items.iter().all(|((og, _), _)| *og <= *g)
-            };
-            if lone {
-                let ((g, t), h) = alive[0];
-                rec.gen = *g;
-                rec.tid = Some(t.clone());
-                rec.header = Some(h.clone());
-                // Inheriting a binding never makes our key sign a second tid at g.
-                rec.abstain = own.items.iter().any(|((og, ot), _)| og == g && ot != t);
-            } else if alive.is_empty() && !own.items.is_empty() {
-                let top = own
-                    .items
-                    .iter()
-                    .map(|((og, _), _)| *og)
-                    .max()
-                    .expect("non-empty");
-                rec.gen = floor.max(top + 1); // skipping our own generations is abstention
-            } else if !alive.is_empty() {
-                // Contested: never vote; released once every candidate is proven dead.
-                rec.tid = Some(CONTESTED.to_string());
-                let mut c: Vec<Candidate> = alive
-                    .iter()
-                    .map(|((g, t), h)| (*g, t.clone(), h.clone()))
-                    .collect();
-                c.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-                rec.candidates = c;
-            }
-            records.push((sigil, rec));
         }
         // Membership and inherited records land in one atomic batch: a crash must never leave
         // us active but missing a binding. Our version's charter chain lands with it: a restart
