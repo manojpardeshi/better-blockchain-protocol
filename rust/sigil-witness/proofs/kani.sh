@@ -42,7 +42,13 @@ completing=(quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisf
             json_string_body_ends_after_a_quote json_step_advances_and_keeps_the_invariant
             json_number_end_of_any_length json_escape_of_any_length json_string_body_of_any_length
             json_step_of_any_length json_drive_of_any_length
-            votes_of_seal_whole_entries_0 votes_of_seal_whole_entries_1 votes_of_seal_whole_entries_2)
+            votes_of_seal_whole_entries_0 votes_of_seal_whole_entries_1 votes_of_seal_whole_entries_2
+            utf8_fact_holds_across_any_two_chars utf8_fact_holds_for_every_str_of_up_to_6_bytes
+            tree_is_a_sink_with_0_open tree_is_a_sink_with_1_open tree_is_a_sink_with_2_open
+            tree_is_a_sink_with_3_open seal_value_of_json_is_the_model_s
+            fields_of_map_reads_a_seal fields_of_map_reads_a_short_seal fields_of_map_reads_an_entry
+            fields_of_map_reads_a_short_entry fields_of_map_reads_an_override
+            map_set_is_a_sorted_insert_0 map_set_is_a_sorted_insert_1 map_set_is_a_sorted_insert_2)
 slow=(votes_of_seal_shapes_own_none votes_of_seal_shapes_own_w votes_of_seal_shapes_own_t
       votes_of_seal_shapes_own_wt votes_of_seal_shapes_own_s votes_of_seal_shapes_own_ws
       votes_of_seal_shapes_own_ts votes_of_seal_shapes_own_wts
@@ -57,6 +63,7 @@ esac
 flags_for() {
     case "$1" in
         json_*_of_any_length) echo "-Z loop-contracts --cbmc-args --object-bits 8" ;;
+        tree_is_a_sink_*|map_set_*) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
         votes_of_seal_whole_*) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
     esac
 }
@@ -73,7 +80,7 @@ for h in "$@"; do
         verdict="TIMEOUT (> ${limit} s)"
         # Only a harness that is expected to complete turns a timeout into a failure.
         case " ${completing[*]} " in *" $h "*) status=1 ;; esac
-    elif grep -q "^Out of memory" "$log"; then
+    elif grep -qE "^Out of memory|r[au]n out of memory" "$log"; then
         # CBMC ran out of memory ("CBMC failed with status 6"): no verdict on the property.
         verdict="OUT OF MEMORY (no verdict)"
         case " ${completing[*]} " in *" $h "*) status=1 ;; esac

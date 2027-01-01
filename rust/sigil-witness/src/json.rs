@@ -61,6 +61,13 @@ impl Map {
         self.find(k).ok().map(move |i| &mut self.0[i].1)
     }
 
+    /// For Kani only: an object from members already in key order, without the sort (after which
+    /// CBMC no longer knows the keys).
+    #[cfg(kani)]
+    pub fn of_sorted(v: Vec<(String, Json)>) -> Map {
+        Map(v)
+    }
+
     pub fn contains_key(&self, k: &str) -> bool {
         self.find(k).is_ok()
     }
@@ -106,7 +113,15 @@ impl Map {
 impl FromIterator<(String, Json)> for Map {
     /// Sorted by key; of duplicate keys the last one wins (as `BTreeMap` and Python's `dict`).
     fn from_iter<I: IntoIterator<Item = (String, Json)>>(it: I) -> Map {
-        let mut v: Vec<(String, Json)> = it.into_iter().collect();
+        Map::of_members(it.into_iter().collect())
+    }
+}
+
+impl Map {
+    /// The object with these members: what `collect` builds. Apart from it so that the Kani
+    /// harnesses can put a model in place of the sort, which is out of CBMC's reach.
+    #[doc(hidden)]
+    pub fn of_members(mut v: Vec<(String, Json)>) -> Map {
         v.sort_by(|a, b| a.0.cmp(&b.0)); // stable: duplicates keep their order
         let mut out: Vec<(String, Json)> = Vec::with_capacity(v.len());
         for (k, x) in v {
@@ -488,6 +503,51 @@ pub struct Fail {
     pub at: usize,
 }
 
+/// What Kani needs to make up any result of a function it replaces by its contract. No control
+/// flow reads the message.
+#[cfg(kani)]
+impl kani::Arbitrary for Fail {
+    fn any() -> Fail {
+        Fail {
+            what: "",
+            at: kani::any(),
+        }
+    }
+}
+
+/// The postconditions of the lexing steps, for Kani only: the contracts of `number_end` and
+/// `escape` below, and what the harnesses and models of proofs/src/kani_proofs.rs assert and
+/// assume of the others.
+#[cfg(kani)]
+pub mod contract {
+    use super::Fail;
+
+    /// A failure is at or after the start and inside the input.
+    pub fn failed_inside(len: usize, i: usize, f: &Fail) -> bool {
+        i <= f.at && f.at <= len
+    }
+
+    /// A token ended: further on, inside the input, just after an ASCII byte (so, in a `str`,
+    /// on a character boundary).
+    pub fn ended(s: &[u8], i: usize, j: usize) -> bool {
+        i < j && j <= s.len() && s[j - 1] < 0x80
+    }
+
+    pub fn number_post(s: &[u8], i: usize, r: &Result<(usize, bool), Fail>) -> bool {
+        match r {
+            Ok((j, _)) => ended(s, i, *j) && s[*j - 1].is_ascii_digit(),
+            Err(f) => failed_inside(s.len(), i, f),
+        }
+    }
+
+    pub fn escape_post(s: &[u8], i: usize, r: &Result<(char, usize), Fail>) -> bool {
+        match r {
+            Ok((_, end)) => ended(s, i, *end),
+            Err(f) => failed_inside(s.len(), i, f),
+        }
+    }
+}
+
 fn fail<T>(what: &'static str, at: usize) -> Result<T, Fail> {
     Err(Fail { what, at })
 }
@@ -532,7 +592,11 @@ fn digits_end(s: &[u8], mut i: usize) -> usize {
 
 /// The end of the number that starts at `i`, and whether it is a float (has a fraction or an
 /// exponent). Its text is not converted here.
-pub fn number_end(s: &[u8], mut i: usize) -> Result<(usize, bool), Fail> {
+#[cfg_attr(kani, kani::requires(start <= s.len()))]
+#[cfg_attr(kani, kani::ensures(|r| contract::number_post(s, start, r)))]
+pub fn number_end(s: &[u8], start: usize) -> Result<(usize, bool), Fail> {
+    // (The contract speaks of `start`, which stays what it was.)
+    let mut i = start;
     if s.get(i) == Some(&b'-') {
         i += 1;
     }
@@ -575,6 +639,8 @@ fn hex4(src: &str, i: usize) -> Result<(u32, usize), Fail> {
 }
 
 /// The escape whose letter is at `i` (just past the `\`): the character and the position after it.
+#[cfg_attr(kani, kani::requires(i <= src.len()))]
+#[cfg_attr(kani, kani::ensures(|r| contract::escape_post(src.as_bytes(), i, r)))]
 pub fn escape(src: &str, i: usize) -> Result<(char, usize), Fail> {
     let s = src.as_bytes();
     let Some(&c) = s.get(i) else {
@@ -902,6 +968,30 @@ impl Sink for Tree {
             Some(Frame::Obj(_, k)) if key => *k = s,
             _ => self.value(Json::Str(s)),
         }
+    }
+}
+
+/// For Kani only: the sink `parse` uses, with these containers open (innermost last; `true` for
+/// an object), none with a member yet.
+#[cfg(kani)]
+pub fn kani_tree(objects: &[bool]) -> impl Sink {
+    if objects.is_empty() {
+        // As `parse` starts it. (CBMC does not get through the `collect` of nothing.)
+        return Tree::default();
+    }
+    let open = objects
+        .iter()
+        .map(|&object| {
+            if object {
+                Frame::Obj(Vec::new(), String::new())
+            } else {
+                Frame::Arr(Vec::new())
+            }
+        })
+        .collect();
+    Tree {
+        open,
+        ..Tree::default()
     }
 }
 

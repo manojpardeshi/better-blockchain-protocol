@@ -561,8 +561,11 @@ impl Standby {
             if st.tids.get(&(sigil.clone(), gen)).copied().unwrap_or(0) >= MAX_MIRROR_TIDS {
                 return rejected("too many transitions mirrored at this generation");
             }
-            // The clock is read under the lock that stores, so a STATUS answered before never
-            // misses a binding stored after.
+            // Never *newly* store one on an expired authorisation (as SPEND never newly binds),
+            // unless a seal shows it is sealed already: a successor inherits what we store, so a
+            // late MIRROR would otherwise revive a pledge its owner released after expiry
+            // (SPEC §4 rule 3, issue #81). The clock is read under the lock that stores, so a
+            // STATUS answered before never misses a binding stored after.
             if (self.clock)() > expires && !sealed {
                 return rejected("authorisation expired");
             }
@@ -1054,15 +1057,26 @@ impl Standby {
             .map(|b| b.iter().cloned().collect())
             .unwrap_or_default();
         binds.sort();
-        let mut out = obj([(
-            "bindings",
-            Json::Arr(
-                binds
-                    .iter()
-                    .map(|(g, t)| Json::Arr(vec![Json::Int(*g), Json::str(t)]))
-                    .collect(),
+        // With the version we stand by for and whether we fenced for its successor: after a
+        // takeover our mirror log no longer covers what the successor binds (issue #81).
+        let version = st
+            .member
+            .as_ref()
+            .map(|m| Json::Int(m.1))
+            .unwrap_or(Json::Null);
+        let mut out = obj([
+            (
+                "bindings",
+                Json::Arr(
+                    binds
+                        .iter()
+                        .map(|(g, t)| Json::Arr(vec![Json::Int(*g), Json::str(t)]))
+                        .collect(),
+                ),
             ),
-        )]);
+            ("version", version),
+            ("fenced", Json::Bool(st.fenced_for.is_some())),
+        ]);
         if let (Some(g), Some(s)) = (gen, sigil.as_str()) {
             let wanted: Vec<&(i128, String)> = binds.iter().filter(|(bg, _)| *bg == g).collect();
             let mut found: Vec<Option<&Json>> = vec![None; wanted.len()];

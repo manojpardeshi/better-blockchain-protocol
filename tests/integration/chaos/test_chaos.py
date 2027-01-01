@@ -1108,10 +1108,10 @@ class Findings(ChaosCase):
         and send SUCCEED only once a quorum would; and document that a successor body some
         member already signed must be completed, never abandoned (SPEC §5.5 / WIRE.md).
         """
-        from sigil.server import RemoteNetwork
         from .cluster import TOKEN
-        # The two restarted members' new window must still be open when SUCCEED is asked, so it is long enough
-        # for a loaded machine, and everything slow (starting the successor's members) happens before.
+        # The restarted members say "dead" again ``dead_man`` seconds (less up to one: whole-second clock)
+        # after they start, so the attempt must be over well before that: everything slow (new daemons, the
+        # operator's client) is set up first, and ``dead_man`` leaves room for a loaded machine.
         run = self.scenario(kinds="mixed", committee=True, dead_man=8)
         c, cid = run.c, run.cids[0]
         home = c.indices(cid)
@@ -1119,14 +1119,17 @@ class Findings(ChaosCase):
         for i in home:
             c.probes[i].faults.partition = "refuse"
         time.sleep(run.cfg.dead_man + 1.5)
+        net = RemoteNetwork({cid: list(run.directory[cid])}, committees={cid: list(run.committees[cid])},
+                            timeout=5)
         ks = c.indices(cid, role="standby")
         for i in ks[:2]:          # these two start a new observation window
             c.kill(i)
             self.assertTrue(c.restart(i))
-        net = RemoteNetwork({cid: list(run.directory[cid])}, committees={cid: list(run.committees[cid])},
-                            timeout=5)
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "not enough standby members agree"):
             net.succeed(cid, new_urls, TOKEN)
+        # ... and it was two of four that agreed, at the attempt and still after it.
+        self.assertEqual(sorted(RemoteStandby(u).info()["dead"] for u in run.committees[cid]),
+                         [False, False, True, True])
         for i in home:
             c.probes[i].faults.partition = None
         # Succession is two-phase: with only two members agreeing, nobody was asked to sign.

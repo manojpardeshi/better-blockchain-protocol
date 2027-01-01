@@ -1723,12 +1723,20 @@ class RemoteNetwork:
         ck = _gate_checkpoint(plan_checkpoint(cur, settled_answers(members), compact=False), cur, new + standbys)
         nxt = charter_body(cur["name"], cur["version"] + 1, [w.pk for w in new], charter_hash(cur), succ,
                            checkpoint_hash(ck) if ck else None, _gate_evidence(cur, evidence, new + standbys))
+        committee = cur["successor"]["committee"]
+        mirrors = []
+        for url in self.committees.get(cid, []):
+            try:
+                mirrors.append(RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url)))
+            except Rejected:
+                continue
+        # Before the dry run, not after it: nothing slow may come between that answer and SUCCEED.
+        preflight([], len(cur["witnesses"]), mirrors, len(committee), ck or [], MAX_ADMIN_BODY, succession=True)
         # Two phases: a member that signs fences at once (SPEC §5.5), so asking members one by
         # one could fence a minority and leave a live home unable to collect an ack quorum.
         # First ask each (read-only) whether it considers the version dead; send SUCCEED only
         # if a quorum does. (A member's view can still change in between; a successor body
         # some member signed must then be completed, never abandoned.)
-        committee = cur["successor"]["committee"]
         agree = set()
         for url in self.committees.get(cid, []):
             try:
@@ -1741,13 +1749,6 @@ class RemoteNetwork:
                 agree.add(m.pk)
         if len(agree) < quorum(len(committee)):
             raise RuntimeError("not enough standby members agree the version is dead")
-        mirrors = []
-        for url in self.committees.get(cid, []):
-            try:
-                mirrors.append(RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url)))
-            except Rejected:
-                continue
-        preflight([], len(cur["witnesses"]), mirrors, len(committee), ck or [], MAX_ADMIN_BODY, succession=True)
         snapshots: list = []
         sigs = self._committee_sign(cid, cur, nxt, {}, snapshots, token, ck)
         if len(sigs) < quorum(len(committee)):
