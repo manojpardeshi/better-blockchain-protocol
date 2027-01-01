@@ -86,7 +86,7 @@ MUTANTS = {
     ),
     "late-bind-no-evidence": (
         "witness.rs",
-        "        let late_ok = needs_seal && self.sealed_for(req, &cid, version, sigil, gen, &tid);",
+        "        let late_ok =\n            (needs_seal || holds_cert) && self.sealed_for(req, &cid, version, sigil, gen, &tid);",
         "        let late_ok = needs_seal;",
         "binds on an expired authorisation without a seal (SPEC 5.1 step 4a); a transcription (MODEL) mismatch: the TLA+ Spend has no expiry",
     ),
@@ -131,8 +131,8 @@ MUTANTS = {
     ),
     "f4-silent-when-released": (
         "witness.rs",
-        "        if st.member.is_none() {",
-        "        if st.member.is_none()\n            || sigil.as_str().is_some_and(|s| st.records.get(s).is_some_and(|r| r.tid.is_none()))\n        {",
+        "        if st.member.is_none() {\n            return (Err(",
+        "        if st.member.is_none()\n            || sigil.as_str().is_some_and(|s| st.records.get(s).is_some_and(|r| r.tid.is_none()))\n        {\n            return (Err(",
         "F4: an active member does not answer STATUS for a released sigil",
         "wallet_assumptions",
     ),
@@ -327,6 +327,111 @@ MUTANTS = {
         "only the first entry of a seal is read",
         "kani:votes_of_seal_whole_entries_2",
     ),
+    "utf8-fact-too-strong-chars": (
+        "../proofs/src/kani_proofs.rs",
+        "!(i > 0 && i < s.len() && s[i - 1] < 0x80) || s[i] & 0xc0 != 0x80",
+        "!(i > 0 && i < s.len() && s[i - 1] < 0xe0) || s[i] & 0xc0 != 0x80",
+        "the UTF-8 fact the parser proofs assume, claimed after lead bytes too",
+        "kani:utf8_fact_holds_across_any_two_chars",
+    ),
+    "utf8-fact-too-strong-str": (
+        "../proofs/src/kani_proofs.rs",
+        "!(i > 0 && i < s.len() && s[i - 1] < 0x80) || s[i] & 0xc0 != 0x80",
+        "!(i > 0 && i < s.len() && s[i - 1] < 0xe0) || s[i] & 0xc0 != 0x80",
+        "the same, against from_utf8",
+        "kani:utf8_fact_holds_for_every_str_of_up_to_6_bytes",
+    ),
+    "seal-value-of-drops-the-object": (
+        "proofs.rs",
+        "        Json::Obj(object)\n",
+        "        Json::Obj({\n            drop(object);\n            Map::new()\n        })\n",
+        "SealValue::of for Json loses the members",
+        "kani:seal_value_of_json_is_the_model_s",
+    ),
+    "map-count-capped-seal": (
+        "proofs.rs",
+        "        self.len()\n    }\n    fn set",
+        "        self.len().min(1)\n    }\n    fn set",
+        "an object counts at most one member",
+        "kani:fields_of_map_reads_a_seal",
+    ),
+    "map-count-capped-short-seal": (
+        "proofs.rs",
+        "        self.len()\n    }\n    fn set",
+        "        self.len().min(1)\n    }\n    fn set",
+        "an object counts at most one member",
+        "kani:fields_of_map_reads_a_short_seal",
+    ),
+    "map-count-capped-entry": (
+        "proofs.rs",
+        "        self.len()\n    }\n    fn set",
+        "        self.len().min(1)\n    }\n    fn set",
+        "an object counts at most one member",
+        "kani:fields_of_map_reads_an_entry",
+    ),
+    "map-count-capped-short-entry": (
+        "proofs.rs",
+        "        self.len()\n    }\n    fn set",
+        "        self.len().min(1)\n    }\n    fn set",
+        "an object counts at most one member",
+        "kani:fields_of_map_reads_a_short_entry",
+    ),
+    "map-count-capped-override": (
+        "proofs.rs",
+        "        self.len()\n    }\n    fn set",
+        "        self.len().min(1)\n    }\n    fn set",
+        "an object counts at most one member",
+        "kani:fields_of_map_reads_an_override",
+    ),
+    "map-insert-drops-the-member-0": (
+        "json.rs",
+        "                self.0.insert(i, (k, v));\n",
+        "                let _ = (i, k, v);\n",
+        "inserting a new key keeps nothing",
+        "kani:map_set_is_a_sorted_insert_0",
+    ),
+    "map-insert-drops-the-member-1": (
+        "json.rs",
+        "                self.0.insert(i, (k, v));\n",
+        "                let _ = (i, k, v);\n",
+        "inserting a new key keeps nothing",
+        "kani:map_set_is_a_sorted_insert_1",
+    ),
+    "map-insert-drops-the-member-2": (
+        "json.rs",
+        "                self.0.insert(i, (k, v));\n",
+        "                let _ = (i, k, v);\n",
+        "inserting a new key keeps nothing",
+        "kani:map_set_is_a_sorted_insert_2",
+    ),
+    "tree-array-opens-as-object-0": (
+        "json.rs",
+        "        } else {\n            Frame::Arr(Vec::new())\n        });",
+        "        } else {\n            Frame::Obj(Vec::new(), String::new())\n        });",
+        "the sink of parse takes an array for an object",
+        "kani:tree_is_a_sink_with_0_open",
+    ),
+    "tree-array-opens-as-object-1": (
+        "json.rs",
+        "        } else {\n            Frame::Arr(Vec::new())\n        });",
+        "        } else {\n            Frame::Obj(Vec::new(), String::new())\n        });",
+        "the sink of parse takes an array for an object",
+        "kani:tree_is_a_sink_with_1_open",
+    ),
+    "tree-array-opens-as-object-2": (
+        "json.rs",
+        "        } else {\n            Frame::Arr(Vec::new())\n        });",
+        "        } else {\n            Frame::Obj(Vec::new(), String::new())\n        });",
+        "the sink of parse takes an array for an object",
+        "kani:tree_is_a_sink_with_2_open",
+    ),
+    "tree-array-opens-as-object-3": (
+        "json.rs",
+        "        } else {\n            Frame::Arr(Vec::new())\n        });",
+        "        } else {\n            Frame::Obj(Vec::new(), String::new())\n        });",
+        "the sink of parse takes an array for an object",
+        "kani:tree_is_a_sink_with_3_open",
+    ),
 }
 
 
@@ -337,6 +442,8 @@ def kani_flags(harness):
     """The flags kani.sh gives some harnesses (flags_for there)."""
     if harness.endswith("_of_any_length"):
         return ["-Z", "loop-contracts", "--cbmc-args", "--object-bits", "8"]
+    if harness.startswith(("tree_is_a_sink_", "map_set_")):
+        return ["--cbmc-args", "--object-bits", "12", "--max-field-sensitivity-array-size", "4096"]
     if harness.startswith("votes_of_seal_whole_"):
         return ["--cbmc-args", "--object-bits", "12", "--max-field-sensitivity-array-size", "4096"]
     return []
