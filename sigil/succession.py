@@ -247,7 +247,7 @@ class Standby:
         members = set(self.registry.charter(cid, version)["witnesses"])
         for evidence, _seen in union_groups(snapshots):     # a paged handover: a page at a time
             for sigil, log in evidence.items():
-                ev = classify_evidence(sigil, log, cid, self.registry, members=members)
+                ev = classify_evidence(sigil, log, cid, self.registry, members=members, below=version)
                 if ev.kept:
                     mirror[sigil] = compact_evidence(sigil, ev.kept, ev.dead)
         since = int(self.clock())
@@ -392,7 +392,7 @@ class Standby:
         if key is None or cert["version"] != self.version:
             raise Rejected("invalid release certificate")
         log = self.mirror.get(sigil, [])
-        if covered(log, *key, final=cert.get("stored") is True):
+        if covered(log, *key, cert.get("stored") is True, self.version):
             return True
         log = with_certificate(log, cert, *key)
         self._persist(("mirror", f"{self.version}|{sigil}", log))

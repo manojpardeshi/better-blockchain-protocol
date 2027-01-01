@@ -243,6 +243,7 @@ can be re-read with its reproduction.
 | Bug 4 | The same rule framed an honest re-used key (manufactured equivocation proof). | fixed |
 | Succession review | The mirror-ack gate failed open when a witness's registry lacked its own charter version. Found by reviewing code against the proved rules. | fixed (Python and Rust); charter chains now persisted in the store |
 | Compaction review | Three SETTLE flaws (forgeable certificate overwriting a record; rewinding a binding; freezing an honest input with a forged foreign seal). | fixed; `MC_ckpt_settle*_mutant` configurations |
+| Release certificates | Three safety defects in the drop rule of SPEC §5.8: any certificate dropped (two seals of one coin); a member certified what it had once held (a dead sealed transition, then two spends); a certificate of a later version let a late adopter of a superseded version drop its binding and seal a transition that had a death proof. | fixed (final form and veto; history rule; version condition). Proved: veto, history rule, version condition as separate theorems. Their composition into one seal per coin is argued and checked on small instances only |
 | Proof-found draft error | Four frame steps quantified evidence over the version set (nine obligations failed). | a defect in the proof text, fixed |
 
 ### 5.4 Wallet findings W1 to W10 (VERIFICATION section 4b), all fixed

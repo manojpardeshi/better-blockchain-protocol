@@ -129,6 +129,7 @@ Header names are matched without regard to case, and blanks and tabs around a va
 | `bounded-evidence` | stores and returns handed-over evidence in bounded form, never an authorisation over 32 KiB (SPEC §5.3, §5.4) | a padded handover makes its STATUS too large to read |
 | `canonical-forms` | one accepted spelling of every value ("Canonical forms") | accepts what others refuse |
 | `certificate-history` | a member signs no release statement or storage receipt for a binding its log ever held (SPEC §5.8) | a release certificate of a dead payment can let another of its inputs be spent twice |
+| `certificate-versions` | a final certificate drops a binding only at a version later than its own (SPEC §5.8) | a member adopting a version already succeeded drops what a later version certified, and can seal a payment that has a death proof |
 | `frozen-statements` | a frozen member and a fenced standby member sign UNHELD for a request with `retired_ok: true`; they still refuse EXPIRE and RECEIPT (SPEC §5.8) | a release at a home where a rotation or takeover did not complete waits until it does (liveness only: never counts towards `exposed`) |
 | `paged-handover` | takes and gives a hand-over in pages ("Hand-over in pages") | a hand-over over 256 MiB cannot be delivered, so a rotation or takeover of a large home is refused |
 
@@ -229,6 +230,8 @@ A standby member of a successor committee (SPEC §5.5) is served like a witness 
 Daemons of the first certificate build also accept a certificate signed by only a quorum of the committee: a holder that skips the STATUS check can, against those daemons, void a binding only a standby member holds. `cli check-home` shows all of this beforehand ("Features").
 
 **The history rule** (`certificate-history`, SPEC §5.8 "What it does not do" 6) changes no call, shape or store. A member with it refuses UNHELD and RECEIPT for what its log ever held; a holder then keeps the pledge, or drops it through the death proof that released the binding. One honest upgraded member of a version that held the binding blocks the certificate, so upgrade at least *f*+1 members of every home first and the rest promptly. A final certificate stored before the upgrade is not undone.
+
+**The version condition** (`certificate-versions`, SPEC §5.8 "Effect" and "What it does not do" 7) changes no call, shape or store. A member with it drops a binding only under a final certificate of a version lower than the one it reads for, and stores a certificate even if it holds one of a later version. Up to *f* members (*f*ₖ standby) without it are tolerated; upgrade the rest. A binding an old member already dropped stays dropped in what it holds and hands on.
 
 **Frozen statements** (`frozen-statements`, SPEC §5.8 "An incomplete rotation") adds one optional request key, `retired_ok`, and changes no reply, error or store. A holder sends it only to members whose STATUS reported `frozen` (or `fenced`). A member without the feature ignores the key and refuses as before, so the holder keeps the pledge until the rotation or takeover completes; a holder without it never sends the key, and keeps such pledges as before. No upgrade order is needed.
 

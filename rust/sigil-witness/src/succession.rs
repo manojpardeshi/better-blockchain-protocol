@@ -398,8 +398,16 @@ impl Standby {
         // A paged hand-over comes a page at a time; every sigil is whole in one group.
         from.for_each_group(|evidence| {
             mirror.extend(evidence.into_iter().filter_map(|(s, (log, _))| {
-                let ev =
-                    classify_evidence(&s, log, cid, &registry, self.batch_verify, None, &members);
+                let ev = classify_evidence(
+                    &s,
+                    log,
+                    cid,
+                    &registry,
+                    self.batch_verify,
+                    None,
+                    &members,
+                    version,
+                );
                 let kept = compact_evidence(&s, ev.kept, &ev.dead, self.batch_verify);
                 (!kept.is_empty()).then_some((s, kept))
             }));
@@ -670,6 +678,7 @@ impl Standby {
             &tid,
             expires,
             matches!(cert.get("stored"), Some(Json::Bool(true))),
+            version,
         ) {
             return Ok(Json::Bool(true));
         }
