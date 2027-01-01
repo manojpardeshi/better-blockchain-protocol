@@ -326,7 +326,14 @@ impl Witness {
         }
         let mut records = HashMap::with_capacity(loaded.records.len());
         for (s, r) in &loaded.records {
-            records.insert(s.clone(), Record::from_json(r).ok_or_else(|| format!("corrupt record for {s}"))?);
+            let mut rec = Record::from_json(r).ok_or_else(|| format!("corrupt record for {s}"))?;
+            // A witness from before RELEASE bound a lone candidate left it contested, having
+            // used the only proof that names it. Nothing is written: the stored record gives
+            // the same answer on every load, and the next change of the record stores it.
+            if rec.tid.as_deref() == Some(CONTESTED) {
+                bind_lone(&mut rec);
+            }
+            records.insert(s.clone(), rec);
         }
         Ok(Witness {
             pk: kp.pk.clone(),
@@ -627,14 +634,12 @@ impl Witness {
                     ("tid", Json::str(&t)),
                     ("seal", proof.get("seal").cloned().unwrap_or(Json::Null)),
                 ]));
-                rec.abstain = rec.votes.iter().any(|v| {
-                    v.get("gen").and_then(Json::as_int) == Some(g) && v.get("tid").and_then(Json::as_str) != Some(t.as_str())
-                });
+                rec.abstain = voted_other(&rec, g, &t);
                 rec.gen = g;
                 rec.tid = Some(t);
                 rec.header = Some(h);
                 rec.candidates.clear();
-            } else if rec.candidates.is_empty() {
+            } else if !bind_lone(&mut rec) && rec.candidates.is_empty() {
                 rec.tid = None;
                 // A re-used key skips every generation it voted at (abstention).
                 if let Some(top) = rec.votes.iter().filter_map(|v| v.get("gen").and_then(Json::as_int)).max() {
@@ -1149,6 +1154,38 @@ impl Witness {
     pub fn record_count(&self) -> usize {
         self.state.lock().expect("state lock").records.len()
     }
+}
+
+/// Did our key vote another transition than `t` at `g`?
+fn voted_other(rec: &Record, g: i128, t: &str) -> bool {
+    rec.votes
+        .iter()
+        .any(|v| v.get("gen").and_then(Json::as_int) == Some(g) && v.get("tid").and_then(Json::as_str) != Some(t))
+}
+
+/// Bind contested `rec` to its lone candidate, if it has one (SPEC §5.2; witness.py
+/// `_bind_lone`): exactly the record ADOPT makes when the evidence already holds the releases
+/// (SPEC §5.4), so a release that missed the handover leaves nothing stuck.
+fn bind_lone(rec: &mut Record) -> bool {
+    let Some((g, t, h)) = lone_candidate(rec) else { return false };
+    rec.abstain = voted_other(rec, g, &t);
+    rec.gen = g;
+    rec.tid = Some(t);
+    rec.header = Some(h);
+    rec.candidates.clear();
+    true
+}
+
+/// The one candidate left of a contested record, if it is the top of the evidence (SPEC §5.4;
+/// witness.py `_lone_candidate`). `rec.gen` is at least every kept binding's generation, and
+/// one past every dead one's, so `rec.gen <= g` says that every other binding was below `g`. A
+/// dead sibling at `g` or above leaves the record contested: it may have been sealed there.
+/// ADOPT leaves one candidate contested only for such a binding or for an own vote above `g`,
+/// and stores both, so no record it left contested on purpose passes here.
+fn lone_candidate(rec: &Record) -> Option<Candidate> {
+    let [c] = rec.candidates.as_slice() else { return None };
+    let ok = rec.gen <= c.0 && rec.votes.iter().all(|v| v.get("gen").and_then(Json::as_int).is_some_and(|vg| vg <= c.0));
+    ok.then(|| c.clone())
 }
 
 /// The candidate `proof` shows sealed, if it would be the only one left (witness.py

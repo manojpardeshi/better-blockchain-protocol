@@ -9,8 +9,8 @@ use sigil_witness::crypto::KeyPair;
 use sigil_witness::json::{obj, parse, Json};
 use sigil_witness::stamps::{blind, load_mint, to_hex, unblind, StampKey};
 use sigil_witness::store::Store;
-use sigil_witness::testkit::{genesis, seal_from_votes, spend_request};
-use sigil_witness::witness::{system_clock, Error, Witness, CONTESTED};
+use sigil_witness::testkit::{genesis, seal_from_votes, spend_request, vote};
+use sigil_witness::witness::{system_clock, Error, Record, Witness, CONTESTED};
 
 struct TempDir(std::path::PathBuf);
 
@@ -177,6 +177,150 @@ fn freeze_and_adopt_survive_restarts() {
     assert!(n.spend(&rb1).0.is_ok(), "bound to the sealed b1: voting it again creates no second seal");
     let st = ok(n.status(&Json::str(&sa)), &n);
     assert_eq!(st.get("votes").and_then(Json::as_arr).map(Vec::len), Some(1));
+    close(n);
+}
+
+/// A sigil of `w` with an aborted binding A at generation 0 and a later one, B, at 1.
+struct LateRelease {
+    sigil: String,
+    a: String,
+    b: String,
+    spend_b: Json,
+    /// The snapshot of a member that missed A's release.
+    snap: Json,
+    /// A's death proof: another transition sealed at (sigil, 0).
+    proof: Json,
+}
+
+fn late_release(w: &World, tag: &str) -> LateRelease {
+    let far = 1i128 << 40;
+    let (ra, sigil, a) = spend_request(&w.owner, &w.cid, "cc", 0, far, "a");
+    let (_, _, y) = spend_request(&w.owner, &w.cid, "cc", 0, far, "y");
+    let (rb, _, b) = spend_request(&w.owner, &w.cid, "cc", 1, far, "b");
+    let bind = |r: &Json, gen: i128| {
+        let auth = ["home", "lock", "salt", "unlock", "header"].map(|k| (k, r.get(k).unwrap().clone()));
+        obj([("kind", "bind".into()), ("gen", Json::Int(gen)), ("auth", obj(auth))])
+    };
+    let votes: Vec<Json> =
+        (0..3).map(|i| vote(&KeyPair::from_py_seed(format!("{tag}o{i}").as_bytes()), &w.cid, &sigil, 0, &y, 1)).collect();
+    let parcel = obj([("home", Json::str(&w.cid)), ("lock", ra.get("lock").unwrap().clone()), ("salt", Json::str("cc"))]);
+    LateRelease {
+        snap: obj([(sigil.as_str(), Json::Arr(vec![bind(&ra, 0), bind(&rb, 1)]))]),
+        proof: obj([
+            ("kind", "seal".into()),
+            ("sigil", Json::str(&sigil)),
+            ("gen", Json::Int(0)),
+            ("parcel", parcel),
+            ("seal", seal_from_votes(&votes)),
+        ]),
+        sigil,
+        a,
+        b,
+        spend_b: rb,
+    }
+}
+
+fn next_registry(w: &World, tag: &str) -> Registry {
+    let sigs = (0..4).map(|i| {
+        let k = KeyPair::from_py_seed(format!("{tag}o{i}").as_bytes());
+        (k.pk.clone(), Json::str(k.sign("charter", &w.next)))
+    });
+    registry_v1(w, sigs.collect())
+}
+
+fn assert_lone_bound(rec: &Record, l: &LateRelease) {
+    assert_eq!((rec.gen, rec.tid.as_deref(), rec.candidates.len(), rec.abstain), (1, Some(l.b.as_str()), 0, false));
+    assert_eq!(rec.header.as_ref(), l.spend_b.get("header"));
+}
+
+#[test]
+fn a_lone_bound_record_survives_restarts() {
+    let dir = TempDir::new("lone");
+    let w = world("vela", &["l0", "l1", "l2", "l3"]);
+    let l = late_release(&w, "vela");
+    let reg = next_registry(&w, "vela");
+    let p = dir.path("l0.redb");
+    let n = open(&p, "l0", &reg, &w.cid, true);
+    ok(n.adopt_once(&Json::str(&w.cid), &Json::Int(1), std::slice::from_ref(&l.snap)), &n);
+    let rec = n.record(&l.sigil).unwrap();
+    assert_eq!((rec.gen, rec.tid.as_deref(), rec.candidates.len()), (1, Some(CONTESTED), 2));
+    assert_eq!(ok(n.release(&Json::str(&l.sigil), &l.proof), &n), Json::Int(1));
+    assert_lone_bound(&n.record(&l.sigil).unwrap(), &l);
+    close(n);
+    let n = open(&p, "l0", &reg, &w.cid, false);
+    assert_lone_bound(&n.record(&l.sigil).unwrap(), &l);
+    let v = ok(n.spend(&l.spend_b), &n);
+    assert_eq!(v.get("tid"), Some(&Json::str(&l.b)));
+    close(n);
+    let n = open(&p, "l0", &reg, &w.cid, false);
+    assert_eq!(ok(n.spend(&l.spend_b), &n), v, "same vote after a restart");
+    let (other, _, _) = spend_request(&w.owner, &w.cid, "cc", 1, 1 << 40, "c");
+    assert!(matches!(n.spend(&other).0, Err(Error::Conflict(_))));
+    close(n);
+}
+
+/// A witness from before RELEASE bound a lone candidate had already used A's death proof, so no
+/// RELEASE can name B again: the restart after the upgrade settles the record.
+#[test]
+fn a_stranded_record_is_bound_when_it_is_loaded() {
+    let dir = TempDir::new("stranded");
+    let w = world("cygnus", &["s0", "s1", "s2", "s3"]);
+    let l = late_release(&w, "cygnus");
+    let reg = next_registry(&w, "cygnus");
+    let p = dir.path("s0.redb");
+    let n = open(&p, "s0", &reg, &w.cid, true);
+    ok(n.adopt_once(&Json::str(&w.cid), &Json::Int(1), std::slice::from_ref(&l.snap)), &n);
+    let mut rec = n.record(&l.sigil).unwrap();
+    close(n);
+    // Store `rec` and restart on it.
+    let reload = |rec: &Record| {
+        let (store, _) = Store::open(&p).unwrap();
+        store.wait(store.submit(vec![("record".into(), l.sigil.clone(), rec.to_json())]));
+        store.close();
+        drop(store);
+        open(&p, "s0", &reg, &w.cid, false)
+    };
+    let n = reload(&rec);
+    assert_eq!(n.record(&l.sigil).unwrap(), rec, "two live candidates: still contested");
+    close(n);
+
+    // What the old RELEASE of A left.
+    let (g, t, h) = rec.candidates.remove(0);
+    assert_eq!((g, &t), (0, &l.a));
+    rec.log.push(obj([
+        ("kind", "release".into()),
+        ("gen", Json::Int(0)),
+        ("tid", Json::str(&t)),
+        ("header", h),
+        ("proof", l.proof.clone()),
+    ]));
+
+    // Left contested on purpose: a dead binding at B's generation, or an own vote above it.
+    let mut dead_sibling = rec.clone();
+    dead_sibling.gen = 2;
+    let mut voted_above = rec.clone();
+    voted_above.votes = vec![vote(&KeyPair::from_py_seed(b"s0"), &w.cid, &l.sigil, 2, &"ab".repeat(32), 1)];
+    for kept in [&dead_sibling, &voted_above] {
+        let n = reload(kept);
+        assert_eq!(&n.record(&l.sigil).unwrap(), kept);
+        close(n);
+    }
+
+    let n = reload(&rec);
+    let got = n.record(&l.sigil).unwrap();
+    assert_lone_bound(&got, &l);
+    assert_eq!(got.log, rec.log, "what FREEZE hands over is unchanged");
+    let v = ok(n.spend(&l.spend_b), &n);
+    assert_eq!(v.get("tid"), Some(&Json::str(&l.b)));
+    close(n);
+
+    // An own vote for another transition at B's generation: bound in abstention.
+    let mut voted_there = rec.clone();
+    voted_there.votes = vec![vote(&KeyPair::from_py_seed(b"s0"), &w.cid, &l.sigil, 1, &"ab".repeat(32), 1)];
+    let n = reload(&voted_there);
+    let got = n.record(&l.sigil).unwrap();
+    assert_eq!((got.tid.as_deref(), got.abstain), (Some(l.b.as_str()), true));
+    assert!(n.spend(&l.spend_b).0.is_err());
     close(n);
 }
 

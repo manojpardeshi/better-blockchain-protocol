@@ -704,6 +704,72 @@ def rotation_top_scripts():
     return out
 
 
+def rotation_late_release_script():
+    """RELEASE of a contested record whose last candidate is the top of the evidence binds to
+    it (SPEC §5.2, issue #85); a dead sibling at its generation, a dead binding above it or
+    the key's own later vote leaves the record contested. (tests/test_contested_recovery.py)
+    """
+    old = [kp(960 + i) for i in range(4)]
+    body0 = charter_body("late", 0, [k.pk for k in old], None)
+    X = constellation_id(body0)
+    chain0 = [{"body": body0, "sigs": {}}]
+    new = [kp(970), old[0]] + [kp(971 + i) for i in range(2)]     # n0, and o0's key re-used
+    nxt = charter_body("late", 1, [k.pk for k in new], charter_hash(body0))
+    reg0, reg1 = Registry(), Registry()
+    reg0.add_chain(X, chain0)
+    reg1.add_chain(X, chain0 + [{"body": nxt, "sigs": {k.pk: sign_charter(k, nxt) for k in old}}])
+    clock = [1700000000]
+    sc = Script(clock)
+    o = [Witness(k, reg0, lambda: clock[0]) for k in old]
+    for w in o:
+        w.join(X, 0)
+    owner = kp(980)
+    exp = 1700000000 + 10 ** 6
+
+    def mk(salt):
+        p = {"home": X, "lock": locks.sig(owner.pk), "salt": salt}
+        return p, model.sigil_of(p)
+
+    def hdr(inputs, tag):
+        return {"inputs": [list(i) for i in inputs], "body": tag * 32}
+
+    def req(h, sigil, p):
+        u = locks.empty_unlock(exp)
+        u["sigs"][owner.pk] = locks.sign_unlock(owner, sigil, model.transition_id(h), exp)
+        return {"sigil": sigil, "header": h, "home": X, "lock": p["lock"], "salt": p["salt"], "unlock": u}
+
+    def bind(h, sigil, p):
+        r = req(h, sigil, p)
+        g = next(g for s, g in h["inputs"] if s == sigil)
+        return {"kind": "bind", "gen": g, "auth": {k: r[k] for k in ("home", "lock", "salt", "unlock", "header")}}
+
+    px, x = mk("cc")
+    seal_y = model.seal_from_votes([w.spend(req(hdr([(x, 0)], "11"), x, px)) for w in o])
+    dp_y = {"kind": "seal", "sigil": x, "gen": 0, "parcel": px, "seal": seal_y}
+    # sigil -> (generation of the binding Y's seal kills, generation of the live one, o0's own vote)
+    cases = {"top": (0, 1, None), "sibling": (1, 1, None), "above": (1, 0, None),
+             "own_above": (0, 1, 2), "own_same": (0, 1, 1)}
+    snap, coins = {}, {}
+    for i, (name, (gd, gl, gv)) in enumerate(cases.items()):
+        p, s = mk(f"d{i}")
+        dead, live = hdr([(s, gd), (x, 0)], "22"), hdr([(s, gl)], "33")
+        snap[s] = [bind(dead, s, p), bind(live, s, p)]
+        if gv is not None:
+            snap[s].append({"kind": "vote", "vote": o[0]._vote(s, gv, model.transition_id(hdr([(s, gv)], "44")))})
+        coins[name] = (s, p, live)
+    for who, k, seed in (("n0", new[0], 970), ("r0", old[0], 960)):
+        sc.add(who, Witness(k, reg1, lambda: clock[0]), seed, "v1", adopt=True)
+        sc.run(who, "adopt", 1700000100, X, 1, [snap])
+        for s, p, live in coins.values():
+            sc.run(who, "record", 1700000101, s)
+            sc.run(who, "spend", 1700000102, req(live, s, p))
+            sc.run(who, "release", 1700000103, s, dp_y)
+            sc.run(who, "record", 1700000104, s)
+            sc.run(who, "spend", 1700000105, req(live, s, p))
+            sc.run(who, "record", 1700000106, s)
+    return sc.done(registries={"v0": {X: chain0}, "v1": {X: reg1.chain(X)}}, cid=X)
+
+
 def stamp_key(bits: int = 1024):
     """A deterministic RSA key (seeded prime search), so the vectors never change."""
     r = random.Random(20261028)
@@ -1440,6 +1506,7 @@ def main():
     vectors = {
         "canonical": canonical_cases(), "keys": key_cases(), "model": model_cases(), "locks": lock_cases(),
         "proofs": proof_cases(), "witness": witness_script(), "rotation": rotation_script(), "rotation_top": rotation_top_scripts(),
+        "rotation_late_release": rotation_late_release_script(),
         "stamps": stamp_cases(), "gossip": gossip_script(),
     }
     # Last, so the seeded RNG gives every earlier section the same values as before.

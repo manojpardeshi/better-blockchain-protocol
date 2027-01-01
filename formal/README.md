@@ -114,7 +114,7 @@ With the fixed rule (`AnyConstellationProof = FALSE`), the proof in step 4 must 
 ## Rotation proof
 
 `SigilRotProofs.tla` is an unbounded TLAPS proof of safety under charter
-rotation (3,467 obligations; see docs/VERIFICATION.md §1b). It is long, so
+rotation (3,468 obligations; see docs/VERIFICATION.md §1b). It is long, so
 `check.sh` runs it, with its TLC instances instead of the default configs, only
 with `SIGIL_ROT_PROOF=1`; CI runs that in the `rotation-proof` job. `MC_rotp*.cfg` are
 TLC instances of the proved spec (`MC_rotp.tla`, and `MC_rotpw.tla` for the
@@ -126,7 +126,7 @@ without one of its conditions) must be caught.
 
 `SigilSuccProofs.tla` is an unbounded TLAPS proof of safety under charter
 rotation **and constellation succession** (dead-man takeover, SPEC §5.5):
-4,208 obligations, all checked by tlapm with `--strict`, none omitted (see
+4,209 obligations, all checked by tlapm with `--strict`, none omitted (see
 docs/VERIFICATION.md §1c). `check.sh` runs it, with its TLC instances instead of
 the default configs, only with `SIGIL_SUCC_PROOF=1` (it may be combined with
 `SIGIL_ROT_PROOF=1`); CI runs it in the `succession-proof` job.

@@ -18,6 +18,11 @@ Events ==
     \* ADOPT from a succession inherits a lone binding / makes the record contested
     Step("lone_s", LAMBDA w, s : Moved(w) /\ fr[0] = {} /\ bnd'[w][s] \in Tids)
     \cup Step("cont_s", LAMBDA w, s : Moved(w) /\ fr[0] = {} /\ bnd'[w][s] = Contested)
+    \* a record contested by a succession binds its last candidate, the top of the
+    \* evidence, with no seal for it (ResolveLone, issue #85)
+    \cup Step("top_s", LAMBDA w, s : act[w] /\ kv'[w] = kv[w] /\ kv[w] = 1 /\ fr[0] = {}
+                                    /\ bnd[w][s] = Contested /\ bnd'[w][s] \in Tids
+                                    /\ ~Sealed(s, gen'[w][s], bnd'[w][s]))
     \* an honest member of version 0 casts a NEW vote after a standby member of
     \* version 0's committee has signed a successor: the old quorum comes back
     \cup { <<"late", x.wit, x.sgl>> : x \in { y \in votes' \ votes :
@@ -30,6 +35,7 @@ Happened(k) == \E e \in ev : e[1] = k
 \* ---- Probes: each must be VIOLATED ----
 NoLoneSuccession      == ~Happened("lone_s")
 NoContestedSuccession == ~Happened("cont_s")
+NoTopAfterSuccession  == ~Happened("top_s")
 NoLateOldVote         == ~Happened("late")
 \* The successor version seals something after a succession.
 NoSuccessorSeal == ~(fr[0] = {} /\ \E g \in 0..MaxGen, t \in Tids : SealedIn(1, "s", g, t))

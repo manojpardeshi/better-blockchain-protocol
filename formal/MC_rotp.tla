@@ -28,6 +28,10 @@
 (*   ResolveOK <- ResolveAny   W9 seal settlement minus the own-vote        *)
 (*                             condition                                    *)
 (*   ResolveTop <- ResolveTopAny  W9 seal settlement minus `top <= g + 1`   *)
+(*   ResolveLone <- ResolveLoneAny  a last candidate bound though it is not *)
+(*                              the top of the evidence (issue #85)         *)
+(*   ResolveLone <- ResolveLoneSib  as implemented, but a dead sibling AT   *)
+(*                              the last candidate's generation is allowed  *)
 EXTENDS SigilRotProofs, TLC
 
 CONSTANTS MaxGen, M0, M1     \* header generations 0..MaxGen; members of v0, v1
@@ -69,6 +73,12 @@ LoneNoOwn(EB, ES, O, b) ==
 ResolveAny(w, s, b) == TRUE
 \* W9 seal settlement without "top <= g + 1" (a later generation passed over).
 ResolveTopAny(w, s, b) == TRUE
+\* A last candidate bound whether or not it is the top of the evidence.
+ResolveLoneAny(w, s, b) == TRUE
+\* Only the same-generation strictness dropped (`<=` for `<`).
+ResolveLoneSib(w, s, b) ==
+    /\ \A c \in cand[w][s] \ {b} : c[1] <= b[1]
+    /\ gen[w][s] <= b[1]
 
 \* ---- Byzantine evidence a freezing quorum's Byzantine member may add ----
 NoForgeB == { [s \in Sigils |-> {}] }

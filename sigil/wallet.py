@@ -141,6 +141,17 @@ def _handed_over(st: dict, version: int, flag: str) -> bool | None:
     return h
 
 
+def _may_hold(st: dict, gen: int, tid: str) -> bool:
+    """May the witness that answered STATUS ``st`` hold ``tid`` at ``gen`` (SPEC §4 rule 3)?
+
+    A contested record (SPEC §5.4) does not name its candidates: ``tid`` may be one of
+    them, and be bound and sealed once the others are proven dead. Its generation is never
+    below a candidate's, so one contested below ``gen`` does not hold ``tid``.
+    """
+    return ((st["tid"] == CONTESTED and st["gen"] >= gen) or (st["gen"] == gen and st["tid"] == tid)
+            or any(v["gen"] == gen and v["tid"] == tid for v in st["votes"]))
+
+
 class Wallet:
     # A sigil is newly bound only below MAX_GEN (SPEC §5.1), and every abort moves a coin one
     # generation on. From this generation the wallet moves the coin to a fresh address of its
@@ -194,9 +205,10 @@ class Wallet:
         self.auto_prune = True                # pay() drops history it no longer needs (see prune)
         self.auto_settle = True               # completed transitions are SETTLEd at their homes (SPEC §5.7)
         self.kill_switches: set[str] = set()  # sigils of kill-switch parcels (multi-party transitions)
-        # sigil -> {"gen", "tid", "proof"} of each transition we aborted: re-presented to
-        # any witness that still holds the old binding (it missed the RELEASE, or a
-        # successor inherited it because the committee missed it, SPEC §5.5).
+        # sigil -> {"gen", "tid", "header", "proof", "earlier"} of the last transition we aborted
+        # (``earlier``: the ones before it): re-presented to any witness that still holds an
+        # old binding, alone or as a candidate of a contested record (it missed the RELEASE,
+        # or a successor inherited it because the committee missed it, SPEC §5.5).
         self.aborted: dict[str, dict] = {}
         # Called after every authorisation, before any witness sees it: save the
         # wallet here so a crash can never forget a pledge (wallet_store.save).
@@ -872,8 +884,9 @@ class Wallet:
         That needs both: our authorisation has expired with margin for clock
         skew (``now > expires + max_skew``), so no delayed request can still
         newly bind the sigil; and every member of the home answered and
-        none holds a binding or vote for it, nor (with a successor committee)
-        does any standby member hold it in its mirror log.
+        none holds a binding or vote for it (or a contested record, of which it may
+        be a candidate), nor (with a successor committee) does any standby member
+        hold it in its mirror log.
 
         "Every member" means one answer from each distinct key of the home's
         *current* charter: an entry for a retired key, or a second entry for one
@@ -909,8 +922,7 @@ class Wallet:
             if w.pk in keys or w.pk in self.network.down:
                 continue
             st = _status(w, sigil)
-            if st is not None and ((st["gen"] == gen and st["tid"] == tid) or any(
-                    v["gen"] == gen and v["tid"] == tid for v in st["votes"])):
+            if st is not None and _may_hold(st, gen, tid):
                 return False
         version = charter["version"]
         frozen = set()  # distinct member keys reporting that they froze for a successor
@@ -924,8 +936,7 @@ class Wallet:
                     return False  # another version, or a reply that cannot say
                 if handed:
                     frozen.add(w.pk)
-                if (st["gen"] == gen and st["tid"] == tid) or any(
-                        v["gen"] == gen and v["tid"] == tid for v in st["votes"]):
+                if _may_hold(st, gen, tid):
                     return False
         # A successor is signed by a quorum (n - f keys) of this version, so at least
         # n - 2f >= f + 1 of the keys that froze for it are honest and say so: more than f
@@ -986,6 +997,8 @@ class Wallet:
             if pledge is None or pledge[1] != tid:
                 continue
             home = h["parcel"]["home"]
+            # A contested record may also hold a transition we aborted earlier.
+            self._represent_release(s, home, pledge[0])
             for w in self.network.witnesses(home):
                 self._share_charters(w, proof)  # a witness can only verify evidence from charters it knows
                 try:
@@ -1011,7 +1024,10 @@ class Wallet:
                     pass
             h["gen"] = pledge[0] + 1
             del self.pledged[s]
-            self.aborted[s] = {"gen": pledge[0], "tid": tid, "proof": proof}
+            prev = self.aborted.get(s)
+            earlier = [] if prev is None else prev.get("earlier", []) + [
+                {k: v for k, v in prev.items() if k != "earlier"}]
+            self.aborted[s] = {"gen": pledge[0], "tid": tid, "header": header, "proof": proof, "earlier": earlier}
             released.append(s)
         if not any(p[1] == tid for p in self.pledged.values()):
             self.pending.pop(tid, None)
@@ -1022,19 +1038,40 @@ class Wallet:
 
     def _represent_release(self, sigil: str, home: str, gen: int) -> None:
         """Before spending ``sigil`` at ``gen``, release it again at every witness that
-        still holds the binding we aborted below ``gen``."""
-        a = self.aborted.get(sigil)
-        if a is None or a["gen"] >= gen:
+        still holds a binding we aborted below ``gen``.
+
+        A successor that inherited both an aborted binding and the one at ``gen`` made the
+        record contested, at ``gen`` or above: only our death proof of the first settles it.
+        The home's successor committee is told again too, so that no successor gets there.
+        It is told at every attempt, on purpose: a standby member's STATUS does not list
+        releases, and a member that stored one loses it if it enters standby for the next
+        version with snapshots that miss it, so "already told" cannot be known here. A member
+        that holds the release answers False and stores nothing.
+        """
+        last = self.aborted.get(sigil)
+        dead = [] if last is None else [a for a in last.get("earlier", []) + [last] if a["gen"] < gen]
+        if not dead:
             return
         for w in self.network.witnesses(home):
             st = _status(w, sigil)
-            if st is None or st["tid"] is None or st["gen"] >= gen:
+            if st is None or st["tid"] is None or (st["tid"] != CONTESTED and st["gen"] >= gen):
                 continue
-            self._share_charters(w, a["proof"])
-            try:
-                w.release(sigil, a["proof"])
-            except Rejected:
-                pass
+            for a in dead:
+                self._share_charters(w, a["proof"])
+                try:
+                    w.release(sigil, a["proof"])
+                except Rejected:
+                    pass
+        for m in (self.network.committee(home) if hasattr(self.network, "committee") else []):
+            for a in dead:
+                if "header" not in a:
+                    continue  # aborted by a wallet that did not keep the header
+                self._share_charters(m, a["proof"])
+                try:
+                    m.note_release(sigil, {"kind": "release", "gen": a["gen"], "tid": a["tid"],
+                                           "header": a["header"], "proof": a["proof"]})
+                except Rejected:
+                    pass
 
     def _share_charters(self, w, proof: dict) -> None:
         """Hand a witness the charter chains a death proof's evidence comes from (gossip)."""
