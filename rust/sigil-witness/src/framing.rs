@@ -26,6 +26,16 @@ pub const MAX_LENGTH_DIGITS: usize = 10;
 /// How long, after a reply, what the client still sends is read and dropped, and how much of it.
 const LINGER: Duration = Duration::from_secs(1);
 const LINGER_BYTES: usize = 4 << 20;
+/// An authorised operator's large body (FREEZE, ADOPT, ...) may take longer than the idle timeout:
+/// each read must still make progress within it, and the whole body must arrive within
+/// [`large_body_deadline`]. 64 KiB/s (512 kbit/s) puts a full 256 MiB hand-over at 4126 s.
+/// `sigil/httpframe.py` holds the same numbers.
+pub const MIN_BODY_RATE: u64 = 64 << 10;
+
+/// How long a large body of `length` declared bytes may take in all.
+pub fn large_body_deadline(idle: Duration, length: usize) -> Duration {
+    idle + Duration::from_secs_f64(length as f64 / MIN_BODY_RATE as f64)
+}
 
 /// A request head outside the rules.
 #[derive(Debug, PartialEq, Eq)]

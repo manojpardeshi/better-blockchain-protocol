@@ -287,6 +287,10 @@ jobs:
           python-version: "3.12"
       - run: pip install cryptography
       - run: cargo build --release --locked --manifest-path rust/Cargo.toml
+      # tests/integration/test_reverse_proxy.py runs the documented nginx configuration.
+      - name: Install nginx
+        if: matrix.part == 'e2e'
+        run: sudo apt-get update && sudo apt-get install -y nginx-light
       # End-to-end user flows against multi-process constellations of Rust and Python
       # witnesses, driven through the CLI wallet, RemoteNetwork and the daemons' HTTP
       # endpoints (tests/integration). Fails rather than skips if the binary is missing.
@@ -302,6 +306,7 @@ jobs:
           python -m unittest -v "${modules[@]}"
         env:
           SIGIL_REQUIRE_RUST: "1"
+          SIGIL_REQUIRE_NGINX: "1"
           SIGIL_SOAK_SECONDS: "180"
           SIGIL_SOAK_OUT: soak.json
           SIGIL_WIRE_OUT: wire.json

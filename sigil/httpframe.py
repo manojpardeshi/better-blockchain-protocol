@@ -20,6 +20,10 @@ MAX_HEADERS = 64             # header lines
 MAX_LENGTH_DIGITS = 10       # of a Content-Length: more than any limit, far less than a parser overflows at
 LINGER_SECONDS = 1.0         # how long, after a reply, what the client still sends is read and dropped
 LINGER_BYTES = 4 << 20       # and how much of it
+# An authorised operator's large body (FREEZE, ADOPT, ...) may take longer than ``timeout``: each read
+# must still make progress within ``timeout``, and the whole body must arrive within
+# ``timeout + length / MIN_BODY_RATE``. 64 KiB/s (512 kbit/s) puts a full 256 MiB hand-over at 4126 s.
+MIN_BODY_RATE = 64 << 10
 
 _TOKEN = frozenset(b"!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
 # RFC 3986 pchar, "/" and "?": no "#", space, control or non-ASCII byte, none of "<>\^`{|}
@@ -184,19 +188,21 @@ class StrictHandler(BaseHTTPRequestHandler):
         """The first ``n`` bytes of the body (``n`` at most the declared length), or ``BodyError``.
 
         The whole body must arrive within ``timeout``; with ``patient`` (an authorised operator's
-        evidence) the limit is per read instead. ``100 Continue`` is sent here, when asked for."""
+        evidence) each read has ``timeout`` and the whole body ``timeout + n / MIN_BODY_RATE``.
+        ``100 Continue`` is sent here, when asked for."""
         if (n and not self._continued and self.request_version == "HTTP/1.1"
                 and self.headers.get("Expect") is not None):
             self._continued = True
             self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
             self.wfile.flush()
         self._deadline = time.monotonic() + self.timeout
+        overall = self._deadline + n / MIN_BODY_RATE
         chunks, self._rest = [self._rest[:n]], self._rest[n:]
         left = n - len(chunks[0])
         try:
             while left > 0:
                 if patient:
-                    self._deadline = time.monotonic() + self.timeout
+                    self._deadline = min(overall, time.monotonic() + self.timeout)
                 chunk = self._recv(min(left, 1 << 16))
                 if not chunk:
                     raise BodyError("body shorter than Content-Length")

@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use redb::StorageBackend;
@@ -92,6 +92,14 @@ pub fn mutant(name: &str) -> bool {
     config().mutant.as_deref() == Some(name)
 }
 
+static ABORT: Mutex<()> = Mutex::new(());
+
+/// While the guard lives, no failpoint ends the process: for the harness's own record of what the
+/// client was told, which an abort must not cut in half.
+pub fn hold_abort() -> MutexGuard<'static, ()> {
+    ABORT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The named point was reached: record it, and die if it is the chosen one.
 pub fn hit(name: &'static str) {
     let c = config();
@@ -117,6 +125,7 @@ pub fn hit(name: &'static str) {
             if !c.delay.is_zero() {
                 std::thread::sleep(c.delay);
             }
+            let _whole = hold_abort();
             std::process::abort();
         }
     }
@@ -203,6 +212,7 @@ impl StorageBackend for Lossy {
     }
 
     fn set_len(&self, len: u64) -> Result<(), io::Error> {
+        let _on = self.pending.lock().expect("failpoint lock"); // not after a power cut
         self.file.set_len(len)
     }
 
@@ -244,6 +254,8 @@ pub fn flush_all() {
 /// Apply the power-loss model to every [`Lossy`] file: `lose` keeps nothing that was not synced;
 /// `random` keeps each unsynced write whole with probability 1/2, a prefix of it (a multiple of
 /// 512 bytes) with probability 1/4, and nothing otherwise. Nothing is done without the variable.
+/// The cut is final: the locks of the pending writes are kept, so no thread that is still running
+/// (a commit under way on the writer thread) writes or syncs anything after it.
 fn power_loss() {
     let Ok(mode) = std::env::var("SIGIL_FP_POWERLOSS") else {
         return;
@@ -260,7 +272,8 @@ fn power_loss() {
         x
     };
     for (file, pending) in registry().lock().expect("failpoint lock").iter() {
-        for (o, data) in pending.lock().expect("failpoint lock").drain(..) {
+        let mut off = pending.lock().expect("failpoint lock");
+        for (o, data) in off.drain(..) {
             if mode != "random" {
                 continue;
             }
@@ -272,5 +285,6 @@ fn power_loss() {
             };
             let _ = file.write_all_at(&data[..keep.min(data.len())], o);
         }
+        std::mem::forget(off);
     }
 }

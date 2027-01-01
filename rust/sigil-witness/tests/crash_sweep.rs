@@ -476,8 +476,13 @@ fn env(k: &str) -> String {
     std::env::var(k).unwrap_or_else(|_| panic!("{k} not set"))
 }
 
+/// One whole line, or none: the abort of a failpoint (on another thread, the store's writer) waits
+/// for it. Linux cuts a write short at a page boundary when the process is killed under it, and a
+/// half-written answer is neither the reply the client got nor no reply.
 fn append(path: &Path, line: &str) {
     use std::io::Write;
+    #[cfg(feature = "failpoints")]
+    let _whole = sigil_witness::failpoint::hold_abort();
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1133,6 +1138,76 @@ fn the_honest_build_passes_the_same_probe_the_mutants_fail() {
         ..Default::default()
     };
     assert_eq!(verify(&base, &run, &o), Vec::<String>::new());
+}
+
+/// Not a test: the child of the two below (`SIGIL_CRASH_PROBE` says which), aborting at the point
+/// `test:probe`, hit by a second thread while this one is in the middle of something.
+#[test]
+fn probe_entry() {
+    let Ok(what) = std::env::var("SIGIL_CRASH_PROBE") else {
+        return;
+    };
+    let path = PathBuf::from(env("SIGIL_CRASH_DIR")).join("probe");
+    #[cfg(feature = "failpoints")]
+    {
+        use redb::StorageBackend;
+        use std::io::Write;
+        let die = || std::thread::spawn(|| sigil_witness::failpoint::hit("test:probe"));
+        let settle = || std::thread::sleep(Duration::from_millis(200));
+        if what == "append" {
+            let mut f = std::fs::File::create(&path).unwrap();
+            let whole = sigil_witness::failpoint::hold_abort();
+            f.write_all(b"first half, ").unwrap();
+            die();
+            settle();
+            f.write_all(b"second half\n").unwrap();
+            drop(whole);
+        } else {
+            let disk = sigil_witness::failpoint::Lossy::open(&path).unwrap();
+            disk.write(0, b"unsynced").unwrap();
+            die();
+            settle(); // the power is off; the process is still dying
+            disk.write(0, b"too late").unwrap();
+            let _ = disk.sync_data(false);
+        }
+        std::thread::sleep(Duration::from_secs(5)); // the abort comes meanwhile
+    }
+    let _ = (what, path);
+    std::process::exit(3); // the abort never came
+}
+
+/// Run `probe_entry` for `what`; the file it left.
+fn probe(what: &str, envs: &[(&str, &str)]) -> Vec<u8> {
+    use std::os::unix::process::ExitStatusExt;
+    let dir = scratch(&format!("probe-{what}"));
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "probe_entry", "--test-threads=1"])
+        .env("SIGIL_CRASH_PROBE", what)
+        .env("SIGIL_CRASH_DIR", &dir)
+        .env("SIGIL_FP_AT", "test:probe:1")
+        .envs(envs.iter().copied())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(status.signal(), Some(6), "the probe {what} did not abort");
+    let left = std::fs::read(dir.join("probe")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    left
+}
+
+#[test]
+fn an_abort_waits_for_the_answer_being_logged() {
+    assert_eq!(probe("append", &[]), b"first half, second half\n");
+}
+
+#[test]
+fn nothing_reaches_the_disk_after_the_power_is_cut() {
+    let left = probe(
+        "power",
+        &[("SIGIL_FP_POWERLOSS", "lose"), ("SIGIL_FP_DELAY_MS", "800")],
+    );
+    assert_eq!(left, b"");
 }
 
 #[test]

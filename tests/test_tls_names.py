@@ -15,6 +15,7 @@ import ssl
 import tempfile
 import unittest
 import warnings
+from contextlib import nullcontext
 from unittest import mock
 
 from sigil import Network
@@ -50,7 +51,10 @@ class NameTable(unittest.TestCase):
 
     def serve(self, case: dict):
         files = forge(self.dir, case["cert"], case["id"])
-        srv = WitnessServer(self.w, tls_cert=files["chain_file"], tls_key=files["key_file"]).start()
+        # What is under test is the client: a daemon will not start with the expired server certificate
+        # (tests/test_tls_files.py), so that one check is switched off to serve it.
+        with mock.patch("sigil.configfiles.check_server_certificates") if case["id"] == "expired" else nullcontext():
+            srv = WitnessServer(self.w, tls_cert=files["chain_file"], tls_key=files["key_file"]).start()
         self.addCleanup(srv.stop)
         return srv, files["ca_file"]
 
