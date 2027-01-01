@@ -48,7 +48,12 @@ completing=(quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisf
             tree_is_a_sink_with_3_open seal_value_of_json_is_the_model_s
             fields_of_map_reads_a_seal fields_of_map_reads_a_short_seal fields_of_map_reads_an_entry
             fields_of_map_reads_a_short_entry fields_of_map_reads_an_override
-            map_set_is_a_sorted_insert_0 map_set_is_a_sorted_insert_1 map_set_is_a_sorted_insert_2)
+            map_set_is_a_sorted_insert_0 map_set_is_a_sorted_insert_1 map_set_is_a_sorted_insert_2
+            map_lookup_of_up_to_1024_members map_insert_of_up_to_32_members
+            tree_any_depth_reads tree_any_depth_opens
+            tree_any_depth_closes tree_any_depth_takes_a_scalar tree_any_depth_takes_a_string
+            tree_number_takes_a_text_of_any_length
+            parse_of_any_length)
 slow=(votes_of_seal_shapes_own_none votes_of_seal_shapes_own_w votes_of_seal_shapes_own_t
       votes_of_seal_shapes_own_wt votes_of_seal_shapes_own_s votes_of_seal_shapes_own_ws
       votes_of_seal_shapes_own_ts votes_of_seal_shapes_own_wts
@@ -63,7 +68,8 @@ esac
 flags_for() {
     case "$1" in
         json_*_of_any_length) echo "-Z loop-contracts --cbmc-args --object-bits 8" ;;
-        tree_is_a_sink_*|map_set_*) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
+        tree_is_a_sink_*|tree_number_*|map_set_*|parse_of_any_length) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
+        tree_any_depth_*) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
         votes_of_seal_whole_*) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
     esac
 }
