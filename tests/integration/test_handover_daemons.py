@@ -7,6 +7,7 @@ the operator token says how large the next one is.
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import unittest
@@ -127,8 +128,9 @@ class HandoverDaemons(IntegrationCase):
             self.assertIn("next hand-over", net.handover_report(S, c.token)["warning"])
 
     def test_separate_merged_and_paged_leave_the_same_store_in_both_languages(self):
-        """The stores themselves. Nothing is normalised beyond ``stored``: rows and value bytes are
-        compared as they are, across the three ways of sending and the two languages."""
+        """The stores themselves: rows and value bytes, across the three ways of sending and the two
+        languages. Beyond ``stored`` one thing is normalised: ``since`` in a standby member's ``standby``
+        row, its own clock when it entered."""
         c = self.c
         S, idx, ks, net, *_ = self.home()
         first = c.add_members(S, ["python"], c.admin())
@@ -169,6 +171,11 @@ class HandoverDaemons(IntegrationCase):
             for i in group:
                 c.kill(i)
             stores = [stored(c.witnesses[i]) for i in group]
+            if cls is RemoteStandby:
+                for st in stores:
+                    # The one normalisation: the second at which this member entered standby.
+                    st["standby "], n = re.subn(r'"since":\d+', '"since":0', st["standby "])
+                    self.assertEqual(n, 1)
             evidence = "record " if cls is RemoteWitness else "mirror "
             self.assertTrue(any(k.startswith(evidence) for k in stores[0]), stores[0].keys())
             for i, other in zip(group[1:], stores[1:]):
