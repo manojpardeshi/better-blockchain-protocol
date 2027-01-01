@@ -36,6 +36,7 @@ from http.server import ThreadingHTTPServer
 
 from .advert import (FRESH_ADVERT_TTL, NONCE, check_advert, check_fresh, declares_fresh, sign_advert,
                      sign_fresh)
+from . import configfiles
 from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quorum, serves_evidence,
                       successor_clause)
 from .crypto import verify
@@ -67,17 +68,25 @@ MAX_BONDS_FILE = 4 << 20  # GET /v0/bonds: the largest bonds document served or 
 def tls_server_context(cert: str, key: str) -> ssl.SSLContext:
     """A server-side context for ``cert`` (PEM chain) and ``key``: TLS 1.2 at the least.
 
-    As the Rust witness (WIRE.md "Files"): the chain has ``CERTIFICATE`` blocks and the key is not
-    encrypted (OpenSSL would ask for a passphrase on the terminal)."""
-    def no_passphrase():
-        raise ValueError(f"{key}: an encrypted private key is not supported")
-
+    As the Rust witness (WIRE.md "Files", ``tests/tls_file_cases.json``): the chain's first
+    certificate is the server's and has not expired; the key file holds exactly one unencrypted key.
+    ``ValueError``, naming the file."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    with open(cert, "rb") as f:
-        if b"-----BEGIN CERTIFICATE-----" not in f.read():
-            raise ValueError(f"{cert}: no PEM certificate found")
-    ctx.load_cert_chain(cert, key, password=no_passphrase)
+    for path, check in ((cert, configfiles.check_server_certificates), (key, configfiles.check_server_key)):
+        data = configfiles.read_file(path, configfiles.MAX_TLS_FILE)
+        try:
+            check(data)
+        except ValueError as e:
+            raise ValueError(f"{path}: {e}") from None
+
+    def no_passphrase():   # unreachable after the check: never ask on the terminal
+        raise ValueError(f"{key}: an encrypted private key is not supported")
+
+    try:
+        ctx.load_cert_chain(cert, key, password=no_passphrase)
+    except ssl.SSLError as e:
+        raise ValueError(f"{cert}, {key}: {e.reason or e}") from None
     return ctx
 
 
@@ -88,16 +97,22 @@ def tls_client_context(cafile: str | None = None) -> ssl.SSLContext:
     """The context a client verifies servers with: certificate chain and hostname both checked.
 
     ``cafile`` is the path of a CA bundle or PEM text itself (it then replaces the system
-    trust roots); ``None`` is system trust. There is no way to turn verification off.
+    trust roots); ``None`` is system trust. There is no way to turn verification off. A bundle is
+    read once per process, and its certificates that are not in date are left out (WIRE.md "Files");
+    ``ValueError`` (naming the file) if it cannot be taken.
     """
     ctx = _client_contexts.get(cafile)
     if ctx is None:
         if cafile is None:
             ctx = ssl.create_default_context()
-        elif "-----BEGIN" in cafile:
-            ctx = ssl.create_default_context(cadata=cafile)
         else:
-            ctx = ssl.create_default_context(cafile=cafile)
+            path = None if "-----BEGIN" in cafile else cafile
+            data = cafile.encode() if path is None else configfiles.read_file(path, configfiles.MAX_TLS_FILE)
+            try:
+                roots = configfiles.ca_certificates(data)
+            except ValueError as e:
+                raise ValueError(f"{path or 'CA bundle'}: {e}") from None
+            ctx = ssl.create_default_context(cadata=roots)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         # The host name must be in a subjectAltName: the legacy fallback to the subject's common
         # name (a certificate with no SAN) is off, as it is in the Rust prober (rustls/webpki).

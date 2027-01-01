@@ -9,6 +9,7 @@ only) refuse the same framing, and both daemons refuse the same operator files a
 import json
 import os
 import re
+import select
 import socket
 import subprocess
 import sys
@@ -46,14 +47,19 @@ def chunked(body):
     return b"%x\r\n" % len(body) + body + b"\r\n0\r\n\r\n"
 
 
-def exchange(port: int, data: bytes, *, half_close: bool = False, pieces: tuple = (), timeout: float = 10):
-    """Send ``data`` (then ``pieces``, one by one), read to the end: ``(bytes, whether the server closed)``."""
+def exchange(port: int, data: bytes, *, half_close: bool = False, pieces: tuple = (), every: float = 0.1,
+             watch: bool = False, timeout: float = 10):
+    """Send ``data`` (then ``pieces``, one each ``every`` seconds), read to the end: ``(bytes, whether the
+    server closed)``. With ``watch``, stop sending once the server has something to say."""
     out, closed = b"", False
     with socket.create_connection(("127.0.0.1", port), timeout=timeout) as s:
         try:
             s.sendall(data)
             for p in pieces:
-                time.sleep(0.1)
+                if not watch:
+                    time.sleep(every)
+                elif select.select([s], [], [], every)[0]:
+                    break   # answered already
                 s.sendall(p)
             if half_close:
                 s.shutdown(socket.SHUT_WR)
@@ -215,6 +221,54 @@ class WireFramingTests(unittest.TestCase):
             t.join()
         want = (400, "HTTP/1.1", {"error": "bad_request", "message": "body not received in time", "vote": None})
         self.assertEqual(got, {"rust": want, "python": want})
+
+    def test_an_operators_large_body(self):
+        """An authorised operator's large body: each read within the 30 s idle timeout, all of it within
+        30 s + length / 64 KiB/s (WIRE.md "Request framing"). Slow cases, run together."""
+        auth = b"Authorization: Bearer " + self.token.encode() + b"\r\n"
+        late = (400, "HTTP/1.1", {"error": "bad_request", "message": "body not received in time", "vote": None})
+
+        def adopt(length, body):
+            return request(target=b"/v0/adopt", headers=auth, length=b"%d" % length, body=body)
+
+        # silent after a part: the idle timeout
+        stalled = (adopt(2 << 20, b'{"pad":"' + b"x" * 1000), {})
+        # a byte every 3 s is never idle, but 1000 bytes are due within 30 s
+        trickled = (adopt(1000, b"{"), {"pieces": (b" ",) * 16, "every": 3, "watch": True})
+        # 8 MiB are due within 158 s: a body that takes 40 s in all, never idle for 30, still arrives
+        big = b'{"pad":"' + b"x" * (8 << 20) + b'"}'
+        head = adopt(len(big), b"")
+        slow = (head + big[:1 << 20], {"pieces": (big[1 << 20:3 << 20], big[3 << 20:5 << 20], big[5 << 20:]),
+                                      "every": 14})
+        cases = {"stalled": stalled, "trickled": trickled, "slow but in time": slow}
+        got = {}
+
+        def run(name, kind):
+            data, kw = cases[name]
+            started = time.monotonic()
+            try:
+                reply = self.answer(self.plain[kind].port, data, timeout=60, **kw)
+            except (AssertionError, ValueError, KeyError) as e:
+                reply = f"{type(e).__name__}: {e}"[:200]
+            got[name, kind] = (reply, time.monotonic() - started)
+
+        threads = [threading.Thread(target=run, args=(name, kind)) for name in cases for kind in KINDS]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for kind in KINDS:
+            reply, took = got["stalled", kind]
+            self.assertEqual(reply, late, f"stalled, {kind}")
+            self.assertLess(took, 45, f"stalled, {kind}")
+            reply, took = got["trickled", kind]
+            self.assertEqual(reply, late, f"trickled, {kind}")
+            self.assertLess(took, 45, f"trickled, {kind}")
+            reply, took = got["slow but in time", kind]
+            self.assertGreater(took, 40, f"slow, {kind}")
+            self.assertEqual(reply[0], 400, f"slow, {kind}: {reply}")   # read whole, then refused for what it is
+            self.assertEqual(reply[2]["message"], "'constellation'", f"slow, {kind}")
+        self.assertEqual(got["slow but in time", "rust"][0], got["slow but in time", "python"][0])
 
     def test_body_limits(self):
         def body(size):

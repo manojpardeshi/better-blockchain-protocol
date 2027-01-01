@@ -1429,6 +1429,23 @@ in every process, not in the repository) delayed **every** owner authorisation t
   timing of processes, so "same seed" does not replay a run. 0 violations, 0 `uncertain` (S6) entries and 0 anomalies in
   all of these; the liveness entries were `known:` ones.
 
+**The same three once more, a longer campaign** (product and harness at the merge of `claude/sleepy-pascal-1p0p3x` at
+4b8a788; one machine, 4 cores shared with other work, load average 3 to 40; two chaos runs at a time at `nice 19`,
+`SIGIL_CHAOS_KEEP_FAILED=1`). **302 runs, 14,869 SIGKILLs: none of the three reproduced; 0 violations, 0 `uncertain`
+(S6) entries, 0 anomalies, and the only liveness entries were `known:swap-unfinishable` (329).** Their causes stay
+unknown.
+
+| Runs | Mode | Seeds (times) | SIGKILLs |
+|---:|---|---|---:|
+| 152 | plain | 3 (105), 1 (11), 2, 4, 5 (12 each) | 5,283 |
+| 40 | `--tls --stamps --bonds` | 1 (12), 2, 9, 10, 11, 28, 29, 30, 100, 101, 102 (2 or 3 each) | 4,884 |
+| 40 | `--stamps` | 1 (10), 10, 101 (9 each), 9, 11, 102 (4 each) | 2,683 |
+| 70 | `--bonds` | 1, 29 (12 each), 9, 101 (11 each), 2, 10, 28, 30, 100, 102 (4 each) | 2,019 |
+
+One run (`--tls --stamps --bonds` seed 1) was stopped at a limit of 25 minutes with the load near 40 and had printed no
+finding; the same seed run again took 254 s, and the other runs of it finished. Starvation is the likely reason
+(**inferred**: no stack was taken).
+
 **Opt-in chaos modes** (`chaos/mode_tls.py`, `mode_stamps.py`, `mode_bonds.py`; `--tls`, `--stamps`, `--bonds`,
 combinable, default off so every seed of a plain run keeps its meaning; none is drawn by `Config.random`, and each mode
 has its own seeded RNG so enabling one does not reshuffle the faults of the others). They add what the plain runs left
@@ -1735,7 +1752,14 @@ mutants are each caught: `reply_before_commit` (the handler skips the wait), `no
 `two_txns` (a batch split in two transactions), `skip_freeze_write`, `stamp_split` (burn in its own batch
 before the vote) and `stamp_not_persisted`; the init sweep catches `init_in_place` and `key_not_atomic`
 (key written in place). `release_build_has_no_failpoints` builds the daemon without the feature and
-fails if any failpoint name or `SIGIL_FP_` is in the binary. Audit result: no handler answers before the
+fails if any failpoint name or `SIGIL_FP_` is in the binary.
+Two faults of the harness itself, found while looking into one failure of the random sweep under heavy load
+(whose output was not kept, so which of them it was, if either, is not known): an abort on the writer thread
+could cut the child's record of its replies in half, which the check then failed to parse (Linux ends a
+write early when the process is killed under it: measured, 4 of 300 aborts during 600-byte appends), and the
+simulated power cut left the other threads running, so a commit under way could still write and sync after
+it. A failpoint now waits for the record being written, and nothing reaches the file after the cut
+(`an_abort_waits_for_the_answer_being_logged`, `nothing_reaches_the_disk_after_the_power_is_cut`). Audit result: no handler answers before the
 commit is durable (every wire handler waits for the last queued sequence); only `GET /v0/info`, `/v0/charters`
 and `/v0/proofs` read memory without waiting, and they carry no votes. The sweep found, and both
 implementations now fix, a stamp burned in a separate commit from the vote it paid for (a crash between

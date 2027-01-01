@@ -24,6 +24,7 @@ from unittest import mock
 from sigil import model
 from sigil.charter import charter_body, charter_hash
 from sigil.proofs import release_cert_key, verify_seal
+from sigil.protections import home_report
 from sigil.server import RemoteStandby, RemoteWitness, Unsupported
 from sigil.wallet import Wallet
 from sigil.witness import Rejected
@@ -484,6 +485,29 @@ class AHomeOfDaemonsWithoutReceipts(Case):
     def test_one_of_them_holds_the_pledge(self):
         *_, alice, sigil, _tid, _req = self.home(["rust"] * 4, [], "rust_old", old=1)
         self.assertFalse(alice.unpledge_if_unbound(sigil))
+
+    def test_they_are_reported_and_the_wallet_warns(self):
+        """``release-receipts`` in ``/v0/info`` and ``check-home``; a release on a bare certificate is said."""
+        S, idx, _ks, net, alice, sigil, _tid, _req = self.home(["rust_old"] * 4, [], "rust_old", old=4)
+        # Commit 2a7a2d8 predates most feature names: it announces neither release protection, although it
+        # does store certificates (the report errs towards "lacks"; the wallet asks the calls themselves).
+        for url in self.c.urls(idx):
+            self.assertEqual(RemoteWitness(url).features, ["checkpoint", "evidence"])
+        report = home_report(net, S)
+        self.assertTrue(report["protections"]["release-receipts"]["exposed"])
+        self.assertTrue(all("release-receipts" in m["missing"] for m in report["members"]))
+        with self.assertLogs("sigil.wallet", "WARNING"):
+            self.assertTrue(alice.unpledge_if_unbound(sigil))
+        self.assertIn("no final release certificate", alice.release_warnings[S])
+
+    def test_one_of_them_among_current_ones_is_reported(self):
+        S, _idx, _ks, net, _alice, _sigil, _tid, _req = self.home(["rust", "python", "rust", "python"], [],
+                                                                  "rust_old", old=1)
+        report = home_report(net, S)
+        row = report["protections"]["release-receipts"]
+        self.assertEqual((row["lacking_members"], row["blocks_release"], row["exposed"], report["exposed"]),
+                         (1, True, False, False))
+        self.assertEqual(sum(not m["missing"] for m in report["members"]), 3)   # current Rust and Python announce it
 
 
 if __name__ == "__main__":

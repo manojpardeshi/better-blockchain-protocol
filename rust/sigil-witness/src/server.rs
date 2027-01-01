@@ -56,7 +56,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, HttpBody};
 use axum::extract::{ConnectInfo, Path, RawQuery, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -67,6 +67,7 @@ use axum::Router;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 pub use tokio_rustls::TlsAcceptor;
 
+use crate::config;
 use crate::framing;
 use crate::json::{obj, parse, parse_with_depth, Json, MAX_DEPTH};
 use crate::ratelimit::{
@@ -458,6 +459,35 @@ async fn blocking(f: impl FnOnce() -> Outcome + Send + 'static) -> Result<Outcom
     tokio::task::spawn_blocking(f).await.map_err(|_| internal())
 }
 
+/// Read an authorised operator's body: every read within [`IDLE_TIMEOUT`], all of it within
+/// [`framing::large_body_deadline`] of the declared length. `Err(())`: too slow; `Ok(Err(()))`:
+/// it ended early or is over `limit`.
+async fn read_large(
+    mut body: Body,
+    limit: usize,
+    length: usize,
+) -> Result<Result<Vec<u8>, ()>, ()> {
+    let end = tokio::time::Instant::now() + framing::large_body_deadline(IDLE_TIMEOUT, length);
+    let mut data = Vec::new(); // grown as it arrives: the declared length reserves nothing
+    loop {
+        let next = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx));
+        let until = end.min(tokio::time::Instant::now() + IDLE_TIMEOUT);
+        match tokio::time::timeout_at(until, next).await {
+            Err(_) => return Err(()),
+            Ok(None) => return Ok(Ok(data)),
+            Ok(Some(Err(_))) => return Ok(Err(())),
+            Ok(Some(Ok(frame))) => {
+                if let Ok(chunk) = frame.into_data() {
+                    if data.len() + chunk.len() > limit {
+                        return Ok(Err(()));
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+            }
+        }
+    }
+}
+
 /// Check the token of an operator call (before its body is read), then read and parse the body:
 /// a JSON object of at most [`MAX_BODY`] bytes ([`MAX_ADMIN_BODY`] for an operator call).
 async fn read_body(
@@ -470,11 +500,11 @@ async fn read_body(
     if admin {
         check_admin(method, tokens.0, tokens.1, headers)?;
     }
-    // A client that stops sending is dropped, never waited on forever (an authorised operator
-    // sending ADOPT evidence is given all the time it needs). `sell_stamp` carries one number.
+    // A client that stops sending is dropped, never waited on forever. An authorised operator's
+    // evidence is given more time, in proportion to its length (`framing::large_body_deadline`).
+    // `sell_stamp` carries one number.
     let big = admin && !SCOPED_METHODS.contains(&method);
     let limit = if big { MAX_ADMIN_BODY } else { MAX_BODY };
-    let patience = if big { Duration::MAX } else { IDLE_TIMEOUT };
     // The head's check left at most ten ASCII digits.
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -483,7 +513,19 @@ async fn read_body(
     if declared.is_some_and(|n| n > limit) {
         return Err(bad_request("body too large"));
     }
-    let bytes = match tokio::time::timeout(patience, to_bytes(body, limit)).await {
+    let read = async {
+        if big {
+            // Without a Content-Length (no wire request: the head's check requires one) the
+            // limit stands in for it.
+            read_large(body, limit, declared.unwrap_or(limit)).await
+        } else {
+            tokio::time::timeout(IDLE_TIMEOUT, to_bytes(body, limit))
+                .await
+                .map(|r| r.map(Vec::from).map_err(drop))
+                .map_err(drop)
+        }
+    };
+    let bytes = match read.await {
         Ok(Ok(b)) => b,
         // Within the limit, what fails is a body that ends before its Content-Length.
         Ok(Err(_)) if declared.is_some() => {
@@ -954,22 +996,41 @@ where
 }
 
 /// A rustls acceptor for the PEM certificate chain in `cert` and the private key in `key`
-/// (PKCS#8, PKCS#1 or SEC1): TLS 1.2 at the least, no client certificates, HTTP/1.1 only.
+/// (PKCS#8, PKCS#1 or SEC1): TLS 1.2 at the least, no client certificates, HTTP/1.1 only. The
+/// files are judged as the reference judges them (docs/WIRE.md "Files",
+/// `tests/tls_file_cases.json`): the first certificate is the server's and has not expired, and
+/// the key file holds exactly one unencrypted key.
 pub fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
-    use rustls_pki_types::pem::PemObject;
     use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-    let certs = CertificateDer::pem_file_iter(cert)
-        .map_err(|e| format!("{cert}: {e}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| format!("{cert}: {e}"))?;
-    if certs.is_empty() {
-        return Err(format!("{cert}: no PEM certificate found"));
+    use rustls_pki_types::{PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
+    let in_file = |path: &str, e: String| format!("{path}: {e}");
+    let certs: Vec<CertificateDer<'static>> =
+        config::pem_certificates(&config::read_file(cert, Some(config::MAX_TLS_FILE))?)
+            .map_err(|e| in_file(cert, e))?
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+    for (i, c) in certs.iter().enumerate() {
+        let validity = config::certificate_validity(c);
+        let parses = tokio_rustls::rustls::RootCertStore::empty().add(c.clone());
+        let (Some((_, not_after)), Ok(())) = (validity, parses) else {
+            return Err(in_file(
+                cert,
+                "a CERTIFICATE block holds no certificate".into(),
+            ));
+        };
+        if i == 0 && not_after < crate::client::unix_now() {
+            return Err(in_file(cert, "the certificate expired".into()));
+        }
     }
-    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| {
-        format!(
-            "{key}: no unencrypted PEM private key found (an encrypted one is not supported): {e}"
-        )
-    })?;
+    let (label, der) =
+        config::pem_private_key(&config::read_file(key, Some(config::MAX_TLS_FILE))?)
+            .map_err(|e| in_file(key, e))?;
+    let der = match label.as_str() {
+        "RSA PRIVATE KEY" => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(der)),
+        "EC PRIVATE KEY" => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der)),
+        _ => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der)),
+    };
     #[allow(deprecated)]
     // the ring provider's own default list; the PQ-capable defaults need aws-lc
     let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
@@ -980,8 +1041,14 @@ pub fn load_tls(cert: &str, key: &str) -> Result<TlsAcceptor, String> {
         ])
         .map_err(|e| e.to_string())?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| format!("{cert}: {e}"))?;
+        .with_single_cert(certs, der)
+        .map_err(|e| match e {
+            tokio_rustls::rustls::Error::General(_) => format!(
+                "{key}: unsupported private key (give {}): {e}",
+                config::TLS_KEY_TYPES
+            ),
+            e => format!("{cert}, {key}: {e}"),
+        })?;
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
