@@ -707,18 +707,49 @@ record. The log is unchanged, so FREEZE hands over the same evidence.
 
 *Still stuck:* two live bindings at the *same* generation, neither sealed. An
 honest owner gets there only if rule 3 released a pledge a Byzantine member hid
-(W9) and the home handed over before the second transition sealed. Also a payment
-B that *sealed* before a handover in which every signer missed A's release: B's
-seal does not kill A, a candidate at a lower generation, so RELEASE refuses it,
-and the payer forgets A's death proof once B is final. Receivers then cannot
-deep-confirm B. In a home with a successor committee the payer tells the committee
-again before B is mirrored, so for a takeover both that round and the one at the
-abort must be lost. Without a committee one outage is enough: a single member that
-bound A is down during the abort and the payment, and a rotation follows. No
-further witness rule is needed: A's death proof, presented after the handover,
-binds B at every member and deep confirmation passes (checked by hand on the
-rotation case). What is missing is on the wallet's side, where the proof is dropped
-when B is final; keeping it, or carrying it in the dossier, is not implemented.
+(W9) and the home handed over before the second transition sealed.
+
+**W12, the payer's side (issue #85).** A payment B that *sealed* before a handover
+in which every signer missed A's release was stuck too: B's seal does not kill A, a
+candidate at a lower generation, so RELEASE refuses it, and the payer forgot A's
+death proof once B was final. Receivers then could not deep-confirm B, nor any
+payment built on it. With a committee both rounds of telling it (at the abort and
+before B is mirrored) must be lost; without one a single outage is enough: a member
+that bound A is down during the abort and the payment, and a rotation follows.
+
+The wallet now keeps the death proofs of spent coins (`Wallet.retained`, apart from
+`aborted`, which is about coins it holds; SPEC §4 rule 9) and presents them when it
+hands a payment over: `Wallet.hand_over` for the first time (only for coins whose
+home changed version since) and, with `again=True`, for a resend. Once the history is
+pruned, `Wallet.present_releases` (CLI: `resend PAYMENT_FILE`) takes the payment file,
+which may be that of a later holder's payment. `deep_confirm` presents the
+confirming wallet's own proofs, which covers a coin that comes back to its spender
+and `accept_completed`. No witness or standby rule, and no format on the wire or in
+the dossier, changed. Tests: `tests/test_retained_proofs.py`; over HTTP with Rust
+and Python members in `tests/integration/test_rotation.py` and `test_succession.py`.
+
+When a proof may go is an argument on paper (SPEC §4 rule 9), with tests of each
+step and of the tempting shortcuts that fail; it is not in the TLA+ models, which
+have no holder that forgets a proof. Two shortcuts are wrong. *Every member is
+bound to B, or holds it settled*: one that never saw A hands over no release, and the
+committee's logs, or a Byzantine member that was sent A, bring the binding
+(`test_a_settled_record_is_no_reason_to_drop`,
+`test_kept_while_fewer_than_a_quorum_hold_the_release`). *RELEASE was accepted*: one
+proof can kill several transitions, so an acceptance does not say which release was
+logged (the wallet reads it from the member's votes in STATUS instead). A checkpoint that holds the coin is enough, but no
+public call shows its set.
+
+*Limits.* (1) The payer must be online, and willing, after the handover: nobody else
+holds the proof. A payee who passed the coin on must ask whoever paid it. (2) Coins
+that a wallet from before this change finalised have lost their proofs; if contested,
+they stay so. An older wallet that opens and saves a newer wallet directory drops them
+as well. (3) The proofs of a coin for which the quorums above were never seen are kept
+for good, since dropping one could reopen the gap. This includes every
+coin whose contested record the proof settled. The cost is bounded per coin (at most one
+proof per generation, so 15, each at most 128 KiB and in practice 2 to 3 KB for four
+members) and grows only with the wallet's own aborts, not with its payments; there is
+no cap on the number of such coins. (4) A witness that answers every call just before its
+deadline can delay a resend by up to about 90 s at the default timeout, once per call.
 
 **W11: release on a stale view of the home (issue #81).** The December 7
 nightly chaos run (seed 3, `d85ee10`) reported S6: four distinct honest

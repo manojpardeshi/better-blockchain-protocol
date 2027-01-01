@@ -15,6 +15,9 @@ Commands (all print JSON on stdout):
     pay ADDRESS_FILE ASSET AMOUNT --out PAYMENT_FILE
                                          seal a payment; writes the file the payee needs
     recover-payment TID --out NEW_FILE    retry a saved pay or write its completed handoff
+    resend [PAYMENT_FILE]                when the payee of a payment (or of a later one built on
+                                         it) cannot confirm it: settle what its home still
+                                         reports contested, then give the payee the same file
     receive PAYMENT_FILE [--deep]        verify a payment file and take custody (a file
                                          holding a swap we authorised, completed by the
                                          other party, also completes it here)
@@ -177,7 +180,7 @@ def _hand_out_completed(w: Wallet, args) -> list:
             refs = [model.ref(tid, i) for i, o in enumerate(w.dossier.transitions[tid]["body"]["outputs"])
                     if model.sigil_of(o) not in w.issued]
         path = f"{args.out}.{tid[:16]}.json"
-        _write_payment(path, {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": refs})
+        _write_payment(path, {"dossier": json.loads(w.hand_over(tid).to_json()), "refs": refs})
         done.append({"tid": tid, "out": path})
         w.completed.remove(tid)
     if done:
@@ -204,7 +207,7 @@ def cmd_buy_stamps(args):
 
 
 def _deliver_payment(w: Wallet, args, tid: str, *, replace: bool) -> None:
-    payment = {"dossier": json.loads(w.dossier.ancestry([tid]).to_json()), "refs": [model.ref(tid, 0)]}
+    payment = {"dossier": json.loads(w.hand_over(tid).to_json()), "refs": [model.ref(tid, 0)]}
     _write_payment(args.out, payment, replace=replace)
     w.completed.remove(tid)
     w.outgoing_payments.remove(tid)
@@ -288,6 +291,30 @@ def cmd_recover_payment(args):
     return {"tid": tid, "out": args.out}
 
 
+def cmd_resend(args):
+    """Present the death proofs we kept of the coins a payment file's history spends.
+
+    The file itself stays valid (a completed transition never changes), so nothing is written:
+    the payee receives the same file again. Without a file, every coin we kept proofs for.
+    """
+    w = _load(args)
+    dossier = None
+    if args.payment:
+        try:
+            with open(args.payment) as f:
+                dossier = Dossier.from_json(json.dumps(json.load(f)["dossier"]))
+            for tx in dossier.transitions.values():
+                {s for s, _g in tx["header"]["inputs"]}  # every sigil must at least be one
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise CliError(f"malformed payment file: {e}") from e
+    kept = {s: e["tid"] for s, e in w.retained.items()}
+    try:
+        confirmed = w.present_releases(dossier, again=True)
+    finally:
+        wallet_store.save(w, args.wallet)
+    return {"coins": [{"sigil": s, "tid": kept[s], "confirmed": ok} for s, ok in sorted(confirmed.items())]}
+
+
 def cmd_receive(args):
     w = _load(args)
     try:
@@ -355,6 +382,9 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("recover-payment", help="retry a pending CLI payment or export its completed handoff offline")
     s.set_defaults(fn=cmd_recover_payment)
     s.add_argument("tid"); s.add_argument("--out", required=True)
+    s = sub.add_parser("resend", help="help a payee confirm a payment again after its home changed members")
+    s.set_defaults(fn=cmd_resend)
+    s.add_argument("payment", nargs="?", help="the payment file (default: every coin we kept death proofs for)")
     s = sub.add_parser("receive"); s.set_defaults(fn=cmd_receive)
     s.add_argument("payment"); s.add_argument("--deep", action="store_true")
     s = sub.add_parser("export-dossier"); s.set_defaults(fn=cmd_export_dossier)

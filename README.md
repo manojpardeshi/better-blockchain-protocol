@@ -98,6 +98,14 @@ A wallet without a saved trust policy still needs its original directory to reco
 
 If a `pay` completes an earlier payment that had been left pending (for example after a witness outage), it writes that payment's file next to `--out` and lists it under `completed` in its output: hand it to the payee.
 
+If a payee's `receive` fails because a home "reports it contested", the payer runs `resend` and the payee then receives the same file again:
+
+```sh
+python3 -m sigil.cli --wallet alice --directory directory.json resend payment.json
+```
+
+This can happen when a coin was part of an aborted swap before it was spent and its home changed members since. Only the wallet that aborted the swap holds the proof that settles it, so that wallet must be online and use the current directory. If the payer's output lists no coins, the coin was spent by an earlier holder: pass the payment file back to whoever paid you, who runs the same command with it. `"confirmed": true` means enough witnesses now vouch for that coin. Coins spent by versions of the wallet from before this command have no such proof left.
+
 Payments are handed from holder to holder as files; no server stores them. Receiving the same payment twice is a no-op; a tampered or already-spent payment is rejected. **Back up the wallet directory**: it holds your key seeds and your dossier, and in Sigil the dossier is the money. There is no ledger to recover it from.
 
 `--mint-cap` declares an additional supply right in the asset's genesis. The right is a transferable `mint:<asset-id>` parcel; whoever holds it can mint up to its amount. `mint` consumes rights through the witness network and combines multiple right parcels when needed. Back up the holder's wallet and keys. A failed mint can be retried with the same asset and amount; the wallet reuses its pending transition rather than signing a conflicting one. These commands do **not** implement issuer redemption or a trustless, supply-neutral history refresh. An issuer could receive old coins, mint replacement coins, and still retain or spend the old ones, increasing circulating units within the declared cap. Exchanging old coins for replacements therefore requires custody and issuer controls; the two transfers are not atomic.
