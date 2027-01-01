@@ -10,10 +10,13 @@ import base64
 import datetime
 import json
 import re
+import threading
+import warnings
 
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from cryptography.utils import CryptographyDeprecationWarning
 
 from .encoding import is_hash, portable
 
@@ -184,6 +187,17 @@ def pem_blocks(data: bytes) -> list:
     return out
 
 
+_warnings_lock = threading.Lock()    # catch_warnings swaps process-wide state
+
+
+def _load(loader, *args, **kwargs):
+    """``loader(...)`` without the library's deprecation warnings (a DSA key, a negative serial number): what is
+    taken and refused is said by the checks here, and a refusal is the only line a daemon prints."""
+    with _warnings_lock, warnings.catch_warnings():
+        warnings.simplefilter("ignore", CryptographyDeprecationWarning)
+        return loader(*args, **kwargs)
+
+
 def _certificates(data: bytes) -> list:
     out, other = [], None
     for label, der in pem_blocks(data):
@@ -191,7 +205,7 @@ def _certificates(data: bytes) -> list:
             other = f"a {label} block is not supported: give CERTIFICATE blocks"
         if label == "CERTIFICATE":
             try:
-                out.append(x509.load_der_x509_certificate(der))
+                out.append(_load(x509.load_der_x509_certificate, der))
             except ValueError:
                 raise ValueError("a CERTIFICATE block holds no certificate") from None
     if not out:
@@ -229,7 +243,7 @@ def check_server_key(data: bytes) -> None:
     if label not in _KEY_LABELS:
         raise ValueError(unsupported)
     try:
-        key = serialization.load_der_private_key(der, password=None)
+        key = _load(serialization.load_der_private_key, der, password=None)
     except Exception:   # ValueError, TypeError or cryptography's UnsupportedAlgorithm
         raise ValueError(unsupported) from None
     if not (isinstance(key, ed25519.Ed25519PrivateKey)

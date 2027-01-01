@@ -9,7 +9,14 @@ import ssl
 import tempfile
 import threading
 import unittest
+import warnings
+from unittest import mock
 
+from cryptography.exceptions import UnsupportedAlgorithm
+from cryptography.hazmat.primitives import serialization
+from cryptography.utils import CryptographyDeprecationWarning
+
+from sigil import configfiles
 from sigil.server import tls_client_context, tls_server_context
 
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "tls_file_cases.json"), encoding="utf-8") as f:
@@ -83,6 +90,34 @@ class TlsFileTests(unittest.TestCase):
                         continue
                     ctx = tls_client_context(form)
                     self.assertEqual([w for w in sorted(ALL["servers"]) if self.trusts(ctx, w)], case["trusts"])
+
+    def test_the_library_adds_nothing_to_a_verdict(self):
+        """A daemon's stderr for a refused file is its one message, whatever ``cryptography`` warns of (a newer
+        release deprecates DSA; every case is judged here with the one installed)."""
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            for case in ALL["cases"]:
+                calls = ([(configfiles.check_server_certificates, "cert"), (configfiles.check_server_key, "key")]
+                         if case["kind"] == "server" else [(configfiles.ca_certificates, "text")])
+                for check, field in calls:
+                    try:
+                        check(case[field].encode())
+                    except ValueError:
+                        pass
+        self.assertEqual([str(w.message) for w in seen], [])
+
+    def test_a_library_that_warns_or_no_longer_loads_the_key(self):
+        """A future release may refuse a type outright, with its own exception: the same clear refusal."""
+        def warns_then_refuses(*_args, **_kwargs):
+            warnings.warn("this key type is deprecated", CryptographyDeprecationWarning, stacklevel=2)
+            raise UnsupportedAlgorithm("no such key type here")
+
+        with mock.patch.object(serialization, "load_der_private_key", warns_then_refuses), \
+                warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            with self.assertRaisesRegex(ValueError, "^unsupported private key"):
+                configfiles.check_server_key(ALL["servers"]["a"]["key"].encode())
+        self.assertEqual(seen, [])
 
     def test_an_oversized_file(self):
         big = write(self.dir, "big.pem", ALL["servers"]["a"]["cert"] + "#" * (4 << 20))
