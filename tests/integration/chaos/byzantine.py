@@ -126,7 +126,8 @@ class Byzantine:
         with self.lock:
             vote = self.votes.get((sigil, g, tid)) or self.w._vote(sigil, g, tid)
             self.votes[(sigil, g, tid)] = vote
-        out = {"gen": g, "tid": tid, "votes": [vote]}
+        # A liar claims to be a current member that has not frozen (SPEC §5.3).
+        out = {"gen": g, "tid": tid, "votes": [vote], "version": self.w.version, "frozen": False}
         if gen is not None:
             out["auths"] = []
             if bad:   # an unlock signed by a stranger: the lock is not satisfied
@@ -146,8 +147,13 @@ class Byzantine:
             return "silent", None
         if mode == "garbage":
             return "raw", self.garbage("status")
-        if mode == "lie":
-            return "json", (200, {"ok": {"gen": 0, "tid": None, "votes": []}})
+        if mode == "lie":  # hides the record and never admits to having frozen
+            with self.lock:
+                st = self.w.status(sigil)
+            return "json", (200, {"ok": dict(st, gen=0, tid=None, votes=[], frozen=False)})
+            with self.lock:
+                st = self.w.status(sigil)
+            return "json", (200, {"ok": dict(st, gen=0, tid=None, votes=[], frozen=False)})
         if mode in ("fabricate", "fabricate_bad"):
             return "json", (200, {"ok": self.fabricated(sigil, gen, mode == "fabricate_bad")})
         with self.lock:

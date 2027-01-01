@@ -129,7 +129,7 @@ class StandbyEvidence(unittest.TestCase):
         from sigil.model import transition_id
         from sigil.wallet import verify_status_auth
         plain = self.standby.status(self.sigil)
-        self.assertEqual(set(plain), {"bindings"})
+        self.assertEqual(set(plain), {"bindings", "version", "fenced"})
         st = self.standby.status(self.sigil, 0)
         self.assertEqual(st["bindings"], plain["bindings"])
         self.assertEqual(sorted(a["tid"] for a in st["auths"]),
@@ -137,7 +137,8 @@ class StandbyEvidence(unittest.TestCase):
         for a in st["auths"]:
             self.assertTrue(verify_status_auth(self.sigil, 0, a["tid"], a))
         self.assertEqual(self.standby.status(self.sigil, 1)["auths"], [])
-        self.assertEqual(self.standby.status("nobody", 0), {"bindings": [], "auths": []})
+        self.assertEqual(self.standby.status("nobody", 0),
+                         {"bindings": [], "auths": [], "version": 0, "fenced": False})
         self.assertLessEqual(len(st["auths"]), MAX_STATUS_AUTHS)
         for bad in (-1, 1 << 62, "0", True, 1.5):
             with self.assertRaises(TypeError):

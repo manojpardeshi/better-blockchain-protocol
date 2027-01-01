@@ -461,7 +461,8 @@ class _LyingWitness(Witness):
     reports the sigil unbound (used only by Finding 2)."""
 
     def status(self, sigil):
-        return {"gen": 0, "tid": None, "votes": []}
+        # Hides the record, and never admits to having frozen (the strongest liar).
+        return dict(super().status(sigil), gen=0, tid=None, votes=[], frozen=False)
 
 
 if __name__ == "__main__":

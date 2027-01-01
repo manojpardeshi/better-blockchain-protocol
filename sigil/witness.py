@@ -1183,8 +1183,12 @@ class Witness:
         # would read as an answer from a current member (SPEC §4 rule 3), so it answers nothing.
         if self.cid is None:
             raise Rejected("witness not active")
+        # Our version and whether we froze for a successor travel with every answer: a
+        # wallet whose view of the home is behind must not read "unbound" from a version
+        # that handed over as the absence of a binding at its successor (SPEC §4 rule 3).
         out = ({"gen": 0, "tid": None, "votes": []} if rec is None
                else {"gen": rec.gen, "tid": rec.tid, "votes": [minimal_vote(v) for v in rec.votes]})
+        out.update(version=self.version, frozen=self.frozen)
         if gen is not None:
             out["auths"] = [] if rec is None else status_auths(sigil, rec, gen)
         return out

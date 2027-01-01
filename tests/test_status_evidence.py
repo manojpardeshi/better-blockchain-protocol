@@ -183,8 +183,9 @@ class EvidenceOnTheWire(unittest.TestCase):
         _t, deliver, _ = sc.authorise()
         deliver(sc.members)
         st = sc.members[0].status(sc.sigil)
-        self.assertEqual(sorted(st), ["gen", "tid", "votes"])
-        self.assertEqual(sorted(sc.members[0].status(sc.sigil, 0)), ["auths", "gen", "tid", "votes"])
+        self.assertEqual(sorted(st), ["frozen", "gen", "tid", "version", "votes"])
+        self.assertEqual(sorted(sc.members[0].status(sc.sigil, 0)),
+                         ["auths", "frozen", "gen", "tid", "version", "votes"])
 
     def test_the_evidence_is_the_stored_authorisation(self):
         sc = Scene(4)
@@ -404,9 +405,10 @@ class Wire(unittest.TestCase):
         url = self.servers[0].url
         code, raw = self._post(url, {"sigil": sigil})
         self.assertEqual(code, 200)
-        self.assertEqual(sorted(json.loads(raw)["ok"]), ["gen", "tid", "votes"])
+        self.assertEqual(sorted(json.loads(raw)["ok"]), ["frozen", "gen", "tid", "version", "votes"])
         code, raw = self._post(url, {"sigil": sigil, "gen": 0})
-        self.assertEqual(sorted(json.loads(raw)["ok"]), ["auths", "gen", "tid", "votes"])
+        self.assertEqual(sorted(json.loads(raw)["ok"]),
+                         ["auths", "frozen", "gen", "tid", "version", "votes"])
         self.assertEqual(len(json.loads(raw)["ok"]["auths"]), 1)
         for bad in (-1, "0", True, 1.5, 1 << 62):
             self.assertEqual(self._post(url, {"sigil": sigil, "gen": bad})[0], 400, bad)
