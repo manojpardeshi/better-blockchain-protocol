@@ -1280,15 +1280,15 @@ class Wallet:
 
     def _share_charters(self, w, proof: dict, told: set) -> None:
         """Hand a witness the charter chains a death proof's evidence comes from (gossip), except
-        those in ``told``, which is updated."""
+        those in ``told``, which is updated once it took them: a lost one is sent again."""
         if not hasattr(w, "gossip"):
             return  # in-process witnesses share our registry
         chains = {c: chain for c in self._cited(proof) - told
                   if (chain := self.network.registry.chain(c) or self.dossier.charters.get(c))}
         if chains:
-            told.update(chains)
             try:
                 w.gossip({"charters": chains})
+                told.update(chains)
             except (Rejected, ValueError, KeyError, TypeError):
                 pass
 

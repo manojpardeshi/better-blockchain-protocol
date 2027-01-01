@@ -631,6 +631,16 @@ class Faults(SealedThenContested):
                 self.assertEqual({w.records[self.s].tid for w in self.members()}, {b})
                 self.doCleanups()
 
+    def test_charters_lost_on_the_way_are_sent_with_the_next_proof(self):
+        """A member refuses a proof citing charters it was never given, so a lost gossip must not
+        count as done for the coin's other proofs."""
+        for replies, sent in (([None], 1), ([Rejected("lost"), None], 2)):
+            with self.subTest(sent=sent):
+                self.aborted_twice()
+                with patch.object(self.members()[0], "gossip", create=True, side_effect=replies) as gossip:
+                    self.alice.present_releases(again=True)
+                self.assertEqual(gossip.call_count, sent)
+
     def test_a_slow_member_gets_to_every_coin_in_time(self):
         """The others confirmed every coin, so none is first for that reason."""
         _a, b = self.rotated()
