@@ -97,7 +97,7 @@ class TlsFileDaemonTests(unittest.TestCase):
             key = write(os.path.join(self.dir, f"s{i}.key"), case["key"])
             args = ["--tls-cert", cert, "--tls-key", key]
             runs.append((case["name"], "witness", args, case["ok"], (cert, key)))
-            if i % 8 == 0 or case["name"] == "expired certificate":   # the standby member loads them the same way
+            if i % 8 == 0 or case["name"] in ("expired certificate", "DSA"):   # the standby member loads them the same way
                 runs.append((case["name"], "standby", args, case["ok"], (cert, key)))
         self.agree(runs)
 
