@@ -11,9 +11,10 @@
 #   SIGIL_SUCC_PROOF=1 formal/check.sh      only the succession proof and its TLC instances
 #   SIGIL_WALLET_PROOF=1 formal/check.sh    only the wallet-guard proof and its TLC instances
 #   SIGIL_LATE_PROOF=1 formal/check.sh      only the late-bind-under-rotation proofs and their TLC instances
-# The default run and the four opt-in modes share no proof and no TLC config: CI runs each in its own job
-# (formal, rotation-proof, succession-proof, wallet-proof, late-bind-proof), and all five together are the
-# whole check. Every run ends with the time each step took, longest first.
+#   SIGIL_CERT_CHECK=1 formal/check.sh      only the further release-certificate TLC instances (no proof)
+# The default run and the five opt-in modes share no proof and no TLC config: CI runs each in its own job
+# (formal, rotation-proof, succession-proof, wallet-proof, late-bind-proof, certificate-check), and all six
+# together are the whole check. Every run ends with the time each step took, longest first.
 #
 # Two tools:
 #   * TLAPS (tlapm) machine-checks formal/SigilProofs.tla: an UNBOUNDED proof
@@ -33,6 +34,8 @@
 #     any version (under the guards its header lists).
 #     SigilCertVeto.tla (SIGIL_LATE_PROOF=1, seconds) proves, for every size, that a release certificate
 #     stored by every honest member and standby of its version is never followed by a seal (the veto).
+#     SigilCertHistory.tla (same mode, seconds) proves, for every size, that such a certificate never names a
+#     transition that any version sealed, given that nobody signs for a binding its log ever held.
 #   * TLC exhaustively checks the bounded models (the original witness model,
 #     the proof's own non-vacuity instance, charter rotation, owner-signed
 #     expiry, deep confirmation and the wallet state machine) on small
@@ -44,6 +47,9 @@
 #              (SigilLateRotAll: the proved restricted machine, three versions)
 #   MC_lrotc*  -> MC_lrotc.tla (certificates with a holder that follows no release rule)
 #   MC_lrotd*  -> MC_lrotd.tla (certificates with late adopters, three versions, partial or late store)
+#   MC_lrote*  -> MC_lrote.tla   MC_lrotf* -> MC_lrotf.tla (old daemons)   MC_lrotg* -> MC_lrotg.tla (stuck coin)
+#   MC_lrotm*  -> MC_lrotm.tla (a dead two-input transition)   MC_lrote_big.cfg is opt-in (SIGIL_TLC_EXTRA)
+#   MC_certh*  -> MC_certh.tla (SigilCertHistory: the signers' history rule)
 #   MC_lrot*   -> SigilLateRot.tla (the late bind with rotation and succession)
 #   MC_multi*  -> MC_multi.tla      MC_proofs* -> MC_proofs.tla (needs TLAPS libs)
 #   MC_rot*    -> MC_rot.tla        MC_expiry* -> SigilExpiry.tla
@@ -173,7 +179,7 @@ prove() {   # machine-check one TLAPS proof module
 # proofs and instances instead of the default ones (CI runs each in its own job;
 # several may be set together).
 opt_in=0
-for flag in "${SIGIL_ROT_PROOF:-0}" "${SIGIL_SUCC_PROOF:-0}" "${SIGIL_WALLET_PROOF:-0}" "${SIGIL_LATE_PROOF:-0}"; do
+for flag in "${SIGIL_ROT_PROOF:-0}" "${SIGIL_SUCC_PROOF:-0}" "${SIGIL_WALLET_PROOF:-0}" "${SIGIL_LATE_PROOF:-0}" "${SIGIL_CERT_CHECK:-0}"; do
     if [[ "$flag" == "1" ]]; then opt_in=1; fi
 done
 if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
@@ -185,6 +191,7 @@ if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
             prove SigilLateRotProofs.tla
             prove SigilLateRotAll.tla
             prove SigilCertVeto.tla
+            prove SigilCertHistory.tla
         fi
         if [[ "${SIGIL_ROT_PROOF:-0}" == "1" ]]; then
             prove SigilRotProofs.tla
@@ -269,6 +276,22 @@ elif [[ $opt_in == 1 ]]; then
                   MC_lrotd_stopgap_mutant.cfg MC_lrotd_noveto_mutant.cfg MC_lrotd_nocarry_mutant.cfg
                   MC_lrotd_somefinal_mutant.cfg MC_lrotd_witness_attack.cfg MC_lrotd_witness_spent.cfg)
     fi
+    if [[ "${SIGIL_CERT_CHECK:-0}" == "1" ]]; then
+        # Release certificates, further instances (CI job certificate-check; slow, TLC only):
+        #   MC_lrote  a multi-member middle version with late adopters AND a successor committee
+        #   MC_lrotf  members on old daemons: up to f per version P1 and P2 hold, f + 1 break them
+        #   MC_lrotg  the stuck coin, and signing again
+        #   MC_lrotm  a dead two-input transition, members unable to verify its death proof, one old
+        #             signer; MC_lrotm_anyhistory*_mutant sign as before (double spend).
+        CONFIGS+=(MC_lrote.cfg MC_lrote_witness.cfg
+                  MC_lrotf.cfg MC_lrotf_pre.cfg MC_lrotf_pre2.cfg MC_lrotf_old2_mutant.cfg MC_lrotf_pre2_mutant.cfg
+                  MC_lrotf_witness.cfg
+                  MC_lrotg.cfg MC_lrotg_witness.cfg
+                  MC_lrotm.cfg MC_lrotm_nocert.cfg MC_lrotm_witness.cfg MC_lrotm_witness_spend.cfg
+                  MC_lrotm_blind.cfg MC_lrotm_blind_standby.cfg MC_lrotm_old.cfg
+                  MC_lrotm_anyhistory_mutant.cfg MC_lrotm_anyhistory_standby_mutant.cfg
+                  MC_certh.cfg MC_certh_nohistory_mutant.cfg MC_certh_witness.cfg MC_certh_witness_sealed.cfg)
+    fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
 else
     CONFIGS=(MC.cfg MC_all.cfg MC_lazy.cfg MC_mutant.cfg
@@ -312,6 +335,11 @@ module_for() {   # map a config name to its TLA module
         MC_late*)   echo MC_late.tla ;;
         MC_lrotp_witness*) echo MC_lrotpw.tla ;;
         MC_lrotp*)  echo MC_lrotp.tla ;;
+        MC_certh*)  echo MC_certh.tla ;;
+        MC_lrotm*)  echo MC_lrotm.tla ;;
+        MC_lrotg*)  echo MC_lrotg.tla ;;
+        MC_lrotf*)  echo MC_lrotf.tla ;;
+        MC_lrote*)  echo MC_lrote.tla ;;
         MC_lrotd*)  echo MC_lrotd.tla ;;
         MC_lrotc*)  echo MC_lrotc.tla ;;
         MC_lrot*)   echo SigilLateRot.tla ;;
@@ -327,9 +355,9 @@ for cfg in "${CONFIGS[@]}"; do
     name="$(basename "$cfg" .cfg)"
     case "$cfg" in /*) cfgpath="$cfg" ;; *) cfgpath="$HERE/$cfg" ;; esac
     module="$(module_for "$name")"
-    # MC_proofs*, MC_rotp*, MC_ckpt*, MC_succ* and MC_lrot* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
+    # MC_proofs*, MC_rotp*, MC_ckpt*, MC_succ*, MC_lrot* and MC_certh* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
     libarg=()
-    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* || "$name" == MC_walletp* || "$name" == MC_lrot* ]]; then
+    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* || "$name" == MC_walletp* || "$name" == MC_lrot* || "$name" == MC_certh* ]]; then
         if [[ -d "$STDLIB" ]] || ensure_tlapm; then
             libarg=("-DTLA-Library=$STDLIB")
         else

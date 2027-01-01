@@ -5,14 +5,21 @@ standby members of a later version adopt at different times. A certificate that 
 turned up let a later version lose a binding that had already been SEALED, and seal a second spend of the coin.
 Here: a hostile owner (it keeps no pledge), and one faulty key that hands an expired authorisation over.
 
+And a dead transition with two inputs (formal/MC_lrotm.tla): sealed on one coin, dead because the other went
+elsewhere. Whoever released it holds nothing of it, so a certificate of it would let a member that cannot
+verify the death proof (it does not know the charter the proof cites) drop the SEALED binding, seal a second
+transition at that generation, and use the old seal to "kill" that one and spend its other input twice. No
+witness is faulty there. A member therefore signs no release statement for a binding its log ever held.
+
 Every test drives real Witness, StandbyMember and Wallet objects; only the order of the steps is chosen.
 """
 
 import unittest
 
 from sigil import KeyPair, Network, Wallet, model
-from sigil.charter import charter_body, charter_hash
-from sigil.proofs import release_cert_key, verify_seal
+from sigil.charter import Registry, charter_body, charter_hash
+from sigil.model import release_payload
+from sigil.proofs import RELEASE_STANDBY, RELEASE_WITNESS, proves_dead, release_cert_key, verify_seal
 from sigil.succession import Standby
 from sigil.witness import Rejected, Witness
 
@@ -239,6 +246,214 @@ class AReleaseThatStaysBare(unittest.TestCase):
         m.mirror_bind(again)
         reach = [e["auth"]["unlock"]["expires"] for e in m.mirror[s.sigil] if e["kind"] == "bind"]
         self.assertIn(again["unlock"]["expires"], reach)
+
+
+class DeadScene:
+    """Homes x and y, four members each, nobody faulty. A spends a coin of x and one of y. x seals A; y seals
+    a rival for its coin, so A is dead and x's members release it with that proof. A hostile owner signed
+    both."""
+
+    def __init__(self):
+        self.net = net = Network()
+        self.X, self.Y = net.create_constellation("x", 4), net.create_constellation("y", 4)
+        self.alice, self.bob, self.carol = (Wallet(n, net, self.X) for n in ("alice", "bob", "carol"))
+        self.alice._bound_elsewhere = lambda *a: False        # hostile: signs two spends of one coin
+        self.alice.unpledge_if_unbound = lambda *a: False
+        self.usd = self.alice.issue("USD", 100)
+        self.eur = self.alice.issue("EUR", 100, home=self.Y)
+        self.gbp = self.alice.issue("GBP", 100, home=self.Y)
+        self.s, self.s2, self.s3 = (self._sigil(x) for x in (self.usd, self.eur, self.gbp))
+        self.req, self.unlocks = {}, {}
+        A, U = self._build(self.bob, self.usd, self.eur), self._build(self.carol, self.eur)
+        self.A, self.U = self._sign(A), self._sign(U)
+        a, b, c, _z = self.old = net.members[self.X]
+        self.seal_a = self.seal([a, b, c], self.A[2], self.s)
+        seal_u = self.seal(net.members[self.Y][:3], self.U[2], self.s2)
+        assert self.seal_a and seal_u
+        parcel = self.alice.dossier.output(self.U[1]["inputs"][0])
+        self.death = {"kind": "seal", "sigil": self.s2, "gen": 0, "parcel": parcel, "seal": seal_u}
+        for w in (a, b, c):
+            assert w.release(self.s, self.death) == 1
+        net.clock.advance(10_000)                             # A's authorisation expires
+
+    def _sigil(self, asset):
+        return next(h["sigil"] for h in self.alice.holdings.values() if h["parcel"]["asset"] == asset)
+
+    def _build(self, to, *assets):
+        refs, outs = [], []
+        for x in assets:
+            r, o = self.alice.payment_outputs(x, 100, to.address())
+            refs, outs = refs + r, outs + o
+        return self.alice.prepare(refs, outs)
+
+    def _sign(self, tx):
+        header, body, tid = tx
+        self.alice.pledged.clear()
+        unlocks = self.unlocks[tid] = self.alice.authorise(header, body)
+        for ref in body["inputs"]:
+            p = self.alice.dossier.output(ref)
+            sigil = model.sigil_of(p)
+            self.req[tid, sigil] = {"sigil": sigil, "header": header, "home": p["home"], "lock": p["lock"],
+                                    "salt": p["salt"], "unlock": unlocks[sigil]}
+        return header, body, tid
+
+    def seal(self, members, tid, sigil, mirrors=()):
+        acks = []
+        for m in mirrors:
+            try:
+                acks.append(m.mirror_bind(dict(self.req[tid, sigil], version=m.version)))
+            except Rejected:
+                pass
+        votes = []
+        for w in members:
+            try:
+                votes.append(w.spend(dict(self.req[tid, sigil], mirror=acks) if mirrors
+                                     else self.req[tid, sigil]))
+            except Rejected:
+                pass
+        if len(votes) < 3:
+            return None
+        seal = model.seal_from_votes(votes)
+        assert verify_seal(seal, self.net.registry)
+        return seal
+
+    def blind(self):
+        """A registry that knows x's chain and not y's."""
+        reg = Registry()
+        reg.add_chain(self.X, self.net.registry.chain(self.X))
+        return reg
+
+    def rotate(self, signers, successor=None, registry=None):
+        """Four fresh members of the next version of x, adopting from ``signers``."""
+        keys = [KeyPair.generate() for _ in range(4)]
+        chain = self.net.registry.chain(self.X)
+        cur = chain[-1]["body"]
+        nxt = charter_body(cur["name"], cur["version"] + 1, [k.pk for k in keys], charter_hash(cur), successor)
+        sigs, snapshots = {}, []
+        for w in signers:
+            sigs[w.pk], snap = w.freeze(nxt)
+            snapshots.append(snap)
+        self.net.registry.add_chain(self.X, chain + [{"body": nxt, "sigs": sigs}])
+        members = [Witness(k, registry() if registry else self.net.registry, self.net.clock) for k in keys]
+        for w in members:
+            w.adopt(self.X, nxt["version"], snapshots)
+        self.net.members[self.X] = members
+        return members, snapshots
+
+    def certify_if_the_members_will(self, members):
+        """The hostile owner asks every member for a certificate of the dead A and finishes it if it can.
+        Returns how many of them signed."""
+        version = members[0].version
+        req = dict(self.req[self.A[2], self.s], version=version)
+        sigs = {}
+        for w in members:
+            try:
+                sigs[w.pk] = w.unheld(req)["sig"]
+            except Rejected:
+                pass
+        if len(sigs) == len(members):
+            cert = {"kind": "expired", "version": version, "gen": 0, "tid": self.A[2],
+                    "expires": req["unlock"]["expires"], "sigs": sigs, "standby": {}}
+            try:
+                receipts = {w.pk: w.receipt(self.s, cert)["sig"] for w in members}
+            except Rejected:
+                return len(sigs)
+            for w in members:
+                w.expire(self.s, dict(cert, stored=True, sigs=receipts))
+        return len(sigs)
+
+    def second_spend(self):
+        """R spends the coin of x again, with a third coin of y. Signed only now: a live authorisation."""
+        self.alice.pledged.clear()
+        return self._sign(self._build(self.carol, self.usd, self.gbp))
+
+
+class ADeadTransitionIsNeverCertified(unittest.TestCase):
+    def test_by_rotation_to_members_that_cannot_verify_its_death(self):
+        s = DeadScene()
+        a, b, c, _z = s.old
+        v1, _ = s.rotate((a, b, c))
+        signed = s.certify_if_the_members_will(v1)            # they hold nothing of A
+        v2, _ = s.rotate(v1[:3], registry=s.blind)
+        R = s.second_spend()[2]
+        self.assertIsNone(s.seal(v2, R, s.s), "two seals of one coin: the sealed A was dropped")
+        self.assertEqual(signed, 0, "a member signed for a binding its log held")
+        for w in v2:                                          # safe: they keep the dead binding
+            rec = w.records[s.s]
+            self.assertEqual((rec.gen, rec.tid), (0, s.A[2]))
+
+        # Not stuck for good: once the members learn y's chain the proof verifies, and the coin moves on.
+        for w in v2:
+            w.registry.add_chain(s.Y, s.net.registry.chain(s.Y))
+            self.assertEqual(w.release(s.s, s.death), 1)
+        next(h for h in s.alice.holdings.values() if h["sigil"] == s.s)["gen"] = 1
+        s.alice.pledged.clear()
+        moved = s._sign(s._build(s.carol, s.usd))[2]
+        self.assertIsNotNone(s.seal(v2, moved, s.s))
+
+    def test_by_takeover_from_a_committee_that_cannot_verify_its_death(self):
+        s = DeadScene()
+        a, b, c, _z = s.old
+        v1, _ = s.rotate((a, b, c))
+        signed = s.certify_if_the_members_will(v1)
+        ckeys = [KeyPair.generate() for _ in range(4)]
+        _v2, snaps = s.rotate(v1[:3], successor={"committee": [k.pk for k in ckeys], "dead_man": DEAD})
+        committee = [Standby(k, s.blind(), s.net.clock) for k in ckeys]
+        for m in committee:
+            m.enter(s.X, 2, snaps)
+        s.net.committees[s.X] = committee
+        s.net.down.update(w.pk for w in s.net.members[s.X])
+        for m in committee:
+            m.probe([])
+        s.net.clock.advance(DEAD + 1)
+        s.net.succeed(s.X, [KeyPair.generate() for _ in range(4)])
+        s.net.down.clear()
+        v3 = s.net.all_witnesses(s.X)
+        R = s.second_spend()[2]
+        self.assertIsNone(s.seal(v3, R, s.s), "two seals of one coin: the sealed A was dropped")
+        self.assertEqual(signed, 0, "a member signed for a binding its log held")
+        for w in v3:       # these know y: the release the committee carried unverified retires generation 0
+            rec = w.records[s.s]
+            self.assertEqual((rec.gen, rec.tid), (1, None))
+        self.assertTrue(proves_dead(s.A[0], s.A[2], s.death, s.net.registry))
+
+    def test_no_receipt_either_for_statements_an_older_build_signed(self):
+        """A build from before this rule signs UNHELD once it holds nothing. A member upgraded after that
+        stores such a certificate and vetoes on it, but gives no storage receipt: it never becomes final
+        through that member."""
+        s = DeadScene()
+        a, b, c, _z = s.old
+        v1, _ = s.rotate((a, b, c))
+        req = s.req[s.A[2], s.s]
+        expires = req["unlock"]["expires"]
+        body = release_payload(s.X, 1, s.s, 0, s.A[2], expires)
+        cert = {"kind": "expired", "version": 1, "gen": 0, "tid": s.A[2], "expires": expires,
+                "sigs": {w.pk: w.kp.sign(RELEASE_WITNESS, body) for w in v1}, "standby": {}}
+        self.assertIsNotNone(release_cert_key(s.s, cert, s.X, s.net.registry))
+        for w in v1:
+            with self.assertRaisesRegex(Rejected, "holds the binding"):
+                w.receipt(s.s, cert)
+            self.assertIn(cert, w.records[s.s].log)
+
+    def test_a_standby_member_gives_no_receipt_for_a_binding_it_holds(self):
+        s = DeadScene()
+        a, b, c, _z = s.old
+        ckeys = [KeyPair.generate() for _ in range(4)]
+        v1, snaps = s.rotate((a, b, c), successor={"committee": [k.pk for k in ckeys], "dead_man": DEAD})
+        committee = [Standby(k, s.net.registry, s.net.clock) for k in ckeys]
+        for m in committee:
+            m.enter(s.X, 1, snaps)
+        req = s.req[s.A[2], s.s]
+        expires = req["unlock"]["expires"]
+        body = release_payload(s.X, 1, s.s, 0, s.A[2], expires)
+        cert = {"kind": "expired", "version": 1, "gen": 0, "tid": s.A[2], "expires": expires,
+                "sigs": {w.pk: w.kp.sign(RELEASE_WITNESS, body) for w in v1},
+                "standby": {m.pk: m.kp.sign(RELEASE_STANDBY, body) for m in committee}}
+        for m in committee:
+            with self.assertRaisesRegex(Rejected, "holds the binding"):
+                m.unheld(dict(req, version=1))
+            with self.assertRaisesRegex(Rejected, "holds the binding"):
+                m.receipt(s.s, cert)
 
 
 class TheFinalCertificate(unittest.TestCase):

@@ -691,6 +691,17 @@ impl Standby {
             return rejected("invalid release certificate");
         }
         self.expire_inner(sigil, cert)?;
+        // As `standby.receipt`: no receipt for a binding our mirror log holds.
+        let named = sigil
+            .as_str()
+            .zip(cert.get("gen").and_then(Json::as_int))
+            .zip(cert.get("tid").and_then(Json::as_str));
+        if let Some(((s, gen), tid)) = named {
+            let st = self.state.lock().expect("state lock");
+            if st.mirrored.contains(&(s.to_string(), gen, tid.to_string())) {
+                return rejected("this member holds the binding");
+            }
+        }
         let (cid, _) = Self::active(&self.state.lock().expect("state lock"))?;
         let body = stored_payload(&cid, sigil, cert);
         Ok(obj([

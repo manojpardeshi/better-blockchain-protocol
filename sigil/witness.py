@@ -88,11 +88,12 @@ STAMPLESS_REFUSED_KEPT = 4096   # seals (with their authorisation) that failed v
 # "evidence": STATUS carries the owner authorisations (§5.3). The rest are protections an operator can look for
 # (``sigil.protections``): "release-certificates" (UNHELD, EXPIRE and their effect on a handover, §5.8),
 # "committee-certificates" (a certificate counts only with every standby member's signature), "mirror-expiry"
-# (MIRROR stores no expired authorisation without a seal, §5.5), "bounded-evidence" (handed-over evidence is
+# (MIRROR stores no expired authorisation without a seal, §5.5), "certificate-history" (no release statement
+# or storage receipt for a binding its log ever held, §5.8), "bounded-evidence" (handed-over evidence is
 # stored and returned in bounded form, so padding cannot silence the member, §5.3, §5.4) and "canonical-forms"
 # (one accepted spelling of every value, WIRE.md). The Rust witness announces the same list.
 FEATURES = ["checkpoint", "evidence", "release-certificates", "release-receipts", "committee-certificates", "mirror-expiry",
-            "bounded-evidence", "canonical-forms"]
+            "bounded-evidence", "canonical-forms", "certificate-history"]
 
 
 def _encoding(x):
@@ -257,6 +258,16 @@ def vetoed(sigil: str, log: list, gen: int, tid: str, expires: int) -> tuple[boo
                  if isinstance(e, dict) and e.get("kind") == "bind" and _bind_key(sigil, e) == (gen, tid)),
                 default=-1)
     return max(expires, bound) <= held, bound <= held < expires
+
+
+def ever_bound(sigil: str, log: list, gen: int, tid: str) -> bool:
+    """Has ``log`` ever held a binding of ``(gen, tid)``, held still or since released by a death proof?
+
+    A member signs no release statement for one (SPEC §5.8). A transition that was sealed and then died is
+    held by nobody, yet a certificate of it would let a member that cannot verify the death proof drop the
+    sealed binding. The ``bind`` entry is what every later version inherits from a seal, so it is the test.
+    """
+    return any(isinstance(e, dict) and e.get("kind") == "bind" and _bind_key(sigil, e) == (gen, tid) for e in log)
 
 
 def seals_binding(seal, registry, cid: str, version: int, sigil: str, gen: int, tid: str) -> bool:
@@ -1038,15 +1049,17 @@ class Witness:
 
     def unheld(self, req: dict) -> dict:
         """Our statement for a release certificate (SPEC §5.8): the request's authorisation has expired by our
-        clock and we hold no binding, candidate or vote of its transition. A frozen witness signs nothing:
-        the certificate could no longer reach its snapshot."""
+        clock, we hold no candidate or vote of its transition, and our log never held a binding of it (held
+        or since released, ``ever_bound``). A frozen witness signs nothing: the certificate could no longer
+        reach its snapshot."""
         if self.cid is None or self.frozen:
             raise Rejected("witness not active")
         sigil, gen, tid, expires = release_request(req, self.cid, self.version, self.clock)
         rec = self.records.get(sigil)
         if rec is not None and ((rec.gen, rec.tid) == (gen, tid)
                                 or any((c[0], c[1]) == (gen, tid) for c in rec.candidates)
-                                or any((v["gen"], v["tid"]) == (gen, tid) for v in rec.votes)):
+                                or any((v["gen"], v["tid"]) == (gen, tid) for v in rec.votes)
+                                or ever_bound(sigil, rec.log, gen, tid)):
             raise Rejected("this witness holds the binding")
         body = release_payload(self.cid, self.version, sigil, gen, tid, expires)
         return {"witness": self.pk, "sig": self.kp.sign(RELEASE_WITNESS, body)}
@@ -1072,10 +1085,15 @@ class Witness:
         return True
 
     def receipt(self, sigil: str, cert: dict) -> dict:
-        """Store a bare release certificate and sign that we did (SPEC §5.8): one signature of a final one."""
+        """Store a bare release certificate and sign that we did (SPEC §5.8): one signature of a final one.
+
+        No receipt for a binding our log ever held (``ever_bound``), as no UNHELD: the certificate is stored
+        and vetoes, but it does not become final through us. Its statements may be an older build's."""
         if not isinstance(cert, dict) or "stored" in cert:
             raise Rejected("invalid release certificate")
         self.expire(sigil, cert)
+        if ever_bound(sigil, self.records[sigil].log, cert["gen"], cert["tid"]):
+            raise Rejected("this witness holds the binding")
         body = release_payload(self.cid, self.version, sigil, cert["gen"], cert["tid"], cert["expires"])
         return {"witness": self.pk, "sig": self.kp.sign(STORED_WITNESS, body)}
 

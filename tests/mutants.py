@@ -42,6 +42,13 @@ def _module_function(mod: str, fn: str, old: str, new: str):
     return apply
 
 
+def _both(*mutations):
+    def apply():
+        for m in mutations:
+            m()
+    return apply
+
+
 def _m2(cls_path: str, method: str, edits: list):
     """Several replacements in one method (``mutate_source`` re-reads the original file, so they go in one step)."""
     def apply():
@@ -65,6 +72,7 @@ M = "tests.test_stamp_multidesk."
 A = "tests.test_desk_advert."
 RF = "tests.test_desk_refund."
 R = "tests.redteam."
+CERT = "tests.test_certificate_double_seal.ADeadTransitionIsNeverCertified."
 MUTANTS = {
     # name: (finding, mutation, test that must fail)
     "desk1_no_quote_lock": ("DESK-1", _m("sigil.desk.Desk", "quote", "with self._quote_lock:", "if True:"),
@@ -159,6 +167,24 @@ MUTANTS = {
                                                     "elif row[1] is not None and now > row[1] + self.max_skew:",
                                                     "elif False:"),
                                        R + "test_bonds_redteam.Bond4WithheldClaim"),
+    # Release certificates of a dead transition (SPEC §5.8, formal/MC_lrotm_anyhistory*_mutant.cfg): the rule
+    # before, under which a member signed once it held nothing.
+    "cert1_unheld_ignores_history": ("CERT-1", _m("sigil.witness.Witness", "unheld",
+                                                  "or ever_bound(sigil, rec.log, gen, tid)", "or False"),
+                                     CERT + "test_by_rotation_to_members_that_cannot_verify_its_death"),
+    "cert1_unheld_ignores_history_takeover": ("CERT-1", _m("sigil.witness.Witness", "unheld",
+                                                           "or ever_bound(sigil, rec.log, gen, tid)", "or False"),
+                                              CERT + "test_by_takeover_from_a_committee_that_cannot_verify_its_death"),
+    # ... and both statements signed as before: the sealed binding is dropped and the coin sealed twice.
+    "cert1_no_history_rule": ("CERT-1", _both(
+        _m("sigil.witness.Witness", "unheld", "or ever_bound(sigil, rec.log, gen, tid)", "or False"),
+        _m("sigil.witness.Witness", "receipt",
+           'if ever_bound(sigil, self.records[sigil].log, cert["gen"], cert["tid"]):', "if False:")),
+        CERT + "test_by_rotation_to_members_that_cannot_verify_its_death"),
+    "cert1_receipt_ignores_history": ("CERT-1", _m(
+        "sigil.witness.Witness", "receipt",
+        'if ever_bound(sigil, self.records[sigil].log, cert["gen"], cert["tid"]):', "if False:"),
+        CERT + "test_no_receipt_either_for_statements_an_older_build_signed"),
 }
 
 

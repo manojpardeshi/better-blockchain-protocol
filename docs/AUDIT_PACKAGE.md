@@ -431,6 +431,7 @@ SIGIL_ROT_PROOF=1 formal/check.sh       # + rotation proof and its TLC instances
 SIGIL_SUCC_PROOF=1 formal/check.sh      # + succession proof (about 20 min)
 SIGIL_WALLET_PROOF=1 formal/check.sh    # + wallet-guard proof (about 10 min)
 SIGIL_LATE_PROOF=1 formal/check.sh      # + late bind under rotation and release certificates (about 20 min)
+SIGIL_CERT_CHECK=1 formal/check.sh      # + further release-certificate instances, TLC only (CI job certificate-check)
 SIGIL_TLC_EXTRA=MC_proofs.cfg formal/check.sh           # opt-in instances; also MC_wallet_big.cfg
 SIGIL_SKIP_TLAPS=1 formal/check.sh MC_wallet.cfg MC_wallet_gen_mutant.cfg   # one TLC pair
 python -m unittest tests.test_conformance tests.test_succession_conformance tests.test_wallet_conformance

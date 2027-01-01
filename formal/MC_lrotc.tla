@@ -10,9 +10,10 @@
 (* (StoreM, StoreS), and never does the STATUS sweep, never waits for the   *)
 (* committee to stand by.  What is left is what the members enforce:         *)
 (*   - an honest member signs UNHELD only while it serves that version,     *)
-(*     unfrozen, holds nothing of (gen, tid), and the authorisation has     *)
-(*     expired; an honest standby member only while it stands by, unfenced, *)
-(*     and mirrors nothing of (gen, tid);                                   *)
+(*     unfrozen, holds nothing of (gen, tid), NEVER LOGGED A BIND OF IT     *)
+(*     (HistoryOK), and the authorisation has expired; an honest standby    *)
+(*     member only while it stands by, unfenced, and mirrors nothing of     *)
+(*     (gen, tid);                                                          *)
 (*   - the certificate takes EVERY member and EVERY committee member;       *)
 (*   - it is stored (EXPIRE) only by an unfrozen member, an unfenced        *)
 (*     standby member;                                                      *)
@@ -84,10 +85,20 @@ NoVeto(held, s, t) == FALSE
 NoCarrySet(C) == {}                            \* handovers drop the certificates
 FinalSomewhere(c) == \E w \in Members[c[3]] \cap Honest : <<c[1], c[2], c[3]>> \in tb[c[3]][w]
 
+(* ---- what a signer's own log must not hold ------------------------------ *)
+\* (witness.receipt refuses on the same test. That only withholds a final certificate, a refusal more, so it is
+\* not modelled: it matters for statements an older build signed.)
+\* No bind of (gen, tid), held or since released by a death proof: a seal from an earlier version is
+\* carried by that entry, whether or not a later adopter can verify the release (SPEC 5.8).
+NeverLogged(w, s, bd) == bd \notin lg[w][s]
+AnyHistory(w, s, bd) == TRUE                   \* MUTATION: THE RULE BEFORE (only what w holds now)
+HistoryOK(w, s, bd) == NeverLogged(w, s, bd)
+
 (* ---- the holder: no rule at all ----------------------------------------- *)
 SignerOK(w, v, s, t) ==
     /\ act[w] /\ kv[w] = v /\ ~frz[w]
     /\ ~Holds(w, s, GenOf(t, s), t)
+    /\ HistoryOK(w, s, <<GenOf(t, s), t>>)
 
 StandbySignerOK(m, v, s, t) ==
     /\ m \in sa[v] /\ m \notin fz[v]

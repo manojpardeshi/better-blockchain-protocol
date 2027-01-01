@@ -408,6 +408,8 @@ class Standby:
         if not isinstance(cert, dict) or "stored" in cert:
             raise Rejected("invalid release certificate")
         self.expire(sigil, cert)
+        if (sigil, cert["gen"], cert["tid"]) in self.mirrored:  # as ``Witness.receipt``
+            raise Rejected("this member holds the binding")
         body = release_payload(self.cid, self.version, sigil, cert["gen"], cert["tid"], cert["expires"])
         return {"witness": self.pk, "sig": self.kp.sign(STORED_STANDBY, body)}
 

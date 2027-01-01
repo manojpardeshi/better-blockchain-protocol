@@ -112,6 +112,10 @@ OLD_WITNESS = {
     "9bf00b432e90247e98dbe8c286e1f90475c4c666": [
         "tests.integration.test_evidence_charter.AgainstAnOlderDaemon",
     ],
+    # Before a member refused to certify a binding its log ever held (SPEC 5.8).
+    "f5ddf572bab64fc5c5c2efe52eb60c8ed25e85a6": [
+        "tests.integration.test_release_certificate_daemons.AHomeFromBeforeTheHistoryRule",
+    ],
 }
 
 
