@@ -2144,14 +2144,14 @@ impl Witness {
         (Ok(size.reply(st.frozen)), self.store.last_submitted())
     }
 
-    /// STATUS without evidence: `{gen, tid, votes}` (a request with no `gen`).
+    /// STATUS without evidence: `{gen, tid, votes, version, frozen}` (a request with no `gen`).
     pub fn status(&self, sigil: &Json) -> Outcome {
         self.status_at(sigil, None)
     }
 
-    /// STATUS (SPEC §5.3): `{gen, tid, votes}`; with `gen` also `auths`, the owner authorisations
-    /// behind what is reported at that generation ([`status_auths`]). A `gen` that is null counts
-    /// as absent; any other value that is not an integer in `[0, 2**62)` is a bad request.
+    /// STATUS (SPEC §5.3): `{gen, tid, votes, version, frozen}`; with `gen` also `auths`, the
+    /// owner authorisations behind what is reported at that generation ([`status_auths`]). A `gen`
+    /// that is null counts as absent; any other value that is not an integer in `[0, 2**62)` is a bad request.
     pub fn status_at(&self, sigil: &Json, gen: Option<&Json>) -> Outcome {
         if matches!(sigil, Json::Arr(_) | Json::Obj(_)) {
             return (Err(Error::BadRequest("unhashable sigil".into())), 0);
@@ -2173,6 +2173,8 @@ impl Witness {
         if st.member.is_none() {
             return (Err(Error::Rejected("witness not active".into())), 0);
         }
+        // Our version and frozen flag travel with every answer, so a wallet whose view of the
+        // home is behind never reads "unbound" from a version that handed over (SPEC §4 rule 3).
         let rec = sigil.as_str().and_then(|s| st.records.get(s));
         let mut out = match rec {
             None => obj([
@@ -2186,6 +2188,11 @@ impl Witness {
                 ("votes", Json::Arr(r.votes.clone())),
             ]),
         };
+        let version = st.member.as_ref().map_or(0, |m| m.1);
+        if let Json::Obj(m) = &mut out {
+            m.insert("version".to_string(), Json::Int(version));
+            m.insert("frozen".to_string(), Json::Bool(st.frozen));
+        }
         // A record stored by an earlier build may hold a vote with extra keys.
         if let Json::Obj(m) = &mut out {
             if let Some(Json::Arr(votes)) = m.get_mut("votes") {

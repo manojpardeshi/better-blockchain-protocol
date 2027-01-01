@@ -321,6 +321,25 @@ def verify_status_auth(sigil: str, gen: int, tid: str, entry) -> bool:
         return False
 
 
+def _handed_over(st: dict, version: int, flag: str) -> bool | None:
+    """What a STATUS reply says about its process's charter ``version`` (SPEC §5.3).
+
+    ``flag`` names the reply's field for having signed a successor (``frozen`` for a
+    member, ``fenced`` for a standby member). Returns whether it did, or None if the
+    reply is not from a process of exactly ``version`` or cannot show it (only one of the
+    fields, or malformed ones): such a reply does not count (SPEC §4 rule 3). A reply with
+    neither field is an older daemon's: it says nothing here (False), and rule 3 relies on
+    what that daemon says about itself in ``/v0/info`` (``Wallet._serves``, ``_retired``),
+    so that a home of older daemons still releases (SPEC §5.8).
+    """
+    if "version" not in st and flag not in st:
+        return False
+    v, h = st.get("version"), st.get(flag)
+    if type(v) is not int or v != version or type(h) is not bool:
+        return None
+    return h
+
+
 class Wallet:
     # A sigil is newly bound only below MAX_GEN (SPEC §5.1), and every abort moves a coin one
     # generation on. From this generation the wallet moves the coin to a fresh address of its
@@ -1870,6 +1889,15 @@ class Wallet:
         "Every member" means one answer from each distinct key of the home's
         *current* charter: an entry for a retired key, or a second entry for one
         member, never stands in for a member that did not answer.
+
+        "Current" is checked, not assumed: our registry may be behind the home (a
+        rotation or takeover we have not learned yet), and members of a version that
+        handed over answer from their own records, which do not show what its
+        successor bound before our authorisation expired. So every member must
+        answer as a member of exactly the version we checked, and at most f of them
+        (and at most f_k standby members) may report having signed a successor: a
+        successor needs a quorum of signers, of which more than f are honest.
+        Otherwise we keep the pledge until we learn the successor (issue #81).
         """
         pledge = self.pledged.get(sigil)
         h = next((h for h in self.holdings.values() if h["sigil"] == sigil), None)
@@ -1906,6 +1934,8 @@ class Wallet:
             if st is not None and ((st["gen"] == gen and st["tid"] == tid) or any(
                     v["gen"] == gen and v["tid"] == tid for v in st["votes"])):
                 return self._release_blocked(prog)
+        version = charter["version"]
+        frozen = set()  # distinct member keys reporting that they froze for a successor
         for ws in members.values():
             for w in ws:  # every entry claiming the key must answer, and none may hold it
                 if w.pk in self.network.down or not self._serves(w, home, charter["version"]):
@@ -1915,15 +1945,27 @@ class Wallet:
                     return False  # unreachable: it might hold a vote
                 if st["tid"] == CONTESTED:
                     return self._release_blocked(prog)  # it holds the binding as a candidate (SPEC §5.4), not shown here
+                handed = _handed_over(st, version, "frozen")
+                if handed is None:
+                    return False  # another version, or a reply that cannot say
+                if handed:
+                    frozen.add(w.pk)
                 if (st["gen"] == gen and st["tid"] == tid) or any(
                         v["gen"] == gen and v["tid"] == tid for v in st["votes"]):
                     return self._release_blocked(prog)
+        # A successor is signed by a quorum (n - f keys) of this version, so more than f
+        # frozen keys means the home may have moved on, and a successor's bindings are in no
+        # record of ours. (The check of ``_retired`` below is stricter: one member that says
+        # it is retired keeps the pledge. This count also covers what STATUS itself said.)
+        if len(frozen) > faults(len(keys)):
+            return False
         # A binding the successor committee mirrored is inherited by the members of a
         # successor if the home is taken over (SPEC §5.4/§5.5): it is not dead either.
         committee = charter.get("successor")
         committee_members: dict = {}
         if committee is not None:
             committee_members = {m.pk: m for m in self.network.committee(home)}
+            fenced = set()
             for pk in committee["committee"]:
                 m = committee_members.get(pk)
                 if m is None or not self._serves(m, home, charter["version"]):
@@ -1931,6 +1973,11 @@ class Wallet:
                 st = self._status(m, sigil, gen)
                 if st is None:
                     return False  # unreachable: it might hold the binding
+                handed = _handed_over(st, version, "fenced")
+                if handed is None:
+                    return False
+                if handed:
+                    fenced.add(pk)
                 if [gen, tid] in st["bindings"]:
                     # SPEC §5.3: a member returns the authorisation behind a binding it mirrors. One
                     # that names this very binding with an authorisation that does not verify is
@@ -1942,6 +1989,10 @@ class Wallet:
                         self._note_false_report(m, sigil, gen, tid, "a mirrored binding whose authorisation does not verify")
                         continue
                     return self._release_blocked(prog)
+            # A takeover is signed by a quorum of the committee: as for frozen members,
+            # more than f_k fenced keys means a successor may exist.
+            if len(fenced) > faults(len(committee["committee"])):
+                return False
         # Nothing holds it. Say so durably, at every member, before we forget it: otherwise a faulty member
         # could hand the authorisation to a later version, which would adopt it and seal it.
         entries = [] if committee is None else list(self.network.committee(home))

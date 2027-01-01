@@ -1370,6 +1370,22 @@ def succession_script():
         step("k0", "mirror", bad)
     ack0 = step("k0", "mirror", dict(rA, version=0))["ok"]
     step("k0", "mirror", dict(rA, version=0))                       # stored once, the same ack
+    # An expired authorisation is never newly mirrored; a binding already stored is acked again
+    # (issue #81: a late MIRROR must not revive a pledge released after expiry).
+    pE, sE = mk("e1")
+
+    def req_at(h, sigil, p, e):
+        u = locks.empty_unlock(e)
+        u["sigs"][owner.pk] = locks.sign_unlock(owner, sigil, model.transition_id(h), e)
+        return {"sigil": sigil, "header": h, "home": X, "lock": p["lock"], "salt": p["salt"], "unlock": u}
+
+    rE = req_at(hdr([(sE, 0)], "e1"), sE, pE, t[0] + 3)
+    rF = req_at(hdr([(sE, 0)], "e2"), sE, pE, t[0] + 3)
+    step("k0", "mirror", dict(rE, version=0))                       # in time: stored
+    t[0] += 5
+    step("k0", "mirror", dict(rE, version=0))                       # expired, but held: acked again
+    step("k0", "mirror", dict(rF, version=0))                       # expired and new: refused
+    step("k0", "status", sE)
     a12 = acks(rA, m[1:3])
     forged = dict(ack0, member=ks[3].pk)                            # another member's key, k0's signature
     outsider = dict(ack0, member=kp(1399).pk)
@@ -1458,6 +1474,7 @@ def succession_script():
     step("k0", "succeed", nxt, {})                                  # the same successor: answered again
     step("k0", "succeed", other, {k.pk: sign_charter(k, other) for k in ws})   # a different one: refused
     step("k0", "mirror", dict(req(hdr([(sC, 1)], "f1"), sC, pC), version=0))   # fenced
+    step("k0", "status", sA)                                        # reports the fence
     step("k0", "note_release", sS, entry(T2))
     step("k0", "snapshot")
     step("k1", "succeed", nxt, {})                                  # k1 heard three members recently

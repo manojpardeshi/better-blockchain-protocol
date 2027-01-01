@@ -310,6 +310,9 @@ class Standby:
                 raise Rejected("generation limit reached for this sigil")
             if self._tids.get((sigil, gen), 0) >= MAX_MIRROR_TIDS:
                 raise Rejected("too many transitions mirrored at this generation")
+            # Never *newly* store one on an expired authorisation (as SPEND never newly binds, SPEC 5.1),
+            # unless a seal shows it is sealed already: a successor inherits what we store, so a late MIRROR
+            # would otherwise revive a pledge its owner released after expiry (SPEC 4 rule 3, issue #81).
             # The clock is read in the same critical section that stores (as every call is,
             # server.py), so a STATUS answered before never misses a binding stored after.
             if (int(self.clock()) > auth["unlock"]["expires"]
@@ -524,7 +527,10 @@ class Standby:
         # an answer about the version (SPEC §4 rule 3); the handover may still bring one.
         if self.cid is None:
             raise Rejected("not standing by")
-        out = {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ()))}
+        # With the version we stand by for and whether we signed (fenced for) its successor:
+        # after a takeover, our mirror log no longer covers what the successor binds.
+        out = {"bindings": sorted([g, t] for g, t in self._by_sigil.get(sigil, ())),
+               "version": self.version, "fenced": self.fenced_for is not None}
         if gen is not None:
             wanted = [(g, t) for g, t in sorted(self._by_sigil.get(sigil, ())) if g == gen]
             found: dict = {}

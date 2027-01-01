@@ -119,9 +119,14 @@ fn frozen_true_and_records_without_candidates_load() {
             system_clock(),
         )
         .unwrap();
+        // The same record; the reply also says whether the witness froze (issue #81).
+        let mut expected = status.clone();
+        if let Json::Obj(m) = &mut expected {
+            m.insert("frozen".to_string(), Json::Bool(frozen));
+        }
         assert_eq!(
             w.status(&Json::str(&sigil)).0.unwrap(),
-            status,
+            expected,
             "same STATUS from the legacy record"
         );
         if frozen {

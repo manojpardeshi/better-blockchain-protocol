@@ -163,7 +163,8 @@ class AdmissionOverHTTP(unittest.TestCase):
             self.assertEqual(srv.httpd.conns._n, 6)
             time.sleep(1.0)
             self.assertEqual(srv.httpd.conns._n, 0)
-            self.assertEqual(RemoteWitness(srv.url).status("x"), {"gen": 0, "tid": None, "votes": []})
+            self.assertEqual(RemoteWitness(srv.url).status("x"),
+                             {"gen": 0, "tid": None, "votes": [], "version": 0, "frozen": False})
         finally:
             for s in socks:
                 s.close()

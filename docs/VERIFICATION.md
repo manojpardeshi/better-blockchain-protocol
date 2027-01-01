@@ -569,6 +569,10 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_wallet_evid_noverify_mutant` | `SigilWallet.tla` | the guard ignores evidence validity: an invented tid blocks (`FabNeverBlocks`) | as `MC_wallet_guard` | **violated (expected)** | — |
 | `MC_wallet_evid_legacy_mutant`, `…_nocount_mutant` | `SigilWallet.tla` | `evidence_required` while an honest member holds a binding without evidence (a home not yet migrated): a live honest binding is set aside (`GuardNoLive`); evidence-less reports set aside without counting toward the margin, with the sealed transition checkpointed everywhere (`GuardSound`) | as `MC_wallet_guard` | **violated (expected)** | — |
 | `MC_wallet_evid_pass_witness` | `SigilWallet.tla` | non-vacuity: with evidence required a report is set aside and the wallet signs | 2 tids | **violated (expected)** | — |
+| `MC_walletrot` | `SigilWalletRot.tla` | rule-3 release by a wallet whose view of its home may stay at version 0 while the home rotates (W11, issue #81), with the fixes (version check, more than f frozen, MIRROR expiry): `UnpledgeSound` (no released pledge is sealed at any version), `NoSelfEquiv`, `OneSealed` | each version n=4 q=3 (1 Byz), fresh keys at v1, a 2-member v0 committee, 2 tids, TTL 2, time 0..4 + FOREVER | hold | 13,178 |
+| `MC_walletrot_stale_mutant` | `SigilWalletRot.tla` | rule 3 as before the fix (STATUS from frozen members counts): reproduces W11 | as `MC_walletrot` | **violated (expected)** | — |
+| `MC_walletrot_mirror_mutant` | `SigilWalletRot.tla` | MIRROR storing an expired authorisation: a late MIRROR after a clean sweep is inherited at the rotation (W11, review) | as `MC_walletrot` | **violated (expected)** | — |
+| `MC_walletrot_witness`, `…_witness2` | `SigilWalletRot.tla` | non-vacuity: the fixed wallet still releases a dead pledge after learning v1 / on its v0 view | as `MC_walletrot` | **violated (expected)** | — |
 
 What the rotation model covers (SPEC §5.4): FREEZE then ADOPT over two charter
 versions with evidence logs (bind/release entries), the **contested** state,
@@ -848,7 +852,7 @@ models assume the fixed semantics (a vote is counted only under the seal's own
 
 ## 4b. Wallet bugs found (all fixed)
 
-All ten are fixed in `sigil/wallet.py`, `sigil/wallet_store.py`,
+All eleven are fixed in `sigil/wallet.py`, `sigil/wallet_store.py`,
 `sigil/validate.py` (`Dossier.merge`), `sigil/cli.py` and, for W9,
 `sigil/witness.py`. The twelve reproductions in `tests/test_wallet_findings.py`
 were expected failures, each shown to fail by assertion against the old code;
@@ -905,6 +909,7 @@ the model level, and the fixed design is model-checked (`MC_wallet`,
 | W8 | medium | `Wallet.abort` | drops the pledge only if a quorum *released*; never-bound witnesses do not count, and `unpledge` is then blocked by the released witnesses' vote history | a betrayed swap input bound at fewer than q witnesses is frozen forever (one crash + one silent Byzantine suffice) | `AbortTests`, `MC_wallet_abort_mutant` (liveness) |
 | W9 | medium | wallet × witness ADOPT | a pledge legitimately released under SPEC §4 rule 3 plus one Byzantine witness's genuine (expired) bind in its FREEZE evidence makes the sigil CONTESTED after rotation, forever | deep confirmation of the legitimate payment fails forever (or the sigil is frozen if the rotation came first) | `RotationFindings` |
 | W10 | low | `Wallet.receive` | two parcels paid to one address share a sigil; both are credited | `balance` overstates; only one is spendable | `ReceiveLockTests.test_two_parcels_on_one_sigil_are_not_both_credited` |
+| W11 | high | `Wallet.unpledge_if_unbound` (SPEC §4 rule 3); `Standby.mirror_bind` | a wallet whose registry and directory are a version behind its home asks the members of a version that already handed over; they answer "unbound" from their own records while the successor bound the pledge before it expired. Also (older): a late MIRROR after a clean sweep is inherited by the next version | the wallet releases a pledge a successor quorum voted for, or that a successor later seals, and may sign a second tid at the same generation (rule 1) (issue #81, below) | `tests/test_stale_registry_release.py`, `MC_walletrot_stale_mutant`, `MC_walletrot_mirror_mutant` |
 
 Also noted: `wallet_store.load` dropped `pledge_ttl` and `max_skew` (now
 saved); `finalise` never deletes the pledges of consumed inputs (harmless);
@@ -913,6 +918,138 @@ size, so a directory listing one member twice would let it skip a member
 (`MC_wallet_status_mutant` shows why every member must answer); and STATUS
 answers are unauthenticated, so both rule-3 releases and deep confirmation
 are only as strong as the transport.
+
+**W11: release on a stale view of the home (issue #81).** The December 7
+nightly chaos run (seed 3, `d85ee10`) reported S6: four distinct honest
+version-1 witnesses had voted for `(tid, sigil, gen)`, and the observer held
+those votes *before* the wallet started the rule-3 sweep that released the
+pledge. Later runs (December 11 seed 60, December 14 seed 39) logged the
+sweep itself: the releasing wallet used its **version-0** roster, every member
+(and standby member) of that roster answered with no binding or vote, and the
+version-1 voters were outside it.
+
+*Root cause.* `unpledge_if_unbound` treated the latest charter in the
+wallet's own registry as the home's current charter. A wallet only learns a
+new version when its directory and registry are refreshed (the chaos harness
+publishes a rotation to one wallet at a time, under that wallet's lock, after
+the install; a deferred rotation is published only at the end of the run).
+Meanwhile:
+
+1. the home rotates (a quorum of version 0 FREEZEs, version 1 ADOPTs) or is
+   taken over (a quorum of the committee fences and signs);
+2. before the authorisation expires, someone holding the request delivers it
+   to version 1, which binds and votes. The authorisation is a bearer
+   instrument. The harness path found in the code is a swap, whose coordinator
+   seals *every* input through its own view (`op_swap` → `a.seal`), so a
+   coordinator that already received the publication binds the stale
+   party's input at version 1 (four distinct version-1 voters, as in the
+   alert). The December 7 archive could not be re-read here to confirm which
+   operation it was; any relay of the request would do the same;
+3. after `expires + skew` the stale wallet sweeps the version-0 members. A
+   frozen member still answers STATUS (truthfully, from its own record), and
+   after a takeover the old members are not even frozen, only fenced away
+   from the committee: none of them saw the version-1 binding, so the sweep
+   reads "unbound" and the pledge is released. The wallet may then sign a
+   second transition at the same generation, while a version-1 quorum
+   already voted for the first. Witness safety still prevents a double spend
+   (version 1 refuses the second tid), but the owner breaks SPEC §4 rule 1,
+   loses track of the sealed payment and S6 fires.
+
+The expiry condition is not the gap: no witness newly binds after `expires`
+anywhere. What the sweep missed are bindings made *before* expiry at a version
+it did not ask. `tests/test_stale_registry_release.py` reproduces it
+in-process for a rotation, a takeover and the swap path, and over HTTP; on
+the old code the wallet then also authorises a second tid at the same
+generation while the first is sealed by version 1 (the same tests assert that
+this `authorise` is refused). `MC_walletrot_stale_mutant` finds the
+same trace (two members freeze, v1 installs and votes, the wallet with a v0
+view releases).
+
+*Fix.* STATUS replies now carry the answering process's state: members
+`{gen, tid, votes, version, frozen}`, standby members `{bindings, version,
+fenced}` (Python and Rust, wire-identical; `vectors.json` regenerated). Rule 3
+counts a reply only if it reports exactly the version checked (an integer, and
+a boolean flag); a reply of another version, or with only one of the fields or a
+malformed one, keeps the pledge (a reply with neither is an older daemon's, for
+which the `/v0/info` questions below alone speak, SPEC §5.8). More than *f* distinct member keys reporting `frozen`, or more than
+*f*ₖ committee members reporting `fenced`, keep it too, until the wallet learns
+the successor. Soundness, without trusting any directory: a binding at v+1
+exists only if v+1 was installed before the authorisation expired, so before
+the sweep. A rotation is signed by a quorum of v, *n* − *f* distinct keys, of
+which at least *n* − 2*f* ≥ *f* + 1 (as *n* ≥ 3*f* + 1) are honest and froze;
+a takeover by a quorum of the committee, of which at least *f*ₖ + 1 honest
+ones fenced (a rotation of a version with a committee also has its members
+freeze). Freezing and fencing are irreversible and persisted, rule 3 already
+requires an answer from every member key and every committee member, and an
+honest process reports its flag, so more than *f* (*f*ₖ) keys report it. Keys
+are counted once: a key the directory lists twice is frozen if any of its
+entries says so, and a re-used key whose new process answers reports the new
+version, which does not count at all. Up to *f* frozen keys cannot be a
+successor's signers: they are left by a rotation that never completed (the
+first draft of this fix refused on a single frozen key, which stranded every
+pledge of a home after one failed rotation, review finding 2) or claimed by
+liars, which could stall a release anyway by not answering.
+
+*How this composes with the other rule-3 checks.* The same release is also
+guarded by a `/v0/info` question to every member (`frozen`, `fenced`) and by
+release certificates (SPEC §4 rule 3, §5.8; S6 below), and these are stricter
+than the count above: one member that says it is retired keeps the pledge, and
+a frozen or fenced member signs no certificate. So in the code a rotation that
+froze at most *f* members and never completed does hold releases until it is
+completed; the count is a second, weaker bar that ties what each STATUS reply
+says to the release. `MC_walletrot` models the count alone, so the code's
+releases are a subset of the model's.
+
+*A late MIRROR (review finding 1; older than #81).* The fix above still
+assumed that nothing can be inherited after a clean sweep. That was false for
+homes with a committee: MIRROR stored a binding whatever its authorisation's
+expiry (SPEC §5.5 "with `now = null`"). Scenario: the request for `T` reaches
+nobody; after `E + skew` the wallet sweeps a current, unfrozen, unfenced home
+and releases; a delayed or replayed MIRROR of `T` then reaches the standby
+members, which store it; a later rotation or takeover hands their mirror logs
+to v1, whose members inherit `T` as a lone binding, re-vote it (an existing
+binding needs no fresh authorisation) and seal it. Before this round both
+`rotate` and `succeed` sealed the released `T`
+(`LateMirrorTests`, `MC_walletrot_mirror_mutant`). Fix: MIRROR refuses to
+*newly* store a binding once the standby member's clock is past
+`unlock.expires` ("authorisation expired"), exactly as SPEND refuses to newly
+bind; a binding it already holds is still acknowledged. The skew bound of rule
+3 now also covers standby members' clocks.
+
+Why this and not a refusal at ADOPT: inheritance cannot tell when a bind
+entry was stored, and a binding stored in time must be inherited however late
+the handover is (SPEC §8, the succession argument). Mirror-before-vote stays
+intact: a vote is created in the same SPEND call that binds, with acks the
+request already carries, so no existing vote depends on a MIRROR that is now
+refused; a member that binds before expiry needs acks collected before expiry
+(a standby member whose clock runs ahead of the member's can refuse a request
+at the edge, which only costs that request, like any refused vote); and a
+member re-voting a binding it holds, or inherited at ADOPT, asks its own
+version's committee, which holds the binding already (it entered standby with
+the same snapshots) and re-acks it. With MIRROR bounded like SPEND, every
+honest record and mirror log a later version can inherit was written before
+`E`, so before the sweep, and the sweep saw it: rule 3's "no binding"
+condition now does mean that `T` can never be sealed.
+
+*Residuals.* Liveness: a wallet that never learns its home's new directory
+keeps such pledges until it does (it can still complete or abort them); a
+wallet keeps every expired pledge against witnesses too old to send the new
+fields (upgrade witnesses first, WIRE.md); a standby member that never entered
+standby with the snapshots cannot re-ack an inherited binding after expiry.
+The documented rule-3 residual remains: a Byzantine member or standby member
+that hides its own binding from STATUS can hand it over as a lone binding
+(`SigilWalletRot` takes evidence from honest processes only for that reason).
+`authorise`'s lost-pledge check (`_bound_elsewhere`) also asks the known
+members only; it is a best-effort crash check, not rule 3.
+
+*Model.* `SigilWalletRot.tla` now also has version 0's committee:
+mirror-before-vote, MIRROR of any signed authorisation at any time, the
+mirror logs handed to version 1 at the rotation, and rule 3 asking the
+committee. `MC_walletrot` (both fixes, at most *F* frozen tolerated) holds;
+`MC_walletrot_stale_mutant` (no version check) and `MC_walletrot_mirror_mutant`
+(MIRROR without the expiry check: Authorise, expiry, Unpledge, two Freezes,
+Mirror, Install, Spend1) find the two bugs. Takeovers and fenced standby
+members are covered by the Python tests, not the model.
 
 **What holds (properties (a)–(f)).** With honest header construction:
 (a) no self-equivocation and (b) pledges released only when unsealable hold
@@ -1918,31 +2055,75 @@ Tooling: TLAPS (tlapm 1.6.0-pre, bundling Zenon/Z3/Isabelle) and TLC
 pinned and SHA-256-verified, over TLS. Linux x86_64 for the proof; TLC needs
 only Java ≥ 11.
 
-**Why tlapm is pinned to a rolling build, and how to re-pin it.** tla2tools
-1.7.4 is an immutable release, but tlapm has no stable release that can check
-these proofs: `1.6.0-pre` is a rolling pre-release whose tarball upstream
-rebuilds in place under the same URL. `formal/check.sh` therefore pins one
-specific build by its SHA-256 (`TLAPM_SHA256`) and fails closed: if upstream
-rebuilds the tarball, the download no longer matches, `check.sh` reports
-`TLAPS: FAIL` and exits non-zero. On Linux x86_64 (the platform CI runs on) a
-missing or mismatched prover is always a failure, never a skip, so a green CI
-run always means the proofs were machine-checked by the pinned build. Only an
-explicit `SIGIL_SKIP_TLAPS=1`, or a platform tlapm does not support, skips
-the proofs, and the latter says so. CI's `actions/cache` entry keeps the
-verified tarball, which shields runs from an upstream rebuild only while the
-cache lives; the hash check runs on every use regardless.
+**Why tlapm is vendored, and how to re-vendor it.** tla2tools 1.7.4 is an
+immutable upstream release (its jar still hashes to the pinned value), so it is
+fetched from upstream. tlapm has no immutable release that can check these
+proofs: `1.6.0-pre` is a rolling pre-release whose tarball upstream rebuilds in
+place under the same URL (it has changed hash repeatedly, which broke
+every machine without CI's cache). This repository therefore **vendors** one
+exact build: a byte-for-byte copy of the upstream tarball is attached as a
+release asset of this repository, and `formal/check.sh` pins it by SHA-256
+(`TLAPM_SHA256`). `check.sh` tries the sources in `TLAPM_URLS` in order — the
+vendored asset first, the upstream rolling URL second — and accepts a download
+only if it matches the pinned hash; a mismatch is discarded and the next source
+tried. If no source serves the pinned bytes, `check.sh` reports `TLAPS: FAIL`
+and exits non-zero, so nothing unverified ever runs. On Linux x86_64 (the
+platform CI runs on) a missing or mismatched prover is always a failure, never
+a skip, so a green CI run always means the proofs were machine-checked by the
+pinned build. Only an explicit `SIGIL_SKIP_TLAPS=1`, or a platform tlapm does
+not support, skips the proofs, and the latter says so. CI's `actions/cache`
+entry keeps the verified tarball between runs; the hash check runs on every
+download regardless.
 
-To re-pin (after an upstream rebuild breaks CI, or to take a newer build):
+The vendored build is the one every proof in this repository was checked
+with (CI's `formal`, `rotation-proof` and `succession-proof` jobs; §1b says
+which later proof edits were checked only with a rebuilt tarball):
 
-1. Download the new tarball and compute its SHA-256 (`sha256sum`).
-2. Set `TLAPM_SHA256` in `formal/check.sh` to it (and `TLAPM_VERSION` if the
-   release name changed), then re-prove every proof module locally with the
-   new build: `formal/check.sh` (SigilProofs), `SIGIL_LATE_PROOF=1 formal/check.sh` (the late-bind modules),
+| | |
+|---|---|
+| upstream URL | `https://github.com/tlaplus/tlapm/releases/download/1.6.0-pre/tlapm-1.6.0-pre-x86_64-linux-gnu.tar.gz` |
+| fetched | 2026-11-21 (pinned in commit `c31536c`); upstream no longer serves it |
+| SHA-256 | `99db29f119cb6f43ffed653b212ba2d005e5bf8e242c53468876cb0d08da6bcc` |
+| vendored as | release `tlapm-1.6.0-pre-99db29f119cb`, asset `tlapm-1.6.0-pre-x86_64-linux-gnu.tar.gz`, an unmodified copy of the tarball CI cached under key `tla2tools-1.7.4-tlapm-1.6.0-pre-99db29f119cb` |
+| proves | SigilProofs 842, SigilRotProofs 3467, SigilSuccProofs 4208 obligations, all (the proofs as of vendoring; they have grown since, §1b and §1c) |
+
+**Later upstream builds do not check these proofs yet.** The build upstream
+served on 2026-12-29 (SHA-256
+`0054c2791f2821bb7fab3707642a1939f4f4364687be174838cdc144edb633bb`, upstream
+commit `7f1d135`) proves SigilProofs (842/842) and every TLC config of the
+three `check.sh` runs behaves as expected with its libraries, but it fails
+5–6 of the 3467 SigilRotProofs obligations and 8 of the 4208 SigilSuccProofs
+obligations (still 3 with `--stretch 5`). Every failure is a `TypeOK'`
+step that a nested `EXCEPT` update keeps a function in its type, e.g.
+`lg' \in [Honest -> [Sigils -> SUBSET (Nat \X Tids)]]` (SigilRotProofs lines
+1257, 1550, 1553, 1697, 1853; SigilSuccProofs lines 1550, 1856, 1859, 2008,
+2009, 2169, 2967, 3068). Moving to a newer build means first splitting those
+steps until the new prover checks them (strengthening, never weakening, the
+proof), then re-vendoring as below.
+
+To re-vendor (to take a newer build; never needed just because upstream
+rebuilt, since the vendored copy stays):
+
+1. Download the upstream tarball into an empty directory, record its
+   SHA-256 (`sha256sum`), the date, the `Last-Modified` header, and the
+   upstream commit (`tlapm/bin/tlapm --version`, and `git ls-remote --tags
+   https://github.com/tlaplus/tlapm 1.6.0-pre`).
+2. Set `TLAPM_SHA256` in `formal/check.sh` (and `TLAPM_VERSION` /
+   `TLAPM_ASSET` if upstream renamed them). The vendor tag is derived as
+   `tlapm-<version>-<first 12 hex digits of the hash>`.
+3. Re-prove every proof module with the new build (`TLA_CACHE=<fresh dir>`
+   so the old build cannot be reused): `formal/check.sh` (SigilProofs),
+   `SIGIL_LATE_PROOF=1 formal/check.sh` (the late-bind modules),
    `SIGIL_ROT_PROOF=1 formal/check.sh`, `SIGIL_SUCC_PROOF=1 formal/check.sh`
    and `SIGIL_WALLET_PROOF=1 formal/check.sh`. All must check
-   with no failed obligation; a prover change that fails one is a finding to
-   investigate, never a reason to weaken a proof.
-3. Update the cache key in `.github/workflows/test.yml` (every
-   `tla2tools-…-tlapm-…-<first 12 hex digits of the hash>` key, one per
-   formal job), so CI does not reuse the old tarball, and commit the hash and
-   the keys together.
+   with no failed obligation and every TLC config as expected; a prover change
+   that fails one is a finding to investigate, never a reason to weaken a
+   proof.
+4. Create a release of this repository with that tag and upload the exact
+   tarball, unmodified, under the asset name (e.g. `gh release create
+   tlapm-1.6.0-pre-<hash12> <tarball> --prerelease`), then check that
+   downloading the asset URL yields the same SHA-256. Never delete an older
+   vendor release: old commits pin it.
+5. Update the cache key in `.github/workflows/test.yml` (every
+   `tla2tools-…-tlapm-…-<hash12>` key, one per formal job), update the table
+   above, and commit the hash, the keys and the table together.
