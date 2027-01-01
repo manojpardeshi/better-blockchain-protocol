@@ -125,12 +125,7 @@ pub fn lookup<K, V>(members: &[(K, V)], cmp: impl Fn(&K) -> std::cmp::Ordering) 
 
 /// Replace the value at `Ok(i)`, or insert `(k, v)` at `Err(i)`.
 #[doc(hidden)]
-pub fn place<K, V>(
-    members: &mut Vec<(K, V)>,
-    at: Result<usize, usize>,
-    k: K,
-    v: V,
-) -> Option<V> {
+pub fn place<K, V>(members: &mut Vec<(K, V)>, at: Result<usize, usize>, k: K, v: V) -> Option<V> {
     match at {
         Ok(i) => Some(std::mem::replace(&mut members[i].1, v)),
         Err(i) => {
@@ -597,13 +592,7 @@ pub mod contract {
     }
 
     /// What `step` is called with: a position and a state that satisfies the invariant.
-    pub fn step_pre(
-        s: &[u8],
-        i: usize,
-        expect: Expect,
-        max_depth: usize,
-        out: &impl Sink,
-    ) -> bool {
+    pub fn step_pre(s: &[u8], i: usize, expect: Expect, max_depth: usize, out: &impl Sink) -> bool {
         i <= s.len() && state_ok(expect, out, max_depth)
     }
 

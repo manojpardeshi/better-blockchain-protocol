@@ -137,3 +137,34 @@ jobs:
             rust/sigil-witness/proofs/kani-logs
           if-no-files-found: ignore
           retention-days: 30
+
+  # The harnesses that have never completed (docs/VERIFY_RUST.md section 2.3). Not a gap in the
+  # proof (the compositional harnesses of the job above stand in for them) and not expected to
+  # finish: a timeout or out-of-memory passes, a failed check or a broken harness fails.
+  kani-stretch:
+    runs-on: ubuntu-latest
+    # 10 harnesses of at most 10 minutes each, and installing Kani.
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Kani 0.68.0
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+      - name: Kani stretch harnesses
+        working-directory: rust/sigil-witness/proofs
+        shell: bash  # with pipefail, so a failed harness fails the step through `tee`
+        # The address-space limit keeps CBMC from taking the runner down with it.
+        run: |
+          ulimit -v 12000000
+          ./kani.sh -t 600 --stretch | tee kani-stretch-summary.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kani-stretch-log
+          path: |
+            rust/sigil-witness/proofs/kani-stretch-summary.txt
+            rust/sigil-witness/proofs/kani-logs
+          if-no-files-found: ignore
+          retention-days: 30

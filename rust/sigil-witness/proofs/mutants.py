@@ -510,7 +510,7 @@ EQUIVALENT = {"conflict-revotes"}
 
 def kani_flags(harness):
     """The flags kani.sh gives some harnesses (flags_for there)."""
-    if harness.endswith("_of_any_length"):
+    if harness.startswith("json_") and harness.endswith("_of_any_length"):
         return ["-Z", "loop-contracts", "--cbmc-args", "--object-bits", "8"]
     if harness.startswith("tree_any_depth_"):
         return ["--cbmc-args", "--object-bits", "12", "--max-field-sensitivity-array-size", "4096"]

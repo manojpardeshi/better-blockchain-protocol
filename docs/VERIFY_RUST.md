@@ -23,7 +23,7 @@ tests (§6), including in CI.
 | Kind of evidence | Scope | Result |
 |---|---|---|
 | Kani proofs on the transcription of the record logic | every record state (unbounded i128 generations), vote histories of ≤ 2 votes | each SPEND/RELEASE step is a TLA+ `Spend`/`Release` step or a stutter, and an invariant implying one tid per `(sigil, gen)` is inductive |
-| Kani proofs on shipped functions | quorum arithmetic (all `usize`); the pure rules of the contested RELEASE and the lone-survivor binding (lists of ≤ 3, any generation); what the checked log entries mean (`witness::select_evidence`, logs of ≤ 4) and the choice among the release outcomes (`release_outcome`, `lone_choice`); the field comparison of the late-bind guard (`seal_names`); which transitions STATUS reports, for small shapes (`status_reported`), and the evidence it attaches (`match_evidence`); what each check of a handover log entry may make of it (`classify_entry`); **`verify_seal` by composition** (§2.1): every step it is made of, and the steps run together over abstract entries; monotonicity in time of the lock evaluator's leaves and the induction step over its nodes (`eval_node`); **the JSON parser step by step, and its loop** (§2.2): the step, the lexing steps and `drive` on input of any length up to 2^40 bytes, with loop contracts | proved, against the TLA+ guard or documented rule each implements, within the bounds of §2. 77 of the 87 harnesses complete; the 10 that do not (`votes_of_seal` over `Json`, the parser as one function) are replaced by the compositional ones of §2.1 and §2.2 as far as those reach, and stood in for by exhaustive tests (§3.2) |
+| Kani proofs on shipped functions | quorum arithmetic (all `usize`); the pure rules of the contested RELEASE and the lone-survivor binding (lists of ≤ 3, any generation); what the checked log entries mean (`witness::select_evidence`, logs of ≤ 4) and the choice among the release outcomes (`release_outcome`, `lone_choice`); the field comparison of the late-bind guard (`seal_names`); which transitions STATUS reports, for small shapes (`status_reported`), and the evidence it attaches (`match_evidence`); what each check of a handover log entry may make of it (`classify_entry`); **`verify_seal` by composition** (§2.1): every step it is made of, and the steps run together over abstract entries; monotonicity in time of the lock evaluator's leaves and the induction step over its nodes (`eval_node`); **the JSON parser step by step, its loop and `parse` over them** (§2.2): the step, the lexing steps, `drive` and `parse_with_depth` on input of any length up to 2^40 bytes, with loop contracts | proved, against the TLA+ guard or documented rule each implements, within the bounds of §2. 86 harnesses complete. 10 more ("stretch": `votes_of_seal` over `Json`, the parser in one run) never have; the compositional ones of §2.1 and §2.2 stand in for them, with the assumptions listed there, and exhaustive tests (§3.2) |
 | Exhaustive bounded checks of shipped functions | lock evaluation: 72,009 locks × 6 clock readings; parser: all 3.4 M inputs of ≤ 5 bytes over a 20-symbol alphabet and every valid UTF-8 input of ≤ 4 bytes (386 M); `votes_of_seal`: 14,112 seals; `status_reported`: 4 M inputs; the late-bind guard: every one-field deviation from a valid seal | locks are monotone in time and match the spec semantics; the parser never panics on these, and 9,360 inputs of the form `"\u` + ≤ 5 bytes panicked before the bug 1 fix |
 | Wallet-proof assumptions on the real witness (§3.5) | every state reachable from an empty witness with a small alphabet: 517 states, 22,748 transitions | F1–F3, the witness's share of F4, and "reports nothing it never bound" hold; one seeded mutant per assumption is killed |
 | Bounded exhaustive check of the real witness | every state reachable with a 171-op alphabet (3 sigils, 7 headers, gens 0..3, two clock readings, 84 death-proof shapes; since the late bind the reduced alphabet also has a sealed expired SPEND: 192 ops with the later SPEND, 171 without it), and with a 363-op alphabet (276 proof shapes, one clock reading, measured before the late bind) | 6,067 states / 1,164,864 checked transitions (192 ops), and 521 / 189,123 (363 ops); no violation. All 10 non-equivalent seeded mutants are killed (§3.4) |
@@ -73,9 +73,10 @@ so the cryptographic assumption (Ed25519 unforgeability) is the only one used.
 
 ## 2. What is proved (Kani 0.68.0, CBMC 6.11.0)
 
-`cd rust/sigil-witness/proofs && ./kani.sh --completing` runs the 77 harnesses that finish, one
+`cd rust/sigil-witness/proofs && ./kani.sh --completing` runs the 86 harnesses that finish, one
 `cargo kani --harness` each, with a wall-clock limit per harness, and exits 1 on a failed, errored,
-out-of-memory or timed-out one; `./kani.sh --all` also runs the 10 that do not finish (logs in
+out-of-memory or timed-out one; `./kani.sh --stretch` runs the 10 that do not finish (the nightly job
+`kani-stretch`: a timeout there passes, a failed check does not) and `--all` runs both (logs in
 `proofs/kani-logs/`). All are in `src/kani_proofs.rs`. `Cargo.toml` turns on Kani's unstable
 `function-contracts`, and `stubbing` for the harnesses that stub a function and passes CBMC
 `--max-field-sensitivity-array-size 4096`.
@@ -201,10 +202,40 @@ shipped ones answer alike is checked separately, within these bounds:
 | `map_set_is_a_sorted_insert_{0,1,2}` | **real** `Fields::set` for `Map` (`Map::insert`) | 0, 1 or 2 members, keys of one letter, every place the key can take (new before, between, after; or replacing), any integers | **SUCCESSFUL**: the old members and the new one, in key order | 6, 62, 498 s, ≤ 4.3 GB |
 
 The harnesses build a `Map` from members already in key order (`Map::of_sorted`, Kani only): after
-the sort of `collect` CBMC no longer knows the keys. **Still not covered:** `set` into an object of 3
-to 8 members (a vote has 8; CBMC ran out of memory at 3), `Clone` of `Map` and `Json`, and that the
-parts compose (by reading: `votes_of_seal_in` uses a value only through `SealValue` and an object only
-through `Fields`).
+the sort of `collect` CBMC no longer knows the keys.
+
+**Larger objects.** `Map::get` is `json::lookup` and `Map::insert` is `find` and then `json::place`;
+`find` and `lookup` go through `json::position` (std's binary search). The three are generic, so they
+are checked over pairs of bytes with a symbolic number of members, the comparison answering by where
+the key is (`Less` before a symbolic place, `Equal` there if present, `Greater` after). Those are all
+the answers `x.cmp(k)` can give over members sorted by unique keys, `String`'s order being total
+(assumed of std).
+
+| Harness | Code | Bounds | Result | Time |
+|---|---|---|---|---|
+| `map_lookup_of_up_to_1024_members` | **real** `json::position`, `json::lookup` | any number of members ≤ 1,024, any place, present or not | **SUCCESSFUL**: `Ok` of the place if present, `Err` of it if not; the value of that member | 154 s, 0.4 GB |
+| `map_insert_of_up_to_32_members` | **real** `json::place` | any number of members ≤ 32, any place, present or not | **SUCCESSFUL**: any member of the old list is where it should be, the new one at its place, a replaced value returned | 47 s, 2.1 GB |
+
+So `set` into a vote (up to 8 members) is covered, which `map_set_*` (real `String` keys, 0 to 2
+members) is not by itself. **These are bounds, not "any size":** with a larger one the lookup runs
+for many minutes and the insert (a `memmove` of symbolic length) over 8 GB at 64. Making the list's
+memory of symbolic size, as the harnesses over `str` do, did not finish at 16 members. No loop
+contract applies: the loop of the search is std's.
+
+**`Clone` is not proved.** `Map` and `Json` derive it. A Kani contract cannot be put on a derived
+impl, and a harness that only clones an object of four scalar members (null, bool, integer, string)
+did not finish in 400 s (CBMC unrolls the recursion of `Json::clone` although no member recurses).
+`tests/map_exhaustive.rs` checks it instead: 64,583 values of depth ≤ 3 (§3.2).
+
+**How the pieces join (parametricity, not a harness).** `votes_of_seal` is
+`votes_of_seal_in::<Json>`, and `votes_of_seal_whole_*` check `votes_of_seal_in` over a model value.
+Generic Rust code with no specialisation and no `'static` bound can use a `V` only through
+`SealValue`, and its objects only through `Fields`. So what holds over the model holds over `Json`
+wherever the shipped trait methods answer as the model's do: `seal_value_of_json_is_the_model_s`,
+`fields_of_map_*`, `map_set_*` and the two harnesses above. That step is a property of the language
+and is not machine-checked; neither is the run of the real function over `Json` in one piece (the
+stretch harnesses of §2.3). What the trait harnesses leave out: keys other than those of the shapes,
+`Map::get` on real `String` keys in objects of more than 4 members, and `Clone`.
 
 **Outside any proof** (this is the glue left):
 
@@ -215,7 +246,7 @@ through `Fields`).
   calls);
 * `HashGroups`, the shipped `Vec` with a `HashMap` index, being a `Groups` as the array one is;
 * `vote_check` (the signed payload, decoding key and signature) and `verify_many` (Ed25519, batch);
-* sets larger than the bounds above. Each loop treats every element alike, but that is an argument,
+* sets of signers and seals larger than the bounds above. Each loop treats every element alike, but that is an argument,
   not a proof. `tests/votes_of_seal_exhaustive.rs`, the golden vectors and the fuzz target
   `proofs_verify` run the real `verify_seal` end to end.
 
@@ -273,9 +304,10 @@ below).
 |---|---|---|---|---|
 | `json_number_end_of_any_length` | **real** `json::number_end`, `digits_end` | any start | **SUCCESSFUL**: ends further on, inside the input, just after a digit, or fails inside it | 21 s, 0.3 GB |
 | `json_escape_of_any_length` | **real** `json::escape`, `hex4` | any start | **SUCCESSFUL**: no panic; ends further on, just after an ASCII byte, or fails inside the input | 25 s, 0.4 GB |
-| `json_string_body_of_any_length` | **real** `json::string_body`, `plain_run_end` | from just after any ASCII byte; `escape` is its model | **SUCCESSFUL**: no panic (every slice of the `str` is on boundaries); ends just past a `"` or fails inside; opens and closes nothing | 34 s, 0.4 GB |
-| `json_step_of_any_length` | **real** `json::step`, `ws_end` | any state satisfying the invariant, any position, depth limit and number of open containers; `number_end` and `string_body` are their models | **SUCCESSFUL**: no panic; fails inside the input, completes at the top level, or ends further on just after an ASCII byte with the invariant kept; at most one container opened or closed | 30 s, 0.4 GB |
-| `json_drive_of_any_length` | **real** `json::drive` | any input and depth limit; `step` is its model | **SUCCESSFUL**: the loop invariant (`i <= len`, and the state invariant `json::state_ok`) holds at every turn, so `step` is only called from states it accepts; every turn that goes on moves forward (`debug_assert!` in the loop); `Ok` only with no container open | 12 s, 0.3 GB |
+| `json_string_body_of_any_length` | **real** `json::string_body`, `plain_run_end` | from just after any ASCII byte; `escape` is its contract | **SUCCESSFUL**: no panic (every slice of the `str` is on boundaries); ends just past a `"` or fails inside; opens and closes nothing | 116 s, 1.0 GB |
+| `json_step_of_any_length` | **real** `json::step`, `ws_end` | any state satisfying the invariant, any position, depth limit and number of open containers; `number_end` is its contract, `string_body` its model | **SUCCESSFUL**: no panic; fails inside the input, completes at the top level, or ends further on just after an ASCII byte with the invariant kept; at most one container opened or closed | 53 s, 0.5 GB |
+| `json_drive_of_any_length` | **real** `json::drive` | any input and depth limit; `step` is its model | **SUCCESSFUL**: the loop invariant (`i <= len`, and the state invariant `json::state_ok`) holds at every turn, so `step` is only called from states it accepts; every turn that goes on moves forward (`debug_assert!` in the loop); `Ok` only with no container open | 39 s, 0.4 GB |
+| `parse_of_any_length` | **real** `json::parse_with_depth` (`parse` is it at `MAX_DEPTH`) | any bytes of any length, any depth limit; `drive` is its model, `from_utf8` a model (assumed) | **SUCCESSFUL**: no panic: UTF-8 check, `drive`, the error and the result | 14 s, 0.5 GB |
 
 **The links between a function's harness and its caller's.**
 
@@ -283,21 +315,39 @@ below).
 |---|---|---|
 | `number_end` → `step` | **Kani function contract** (`json.rs`) | `proof_for_contract` (`json_number_end_of_any_length`), `stub_verified` (`json_step_of_any_length`) |
 | `escape` → `string_body` | **Kani function contract** | `proof_for_contract` (`json_escape_of_any_length`), `stub_verified` (`json_string_body_of_any_length`) |
-| `string_body` → `step` | **shared predicates**, not a contract | the harness assumes `string_pre` and asserts `string_post`; the model asserts `string_pre` and assumes `string_post` of an arbitrary result. That the sink's depth is unchanged is asserted by the harness; the model does not touch it |
-| `step` → `drive` | **shared predicates**, not a contract | `step_pre` and `step_post`, the same way. The model changes the sink by one `open`, one `close` or nothing; that a step does no more is asserted by the harness, that the model covers it is by reading `step_model` |
+| `string_body` → `step` | **model with shared predicates** | the model asserts `string_pre`, havocs the **whole** sink, assumes of it only that the nesting is as before, and assumes `string_post` of an arbitrary result; the harness assumes `string_pre`, asserts the sink unchanged and `string_post` |
+| `step` → `drive` | **model with shared predicates** | the same with `step_pre` and `step_post` (which bounds how the depth may change) |
+| `drive` → `parse` | **model with shared predicates** | the same with "no container open" and `drive_post` |
 | `plain_run_end`, `digits_end`, `ws_end` | none needed | run inline, with their loop contracts |
 
-With a contract on a function, Kani also checks it wherever an ordinary harness calls the function;
-that found the first form of `number_end`'s postcondition speaking of an argument the body changes.
+A model does what the replacement of a contract does (assert the precondition, havoc everything
+written, assume the postcondition), so it covers every change the real function can make to the sink
+(it takes the sink by `&mut` and touches nothing else: safe Rust, no globals). The havoc needs a sink
+that can be made up, hence the `Sink: SinkBound` supertrait (`kani::Arbitrary` under Kani, nothing in
+the witness build). Until now `step_model` changed the sink by one `open` or `close`, and that it
+covered the real function was by reading. That `*_post` is the predicate asserted and assumed is by
+the shared function, which is what a contract would give.
 
-So the induction that used to be argued is machine-checked: `drive` over any input up to 2^40 bytes
-(the server reads at most 1 MiB) does not panic. **What it still rests on:** (a) the two
-shared-predicate links above; (b) termination: each turn moves forward (checked) and `i <= len`
-(checked), hence at most len + 1 turns (arithmetic; Kani's `loop_decreases` is not applied to `drive`,
-and CBMC failed it on `digits_end` and nested scans); (c) `step` is never entered with `usize::MAX`
-containers open (no `Vec` of frames can hold that many); (d) a failure's message is not modelled (no
-control flow reads it); (e) UTF-8, below; (f) `Tree`, below; (g) `from_utf8`, and `Vec`, `String`,
-`str::parse` and the sort of `Map::from_iter`.
+**Why not Kani contracts on the last three** (Kani 0.68.0, tried on this code):
+
+* `string_body`: `modifies(out)` on a function whose loop has a loop contract fails the
+  instrumentation's own checks ("Check assigns clause inclusion for loop", or, with an explicit
+  `loop_modifies`, "Check that var_40 is assignable" on a temporary of the loop body).
+* `step`: its `proof_for_contract` passes only with `s[i..].starts_with(word)` rewritten (`memcmp`
+  fails the write-set check: "Check that sc1 is assignable") and takes 400 s; with
+  `stub_verified(step)` inside `drive`'s loop contract, `goto-instrument` runs out of memory at 9.5 GB.
+* `drive`: with a contract on it, `goto-instrument` runs out of memory at 9.5 GB.
+
+So the induction that used to be argued is machine-checked: `parse` over any input up to 2^40 bytes
+(the server reads at most 1 MiB) does not panic. **What it still rests on:** (a) the three models
+being what is said above (shared predicates in place of Kani's contract machinery), and the sink
+`step` was proved over (`Depth`) standing for `Tree` (below); (b) termination: each turn moves forward
+(checked) and `i <= len` (checked), hence at most len + 1 turns (arithmetic; Kani's `loop_decreases`
+is not applied to `drive`, and CBMC failed it on `digits_end` and nested scans); (c) `step` is never
+entered with `usize::MAX` containers open (no `Vec` of frames can hold that many); (d) a failure's
+message is not modelled (no control flow reads it); (e) UTF-8, below; (f) `core::str::from_utf8`
+does not panic and an `Ok` is its input; (g) `Vec`, `String`, `str::parse` and the sort of
+`Map::from_iter`.
 
 **The UTF-8 fact.** The harnesses over any bytes assume, where `json.rs` slices a `str`, that the byte
 after an ASCII byte does not continue a character (`json::utf8_fact`, a no-op in the witness, stubbed
@@ -310,31 +360,45 @@ to the assumption `utf8_fact_holds`). It is now checked of `str`s:
 
 Two bytes in a row lie in one character or two adjacent ones, so the first covers a `str` of any
 length. That step (a `str` is its characters' encodings in a row) is the definition of UTF-8 and is
-not machine-checked.
+not machine-checked, and stays a named assumption: proving it of `core::str::from_utf8` for any
+length needs an invariant on std's validation loop, which Kani cannot attach to std's code, and a
+proof about a validator of our own would not be about the one that runs.
 
 **`Tree`, the sink `parse` uses.** `drive`, `step` and `string_body` are generic over the sink and are
 proved over `Depth`, which keeps only the number of open containers and whether the innermost is an
 object. `tree_is_a_sink_with_{0,1,2,3}_open` (**SUCCESSFUL**, 21 to 85 s, ≤ 1.6 GB) run every method
 of the real `Tree` from 0 to 3 open containers of any kinds: no panic, and `depth`/`in_object` change
 as `Depth`'s do. `Map::of_members` (the sort) is a model returning an empty object and no destructor
-runs; `number` is given one digit, and any `f64` from the float conversion. **Not covered:** more than
-3 open containers (only the last `Vec` element is touched: an argument), longer number texts, and what
-is built.
+runs. Two more groups go further:
 
-**`json::parse` as one function** still does not finish, also with `number_end` and `string_body`
-replaced by their contract and model, `of_members` by one that checks it is given nothing and no
-destructors: on inputs of 4 bytes CBMC ran out of memory at 9.5 GB, and 2 bytes gave no verdict in
-550 s. The differential tests above, `parser_exhaustive` and the fuzz targets run the real `parse`.
+| Harness | Bounds | Result | Time |
+|---|---|---|---|
+| `tree_any_depth_{reads,opens,closes,takes_a_scalar,takes_a_string}` | any number of containers open from 2 to 16, of which only the innermost two are initialised; the memory below holds anything | **SUCCESSFUL**: as `Depth`, so no method goes further down than the second | 24, 60, 140, 88, 132 s, ≤ 4.4 GB |
+| `tree_number_takes_a_text_of_any_length` | a number text of any length, integer or float, at the top level or in a container; `str::parse` for `i128` and `f64` any answer | **SUCCESSFUL**: no panic, nesting unchanged | 21 s, 0.7 GB |
 
-### 2.3 Harnesses that do not complete
+**Not covered:** more than 16 open containers (the parser allows 257, the store 273): with 300 CBMC
+ran out of memory. That no method depends on the depth beyond its two top elements is what the
+harnesses show up to 16, and an argument above it (Kani has no induction over the length of a `Vec`
+of heap values). Nor is what is built.
+
+**`json::parse` in one run**, without the models, still does not finish (the stretch harnesses; also
+tried with `number_end` and `string_body` replaced by their contract and model: 4 bytes ran out of
+memory at 9.5 GB, 2 bytes gave no verdict in 550 s). The differential tests above,
+`parser_exhaustive` and the fuzz targets run the real `parse`.
+
+### 2.3 Stretch harnesses: the ones that do not complete
+
+These 10 are not counted as gaps: what each states is covered by composition (§2.1, §2.2), except as
+the table says. They are kept, listed as `stretch` in `kani.sh`, and run by the nightly job
+`kani-stretch`, so that a newer Kani that gets through one is noticed.
 
 | Not completing | Compositional replacement | What the replacement does **not** claim that the harness stated |
 |---|---|---|
 | `votes_of_seal_shapes_own_*` (8) | `votes_of_seal_whole_*`, `seal_entry_never_overrides_a_seal_field`, `collect_votes_is_every_step_in_order`, and the `Map`/`SealValue` harnesses of §2.1 | the same through the shipped `Map` and `Json` in one run (tested: `votes_of_seal_exhaustive`) |
-| `parse_no_panic_4` | the `_of_any_length` and `tree_is_a_sink_*` harnesses of §2.2 | the whole function in one run; `from_utf8` |
-| `parse_unicode_escape_finds_bug_1` | `json_escape_of_any_length`, `json_drive_of_any_length`, `tree_is_a_sink_*` | reaching the escape through `parse` in one run |
+| `parse_no_panic_4` | `parse_of_any_length`, the `_of_any_length` and `tree_*` harnesses of §2.2 | the whole function in one run, without models; `from_utf8` |
+| `parse_unicode_escape_finds_bug_1` | `json_escape_of_any_length`, `json_drive_of_any_length`, `parse_of_any_length`, `tree_*` | reaching the escape through `parse` in one run |
 
-The 10 monoliths are kept and `kani.sh --all` still runs them. `parse_no_panic_4` (570 s) and
+`parse_no_panic_4` (570 s) and
 `parse_unicode_escape_finds_bug_1` (600 s) were re-tried on the state-machine parser and still did not
 finish. Measured again when the `_of_any_length` harnesses were added, without their flags, 570 to 600 s
 each, no verdict: in `parse_no_panic_4` and `votes_of_seal_shapes_own_none` symbolic execution itself
@@ -375,7 +439,12 @@ too, all killed: `exponent-without-digits`, `hex4-length-check-short`, `byte-ski
 `seal-vote-ignores-the-entry` and `seal-reads-one-entry`. The 15 newest each have one too: `utf8-fact-too-strong-{chars,str}`
 (on the assumption itself, in `kani_proofs.rs`), `seal-value-of-drops-the-object`,
 `map-count-capped-{seal,short-seal,entry,short-entry,override}`, `map-insert-drops-the-member-{0,1,2}`
-and `tree-array-opens-as-object-{0,1,2,3}`. `lone_survivor_binding_never_equivocates` has four `cover!`
+and `tree-array-opens-as-object-{0,1,2,3}`. The 10 newest harnesses and the sink model of
+`string_body` each have one: `map-lookup-reads-the-member-before`, `map-new-member-goes-last`,
+`tree-kind-read-from-too-low` (wrong only past four open containers), `tree-open-stops-at-eight`,
+`tree-close-drops-to-four`, `tree-deep-scalar-closes`, `tree-deep-key-closes`,
+`integer-out-of-range-panics`, `error-position-underflows` and `string-opens-a-container`.
+`map-insert-drops-the-member-*` now patch `json::place`, where that code moved. `lone_survivor_binding_never_equivocates` has four `cover!`
 statements, all satisfied, so its assumptions are not contradictory. Eight further mutants in
 `mutants.py` (`kani:` entries: `python3 mutants.py --kani`, or by name) are each killed by the
 matching harness among the 13 newest: a seal entry with extra keys accepted, a signer counted
@@ -411,9 +480,9 @@ proved: the checks of each log entry (`CheckedEntry`: reading the `Json`, signat
 `proves_dead`, `verify_seal`), the reading of a lock node in `evaluate`, the grouping of votes by
 signer in `HashGroups`, the shipped `Map` and the `HashSet` implementation of
 `EvidenceIndex`. These are covered by tests and the TLA+ models. `verify_seal` is proved by
-composition with the glue listed in §2.1 outside, and `json::parse` step by step and loop (with `Tree`
-checked against the abstract sink up to 3 open containers), with `from_utf8` and the other items of
-§2.2 outside; neither is proved as one function.
+composition with the glue listed in §2.1 outside, and `json::parse` by composition (with `Tree`
+checked against the abstract sink up to 16 open containers), with `from_utf8` and the other items of
+§2.2 outside; neither is proved in one run without models.
 
 **Panic freedom (audit).** On attacker-controlled paths, `witness.rs`, `proofs.rs`,
 `locks.rs`, `charter.rs` and `model.rs` use `expect` only where the value was established
@@ -535,7 +604,10 @@ so these are also checked by enumeration, on the real code.
   385,939,457 of them; the file takes about 45 s) and
   `parse_never_panics_after_unicode_escape_any_width` (279,802 inputs after `"\u`, representative
   characters of every width and class).
-* `--test votes_of_seal_exhaustive` (14,112 seals), `--test status_reported_exhaustive`
+* `--test map_exhaustive`: `Map` against `BTreeMap` for every sequence of ≤ 5 inserts of 9 keys
+  (66,430 objects, with every removal) and every order of inserting all 9 (362,880); every value of
+  depth ≤ 3 over a small alphabet (64,583) clones to an equal one.
+* `--test votes_of_seal_exhaustive` (14,112 seals of ≤ 2 entries, and seals of up to 12 entries with any one bad), `--test status_reported_exhaustive`
   (3,975,790 inputs) and `--test late_bind_guard` (the whole guard of SPEC §5.1 step 4a on the real
   witness, signatures and size limit included: every seal that differs from a valid one in one
   respect is refused and leaves no record) stand next to the harnesses of §2.
