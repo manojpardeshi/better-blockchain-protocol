@@ -80,7 +80,7 @@ for h in "$@"; do
         verdict="TIMEOUT (> ${limit} s)"
         # Only a harness that is expected to complete turns a timeout into a failure.
         case " ${completing[*]} " in *" $h "*) status=1 ;; esac
-    elif grep -qE "^Out of memory|ran out of memory" "$log"; then
+    elif grep -qE "^Out of memory|r[au]n out of memory" "$log"; then
         # CBMC ran out of memory ("CBMC failed with status 6"): no verdict on the property.
         verdict="OUT OF MEMORY (no verdict)"
         case " ${completing[*]} " in *" $h "*) status=1 ;; esac

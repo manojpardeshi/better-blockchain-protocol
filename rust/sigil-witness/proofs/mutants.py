@@ -131,8 +131,8 @@ MUTANTS = {
     ),
     "f4-silent-when-released": (
         "witness.rs",
-        "        if st.member.is_none() {",
-        "        if st.member.is_none()\n            || sigil.as_str().is_some_and(|s| st.records.get(s).is_some_and(|r| r.tid.is_none()))\n        {",
+        "        if st.member.is_none() {\n            return (Err(",
+        "        if st.member.is_none()\n            || sigil.as_str().is_some_and(|s| st.records.get(s).is_some_and(|r| r.tid.is_none()))\n        {\n            return (Err(",
         "F4: an active member does not answer STATUS for a released sigil",
         "wallet_assumptions",
     ),
