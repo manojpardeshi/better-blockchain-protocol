@@ -15,11 +15,12 @@ import unittest
 from unittest.mock import patch
 
 from sigil import model, wallet_store
+from sigil.charter import Registry
 from sigil.crypto import KeyPair
 from sigil.succession import Standby
 from sigil.swap import propose_swap
 from sigil.validate import InvalidDossier
-from sigil.wallet import Wallet
+from sigil.wallet import Wallet, find_death_proof
 from sigil.witness import CONTESTED, Rejected, Witness
 from tests.test_contested_recovery import AbortedCoin, _lost
 
@@ -136,8 +137,7 @@ class Resend(SealedThenContested):
         gives her the payment file, after both alice's wallet and her history have moved on."""
         _a, b = self.one_member_missed_it()
         self.receive(self.carol, self.alice.hand_over(b), b)
-        self.alice.completed.remove(b)
-        self.alice.prune()
+        self.alice.handed_over(b)
         self.assertNotIn(b, self.alice.dossier.transitions)
         self.rotate()
         dave = Wallet("dave", self.net, self.X)
@@ -163,16 +163,50 @@ class Resend(SealedThenContested):
         self.assert_contested((0, a0), (1, a1), (2, b))
         self.receive(self.carol, self.alice.hand_over(b), b)
 
-    def test_a_payment_the_payee_refused_can_be_handed_over_later(self):
-        """``pay`` completes B, the payee refuses it, and the wallet goes on paying: the history
-        must still be there to hand over again."""
-        self.alice.issue("USD2", 50)
+    def refused_pay(self, amount=50) -> str:
         with patch.object(Wallet, "receive", side_effect=InvalidDossier("not now")), \
                 self.assertRaises(InvalidDossier):
-            self.alice.pay(self.carol, self.usd, 50)
-        (b,) = self.alice.completed
+            self.alice.pay(self.carol, self.usd, amount)
+        return self.alice.completed[-1]
+
+    def test_a_payment_the_payee_refused_can_be_handed_over_later(self):
+        """``pay`` completes B, the payee refuses it, and the wallet goes on paying: the history
+        stays until ``handed_over`` ends the matter, and not for good."""
+        self.alice.issue("USD2", 50)
+        b = self.refused_pay()
+        self.alice.prune()
+        self.alice = self.reload(self.alice)
         self.alice.prune()
         self.receive(self.carol, self.alice.hand_over(b, again=True), b)
+        self.alice.prune()
+        self.assertIn(b, self.alice.dossier.transitions, "the wallet cannot know yet that it was accepted")
+        self.alice.handed_over(b)
+        self.assertEqual(self.alice.completed, [])
+        self.assertNotIn(b, self.alice.dossier.transitions)
+        self.alice.handed_over(b)       # safe to repeat
+
+    def test_handing_one_refused_payment_over_keeps_the_others(self):
+        self.alice.issue("USD", 50)
+        b1 = self.refused_pay()
+        self.alice.auto_prune = False
+        self.usd = self.alice.issue("USD2", 50)
+        b2 = self.refused_pay()
+        self.alice.handed_over(b1)
+        self.assertEqual(self.alice.completed, [b2])
+        self.assertIn(b1, self.alice.dossier.transitions, "auto_prune is off")
+        self.alice.prune()
+        self.assertNotIn(b1, self.alice.dossier.transitions)
+        self.receive(self.carol, self.alice.hand_over(b2), b2)
+
+    def test_hand_over_after_the_history_was_pruned_says_so(self):
+        _a, b = self.one_member_missed_it()
+        dossier = self.alice.hand_over(b)
+        self.receive(self.carol, dossier, b)
+        self.alice.handed_over(b)
+        for again in (False, True):
+            with self.assertRaisesRegex(ValueError, "pruned.*present_releases"):
+                self.alice.hand_over(b, again=again)
+        self.assertEqual(self.alice.present_releases(dossier, again=True), {self.s: True})
 
     def test_our_own_coin_coming_back_to_us(self):
         """alice receives a payment built on B: her deep confirmation uses her own proof."""
@@ -222,53 +256,81 @@ class MultiParty(SealedThenContested):
 
 
 class Retention(SealedThenContested):
-    """What is kept, and what shows that it is not needed any more."""
+    """A proof is kept for good, and only of our own aborts."""
 
     def test_nothing_is_kept_of_an_ordinary_payment(self):
-        self.alice.pay(self.carol, self.usd, 50)
+        for _ in range(5):
+            self.alice.pay(self.carol, self.usd, 10)
         self.assertEqual(self.alice.retained, {})
 
-    def test_dropped_on_completion_once_every_later_version_must_inherit_the_release(self):
-        for committee in (False, True):
-            with self.subTest(committee=committee):
-                self.home(committee)
-                a = self.bind_swap(self.members())
-                lagging = self.members()[0]
-                with patch.object(lagging, "release", _lost):
-                    self.abort_swap(gen=1)
-                self.assertTrue(self.alice.aborted[self.s]["durable"])
-                b = self.complete()
-                self.assertEqual(self.alice.retained, {})
-                # The worst later handover: the signers are as few as allowed, with the lagging one.
-                self.net.down.add(self.members()[1].pk)
-                self.rotate()
-                self.net.down.clear()
-                self.assert_bound(b)
-                self.assertNotEqual(a, b)
+    def test_growth_is_one_entry_per_abort_whatever_is_paid_since(self):
+        """Every member took each release, and the proofs are kept all the same."""
+        for gen in (1, 2, 3):
+            self.bind_swap(self.members())
+            self.abort_swap(gen)
+        b = self.alice.pay(self.carol, self.usd, 10)
+        self.assertEqual([a["gen"] for a in self.alice.retained[self.s]["aborts"]], [0, 1, 2])
+        size = len(json.dumps(self.alice.retained))
+        for _ in range(4):
+            self.alice.pay(self.carol, self.usd, 10)
+            self.carol.pay(self.alice, self.usd, 5)
+        self.rotate()
+        self.alice.present_releases(again=True)
+        self.assertEqual(len(json.dumps(self.alice.retained)), size)
+        self.assertEqual((list(self.alice.retained), self.alice.retained[self.s]["tid"]), ([self.s], b))
+        self.assertEqual((self.carol.retained, self.alice.aborted), ({}, {}))
 
-    def test_kept_while_fewer_than_a_quorum_hold_the_release(self):
-        """A member bound to B says nothing about A: it may never have seen it."""
-        ws = self.members()
-        a = self.bind_swap(ws[:2])
-        self.abort_swap(gen=1)
-        self.assertEqual(sorted(self.alice.aborted[self.s]["held"]["members"]), sorted(w.pk for w in ws[:2]))
-        b = self.complete()
-        self.assertEqual({w.records[self.s].tid for w in ws}, {b})
-        self.assertEqual(self.alice.present_releases(again=True), {self.s: True})
-        self.assertIn(self.s, self.alice.retained)
-        # Why: a Byzantine member that was sent A hands it over next to two that never saw it.
-        auth = next(e for e in ws[0].records[self.s].log if e["kind"] == "bind")
-        real = ws[0].freeze
+    def test_kept_after_a_resend_that_settled_it(self):
+        """Settled at this version does not mean settled at the next: nothing is forgotten."""
+        _a, b = self.rotated()
+        self.receive(self.carol, self.alice.hand_over(b, again=True), b)
+        self.alice.handed_over(b)
+        self.assertEqual([a["gen"] for a in self.alice.retained[self.s]["aborts"]], [0])
+        self.assertEqual(len(self.reload(self.alice).retained[self.s]["aborts"]), 1)
 
-        def without_the_release(*args):
-            sig, snap = real(*args)
-            return sig, {**snap, self.s: [auth]}
-        self.net.down.add(ws[1].pk)
-        with patch.object(ws[0], "freeze", without_the_release):
-            self.net.rotate(self.X, [KeyPair.generate() for _ in range(4)], compact=False)
+    def test_a_counterpartys_proof_at_the_members_is_not_ours(self):
+        """Why no answer of a member is a reason to forget a proof. A Byzantine counterparty kills
+        the swap in its own home and releases alice's coin with that proof. Every member has
+        released it, for reasons that the next members cannot check: they do not know that
+        home's charters, drop the release, and find the coin contested."""
+        X, Y = self.X, self.net.create_constellation("lyra")
+        self.bob.home = Y
+        self.eur = self.bob.issue("EUR2", 50)
+        header, body, _ = propose_swap(self.alice, self.usd, 50, self.bob, self.eur, 50)
+        unlocks = {**self.alice.authorise(header, body), **self.bob.authorise(header, body)}
+        self.alice.seal(header, body, unlocks, only={self.s})
+        a = model.transition_id(header)
+        thief = Wallet("thief", self.net, Y)
+        thief.keys.update(self.bob.keys)
+        thief.dossier.merge(self.bob.dossier)
+        ref = next(r for r, (s, _g) in zip(body["inputs"], header["inputs"]) if s in self.bob.pledged)
+        h = next(h for h in self.bob.holdings.values() if h["ref"] == ref)
+        thief.holdings[model.parcel_id(ref)] = dict(h)
+        o = thief.address()
+        thief.transact([ref], [model.parcel(Y, self.eur, 50, o["lock"], o["salt"])])
+        foreign = find_death_proof(self.net, header, a, {h["sigil"]: h["parcel"]})
+        self.assertEqual(foreign["parcel"]["home"], Y)
+        for w in self.members():
+            self.assertEqual(w.release(self.s, foreign), 1)
+        self.expire()
+        self.net.down.update(w.pk for w in self.net.members[Y])     # alice finds her own proof, at X
+        self.assertIn(self.s, self.alice.release_expired_pledges())
         self.net.down.clear()
+        self.assertEqual(self.alice.aborted[self.s]["proof"]["parcel"]["home"], X)
+        b = self.complete()
+
+        class KnowsItsHomeOnly(Witness):
+            def __init__(self, kp, registry, clock, **kw):
+                own = Registry()
+                own.add_chain(X, registry.chain(X))
+                super().__init__(kp, own, clock, **kw)
+        self.net.rotate(X, [KeyPair.generate() for _ in range(4)], witness_cls=KnowsItsHomeOnly, compact=False)
         self.assert_contested((0, a), (1, b))
-        self.receive(self.carol, self.alice.hand_over(b), b)
+        with self.assertRaisesRegex(InvalidDossier, "contested"):
+            self.receive(self.carol, self.alice.dossier.ancestry([b]), b)
+        self.receive(self.carol, self.alice.hand_over(b, again=True), b)
+        self.assertEqual(self.carol.balance(self.usd), 50)
+        self.assert_bound(b)
 
     def test_a_settled_record_is_no_reason_to_drop(self):
         """Every member holds B settled, yet the committee's logs still make it contested."""
@@ -293,82 +355,17 @@ class Retention(SealedThenContested):
         self.assert_bound(b)
         self.assertEqual(self.alice.present_releases(again=True), {self.s: True})
 
-    def test_told_standby_members_complete_the_quorum(self):
-        """The members all released A but the committee missed it: telling it later is enough, and
-        then the proof goes."""
+    def test_a_committee_that_missed_it_is_told_before_the_takeover(self):
         self.home(committee=True)
         with patch.object(Standby, "note_release", _lost):
             self.bind_swap(self.members())
             self.abort_swap(gen=1)
             b = self.complete()
-        self.assertIn(self.s, self.alice.retained)
         self.assertEqual(self.alice.present_releases(again=True), {self.s: True})
-        self.assertEqual(self.alice.retained, {})
+        self.assertIn(self.s, self.alice.retained)
         self.net.clock.advance(11)
         self.net.succeed(self.X, [KeyPair.generate() for _ in range(4)])
         self.assert_bound(b)
-
-    def test_evidence_of_another_home_is_kept(self):
-        """An adopter that does not know that home's charters drops the release it cannot verify."""
-        Y = self.net.create_constellation("lyra")
-        self.bob.home = Y
-        self.eur = self.bob.issue("EUR2", 50)
-        header, body, _ = propose_swap(self.alice, self.usd, 50, self.bob, self.eur, 50)
-        unlocks = {**self.alice.authorise(header, body), **self.bob.authorise(header, body)}
-        self.alice.seal(header, body, unlocks, only={self.s})
-        # bob's input is spent elsewhere: that seal, from bob's home, is the death proof.
-        thief = Wallet("thief", self.net, Y)
-        thief.keys.update(self.bob.keys)
-        thief.dossier.merge(self.bob.dossier)
-        ref = next(r for r, (s, _g) in zip(body["inputs"], header["inputs"]) if s in self.bob.pledged)
-        h = next(h for h in self.bob.holdings.values() if h["ref"] == ref)
-        thief.holdings[model.parcel_id(ref)] = dict(h)
-        o = thief.address()
-        thief.transact([ref], [model.parcel(Y, self.eur, 50, o["lock"], o["salt"])])
-        self.alice.abort(header)
-        self.assertEqual(self.alice.aborted[self.s]["proof"]["parcel"]["home"], Y)
-        self.assertEqual(len(self.alice.aborted[self.s]["held"]["members"]), 4)
-        self.complete()
-        self.assertIn(self.s, self.alice.retained)
-        self.assertIn(Y, self.reload(self.alice).dossier.charters)   # to show the evidence after a restart
-
-    def test_what_shows_that_a_member_holds_the_release(self):
-        """Its own vote for A at this version, and a record past A. An accepted RELEASE shows less:
-        one proof can kill several transitions, and it may have been another one."""
-        ws = self.members()
-        a = self.bind_swap(ws[:1])
-        bound = ws[0].status(self.s)
-        self.abort_swap(gen=1)
-        st, pk = ws[0].status(self.s), ws[0].pk
-        entry = {k: v for k, v in self.alice.aborted[self.s].items() if k not in ("earlier", "held")}
-        self.assertEqual(entry["tid"], a)
-        vote = st["votes"][0]
-        for name, no in {
-            "still bound to it": bound,
-            "contested": {**st, "tid": CONTESTED},
-            "never voted for it": {**st, "votes": []},
-            "voted for another": {**st, "votes": [{**vote, "tid": "f" * 64}]},
-            "voted at an earlier version": {**st, "votes": [{**vote, "version": -1}]},
-            "another version": {**st, "version": 1, "votes": [{**vote, "version": 1}]},
-            "another member's vote": {**st, "votes": [{**vote, "witness": ws[1].pk}]},
-        }.items():
-            with self.subTest(name):
-                self.alice._note_released(entry, self.X, pk, no)
-                self.assertNotIn("held", entry)
-        self.alice._note_released(entry, self.X, pk, st)
-        self.assertEqual(entry["held"], {"version": 0, "members": [pk], "standby": []})
-
-    def test_members_of_different_versions_do_not_add_up(self):
-        self.bind_swap(self.members()[:2])
-        self.abort_swap(gen=1)
-        entry = self.alice.aborted[self.s]
-        self.assertEqual(len(entry["held"]["members"]), 2)
-        self.rotate()
-        pk = self.members()[0].pk
-        self.alice._note_held(entry, self.X, "members", pk, 0)
-        self.assertEqual(len(entry["held"]["members"]), 2)
-        self.alice._note_held(entry, self.X, "members", pk, 1)
-        self.assertEqual(entry["held"], {"version": 1, "members": [pk], "standby": []})
 
     def test_presenting_again_and_again_stores_nothing_more(self):
         _a, _b = self.one_member_missed_it()
@@ -397,20 +394,24 @@ class Retention(SealedThenContested):
             self.receive(self.carol, old.hand_over(b, again=True), b)
 
     def test_an_abort_saved_by_an_older_wallet_is_kept_on_completion(self):
-        ws = self.members()
-        self.bind_swap(ws[:1])
-        self.net.down.add(ws[0].pk)
-        self.abort_swap(gen=1)
+        """Older wallets saved the proof without the transition's header: RELEASE needs no more."""
+        for lacking in ((), ("header",)):
+            with self.subTest(lacking=lacking):
+                self.home(committee=True)
+                with patch.object(Standby, "note_release", _lost):
+                    self.bind_swap(self.members())
+                    self.abort_swap(gen=1)
 
-        def older(state):
-            for k in ("held", "durable"):
-                state["aborted"][self.s].pop(k, None)
-            del state["retained"]
-        self.alice = self.reload(self.alice, older)
-        b = self.complete()
-        self.net.down.clear()
-        self.rotate()
-        self.receive(self.carol, self.alice.hand_over(b), b)
+                    def older(state):
+                        for k in lacking:
+                            del state["aborted"][self.s][k]
+                        del state["retained"]
+                    self.alice = self.reload(self.alice, older)
+                    b = self.complete()
+                self.net.clock.advance(11)
+                self.net.succeed(self.X, [KeyPair.generate() for _ in range(4)])
+                self.receive(self.carol, self.alice.hand_over(b), b, deep=None)
+                self.assert_bound(b)
 
 
 class Traffic(SealedThenContested):
@@ -500,20 +501,73 @@ class Faults(SealedThenContested):
             self.alice.present_releases(again=True)
         self.assertEqual(len(calls), 1)
 
-    def test_a_slow_member_has_a_budget_for_the_whole_call(self):
-        self.rotated()
-        e = self.alice.retained[self.s]
-        self.alice.retained.update({f"{i:064x}": dict(e) for i in range(20)})
-        bad, calls = self.members()[0], []
-        real, now = bad.status, [0.0]
+    def slowly(self, *processes, seconds=19.9):
+        """Each call at ``processes`` takes ``seconds`` on a fake clock, which is returned; a reply
+        may take 20 s over HTTP (4 timeouts of 5 s)."""
+        now = [0.0]
 
-        def slow(sigil):
-            calls.append(sigil)
-            now[0] += 19.0     # within one reply's deadline (4 timeouts of 5 s)
-            return real(sigil)
-        with patch.multiple(bad, status=slow), patch.object(time, "monotonic", lambda: now[0]):
+        def slow(real):
+            def call(*args):
+                now[0] += seconds
+                return real(*args)
+            return call
+        patches = [patch.object(time, "monotonic", lambda: now[0])]
+        for p in processes:
+            patches += [patch.object(p, name, slow(getattr(p, name)))
+                        for name in ("status", "release", "note_release") if hasattr(p, name)]
+            patches.append(patch.object(p, "gossip", slow(lambda _chains: None), create=True))
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        return now
+
+    def many_coins(self, n=20):
+        e = self.alice.retained[self.s]
+        self.alice.retained.update({f"{i:064x}": dict(e) for i in range(n)})
+
+    def test_slow_processes_bound_the_time_of_a_resend(self):
+        """One slow member and one slow standby member: the budget and one exchange for each, for
+        any number of coins, and the others are told everything."""
+        _a, b = self.taken_over()
+        self.many_coins()
+        now = self.slowly(self.members()[0], self.net.committee(self.X)[0])
+        out = self.alice.present_releases(again=True)
+        self.assertGreater(now[0], 0)
+        self.assertLessEqual(now[0], 2 * (10 + 20))
+        self.assertTrue(out[self.s])
+        self.assertEqual([w.records[self.s].tid for w in self.members()[1:]], [b] * 3)
+
+    def test_slow_members_get_further_with_every_call(self):
+        """All are slow, so one call cannot finish: coins not confirmed yet go first next time."""
+        _a, b = self.rotated()
+        self.many_coins(3)
+        real = self.alice.retained[self.s]
+        self.alice.retained = {**{k: {**v, "checked": 1} for k, v in self.alice.retained.items()}, self.s: real}
+        self.slowly(*self.members(), seconds=4.0)
+        calls = 0
+        while real["checked"] < 1 and calls < 5:
             self.alice.present_releases(again=True)
-        self.assertLessEqual(len(calls), 2)
+            calls += 1
+        self.assertEqual(calls, 2)
+        self.assert_bound(b)
+
+    def test_a_slow_member_bounds_the_time_deep_confirm_presents_proofs(self):
+        """The coin came back to alice, whose deep confirmation presents her own proof. Asking the
+        slow member STATUS is the confirmation's own cost, as it was; presenting is bounded."""
+        _a, b = self.rotated()
+        bad = self.members()[0]
+        now, real = self.slowly(bad), Wallet._release_at
+        spent = []
+
+        def release_at(wallet, w, *args):
+            began = now[0]
+            real(wallet, w, *args)
+            if w is bad:
+                spent.append(now[0] - began)
+        with patch.object(Wallet, "_release_at", release_at):
+            self.alice.deep_confirm(self.alice.dossier, [b])
+        self.assertEqual(spent, [19.9], "one exchange was running when the budget ran out")
+        self.assertEqual([w.records[self.s].tid for w in self.members()[1:]], [b] * 3)
 
 
 if __name__ == "__main__":

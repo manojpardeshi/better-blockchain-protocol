@@ -273,6 +273,9 @@ class RotationTests(IntegrationCase):
             json.dump({"dossier": {"transitions": {"x": {"header": {"inputs": [[[], 0]]}}}, "seals": {},
                                    "charters": {}}}, f)
         self.assertIn("malformed", self.cli("alice", "resend", bad, ok=False)["message"])
+        with open(bad, "w") as f:
+            f.write('{"dossier": ' + "[" * 200_000 + "]" * 200_000 + "}")
+        self.assertIn("malformed", self.cli("alice", "resend", bad, ok=False)["message"])
         for _ in range(2):                                                      # safe to repeat
             self.assertEqual(self.cli("alice", "resend", pay_c),
                              {"coins": [{"sigil": s, "tid": b, "confirmed": True}]})

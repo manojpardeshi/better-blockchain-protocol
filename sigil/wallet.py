@@ -8,6 +8,7 @@ and recovering parcels from failed multi-party transitions.
 import secrets
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 
 from . import locks, model
 from .charter import faults, quorum, taken_over
@@ -127,6 +128,40 @@ def _status(w, sigil: str) -> dict | None:
         return None
 
 
+class _Patience:
+    """Bounds the time one call spends presenting death proofs to any one process.
+
+    Every exchange is charged to the process it is with, and none is begun once the process has
+    used up ``budget`` seconds or has not answered a STATUS. So a process can hold the call for at
+    most ``budget`` plus the exchange that was running then, and it cannot use up another's time:
+    a slow one never keeps the proofs from the others.
+    """
+
+    def __init__(self, budget: float):
+        self.budget = budget
+        self.spent: dict[str, float] = defaultdict(float)
+
+    def left(self, w) -> bool:
+        return self.spent[w.pk] < self.budget
+
+    @contextmanager
+    def charge(self, w):
+        began = time.monotonic()
+        try:
+            yield
+        finally:
+            self.spent[w.pk] += time.monotonic() - began
+
+    def status(self, w, sigil: str) -> dict | None:
+        if not self.left(w):
+            return None
+        with self.charge(w):
+            st = _status(w, sigil)
+        if st is None:
+            self.spent[w.pk] = float("inf")
+        return st
+
+
 def _handed_over(st: dict, version: int, flag: str) -> bool | None:
     """What a STATUS reply says about its process's charter ``version`` (SPEC §5.3).
 
@@ -158,9 +193,9 @@ class Wallet:
     # own (generation 0) before anything else, leaving room for the move itself to fail and be
     # aborted a few times before the limit.
     REFRESH_GEN = MAX_GEN - 4
-    # Seconds one ``present_releases`` spends on any one witness or standby member: a member that
-    # answers each call just before its deadline must not hold a payment for every coin in turn.
-    PRESENT_BUDGET = 30.0
+    # Seconds of waiting for any one witness or standby member after which one call stops
+    # presenting death proofs to it (see ``_Patience``).
+    PRESENT_BUDGET = 10.0
 
     def __init__(self, name: str, network: Network, home: str | None = None, *, trusted=None,
                  deep_threshold: int | None = None, clock=None, pledge_ttl: int = 600,
@@ -216,7 +251,8 @@ class Wallet:
         # Of coins we spent: sigil -> {"home", "gen", "tid", "aborts", "checked"}: the transition
         # that consumed the coin and the death proofs of the ones aborted before it. A later
         # version of the home may find the coin contested between them, and only these proofs
-        # settle that (see ``present_releases``, which also says when they are dropped).
+        # settle that (see ``present_releases``). Never dropped: a holder cannot see when no
+        # later version can need them (SPEC §4 rule 9).
         self.retained: dict[str, dict] = {}
         # Called after every authorisation, before any witness sees it: save the
         # wallet here so a crash can never forget a pledge (wallet_store.save).
@@ -359,6 +395,7 @@ class Wallet:
         for it, and honest witnesses inherit every real binding on rotation.
         """
         anc = dossier.ancestry(tids)
+        patience = _Patience(self.PRESENT_BUDGET)  # for presenting our own death proofs only
         for tid, tx in anc.transitions.items():
             for r, (s, g) in zip(tx["body"]["inputs"], tx["header"]["inputs"]):
                 if (s, g, tid) in self._confirmed:
@@ -378,8 +415,8 @@ class Wallet:
                 for w in (w for ws in self._members(home)[1].values() for w in ws):
                     st = _status(w, s)
                     if st is not None and st["tid"] == CONTESTED and own:
-                        self._release_at(w, s, own)
-                        st = _status(w, s)
+                        self._release_at(w, s, own, patience)
+                        st = patience.status(w, s) or st  # out of time: it stays contested to us
                     if st is not None and st["tid"] == CONTESTED and heal is not None:
                         # After a rotation the evidence may not show which sibling
                         # was sealed; the seal we hold settles it (SPEC §5.2).
@@ -631,13 +668,26 @@ class Wallet:
         addr = to.address(home)
         refs, outputs = self.payment_outputs(asset, amount, addr)
         tid = self.transact(refs, outputs)
-        # Not handed over yet: if the payee refuses it, ``prune`` must keep it to hand over again.
+        # Not handed over yet: if the payee refuses it, it stays in ``completed`` and ``prune``
+        # keeps its history, until ``handed_over`` says that a later attempt succeeded.
         self.completed.append(tid)
         to.receive(self.hand_over(tid, have=to.held_history()), [model.ref(tid, 0)])
-        self.completed.remove(tid)
+        self.handed_over(tid)
+        return tid
+
+    def handed_over(self, tid: str) -> None:
+        """The payee has our completed transition ``tid``: stop keeping its history for it.
+
+        Ends what ``pay`` (when the payee refused) or a retry left in ``completed``::
+
+            payee.receive(payer.hand_over(tid, again=True), refs)
+            payer.handed_over(tid)
+
+        Also the way to give up on a payee for good. Safe to repeat.
+        """
+        self.completed = [t for t in self.completed if t != tid]
         if self.auto_prune:
             self.prune()
-        return tid
 
     def hand_over(self, tid: str, have=None, *, again: bool = False) -> Dossier:
         """The dossier to give the payee of our completed transition ``tid``.
@@ -645,8 +695,13 @@ class Wallet:
         First presents the death proofs we kept of coins in its history (``present_releases``):
         a payee that deep-confirms would refuse a history with a coin left contested. With
         ``again`` (the payee refused it, or asks for it again) every such coin is checked.
-        Once the history is pruned, call ``present_releases`` with the dossier handed out.
+        Once the history is pruned (after ``handed_over``) this raises ValueError: the dossier
+        handed out before stays valid, so call ``present_releases`` with that one instead.
         """
+        if tid not in self.dossier.transitions:
+            raise ValueError(f"no transition {tid[:12]} in this wallet's dossier (its history is pruned once it was "
+                             "handed over): the dossier handed out before stays valid, give that to "
+                             "present_releases and to the payee")
         if self.retained:
             self.present_releases(self.dossier.ancestry([tid]), again=again)
         return self.dossier.ancestry([tid], have=have)
@@ -661,31 +716,23 @@ class Wallet:
 
         A handover is the only thing that makes a record contested, so a coin is asked about
         once per charter version of its home, until a quorum reports it bound to the payment;
-        ``again`` asks regardless. Best effort and safe to repeat: a member that does not answer
-        is skipped for the rest of the call, and nothing a member says can raise.
+        ``again`` asks regardless. Best effort and safe to repeat: nothing a member says can
+        raise, and one that does not answer, or used up ``PRESENT_BUDGET`` seconds, is skipped for
+        the rest of the call. Coins not confirmed at the current version go first, so repeating
+        the call makes progress however little each member gets done.
 
-        Returns ``{sigil: confirmed}`` for the coins asked about: whether enough members now
-        vouch for the payment for a deep confirmation (SPEC §9).
+        Returns ``{sigil: confirmed}`` for the coins asked about: whether enough members vouched
+        for the payment in this call for a deep confirmation (SPEC §9).
 
-        The proofs of a coin are dropped only when no later version can need them: see
-        ``_note_held``. A settled record (SPEC §5.7) is no reason to: its log, and the standby
-        members' logs, are still handed over. A checkpoint is, but holders cannot see one.
+        Nothing is dropped. Members bound to the payment, holding it settled, or accepting the
+        RELEASE do not show that every later version inherits the release: that depends on whose
+        logs are handed over and on which evidence the adopters can verify.
         """
         mine = set(self.retained)
         if dossier is not None:
             mine &= {s for tx in dossier.transitions.values() for s, _g in tx["header"]["inputs"]}
-        out, rosters, spent = {}, {}, defaultdict(float)
-
-        def timed(w, fn, *args):
-            """``fn(w, *args)``, or None for a member that is silent or used up its time."""
-            if spent[w.pk] >= self.PRESENT_BUDGET:
-                return None
-            began = time.monotonic()
-            r = fn(w, *args)
-            spent[w.pk] = float("inf") if r is None else spent[w.pk] + time.monotonic() - began
-            return r
-
-        for s in sorted(mine):
+        out, rosters, patience = {}, {}, _Patience(self.PRESENT_BUDGET)
+        for s in sorted(mine, key=lambda s: (self.retained[s]["checked"], s)):
             e = self.retained[s]
             home, charter = e["home"], self.network.registry.latest(e["home"])
             if charter is None or not (again or charter["version"] > e["checked"]):
@@ -695,39 +742,21 @@ class Wallet:
             (keys, members), standbys = rosters[home]
             vouch = set()
             for w in (w for ws in members.values() for w in ws):
-                st = timed(w, _status, s)
-                if st is None:
-                    continue
-                if st["tid"] == CONTESTED or (st["tid"] is not None and st["gen"] < e["gen"]):
-                    for a in e["aborts"]:
-                        timed(w, self._release_at, s, [a])
-                    st = timed(w, _status, s)
-                if st is None:
-                    continue
-                for a in e["aborts"]:
-                    self._note_released(a, home, w.pk, st)
-                if (st["gen"], st["tid"]) == (e["gen"], e["tid"]):
+                st = patience.status(w, s)
+                if st is not None and (st["tid"] == CONTESTED or (st["tid"] is not None and st["gen"] < e["gen"])):
+                    self._release_at(w, s, e["aborts"], patience)
+                    st = patience.status(w, s)
+                if st is not None and (st["gen"], st["tid"]) == (e["gen"], e["tid"]):
                     vouch.add(w.pk)
             for m in standbys:
-                st = timed(m, _status, s)
-                for a in e["aborts"]:
-                    if (st is not None and [a["gen"], a["tid"]] in st["bindings"]
-                            and not self._holds(a, charter["version"], "standby", m.pk)):
-                        timed(m, self._note_release_at, s, home, [a])
+                st = patience.status(m, s)
+                if st is not None:  # it stores releases of bindings it mirrors only
+                    self._note_release_at(m, s, [a for a in e["aborts"] if [a["gen"], a["tid"]] in st["bindings"]],
+                                          patience)
             out[s] = len(vouch) > faults(len(keys))
             if len(vouch) >= quorum(len(keys)) and self.network.registry.latest(home) == charter:
                 e["checked"] = charter["version"]
-            self._drop_settled_proofs(s)
         return out
-
-    def _drop_settled_proofs(self, sigil: str) -> None:
-        """Forget the death proofs of a spent coin once neither this version of its home (a
-        quorum is bound to the payment) nor a later one (``durable``) can need them."""
-        e = self.retained[sigil]
-        charter = self.network.registry.latest(e["home"])
-        if (charter is not None and e["checked"] >= charter["version"]
-                and all(a.get("durable") for a in e["aborts"])):
-            del self.retained[sigil]
 
     def prune(self) -> int:
         """Drop history no longer needed: keep only the ancestry of what we hold, of pending
@@ -909,14 +938,13 @@ class Wallet:
         tid = self.dossier.add_transition(header, body, unlocks)
         self.pending.pop(tid, None)
         for r, (s, g) in zip(body["inputs"], header["inputs"]):
-            aborts = [a for a in self._aborts(s) if "header" in a and "proof" in a]
+            aborts = [a for a in self._aborts(s) if "proof" in a]
             self.aborted.pop(s, None)
             if aborts:
                 # Sealed at version v, it is bound at a quorum of v: only a later one can contest it.
                 seal = self.dossier.seals.get(model.seal_key(s, tid))
                 self.retained[s] = {"home": self.dossier.output(r)["home"], "gen": g, "tid": tid, "aborts": aborts,
                                     "checked": -1 if seal is None else seal["version"]}
-                self._drop_settled_proofs(s)
         homes = {o["home"] for o in body["outputs"]} | {self.dossier.output(r)["home"] for r in body["inputs"]}
         self.dossier.add_charters(self.network.registry, homes)
         # A kill switch we spend comes back as a unit of the same asset: that unit is the kill
@@ -1124,16 +1152,14 @@ class Wallet:
             # quorum of the home answers unbound at a generation <= g + 1. Otherwise
             # keep the pledge and the pending transition so abort can be retried.
             keys, members = self._members(home)
-            answers = [(pk, st) for pk, ws in members.items() for w in ws if (st := _status(w, s)) is not None]
-            free = {pk for pk, st in answers if st["tid"] is None and st["gen"] <= pledge[0] + 1}
+            free = {pk for pk, ws in members.items() for w in ws
+                    if (st := _status(w, s)) is not None and st["tid"] is None and st["gen"] <= pledge[0] + 1}
             if not keys or len(free) < quorum(len(keys)):
                 continue
             # Best effort: tell the home's successor committee too, so a successor
             # sees the binding died instead of finding the sigil contested (SPEC §5.5).
-            for pk, st in answers:
-                self._note_released(entry, home, pk, st)
             for m in self._standbys(home):
-                self._note_release_at(m, s, home, [entry])
+                self._note_release_at(m, s, [entry])
             h["gen"] = pledge[0] + 1
             del self.pledged[s]
             self.aborted[s] = {**entry, "earlier": self._aborts(s)}
@@ -1166,7 +1192,7 @@ class Wallet:
                 continue
             self._release_at(w, sigil, dead)
         for m in self._standbys(home):
-            self._note_release_at(m, sigil, home, dead)
+            self._note_release_at(m, sigil, dead)
 
     def _standbys(self, home: str) -> list:
         """The reachable standby members of ``home``'s successor committee."""
@@ -1182,79 +1208,30 @@ class Wallet:
         aborts = self.retained[sigil]["aborts"] if sigil in self.retained else self._aborts(sigil)
         return [a for a in aborts if a["gen"] < gen and "proof" in a]
 
-    def _release_at(self, w, sigil: str, dead: list) -> bool:
+    def _release_at(self, w, sigil: str, dead: list, patience: _Patience | None = None) -> None:
         """RELEASE ``sigil`` at one witness with the death proof of each of ``dead``."""
         for a in dead:
-            self._share_charters(w, a["proof"])  # it can only verify evidence from charters it knows
-            try:
-                w.release(sigil, a["proof"])
-            except Rejected:
-                pass
-        return True
+            self._present(w, a["proof"], patience, w.release, sigil, a["proof"])
 
-    def _note_release_at(self, m, sigil: str, home: str, dead: list) -> bool:
+    def _note_release_at(self, m, sigil: str, dead: list, patience: _Patience | None = None) -> None:
         """Tell one standby member that each of ``dead`` died (it stores the release by tid)."""
         for a in dead:
-            if "header" not in a:
-                continue  # aborted by a wallet that did not keep the header
-            self._share_charters(m, a["proof"])
-            before = None if a.get("durable") else _status(m, sigil)
-            try:
-                m.note_release(sigil, {"kind": "release", "gen": a["gen"], "tid": a["tid"],
-                                       "header": a["header"], "proof": a["proof"]})
-            except Rejected:
-                continue
-            # Accepted, or held already (False). It answered from one version before and after, and
-            # processes only move to later ones, so it accepted at that one.
-            after = _status(m, sigil)
-            if before is not None and after is not None and before.get("version") == after.get("version"):
-                self._note_held(a, home, "standby", m.pk, after.get("version"))
-        return True
+            if "header" in a:  # else aborted by a wallet that did not keep the header
+                self._present(m, a["proof"], patience, m.note_release, sigil, {
+                    "kind": "release", "gen": a["gen"], "tid": a["tid"], "header": a["header"], "proof": a["proof"]})
 
-    @staticmethod
-    def _holds(a: dict, version: int, role: str, pk: str) -> bool:
-        held = a.get("held", {})
-        return bool(a.get("durable")) or (held.get("version") == version and pk in held[role])
-
-    def _note_released(self, a: dict, home: str, pk: str, st: dict) -> None:
-        """Note that the member answering STATUS ``st`` holds the release of aborted ``a``, if ``st``
-        shows it: it voted for ``a`` at this version, so it was bound to it, and its record is
-        past that generation, where only a RELEASE of ``a`` takes it.
-
-        That RELEASE was accepted is not enough: one proof can kill several transitions (those
-        naming the input it is about), and a contested record does not name its candidates.
-        """
-        v = st.get("version")
-        if st["tid"] != CONTESTED and st["gen"] > a["gen"] and any(
-                (x["gen"], x["tid"], x["version"], x["witness"]) == (a["gen"], a["tid"], v, pk) for x in st["votes"]):
-            self._note_held(a, home, "members", pk, v)
-
-    def _note_held(self, a: dict, home: str, role: str, pk: str, version) -> None:
-        """Member or standby member ``pk`` holds the release of aborted ``a`` in its log at
-        ``version``. Marks ``a`` durable once every later version must inherit the release.
-
-        That is when a quorum of the home's members and, if it has one, a quorum of its
-        successor committee hold it, all at one version. Whoever signs the next version (a
-        quorum of the members, or of the committee) then includes an honest one of them, whose
-        log is handed over: every member and standby member of the next version holds the
-        release, and so on for good. Anything less is not enough, whatever STATUS says: a member
-        bound to the later payment may never have seen ``a``, and then hands over no release next
-        to the binding of ``a`` that another signer brings. Evidence from another home does not
-        count, because an adopter that does not know that home's charters drops the release.
-        """
-        charter = self.network.registry.latest(home)
-        if charter is None or version != charter["version"] or self._holds(a, version, role, pk):
-            return
-        if a.get("held", {}).get("version") != charter["version"]:
-            a["held"] = {"version": charter["version"], "members": [], "standby": []}
-        a["held"][role].append(pk)
-        committee = (charter.get("successor") or {}).get("committee")
-        members, standby = (set(a["held"][k]) for k in ("members", "standby"))
-        if (a["proof"].get("parcel", {}).get("home") == home and len(members & set(charter["witnesses"])) >= quorum(
-                len(charter["witnesses"])) and (committee is None or len(standby & set(committee)) >= quorum(
-                    len(committee)))):
-            a["durable"] = True
-            del a["held"]
+    def _present(self, w, proof: dict, patience: _Patience | None, call, *args) -> None:
+        """Two exchanges, each only while ``patience`` lasts: the charters ``proof`` needs (a process
+        can only verify evidence from charters it knows), then ``call(*args)``."""
+        patience = patience or _Patience(float("inf"))
+        for step in (lambda: self._share_charters(w, proof), lambda: call(*args)):
+            if not patience.left(w):
+                return
+            with patience.charge(w):
+                try:
+                    step()
+                except Rejected:
+                    pass
 
     @staticmethod
     def _cited(proof: dict) -> set:

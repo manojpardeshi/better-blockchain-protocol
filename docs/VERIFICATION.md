@@ -721,35 +721,42 @@ The wallet now keeps the death proofs of spent coins (`Wallet.retained`, apart f
 `aborted`, which is about coins it holds; SPEC §4 rule 9) and presents them when it
 hands a payment over: `Wallet.hand_over` for the first time (only for coins whose
 home changed version since) and, with `again=True`, for a resend. Once the history is
-pruned, `Wallet.present_releases` (CLI: `resend PAYMENT_FILE`) takes the payment file,
+pruned (`Wallet.handed_over`, which `pay` calls once the payee accepted),
+`Wallet.present_releases` (CLI: `resend PAYMENT_FILE`) takes the payment file,
 which may be that of a later holder's payment. `deep_confirm` presents the
 confirming wallet's own proofs, which covers a coin that comes back to its spender
 and `accept_completed`. No witness or standby rule, and no format on the wire or in
 the dossier, changed. Tests: `tests/test_retained_proofs.py`; over HTTP with Rust
 and Python members in `tests/integration/test_rotation.py` and `test_succession.py`.
 
-When a proof may go is an argument on paper (SPEC §4 rule 9), with tests of each
-step and of the tempting shortcuts that fail; it is not in the TLA+ models, which
-have no holder that forgets a proof. Two shortcuts are wrong. *Every member is
-bound to B, or holds it settled*: one that never saw A hands over no release, and the
-committee's logs, or a Byzantine member that was sent A, bring the binding
-(`test_a_settled_record_is_no_reason_to_drop`,
-`test_kept_while_fewer_than_a_quorum_hold_the_release`). *RELEASE was accepted*: one
-proof can kill several transitions, so an acceptance does not say which release was
-logged (the wallet reads it from the member's votes in STATUS instead). A checkpoint that holds the coin is enough, but no
-public call shows its set.
+A proof is never dropped. An earlier version of this change dropped it once a quorum of
+the members (and of the committee) had shown that they hold A's release. Review found
+that unsound: RELEASE accepts any death proof from anyone, so a counterparty can release
+A with evidence from *its* home. The members then hold a release, but not one that
+adopters can verify if they do not know that home's charters; they drop it, and the coin is
+contested again (`test_a_counterpartys_proof_at_the_members_is_not_ours`). STATUS does not
+show which proof a member holds. That every member is bound to B, or holds it settled, is no
+better a reason (`test_a_settled_record_is_no_reason_to_drop`). A checkpoint that holds the
+coin would be, but no public call shows its set.
 
 *Limits.* (1) The payer must be online, and willing, after the handover: nobody else
-holds the proof. A payee who passed the coin on must ask whoever paid it. (2) Coins
-that a wallet from before this change finalised have lost their proofs; if contested,
-they stay so. An older wallet that opens and saves a newer wallet directory drops them
-as well. (3) The proofs of a coin for which the quorums above were never seen are kept
-for good, since dropping one could reopen the gap. This includes every
-coin whose contested record the proof settled. The cost is bounded per coin (at most one
-proof per generation, so 15, each at most 128 KiB and in practice 2 to 3 KB for four
-members) and grows only with the wallet's own aborts, not with its payments; there is
-no cap on the number of such coins. (4) A witness that answers every call just before its
-deadline can delay a resend by up to about 90 s at the default timeout, once per call.
+holds the proof. A payee who passed the coin on must ask whoever paid it, and the
+payment file it passes back shows that payer all later history. (2) Coins that a wallet
+from before this change finalised have lost their proofs; if contested, they stay so. An
+older wallet that opens and saves a newer wallet directory drops them as well. (3) What is
+kept grows without a cap: one entry for each of the wallet's own aborts of a coin it later
+spent, never for a payment without an abort. An entry is 2 to 3 KB for four members (the
+proof is at most 128 KiB) and a coin has at most 15. `state.json` holds them all and is
+rewritten on every save. (4) Presenting proofs is bounded per process, not overall. One call
+(`hand_over`, `present_releases`, or a `deep_confirm` of the wallet's own coins) begins no
+further exchange with a member or standby member that did not answer a STATUS or has used up
+10 s (`PRESENT_BUDGET`). An exchange takes at most 20 s at the default timeout, so each slow
+process costs at most 30 s, for any number of coins: 60 s for one member and one standby
+member. It cannot use up the time of the others. Not included: connecting, once per call, to
+listed processes that were not reached before, and the STATUS calls of `deep_confirm`
+itself (one per coin and member, as before), which have no overall bound. The price is that a
+member needing more than about 5 s for every exchange may never be given a proof. Coins
+not confirmed yet go first, so repeating a resend makes progress.
 
 **W11: release on a stale view of the home (issue #81).** The December 7
 nightly chaos run (seed 3, `d85ee10`) reported S6: four distinct honest

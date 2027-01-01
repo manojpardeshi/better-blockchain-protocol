@@ -305,7 +305,7 @@ def cmd_resend(args):
                 dossier = Dossier.from_json(json.dumps(json.load(f)["dossier"]))
             for tx in dossier.transitions.values():
                 {s for s, _g in tx["header"]["inputs"]}  # every sigil must at least be one
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
             raise CliError(f"malformed payment file: {e}") from e
     kept = {s: e["tid"] for s, e in w.retained.items()}
     try:
