@@ -28,7 +28,9 @@ def _lost(*_args, **_kw):
     raise Rejected("lost in flight")
 
 
-class PaymentAfterAnAbort(unittest.TestCase):
+class AbortedCoin(unittest.TestCase):
+    """A coin of alice's (``self.s``) whose transitions bind only where a test says."""
+
     def home(self, committee: bool):
         self.net = Network()
         self.X = self.net.create_constellation("orion", successor={"n": 4, "dead_man": 10} if committee else None)
@@ -75,6 +77,8 @@ class PaymentAfterAnAbort(unittest.TestCase):
             rec = w.records[self.s]
             self.assertEqual((rec.tid, [(g, t) for g, t, _h in rec.candidates]), (CONTESTED, list(candidates)))
 
+
+class PaymentAfterAnAbort(AbortedCoin):
     def assert_settles(self, tid: str):
         self.expire()
         self.alice.release_expired_pledges()

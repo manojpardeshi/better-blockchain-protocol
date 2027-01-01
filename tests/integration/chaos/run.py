@@ -51,7 +51,7 @@ from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIn
 from sigil.swap import _pays, propose_swap
 from sigil.validate import InvalidDossier, TrustPolicy, Verifier
 from sigil.wallet import SealFailed, mirror_acks
-from sigil.witness import Conflict, Rejected
+from sigil.witness import CONTESTED, Conflict, Rejected
 
 from . import invariants
 from .payment_recovery import RecoverySealTrace
@@ -393,9 +393,11 @@ class ChaosRun:
                 assets[p["asset"]] += p["amount"]
         return assets
 
-    def _deliver(self, payer: Wallet, payee: Wallet, tid: str, refs: list) -> bool:
+    def _deliver(self, payer: Wallet, payee: Wallet, tid: str, refs: list, *, again: bool = False) -> bool:
+        """Hand the payment over. ``again``: a resend, for which the payer checks every coin in
+        the history that it aborted once (``Wallet.hand_over``)."""
         try:
-            payee.receive(payer.dossier.ancestry([tid]), refs)
+            payee.receive(payer.hand_over(tid, again=again), refs)
             return True
         except (TypeError, KeyError, AttributeError, IndexError) as e:
             self.anomaly("receive", e)
@@ -411,6 +413,75 @@ class ChaosRun:
             self.undelivered.append((payer.name, payee.name, tid, refs))
             self.ops["receive-deferred"] += 1
             return False
+
+    def _resend(self, payer: Wallet, payee: Wallet, tid: str, refs: list) -> bool:
+        """What a payer does with a payment its payee refused: hand it over again and, if the payee
+        still refuses it, show its file to whoever paid for (or swapped) a transition in its
+        history, since a coin one of them spent may be contested and only its spender holds the
+        death proof that settles that (``Wallet.present_releases``, the CLI's ``resend``). Then
+        once more. Settlement only: it uses other wallets than the two named.
+
+        A resend that succeeds is counted by what it did, as the witnesses show it: settle a
+        contested coin (``resend-settled-contested``), or only try again
+        (``resend-retry-only``), which says that the refusal had another cause. If the harness
+        fails to look, that is an anomaly and the resend is ``resend-unclassified``."""
+        self.ops["resend"] += 1
+        history = self._observe("resend", lambda: payer.dossier.ancestry([tid]))
+        if history is None:  # the payer lost it: nothing to hand over
+            self.undelivered.append((payer.name, payee.name, tid, refs))
+            return False
+        before = self._observe("resend", lambda: self._contested(payer, history))
+        ok = self._hand_over_again(payer, payee, tid, refs, history)
+        if ok:
+            after = self._observe("resend", lambda: self._contested(payer, history)) if before else set()
+            self.ops["resend-unclassified" if before is None or after is None else
+                     "resend-settled-contested" if before - after else "resend-retry-only"] += 1
+        return ok
+
+    def _observe(self, where: str, fn):
+        """The harness's own look at the state. Unlike ``_safe``, no exception is an expected one:
+        each is recorded as an anomaly, and the result is None."""
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001
+            self.anomaly(where, e)
+            return None
+
+    def _contested(self, asking: Wallet, history) -> set:
+        """Coins spent in ``history`` whose owner kept death proofs of them and which a deep
+        confirmation would refuse as contested: some current member reports the coin contested,
+        and no more than f report it bound to the transition that spent it."""
+        out = set()
+        spent = {s: (g, tid) for tid, tx in history.transitions.items() for s, g in tx["header"]["inputs"]}
+        kept = {s: e["home"] for w in self.wallets.values() for s, e in w.kept_proofs(history).items()}
+        for s, home in kept.items():
+            answers = {}
+            for w in asking.network.witnesses(home):
+                try:
+                    st = w.status(s)
+                    answers[w.pk] = (st["gen"], st["tid"])
+                except Rejected:
+                    continue
+            vouch = sum(a == spent[s] for a in answers.values())
+            n = len(asking.network.registry.latest(home)["witnesses"])
+            if vouch <= faults(n) and any(t == CONTESTED for _g, t in answers.values()):
+                out.add(s)
+        return out
+
+    def _hand_over_again(self, payer: Wallet, payee: Wallet, tid: str, refs: list, history) -> bool:
+        if self._deliver(payer, payee, tid, refs, again=True):
+            return True
+        spenders = {self.payee_of[t][0] for t in history.transitions if t in self.payee_of}
+        spenders |= {n for a, b, *_, t in self.swaps if t in history.transitions for n in (a, b)}
+        told = {}
+        for name in sorted(spenders - {payer.name}):
+            told.update(self._safe("resend", lambda w=self.wallets[name]: w.present_releases(history, again=True),
+                                   default={}))
+        if not told:
+            return False
+        self.ops["resend-asked-an-earlier-payer"] += 1
+        self.undelivered.pop()  # the refusal just above: this attempt decides
+        return self._deliver(payer, payee, tid, refs)
 
     def _transact(self, payer: Wallet, refs: list, outputs: list, payee: Wallet | None):
         header, body, tid = payer.prepare(refs, outputs)
@@ -1172,7 +1243,7 @@ class ChaosRun:
                     busy = True
             todo, self.undelivered = self.undelivered, []
             for payer, payee, tid, refs in todo:
-                if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
+                if not self._resend(self.wallets[payer], self.wallets[payee], tid, refs):
                     busy = True
             self._safe("settle-swaps", self._settle_swaps)
             if not busy:
@@ -1208,6 +1279,9 @@ class ChaosRun:
                     refs, outputs = w.payment_outputs(asset, 1, to.address())
                     tid = self._transact(w, refs, outputs, to)
                     ok = self._deliver(w, to, tid, [model.ref(tid, 0)])
+                    if not ok:  # its payer resends it, rather than pay a second time
+                        self.undelivered.pop()
+                        ok = self._resend(w, to, tid, [model.ref(tid, 0)])
                 except EXPECTED as e:
                     err = repr(e)
                     self._safe("final-payment", w.release_expired_pledges)
@@ -1228,7 +1302,7 @@ class ChaosRun:
         # deliveries of the final payments
         todo, self.undelivered = self.undelivered, []
         for payer, payee, tid, refs in todo:
-            if not self._deliver(self.wallets[payer], self.wallets[payee], tid, refs):
+            if not self._resend(self.wallets[payer], self.wallets[payee], tid, refs):
                 self.liveness.append({"kind": "payment-undelivered", "payer": payer, "payee": payee, "tid": tid})
 
     def _resurrected(self, w: Wallet) -> list:

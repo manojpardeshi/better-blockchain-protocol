@@ -5,13 +5,16 @@ one of which re-uses an old Rust member's key in a Python process. Wallets keep
 paying across the rotation and deep-confirm history sealed by both versions.
 """
 
+import json
 import os
+import signal
 import time
 from unittest.mock import patch
 
-from sigil import KeyPair, locks, model
+from sigil import KeyPair, locks, model, wallet_store
 from sigil.charter import taken_over, verify_chain
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness
+from sigil.swap import propose_swap
 from sigil.wallet import SealFailed, Wallet, mirror_acks, request_seal
 from sigil.witness import Rejected
 from tests.integration.harness import MIXED, IntegrationCase, manual_spend
@@ -221,6 +224,65 @@ class RotationTests(IntegrationCase):
             request_seal(net, r2[0])
         self.check_invariants({w.name: w for w in (mallory, bob, carol, dave)}, headers=[h1, h2],
                               stale={"mallory": 1})
+
+    def test_a_resend_settles_a_payment_contested_after_a_rotation(self):
+        """Issue #85, the payer's side, with CLI wallets and Rust and Python members: only one
+        (Rust) member bound alice's aborted swap, and it is down during the abort and the payment.
+        After a rotation every new member finds the coin contested. carol, who was paid, and dave,
+        whom carol paid since, cannot confirm until alice runs ``resend``."""
+        c = self.c
+        R, old = c.constellation("resend", MIXED)
+        lagging = next(i for i in old if c.witnesses[i]["kind"] == "rust")
+        net = self.net()
+        alice, bob = Wallet("alice", net, R), Wallet("bob", net, R)
+        usd, eur = alice.issue("USD", 100), bob.issue("EUR", 10)
+        header, body, _ = propose_swap(alice, usd, 100, bob, eur, 10)
+        unlocks = alice.authorise(header, body)
+        (s, _g), p = header["inputs"][0], alice.dossier.output(body["inputs"][0])
+        RemoteWitness(c.url(lagging)).spend({"sigil": s, "header": header, "home": R, "lock": p["lock"],
+                                             "salt": p["salt"], "unlock": unlocks[s]})
+        c.kill(lagging, signal.SIGKILL)
+        self.assertEqual(alice.abort(header), [s])      # alice's kill switch, sealed elsewhere, is the proof
+        wallet_store.save(alice, self.wpath("alice"))
+        self.write_directory({R: c.urls(old)})
+        for who in ("carol", "dave"):
+            self.cli(who, "init", "--home", R, "--name", who, "--deep-threshold", "1")
+        pay_b, _ = self.cli_pay("alice", "carol", usd, 30)      # B, at generation 1
+        self.cli("carol", "receive", pay_b)
+        pay_late, _ = self.cli_pay("alice", "dave", usd, 20)    # from B's change; received too late
+        c.start(lagging)
+        c.wait_ready(lagging)
+
+        # The live members refuse nothing, but one of the signers is the lagging one.
+        new = c.add_members(R, ["python", "rust", "rust", "python"], c.admin())
+        c.start_all(new)
+        for i in new:
+            c.witnesses[i]["pending"] = False
+        self.assertEqual(net.rotate(R, c.urls(new), c.token), 1)
+        self.write_directory({R: c.urls(new)})
+        self.assertEqual({w.status(s)["tid"] for w in net.witnesses(R)}, {"!contested"})
+
+        with open(pay_b) as f:
+            b = json.load(f)["refs"][0]["tx"]
+        pay_c, _ = self.cli_pay("carol", "dave", usd, 30)       # built on the stuck coin
+        for stuck in (pay_late, pay_c):
+            self.assertIn("contested", self.cli("dave", "receive", stuck, ok=False)["message"])
+        self.assertEqual(self.cli("carol", "resend", pay_c), {"coins": []})     # not hers to settle
+        bad = self.file("bad.json")
+        with open(bad, "w") as f:
+            json.dump({"dossier": {"transitions": {"x": {"header": {"inputs": [[[], 0]]}}}, "seals": {},
+                                   "charters": {}}}, f)
+        self.assertIn("malformed", self.cli("alice", "resend", bad, ok=False)["message"])
+        with open(bad, "w") as f:
+            f.write('{"dossier": ' + "[" * 200_000 + "]" * 200_000 + "}")
+        self.assertIn("malformed", self.cli("alice", "resend", bad, ok=False)["message"])
+        for _ in range(2):                                                      # safe to repeat
+            self.assertEqual(self.cli("alice", "resend", pay_c),
+                             {"coins": [{"sigil": s, "tid": b, "confirmed": True}]})
+        self.assertEqual({(w.status(s)["gen"], w.status(s)["tid"]) for w in net.witnesses(R)}, {(1, b)})
+        for stuck in (pay_late, pay_c):
+            self.assertFalse(self.cli("dave", "receive", stuck)["already"])
+        self.assertEqual([self.cli_balance(who, usd) for who in ("alice", "carol", "dave")], [50, 0, 50])
 
     def _new_members(self, cid: str, reuse: int) -> list:
         """Start four witnesses waiting for ADOPT; the first re-uses the key of witness ``reuse``."""

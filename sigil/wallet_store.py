@@ -5,7 +5,8 @@ Layout of a wallet directory::
     keys.json     secret key seeds (pk -> hex seed), mode 0600
     state.json    name, home, deep_threshold, pledge_ttl, max_skew, trust policy,
                   holdings, pledged, pending transitions, issued addresses,
-                  stamps, confirmed
+                  death proofs of aborted transitions (of coins held, and
+                  of coins spent: "retained"), stamps, confirmed
     dossier.json  the wallet's dossier (Dossier.to_json)
 
 BACK UP THE WALLET DIRECTORY. In Sigil there is no ledger to restore from:
@@ -115,6 +116,7 @@ def save(wallet: Wallet, wallet_dir: str) -> None:
         "legacy_keys": sorted(wallet.legacy_keys),
         "spent": sorted(wallet.spent),
         "aborted": wallet.aborted,
+        "retained": wallet.retained,
         "stamps": {pk: list(v) for pk, v in wallet.stamps.items() if v},
         "confirmed": sorted(list(c) for c in wallet._confirmed),
     }
@@ -196,6 +198,8 @@ def _restore(wallet_dir: str, network, state: dict) -> Wallet:
         w.pledged.pop(s, None)
     w.kill_switches = set(state.get("kill_switches", []))
     w.aborted = state.get("aborted", {})
+    # Absent before spent coins kept their death proofs: those proofs are gone.
+    w.retained = state.get("retained", {})
     w.stamps = defaultdict(list, {pk: list(v) for pk, v in state["stamps"].items()})
     w._confirmed = {tuple(c) for c in state["confirmed"]}
     return w

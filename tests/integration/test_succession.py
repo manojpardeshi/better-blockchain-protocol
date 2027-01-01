@@ -15,6 +15,7 @@ from sigil import model
 from sigil.charter import taken_over, verify_chain
 from sigil.server import RemoteNetwork, RemoteStandby, RemoteWitness, RotationIncomplete
 from sigil.swap import propose_swap
+from sigil.validate import InvalidDossier
 from sigil.wallet import SealFailed, Wallet, find_death_proof, mirror_acks, request_seal
 from sigil.witness import Rejected
 from tests.integration.harness import MIXED, IntegrationCase, manual_spend, poll
@@ -237,6 +238,28 @@ class SuccessionTests(IntegrationCase):
              timeout=20, interval=0.5, what="the payment to settle")
         bob.receive(alice.dossier.ancestry([tid]), [model.ref(tid, 0)])
         self.assertEqual(bob.balance(usd), 100)
+        self.check_invariants(self.wallets, headers=[header])
+
+    def test_a_sealed_payment_after_a_lost_release_is_confirmed_on_a_resend(self):
+        """As above, but the payment was final before the home died, so nothing of alice's is
+        pending: only the death proof she kept, presented as she hands the payment over, lets bob
+        confirm it (the default for history a taken-over version sealed)."""
+        S, Y, net, old = self.committee_home(["rust", "python", "rust", "python"])
+        alice, bob, usd, header = self._sealed_then_betrayed(net, S, Y)
+        s = header["inputs"][0][0]
+        with patch.object(RemoteStandby, "note_release", side_effect=Rejected("lost in flight")):
+            self.assertEqual(alice.abort(header), [s])
+            tid = alice.transact(*alice.payment_outputs(usd, 100, bob.address()))
+        self.kill_and_succeed(net, S, old)
+        for w in net.witnesses(S):
+            st = w.status(s)
+            self.assertEqual((st["gen"], st["tid"]), (1, "!contested"), w)
+        refs = [model.ref(tid, 0)]
+        with self.assertRaisesRegex(InvalidDossier, "deep confirmation failed"):
+            bob.receive(alice.dossier.ancestry([tid]), refs)
+        bob.receive(alice.hand_over(tid), refs)
+        self.assertEqual(bob.balance(usd), 100)
+        self.assertEqual({(w.status(s)["gen"], w.status(s)["tid"]) for w in net.witnesses(S)}, {(1, tid)})
         self.check_invariants(self.wallets, headers=[header])
 
     def test_abort_survives_a_succession_when_the_committee_missed_the_release(self):
