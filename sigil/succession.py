@@ -44,7 +44,7 @@ from .proofs import RELEASE_STANDBY, STORED_STANDBY, proves_dead, release_cert_k
 from .store import WitnessStore, charter_entries, restore_charters
 from .witness import (MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_STATUS_AUTHS,
                       MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises, classify_evidence,
-                      compact_evidence, covered, release_request, seals_binding, reply_auths, vetoed,
+                      compact_evidence, covered, handover_size, release_request, seals_binding, reply_auths, vetoed,
                       with_certificate, FEATURES)
 
 # Distinct transitions a member mirrors per (sigil, generation). An honest owner binds
@@ -101,6 +101,14 @@ def _members_snapshot_union(snapshots) -> dict:
                         have.add(k)
                         kept.append(e)
     return out
+
+
+def merge_snapshots(snapshots: list) -> dict:
+    """One snapshot that ADOPT and STANDBY read exactly as they read ``snapshots``: per sigil each distinct
+    entry once, in the order first seen. Honest predecessors hand over the same ``bind`` entries, so the
+    hand-over body of a rotation is this much smaller. It is the union both already take first, so sending
+    it changes nothing an adopter ends up with (``tests/test_handover_size.py``)."""
+    return _members_snapshot_union(snapshots)
 
 
 def _bindings(mirror: dict) -> set:
@@ -540,6 +548,12 @@ class Standby:
     def snapshot(self) -> dict:
         """Our mirror log, in FREEZE snapshot format (SPEC §5.4)."""
         return {s: list(log) for s, log in self.mirror.items()}
+
+    def handover_size(self, checkpoint: list | None = None) -> dict:
+        """HANDOVER_SIZE: what SUCCEED would hand over (``Witness.handover_size``)."""
+        if self.cid is None:
+            raise Rejected("not standing by")
+        return dict(handover_size(self.mirror.items(), checkpoint), retired=self.fenced_for is not None)
 
     def settled_records(self) -> dict:
         """SETTLED (SPEC §5.7): a standby member only knows its version's checkpoint."""

@@ -15,6 +15,8 @@ Commands (all print JSON on stdout):
     balance [ASSET]                      saved balances (of one asset, or all; offline)
     assets                               saved assets held, with names (offline)
     pending [--handoffs]                 list pending IDs or completed CLI payments awaiting handoff
+    releases                             releases not finished yet, and coins a replay has left stuck
+    complete-released TID --out FILE     sign a released payment again and PAY it (the way out of a stuck coin)
     pay ADDRESS_FILE ASSET AMOUNT --out PAYMENT_FILE
                                          seal a payment; writes the file the payee needs
     recover-payment TID --out NEW_FILE    retry a saved pay or write its completed handoff
@@ -55,7 +57,7 @@ import tarfile
 import tempfile
 import time
 
-from . import locks, model, wallet_store
+from . import configfiles, locks, model, wallet_store
 from .durability import fsync_parent
 from .network import Network
 from .protections import home_report
@@ -363,7 +365,13 @@ def cmd_check_home(args):
     net = _network(args.directory)
     if args.cid not in net.registry:
         raise CliError("constellation not in the directory (or its charter could not be verified)")
-    return home_report(net, args.cid)
+    result = home_report(net, args.cid)
+    if args.admin_token is not None:
+        token = configfiles.load(args.admin_token, configfiles.parse_token)
+        result["handover"] = net.handover_report(args.cid, token)
+        if result["handover"]["warning"]:
+            print(f"warning: {result['handover']['warning']}", file=sys.stderr)
+    return result
 
 
 def cmd_evidence(args):
@@ -532,6 +540,24 @@ def cmd_recover_payment(args):
         raise CliError("completed payment is missing from the wallet dossier")
     _deliver_payment(w, args, tid, replace=False)
     return {"tid": tid, "out": args.out}
+
+
+def cmd_releases(args):
+    """Releases that are not finished: what holds them up, and whether a coin is stuck."""
+    w = _load(args, keys=False)
+    return {"releases": w.release_report()}
+
+
+def cmd_complete_released(args):
+    w = _load(args)
+    if os.path.lexists(args.out):
+        raise CliError("output already exists; choose a new payment file")
+    try:
+        w.complete_released(args.tid)
+    finally:
+        wallet_store.save(w, args.wallet)  # the pledge (and a consumed stamp) outlive a failure
+    _deliver_payment(w, args, args.tid, replace=False)
+    return {"tid": args.tid, "out": args.out}
 
 
 def cmd_receive(args):
@@ -953,7 +979,7 @@ def cmd_exposure(args):
     return out
 
 
-STATE_CHANGING = {"address", "bond-address", "unbond", "issue", "mint", "pay", "recover-payment", "receive", "trust", "buy-stamps", "refund-stamps",
+STATE_CHANGING = {"address", "bond-address", "unbond", "issue", "mint", "pay", "recover-payment", "complete-released", "receive", "trust", "buy-stamps", "refund-stamps",
                   "encrypt-keys", "change-passphrase", "backup", "gossip", "bonds", "claim-bond", "exposure", "evidence"}
 
 
@@ -998,12 +1024,19 @@ def parser() -> argparse.ArgumentParser:
     s = sub.add_parser("recover-payment", help="retry a pending CLI payment or export its completed handoff offline")
     s.set_defaults(fn=cmd_recover_payment)
     s.add_argument("tid"); s.add_argument("--out", required=True)
+    s = sub.add_parser("releases", help="list pledges being released and released payments without a final certificate")
+    s.set_defaults(fn=cmd_releases)
+    s = sub.add_parser("complete-released", help="sign a released payment again and PAY it: the way out of a stuck coin")
+    s.set_defaults(fn=cmd_complete_released)
+    s.add_argument("tid"); s.add_argument("--out", required=True)
     s = sub.add_parser("receive"); s.set_defaults(fn=cmd_receive)
     s.add_argument("payment"); s.add_argument("--deep", action="store_true")
     s = sub.add_parser("export-dossier"); s.set_defaults(fn=cmd_export_dossier)
     s = sub.add_parser("trust"); s.set_defaults(fn=cmd_trust); s.add_argument("cid")
     s = sub.add_parser("check-home", help="ask every member of a home which protections its build lacks")
     s.set_defaults(fn=cmd_check_home); s.add_argument("cid")
+    s.add_argument("--admin-token", metavar="FILE",
+                   help="operator token: also say how large the next hand-over is, against the limit")
     s = sub.add_parser("evidence", help="require STATUS evidence of a constellation (SPEC 4 rule 3b): only once every one of its "
                        "members runs a build that returns it; with no option, print the constellations required")
     s.set_defaults(fn=cmd_evidence)
