@@ -595,6 +595,12 @@ the original successor body and checkpoint for the retry. Creating a new object
 can produce a different charter hash if `/v0/settled` answers have changed;
 members already frozen for the first hash will refuse it.
 
+Completing a takeover that `succeed` left half signed is a `rotate` to the same
+new members, committee, `dead_man` and `evidence`. `succeed` never compacts, so
+that body has no new checkpoint: `rotate` asks the fenced standby members first,
+and if too few could sign the compacted body it completes the uncompacted one.
+If they signed something else, it says so and freezes nobody.
+
 If `rotate` raises `RotationIncomplete`, the signed version is already in force;
 finish its pending adoption instead of proposing another rotation. Keep the
 signed chain from the operator's registry, the handover snapshots from

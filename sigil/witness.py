@@ -92,9 +92,11 @@ STAMPLESS_REFUSED_KEPT = 4096   # seals (with their authorisation) that failed v
 # (MIRROR stores no expired authorisation without a seal, §5.5), "certificate-history" (no release statement
 # or storage receipt for a binding its log ever held, §5.8), "bounded-evidence" (handed-over evidence is
 # stored and returned in bounded form, so padding cannot silence the member, §5.3, §5.4) and "canonical-forms"
-# (one accepted spelling of every value, WIRE.md). The Rust witness announces the same list.
+# (one accepted spelling of every value, WIRE.md). "frozen-statements": a frozen member and a fenced standby
+# member still sign UNHELD, so an incomplete rotation does not hold releases (§5.8). The Rust witness announces
+# the same list.
 FEATURES = ["checkpoint", "evidence", "release-certificates", "release-receipts", "committee-certificates", "mirror-expiry",
-            "bounded-evidence", "canonical-forms", "certificate-history",
+            "bounded-evidence", "canonical-forms", "certificate-history", "frozen-statements",
             "paged-handover"]
 
 
@@ -270,6 +272,11 @@ def ever_bound(sigil: str, log: list, gen: int, tid: str) -> bool:
     sealed binding. The ``bind`` entry is what every later version inherits from a seal, so it is the test.
     """
     return any(isinstance(e, dict) and e.get("kind") == "bind" and _bind_key(sigil, e) == (gen, tid) for e in log)
+
+
+def _retired_ok(req) -> bool:
+    """Does a UNHELD request ask a frozen or fenced member to sign all the same (SPEC §5.8)?"""
+    return isinstance(req, dict) and req.get("retired_ok") is True
 
 
 def seals_binding(seal, registry, cid: str, version: int, sigil: str, gen: int, tid: str) -> bool:
@@ -1078,9 +1085,11 @@ class Witness:
     def unheld(self, req: dict) -> dict:
         """Our statement for a release certificate (SPEC §5.8): the request's authorisation has expired by our
         clock, we hold no candidate or vote of its transition, and our log never held a binding of it (held
-        or since released, ``ever_bound``). A frozen witness signs nothing: the certificate could no longer
-        reach its snapshot."""
-        if self.cid is None or self.frozen:
+        or since released, ``ever_bound``). A frozen witness signs it only for a request that says
+        ``retired_ok`` (it never votes in this version again); it stores no certificate, since its snapshot
+        may already be handed over, so a certificate it does not hold never becomes final (``expire``,
+        ``receipt``)."""
+        if self.cid is None or (self.frozen and not _retired_ok(req)):
             raise Rejected("witness not active")
         sigil, gen, tid, expires = release_request(req, self.cid, self.version, self.clock)
         rec = self.records.get(sigil)

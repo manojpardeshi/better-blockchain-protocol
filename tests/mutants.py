@@ -79,6 +79,7 @@ RF = "tests.test_desk_refund."
 R = "tests.redteam."
 PAGED = "tests.test_paged_handover."
 CERT = "tests.test_certificate_double_seal.ADeadTransitionIsNeverCertified."
+INC = "tests.test_incomplete_rotation_release."
 MUTANTS = {
     # name: (finding, mutation, test that must fail)
     "desk1_no_quote_lock": ("DESK-1", _m("sigil.desk.Desk", "quote", "with self._quote_lock:", "if True:"),
@@ -243,6 +244,42 @@ MUTANTS = {
     "cited_chains_not_given": ("CITED-CHAINS", _m(
         "sigil.server.RemoteNetwork", "_charters_first", "self._give_chains(", "(lambda *a: None)("),
         PAGED + "Driver.test_nothing_is_frozen_if_a_new_member_cannot_be_given_a_cited_chain"),
+    "paged_skips_a_signers_last_page": ("HANDOVER-PAGES", _m(
+        "sigil.server.RemoteWitness", "_fetch_pages", "for index in range(n):", "for index in range(n - 1):"),
+        PAGED + "EveryPageIsTaken.test_every_page_of_a_signers_snapshot_is_taken"),
+    "rotate_keeps_compaction_after_a_takeover": ("HANDOVER-BODY", _m(
+        "sigil.server.RemoteNetwork", "rotate", "if blocked and compact:", "if False:"),
+        PAGED + "AfterAHalfSignedTakeover.test_rotate_completes_the_body_the_standbys_signed"),
+    "rotate_freezes_past_a_fenced_committee": ("HANDOVER-BODY", _m(
+        "sigil.server.RemoteNetwork", "rotate", "if blocked:\n", "if False:\n"),
+        PAGED + "AfterAHalfSignedTakeover.test_rotate_to_another_body_freezes_nobody"),
+    # A release while a rotation or takeover is incomplete (SPEC §5.8, formal/MC_lrotz*.cfg).
+    "frz1_any_number_frozen": ("FRZ-1", _m("sigil.wallet.Wallet", "unpledge_if_unbound",
+                                           "if len(frozen) > faults(len(keys)):", "if False:"),
+                               INC + "AFrozenMember.test_two_frozen_members_keep_the_pledge"),
+    "frz1_any_number_fenced": ("FRZ-1", _m("sigil.wallet.Wallet", "unpledge_if_unbound",
+                                           'if len(fenced) > faults(len(committee["committee"])):', "if False:"),
+                               INC + "AFencedStandbyMember.test_two_fenced_keep_the_pledge"),
+    "frz1_anyone_excused_from_storing": ("FRZ-1", _m("sigil.wallet.Wallet", "_certify",
+                                                     "for pk in failed if pk in retired}", "for pk in failed}"),
+                                         INC + "AFrozenMember.test_a_silent_member_beside_a_frozen_one_keeps_the_pledge"),
+    "frz1_frozen_not_excused": ("FRZ-1", _m("sigil.wallet.Wallet", "_certify",
+                                            "for pk in failed if pk in retired}", "for pk in ()}"),
+                                INC + "AFrozenMember.test_the_rotation_completes_after_the_release_and_the_coin_moves"),
+    "frz1_retired_since_status_ignored": ("FRZ-1", _m(
+        "sigil.wallet.Wallet", "unpledge_if_unbound",
+        "if said is None or (said and w.pk not in counted):", "if said is None:"),
+        "tests.test_pledge_release_currency.InconsistentAnswers.test_a_member_that_says_it_is_retired_stops_the_release"),
+    "frz1_frozen_signs_unasked": ("FRZ-1", _m("sigil.witness.Witness", "unheld",
+                                              "(self.frozen and not _retired_ok(req))", "False"),
+                                  INC + "AFrozenMember.test_statements_are_signed_only_when_asked_for"),
+    "frz1_fenced_signs_unasked": ("FRZ-1", _m("sigil.succession.Standby", "unheld",
+                                              "if self.cid is None or not _retired_ok(req):",
+                                              "if self.cid is None:"),
+                                  INC + "AFencedStandbyMember.test_release_then_the_succession_completes"),
+    "frz2_lost_pledge_never_aborted": ("FRZ-2", _m("sigil.wallet.Wallet", "_release_expired_pledges",
+                                                   "elif self._abort_unrecorded(s):", "elif False:"),
+                                       INC + "ADeadPledgeWithNoPendingEntry.test_it_is_aborted_by_the_death_proof"),
 }
 
 

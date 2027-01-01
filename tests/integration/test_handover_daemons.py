@@ -14,7 +14,7 @@ from unittest import mock
 
 from sigil import model, paging, wallet_store
 from sigil.charter import charter_body, charter_hash
-from sigil.server import RemoteStandby, RemoteWitness
+from sigil.server import Rejected, RemoteStandby, RemoteWitness
 from sigil.succession import merge_snapshots
 from sigil.wallet import Wallet, find_death_proof
 from tests.integration.harness import MIXED, RUST_BIN, IntegrationCase, manual_spend, wait_until
@@ -199,6 +199,71 @@ class HandoverDaemons(IntegrationCase):
         self.assertTrue(all(n > 1 for _, n in sent))
         alice.pay(bob, usd, 4)
         self.assertEqual(bob.balance(usd), 14)
+
+    def test_a_certificate_stored_just_before_the_freeze_reaches_the_adopters_in_pages(self):
+        """SPEC §5.8: what an honest member stored before it froze, it hands over. The pages are cut from the
+        frozen log, so nothing is stored or changes between them."""
+        c = self.c
+        S, idx = c.constellation("cert", MIXED, start=False)
+        c.start_all(idx)
+        net = self.net({S: c.urls(idx)})
+        alice = Wallet("alice", net, S, pledge_ttl=4, max_skew=1)
+        bob = Wallet("bob", net, S)
+        alice.auto_settle = False
+        olds = [RemoteWitness(u, admin_token=c.token) for u in c.urls(idx)]
+        certs = {}
+        for holder in (0, 1):                       # a Python member, then a Rust member
+            usd = alice.issue("USD", 100)
+            header, body, tid = alice.prepare(*alice.payment_outputs(usd, 10, bob.address()))
+            alice.authorise(header, body)
+            sigil = header["inputs"][0][0]
+            certs[sigil] = (holder, tid, alice.pledged[sigil])
+        cur = net.registry.latest(S)
+        new = c.add_members(S, MIXED, c.admin())
+        c.start_all(new)
+        for i in new:
+            c.witnesses[i]["pending"] = False
+        wait_until(max(p[2] for _h, _t, p in certs.values()) + 2.5, "the authorisations to expire")
+        stored_certs = {}
+        for sigil, (holder, tid, pledge) in certs.items():
+            h = next(h for h in alice.holdings.values() if h["sigil"] == sigil)
+            req = dict(alice._release_auth(h, sigil, tid, pledge[2]), version=0)
+            cert = {"kind": "expired", "version": 0, "gen": 0, "tid": tid, "expires": req["unlock"]["expires"],
+                    "sigs": {w.pk: w.unheld(req)["sig"] for w in olds}, "standby": {}}
+            stored_certs[sigil] = cert
+        # Stored at one member each, and the next thing that happens to the home is the rotation.
+        for sigil, (holder, *_rest) in certs.items():
+            olds[holder].expire(sigil, stored_certs[sigil])
+        fetched, sent = [], []
+        real_fetch, real_send = RemoteWitness._fetch_pages, RemoteWitness.handover
+
+        def fetch(w, name, n, merged):
+            fetched.append((w.url, name, n))
+            # Between the freeze and the pages nothing can be stored, and asking again cuts the same pages.
+            with self.assertRaises(Rejected):
+                w.expire(next(iter(stored_certs)), stored_certs[next(iter(stored_certs))])
+            return real_fetch(w, name, n, merged)
+
+        def send(w, *args, **kw):
+            sent.append(w.url)
+            return real_send(w, *args, **kw)
+
+        with mock.patch("sigil.paging.PAGE_BYTES", 700), mock.patch.object(RemoteWitness, "_fetch_pages", fetch), \
+                mock.patch.object(RemoteWitness, "handover", send):
+            net.rotate(S, c.urls(new), c.token)
+        # Only those two have anything to hand over.
+        self.assertEqual({u for u, _n, _k in fetched}, set(c.urls(idx[:2])))
+        self.assertEqual(set(sent), set(c.urls(new)))
+        nxt = net.registry.latest(S)
+        for u, name, n in fetched:
+            w = RemoteWitness(u, admin_token=c.token)
+            again = w._call("freeze", {"charter": nxt, "page_bytes": 700})
+            self.assertEqual((again["capture"], again["pages"]), (name, n), u)
+        after = charter_body(cur["name"], 2, cur["witnesses"], charter_hash(nxt))
+        for u in c.urls(new):
+            snap = RemoteWitness(u, admin_token=c.token).freeze(after)[1]
+            for sigil, cert in stored_certs.items():
+                self.assertIn(cert, snap.get(sigil, []), u)
 
     def test_the_new_members_get_the_charter_chains_the_evidence_cites(self):
         """A release certificate that cites another home's rotated charter: the driver, which knows

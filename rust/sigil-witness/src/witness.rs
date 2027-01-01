@@ -43,8 +43,13 @@ use crate::succession::well_formed_body;
 
 pub const CONTESTED: &str = "!contested";
 
+/// Does a UNHELD request ask a frozen or fenced member to sign all the same (SPEC §5.8)?
+pub(crate) fn retired_ok(req: &Json) -> bool {
+    matches!(req.get("retired_ok"), Some(Json::Bool(true)))
+}
+
 /// What a member announces in `/v0/info` (`witness.FEATURES`, WIRE.md "Features").
-pub const FEATURES: [&str; 10] = [
+pub const FEATURES: [&str; 11] = [
     "checkpoint",
     "evidence",
     "release-certificates",
@@ -54,6 +59,7 @@ pub const FEATURES: [&str; 10] = [
     "bounded-evidence",
     "canonical-forms",
     "certificate-history",
+    "frozen-statements",
     "paged-handover",
 ];
 
@@ -1782,21 +1788,25 @@ impl Witness {
     /// left.
     /// EXPIRE, first half (`witness.unheld`, SPEC §5.8): our statement for a release certificate. The
     /// request's authorisation has expired by our clock and we hold no binding, candidate or vote of its
-    /// transition. A frozen witness signs nothing: the certificate could no longer reach its snapshot.
+    /// transition. A frozen witness signs it only for a request that says `retired_ok` (it never votes in
+    /// this version again); it stores no certificate, since its snapshot may already be handed over.
     pub fn unheld(&self, req: &Json) -> Outcome {
         let r = self.unheld_inner(req);
         (r, self.store.last_submitted())
     }
 
     fn unheld_inner(&self, req: &Json) -> Result<Json, Error> {
-        let Some((cid, version)) = self.state.lock().expect("state lock").active() else {
+        // A request that says `retired_ok` is answered frozen or not.
+        let ok = retired_ok(req);
+        let serving = |st: &State| if ok { st.member.clone() } else { st.active() };
+        let Some((cid, version)) = serving(&self.state.lock().expect("state lock")) else {
             return rejected("witness not active");
         };
         // Verified outside the lock (owner signatures).
         let (sigil, gen, tid, expires) =
             release_request(req, &cid, version, &self.clock, self.batch_verify)?;
         let st = self.state.lock().expect("state lock");
-        if st.active() != Some((cid.clone(), version)) {
+        if serving(&st) != Some((cid.clone(), version)) {
             return rejected("witness not active");
         }
         if let Some(rec) = st.records.get(&sigil) {

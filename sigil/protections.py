@@ -26,9 +26,13 @@ PROTECTIONS = {
                                 "silent (SPEC §5.3)"),
     "canonical-forms": ("all", "spellings that other members refuse are accepted, so one request can split "
                                "a quorum (WIRE.md \"Canonical forms\")"),
+    "frozen-statements": ("all", "a member frozen or fenced by a rotation or takeover that did not complete signs no "
+                                 "release statement, so releases wait until it completes (SPEC §5.8)"),
     "paged-handover": ("all", "a hand-over over 256 MiB cannot be delivered, so a rotation or takeover of a large "
                               "home is refused (docs/design/HANDOVER_SIZE.md)"),
 }
+# Missing these costs liveness only: they never make a home exposed.
+LIVENESS = {"frozen-statements"}
 
 
 def _announced(clients: list) -> dict:
@@ -74,7 +78,7 @@ def home_report(network, cid: str) -> dict:
             continue
         roles = [where] if where in ("standby", "member") else ["member", "standby"]
         lacking = {r: sum(name in m for m in missing[r]) for r in roles}
-        exposed = any(lacking[r] > bound[r] for r in roles)
+        exposed = name not in LIVENESS and any(lacking[r] > bound[r] for r in roles)
         protections[name] = {"lacking_members": lacking.get("member", 0), "lacking_standby": lacking.get("standby", 0),
                              "exposed": exposed, "risk": risk}
         if name in ("release-certificates", "release-receipts"):

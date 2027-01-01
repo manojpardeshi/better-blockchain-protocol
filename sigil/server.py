@@ -1625,6 +1625,34 @@ class RemoteStandby(RemoteWitness):
         return fenced
 
 
+def _fenced(standbys: list, committee: list) -> list:
+    """Those of ``standbys`` in ``committee`` that say they have signed a successor."""
+    out = []
+    for m in standbys:
+        try:
+            if m.pk in committee and m.retired():
+                out.append(m)
+        except Rejected:
+            continue
+    return out
+
+
+def _refuses(fenced: list, committee: list, nxt: dict, ck: list) -> bool:
+    """Do so many of ``fenced`` refuse to sign ``nxt`` that no quorum of ``committee`` can? Asking a member
+    that is fenced changes nothing: it answers for the successor it signed and refuses any other."""
+    refused = set()
+    for m in fenced:
+        try:
+            m.sink = (_Collected(), lambda _sig: False)     # a signature is enough: read no pages
+            m.succeed(nxt, {}, ck)
+        except Rejected as e:
+            if "already signed a different successor" in str(e):
+                refused.add(m.pk)
+        finally:
+            m.sink = None
+    return bool(refused) and len(set(committee)) - len(refused) < quorum(len(committee))
+
+
 def _gate_evidence(cur: dict, evidence: bool | None, joining: list):
     """The ``evidence`` flag of the next charter (SPEC §3.7): ``True`` declares that every member serves
     STATUS evidence, so a wallet sets aside evidence-less reports of the home by default (§4 rule 3b).
@@ -1872,6 +1900,27 @@ class RemoteNetwork:
                 mirrors.append(RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url)))
             except Rejected:
                 continue
+        # A standby member that has signed a successor signs no other. Find out before anything is frozen:
+        # members frozen for a body it refuses could never complete it.
+        fenced = _fenced(mirrors, committee)
+        blocked = _refuses(fenced, committee, nxt, ck)
+        if blocked and compact:
+            # ``succeed`` never compacts, so a takeover it left half signed has the body without compaction.
+            kept = _gate_checkpoint(plan_checkpoint(cur, settled_answers(olds + mirrors), compact=False),
+                                    cur, new + standbys)
+            body = dict(nxt)
+            body.pop("checkpoint", None)
+            if kept:
+                body["checkpoint"] = checkpoint_hash(kept)
+            if not _refuses(fenced, committee, body, kept):
+                logger.warning("standby members have signed the successor without compaction: completing that one")
+                ck, nxt, blocked = kept, body, False
+                plans[plan_key] = (ck, nxt)
+        if blocked:
+            plans.pop(plan_key, None)
+            raise RuntimeError("standby members have already signed a different successor and sign no other: "
+                               "nothing was frozen. Complete that one: the same new members, committee, dead_man "
+                               "and evidence (compact=False if it was a takeover by succeed)")
         # Before anything is frozen: a hand-over that cannot be delivered would strand the home, and so would
         # a new member without the charters its release evidence cites.
         adopters = [w for w in new if w.pk not in cur["witnesses"]] + standbys
@@ -1963,8 +2012,9 @@ class RemoteNetwork:
                 # so a home without a quorum of acknowledgements cannot vote until this successor exists.
                 raise RuntimeError(f"only {len(sigs)} of {quorum(len(committee))} standby members needed signed "
                                    "this successor and are now fenced; the home cannot vote until this same "
-                                   "successor (same new members and committee) is completed, by a retry or "
-                                   "cooperatively by a rotation to them; never abandon it (SPEC §5.5)")
+                                   "successor (same new members, committee, dead_man and evidence) is completed, "
+                                   "by a retry of succeed or cooperatively by rotate with compact=False; never "
+                                   "abandon it (SPEC §5.5)")
             raise RuntimeError("not enough standby members agree the version is dead")
         return self._install(cid, chain, cur, nxt, sigs, collected, new, set(), standbys,
                              list(new_urls), list(committee_urls or []), ck, mirrors)

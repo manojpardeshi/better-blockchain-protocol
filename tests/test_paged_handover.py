@@ -436,6 +436,82 @@ class OldBuilds(unittest.TestCase):
         self.assertEqual((row["lacking_members"], row["exposed"]), (2, True))
 
 
+class EveryPageIsTaken(Handover):
+    def test_every_page_of_a_signers_snapshot_is_taken(self):
+        for obj, cls, client in ((self.p.members()[0], WitnessServer, RemoteWitness),
+                                 (self.p.net.committees[self.p.X][0], StandbyServer, RemoteStandby)):
+            with self.subTest(cls.__name__):
+                _server, c = self.serve(obj, cls, client)
+                call = (lambda: c.freeze(self.nxt)) if client is RemoteWitness else (lambda: c.succeed(self.nxt, {}))
+                sig, whole = call()
+                got = paging.Merged()
+                c.sink = (got, lambda _sig: True)
+                with mock.patch("sigil.paging.PAGE_BYTES", TINY):
+                    self.assertEqual(call(), (sig, {}))
+                self.assertEqual(got.snapshot(), merge_snapshots([whole]))
+
+
+class AfterAHalfSignedTakeover(unittest.TestCase):
+    """``succeed`` reached too few standby members: those that signed are fenced for a body without
+    compaction. ``rotate``, which compacts by default, must complete that body, or freeze nobody."""
+
+    def setUp(self):
+        self.sim = sim = Network()
+        self.keys = [KeyPair.generate() for _ in range(4)]
+        self.X = sim.create_constellation("orion", successor={"keys": self.keys, "dead_man": 100})
+        self.old = sim.all_witnesses(self.X)
+        self.standbys = sim.committees[self.X]
+        for m in self.old + self.standbys:
+            m.registry = self.registry_of()
+        self.new = [Witness(KeyPair.generate(), self.registry_of(), sim.clock) for _ in range(4)]
+        self.urls = [self.serve(w) for w in self.new]
+        self.mirrors = [self.serve(m, StandbyServer) for m in self.standbys]
+        self.net = RemoteNetwork({self.X: [self.serve(w) for w in self.old]}, committees={self.X: self.mirrors})
+        alice, bob = Wallet("alice", self.net, self.X), Wallet("bob", self.net, self.X)
+        usd = alice.issue("USD", 100)
+        for amount in (40, 5):
+            alice.pay(bob, usd, amount)
+
+    registry_of = lambda self: Driver.registry_of(self, self.X)      # noqa: E731
+
+    def serve(self, obj, cls=WitnessServer) -> str:
+        server = cls(obj, admin_token=TOKEN).start()
+        self.addCleanup(server.stop)
+        return server.url
+
+    def half_take_over(self, reached: int) -> None:
+        self.sim.clock.advance(101)
+        real = RemoteStandby.succeed
+        lost = set(self.mirrors[reached:])
+
+        def succeed(m, *args, **kw):
+            if m.url in lost:
+                raise Unreachable("lost")
+            return real(m, *args, **kw)
+
+        # All four agree the version is dead; the request reaches only some.
+        with mock.patch.object(RemoteStandby, "succeed", succeed), \
+                self.assertRaisesRegex(RuntimeError, f"only {reached} of 3.*compact=False"):
+            self.net.succeed(self.X, self.urls, TOKEN, committee_urls=self.mirrors, dead_man=100)
+
+    def test_rotate_completes_the_body_the_standbys_signed(self):
+        self.half_take_over(2)
+        self.assertEqual(self.net.rotate(self.X, self.urls, TOKEN, committee_urls=self.mirrors, dead_man=100), 1)
+        self.assertNotIn("checkpoint", self.net.registry.latest(self.X))
+        self.assertEqual([w.version for w in self.new], [1] * 4)
+
+    def test_rotate_to_another_body_freezes_nobody(self):
+        self.half_take_over(2)
+        with self.assertRaisesRegex(RuntimeError, "different successor.*compact=False"):
+            self.net.rotate(self.X, self.urls[:3], TOKEN, committee_urls=self.mirrors, dead_man=100)
+        self.assertFalse(any(w.frozen for w in self.old))
+
+    def test_rotate_still_compacts_when_a_quorum_can_sign(self):
+        self.half_take_over(1)
+        self.assertEqual(self.net.rotate(self.X, self.urls, TOKEN, committee_urls=self.mirrors, dead_man=100), 1)
+        self.assertIn("checkpoint", self.net.registry.latest(self.X))
+
+
 class Driver(unittest.TestCase):
     """``RemoteNetwork.rotate`` against servers: pages only to members that all take them, and the charter
     chains the evidence cites go to the new members before anything is frozen."""
