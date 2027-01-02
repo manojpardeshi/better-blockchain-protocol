@@ -52,7 +52,7 @@
 #   MC_lrotc*  -> MC_lrotc.tla (certificates with a holder that follows no release rule)
 #   MC_lrotd*  -> MC_lrotd.tla (certificates with late adopters, three versions, partial or late store)
 #   MC_lrote*  -> MC_lrote.tla   MC_lrotf* -> MC_lrotf.tla (old daemons)   MC_lrotg* -> MC_lrotg.tla (stuck coin)
-#   MC_lrotm*  -> MC_lrotm.tla (a dead two-input transition)   MC_lrote_big.cfg is opt-in (SIGIL_TLC_EXTRA)
+#   MC_lrotm*  -> MC_lrotm.tla (a dead two-input transition)
 #   MC_certsafe* -> MC_certsafe.tla (SigilCertSafety, needs TLAPS libs)
 #   MC_certh*  -> MC_certh.tla (SigilCertHistory: the signers' history rule)
 #   MC_lroth*  -> MC_lroth.tla (a certificate of a later version than an adopter's; SigilCertBlock.tla)
@@ -297,12 +297,12 @@ elif [[ $opt_in == 1 ]]; then
     fi
     if [[ "${SIGIL_CERT_CHECK:-0}" == "1" ]]; then
         # Release certificates, further instances (CI job certificate-check; slow, TLC only):
-        #   MC_lrote  a multi-member middle version with late adopters AND a successor committee
+        #   MC_lrote  a multi-member middle version with late adopters AND a successor committee (of one; _big: of four)
         #   MC_lrotf  members on old daemons: up to f per version P1 and P2 hold, f + 1 break them
         #   MC_lrotg  the stuck coin, and signing again
         #   MC_lrotm  a dead two-input transition, members unable to verify its death proof, one old
         #             signer; MC_lrotm_anyhistory*_mutant sign as before (double spend).
-        CONFIGS+=(MC_lrote.cfg MC_lrote_witness.cfg
+        CONFIGS+=(MC_lrote.cfg MC_lrote_big.cfg MC_lrote_witness.cfg
                   MC_lrotf.cfg MC_lrotf_pre.cfg MC_lrotf_pre2.cfg MC_lrotf_old2_mutant.cfg MC_lrotf_pre2_mutant.cfg
                   MC_lrotf_witness.cfg
                   MC_lrotg.cfg MC_lrotg_witness.cfg

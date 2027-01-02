@@ -525,8 +525,8 @@ Further instances (`SIGIL_CERT_CHECK=1 formal/check.sh`, CI job `certificate-che
 * `MC_lrote`: `MC_lrotd`'s members with a successor committee at version 1 (one honest standby member and z): late
   adopters, late standby entry, mirrors, fences, and version 2 formed by rotation or succession. `Safety`,
   `OneSealAcrossVersions`, `DeathProofsSound` (vacuous: no death), `StoredNeverSealed`, `VoidedNeverSealed` hold.
-  `MC_lrote_big` (committee of four) is opt-in and **has not finished**: stopped after about 670,000 states
-  (65,000 distinct) without a violation.
+  `MC_lrote_big` (the committee of four: three honest standby members and z) is exhaustive too: 140,300 distinct
+  states, depth 23, about 5 minutes on 4 cores; the same invariants hold.
 * `MC_lrotf`: members on old daemons, three versions of four with one faulty key each, in v1 and v2 one old member
   (first certificate build, or before certificates): P1 (`OneSealAcrossVersions`) and P2 (`StoredNeverSealed`) hold.
   Two first-build members in v2 break P1 (`_old2_mutant`); two from before certificates break P2 (`_pre2_mutant`) and
@@ -602,7 +602,8 @@ members, sigils, transitions and generations; `SIGIL_CERT_PROOF=1`, CI job `cert
 Certificates in the machine: a storage receipt needs the history rule (`HistoryOK`, `SHistoryOK`) and a member that is
 not frozen (a standby member not fenced); a certificate is final when every honest member and standby member of its
 version signed one; ADOPT, STANDBY, takeover and the contested record's re-read may drop any set of bindings that a
-final certificate of a **strictly earlier** version names; handovers carry the names in the honest snapshots; any key may
+final certificate of a **strictly earlier** version names; an adopter applies any set of the death proofs, so one
+that cannot verify a proof is covered; handovers carry the names in the honest snapshots; any key may
 store any name as a veto at any time (so every bare certificate, including the `retired_ok` statements of frozen and
 fenced members, is covered, whatever its statements say); a vote or mirror ack for a stored name needs a seal.
 
@@ -623,6 +624,7 @@ checkpoints and SETTLE; builds that predate a rule (thresholds: model-checked, b
 |---|---|---|
 | `MC_certsafe`, `_pair`, `_succ`, `_byz` | three versions of one member; two coins; a committee; v0 of four with one faulty key | `CInv` and the theorems hold |
 | `_guided` | the steps of the late-adopter trace of §1e (v0 of four, committee at v1) | hold |
+| `_old2`, `_old3_mutant` | the certifying version (v1 of four, z faulty) with two, or all three honest, members on the build before the history rule, which signs for a binding it only inherited and has since released; the steps of that trace only | hold / `OneSealAcrossVersions` violated: the threshold n − f − 1 of SPEC §5.8 limitation 6 |
 | `_nohistory_mutant` | a receipt for a binding the log holds | `OneSealAcrossVersions` violated |
 | `_frozen_mutant` | a frozen member signs a receipt | `OneSealAcrossVersions` violated |
 | `_version_mutant` | a certificate drops whatever its version | `DeathProofsSound` violated |
