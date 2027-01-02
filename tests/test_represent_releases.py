@@ -11,14 +11,22 @@ the payee's deep confirmation then settles the record with the payment's seal.
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from sigil import InvalidDossier, KeyPair, Network, SealFailed, Wallet, model, wallet_store
+from sigil.succession import Standby
 from sigil.swap import propose_swap
 from sigil.wallet import request_seal
-from sigil.witness import CONTESTED
+from sigil.witness import CONTESTED, Rejected
 from tests.test_security import manual_spend
 
 DEAD = 3600
+
+
+def release_lost():
+    """The wallet tells the standby members of an abort again before it spends the coin (SPEC §4
+    rule 2, issue #85): here that is lost too, so they never see the release."""
+    return patch.object(Standby, "note_release", side_effect=Rejected("lost in flight"))
 
 
 class World:
@@ -51,7 +59,8 @@ class World:
 
     def pay_and_take_over(self):
         refs, outs = self.alice.payment_outputs(self.usd, 100, self.bob.address())
-        tid = self.alice.transact(refs, outs)
+        with release_lost():
+            tid = self.alice.transact(refs, outs)
         for w in self.net.all_witnesses(self.X):        # the home dies; the committee takes over
             self.net.down.add(w.pk)
         self.net.clock.advance(DEAD + 1)
@@ -88,7 +97,7 @@ class RepresentReleases(unittest.TestCase):
         unlocks = w.alice.authorise(header, body)
         for x in w.net.all_witnesses(w.X):
             w.net.down.add(x.pk)                        # the home is gone: the committee alone acks it
-        with self.assertRaises(SealFailed):
+        with release_lost(), self.assertRaises(SealFailed):
             w.alice.seal(header, body, unlocks)
         w.net.clock.advance(DEAD + 1)
         w.net.probe(w.X)
