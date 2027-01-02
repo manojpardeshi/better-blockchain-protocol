@@ -186,7 +186,7 @@ MUTANTS = {
         "sigil.witness", "classify_evidence",
         'e["version"] < below:', 'e["version"] <= below:'),
         LATER + "test_versions_lower_equal_and_higher"),
-    "certver_adopt_ignores_version": ("CERT-2", _m("sigil.witness.Witness", "adopt",
+    "certver_adopt_ignores_version": ("CERT-2", _m("sigil.witness.Witness", "_inherit",
         "voter=self.pk, below=version)", "voter=self.pk)"), LATER + "test_through_a_succession"),
     "certver_standby_ignores_version": ("CERT-2", _m("sigil.succession.Standby", "enter",
         "members=members, below=version)", "members=members)"), LATER + "test_through_a_succession"),
