@@ -6,17 +6,22 @@ import hashlib
 import io
 import json
 import signal
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
+from sigil import Network
 from sigil.charter import (Registry, charter_body, charter_hash, checkpoint_hash,
                            constellation_id, sign_charter, successor_clause)
 from sigil.crypto import KeyPair
 from sigil.witnessd import load_registry
+from sigil.server import RemoteWitness, WitnessServer
+from sigil.stampdesk_client import DeskClient, DeskRefusal
 from testnet.launcher import Testnet
-from testnet.preflight import check, main
+from tests.tls_pki import Pki
+from testnet.preflight import _report_error, check, main
 
 
 class TestnetPreflightArgumentTests(unittest.TestCase):
@@ -314,3 +319,211 @@ class TestnetPreflightTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StampGatePreflightTests(unittest.TestCase):
+    """A witness that advertises stamps must refuse a tokenless sell_stamp (docs/design/PAID_STAMPS.md)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="sigil-preflight-stamps-")
+        cls.tn = Testnet(cls.tmp.name)
+        cls.tn.create(constellations=1, witnesses=1, stamps=True)
+        cls.tn.start_all()
+        cls.registry = load_registry(cls.tn.path("registry.json"))
+        with open(cls.tn.path("directory.json")) as stream:
+            cls.directory = json.load(stream)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tn.stop_all(signal.SIGKILL)
+        cls.tmp.cleanup()
+
+    def test_a_gated_stamp_seller_passes(self):
+        self.assertEqual(check(self.directory, self.registry, allow_http=True), [])
+
+    def test_an_open_stamp_seller_fails(self):
+        with patch("sigil.server.RemoteWitness.sell_stamp", return_value=5):
+            errors = check(self.directory, self.registry, allow_http=True)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("sells stamps without a token", errors[0])
+
+    def test_a_seller_refusing_for_another_reason_fails(self):
+        from sigil.witness import Rejected
+        with patch("sigil.server.RemoteWitness.sell_stamp", side_effect=Rejected("stamps are not sold here")):
+            errors = check(self.directory, self.registry, allow_http=True)
+        self.assertTrue(any("another reason than the token" in e for e in errors), errors)
+
+
+class DeskPreflightTests(unittest.TestCase):
+    """A witness that advertises a stamp desk: the desk must be reachable, agree and quote (docs/design/PAID_STAMPS.md)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="sigil-preflight-desks-")
+        cls.tn = Testnet(cls.tmp.name)
+        cls.tn.create(constellations=2, witnesses=1, stamps=True)   # a payment home and one stamped witness with a desk
+        cls.tn.start_all()
+        cls.registry = load_registry(cls.tn.path("registry.json"))
+        with open(cls.tn.path("directory.json")) as stream:
+            cls.directory = json.load(stream)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tn.stop_all(signal.SIGKILL)
+        cls.tmp.cleanup()
+
+    def check(self, **kw):
+        return check(self.directory, self.registry, allow_http=True, **kw)
+
+    def test_a_working_desk_passes(self):
+        self.assertEqual(self.check(), [])
+
+    def test_a_desk_that_is_down_fails(self):
+        (i,) = self.tn.desks()
+        self.tn.kill_desk(i, signal.SIGKILL)
+        try:
+            errors = self.check()
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("desk unreachable", errors[0])
+            self.assertEqual(_report_error(errors[0]), "desk_unreachable")
+        finally:
+            self.tn.start_desk(i)
+            self.tn.wait_desk_ready(i)
+        self.assertEqual(self.check(), [])
+
+    def test_a_desk_that_disagrees_with_its_witness_fails(self):
+        real = DeskClient.info
+
+        def other(client):
+            return dict(real(client), pk="00" * 32)
+        with patch.object(DeskClient, "info", other):
+            errors = self.check()
+        self.assertEqual([_report_error(e) for e in errors], ["desk_advertisement_mismatch"])
+
+    def test_a_desk_that_will_not_quote_fails_and_the_quote_can_be_skipped(self):
+        def refuse(client, method, body):
+            raise DeskRefusal(403, "rejected", "too many open quotes")
+        with patch.object(DeskClient, "call", refuse):
+            errors = self.check()
+            self.assertEqual([_report_error(e) for e in errors], ["desk_quote_failed"])
+            self.assertEqual(self.check(desk_quote=False), [])
+
+    def test_a_quote_at_another_price_fails(self):
+        real = DeskClient.call
+
+        def dear(client, method, body):
+            q = real(client, method, body)
+            return dict(q, amount=q["amount"] + 1)
+        with patch.object(DeskClient, "call", dear):
+            errors = self.check()
+        self.assertEqual([_report_error(e) for e in errors], ["desk_quote_failed"])
+
+    def test_a_malformed_advertisement_fails(self):
+        real = RemoteWitness._info
+
+        def bad(client):
+            return dict(real(client), desk={"url": 5})
+        with patch.object(RemoteWitness, "_info", bad):
+            errors = self.check()
+        self.assertEqual({_report_error(e) for e in errors}, {"desk_advertisement_malformed"})   # both witnesses are patched
+
+
+class TestnetPreflightRequireTlsTests(unittest.TestCase):
+    """``--require-tls``: https endpoints with verifying certificates that refuse operator calls."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="sigil-preflight-tls-")
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.pki = Pki(self.dir, "good")
+        self.cert, self.key = self.pki.issue()
+        self.sim = Network()
+        self.cid = self.sim.create_constellation("tlsnet", n=1)
+        self.witness = self.sim.all_witnesses(self.cid)[0]
+
+    def serve(self, **kw):
+        server = WitnessServer(self.witness, **kw).start()
+        self.addCleanup(server.stop)
+        return server
+
+    def directory(self, url, **extra):
+        return {"constellations": {self.cid: [url]}, **extra}
+
+    def check(self, url, **kw):
+        return check(self.directory(url), self.sim.registry, timeout=2, require_tls=True, **kw)
+
+    def test_verified_https_with_refused_operator_calls_passes(self):
+        for kw in ({"admin_token": "tok"}, {"admin_token": "tok", "admin_port": 0}, {}):
+            with self.subTest(kw=kw):
+                server = self.serve(tls_cert=self.cert, tls_key=self.key, **kw)
+                self.assertEqual(self.check(server.url, cafile=self.pki.ca_file), [])
+
+    def test_plain_http_is_a_failure(self):
+        server = self.serve(admin_token="tok")
+        errors = self.check(server.url)  # no --allow-http: already refused as a public URL
+        self.assertTrue(any("must use HTTPS" in e for e in errors), errors)
+        errors = self.check(server.url, allow_http=True)  # as a library call that allows http
+        self.assertTrue(any("TLS required" in e for e in errors), errors)
+
+    def test_untrusted_certificate_is_a_failure(self):
+        server = self.serve(tls_cert=self.cert, tls_key=self.key, admin_token="tok")
+        other = Pki(self.dir, "other")
+        for cafile in (None, other.ca_file):  # system trust does not know the test CA either
+            errors = self.check(server.url, cafile=cafile)
+            self.assertTrue(any("certificate does not verify" in e for e in errors), errors)
+
+    def test_certificate_for_another_host_is_a_failure(self):
+        cert, key = self.pki.issue("elsewhere", dns=("elsewhere.example",), ips=("10.1.2.3",))
+        server = self.serve(tls_cert=cert, tls_key=key, admin_token="tok")
+        errors = self.check(server.url, cafile=self.pki.ca_file)
+        self.assertTrue(any("certificate does not verify" in e for e in errors), errors)
+
+    def test_accepted_operator_call_is_a_failure(self):
+        server = self.serve(tls_cert=self.cert, tls_key=self.key, admin_token="tok")
+        server.check_admin = lambda header, method="": None  # a misconfigured server: no authentication
+        errors = self.check(server.url, cafile=self.pki.ca_file)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("unauthenticated operator call", errors[0])
+        self.assertIn("HTTP 200", errors[0])
+
+    def test_without_the_flag_nothing_is_required(self):
+        server = self.serve(admin_token="tok")
+        self.assertEqual(check(self.directory(server.url), self.sim.registry, timeout=2, allow_http=True), [])
+
+    def test_main_reads_the_directory_ca_and_reports_codes(self):
+        server = self.serve(tls_cert=self.cert, tls_key=self.key, admin_token="tok")
+        registry_path = os.path.join(self.dir, "registry.json")
+        directory_path = os.path.join(self.dir, "directory.json")
+        report = os.path.join(self.dir, "report.json")
+        with open(registry_path, "w") as f:
+            json.dump({cid: self.sim.registry.chain(cid) for cid in self.sim.registry.ids()}, f)
+        args = ["--registry", registry_path, "--directory", directory_path, "--require-tls",
+                "--timeout", "2", "--report-json", report]
+        with open(directory_path, "w") as f:
+            json.dump(self.directory(server.url, ca="missing-ca.pem"), f)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(main(args), 1, out.getvalue())
+        self.assertIn("no such file", out.getvalue())
+        with open(directory_path, "w") as f:  # a relative path is relative to the directory file
+            json.dump(self.directory(server.url, ca=os.path.basename(self.pki.ca_file)), f)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(args), 0)
+        with open(directory_path, "w") as f:
+            json.dump(self.directory(server.url, ca=self.pki.ca_pem), f)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(main(args), 0, out.getvalue())
+        with open(report) as f:
+            self.assertEqual(json.load(f)["errors"], [])
+        with open(directory_path, "w") as f:
+            json.dump(self.directory(server.url), f)  # no "ca": system trust rejects the test CA
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(main(args), 1)
+        with open(report) as f:
+            self.assertIn("certificate_not_verified", json.load(f)["errors"])
+
+    def test_require_tls_contradicts_allow_http(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main(["--registry", "r.json", "--directory", "d.json", "--require-tls", "--allow-http"])

@@ -3,7 +3,8 @@
 //!
 //! Everything that is not record logic is collapsed into booleans: `authorised` is "the
 //! request passed the home check and `authorises(..)` returned `Some((g, t))` at our clock",
-//! `expired` is `now > unlock.expires`, `proof_ok` is `proves_dead(..)`. Votes are abstracted
+//! `expired` is `now > unlock.expires`, `sealed` is "the request carries a valid seal of exactly this
+//! `(sigil, gen, tid)` from our own charter version" (SPEC §5.1 step 4a), `proof_ok` is `proves_dead(..)`. Votes are abstracted
 //! to their `(gen, tid)`; every vote this witness signs carries its own constellation, key and
 //! the request's sigil, so those are fixed per record.
 //!
@@ -54,11 +55,19 @@ pub enum SpendOut {
 
 impl RustRec {
     pub fn alpha(&self) -> AbsRec {
-        AbsRec { gen: self.gen, bound: self.tid }
+        AbsRec {
+            gen: self.gen,
+            bound: self.tid,
+        }
     }
 
     pub fn core(&self) -> Core {
-        Core { gen: self.gen, tid: self.tid, vote: self.vote, abstain: self.abstain }
+        Core {
+            gen: self.gen,
+            tid: self.tid,
+            vote: self.vote,
+            abstain: self.abstain,
+        }
     }
 }
 
@@ -69,6 +78,7 @@ pub fn spend_core(
     existing: Option<Core>,
     authorised: bool,
     expired: bool,
+    sealed: bool,
     gen: i128,
     tid: Tid,
 ) -> (SpendOut, Option<Core>, Option<(i128, Tid)>) {
@@ -96,7 +106,7 @@ pub fn spend_core(
         rec.gen = gen;
     }
     if rec.tid.is_none() {
-        if expired {
+        if expired && !sealed {
             return (SpendOut::Rejected, existing, None);
         }
         rec.tid = Some(tid);
@@ -124,21 +134,39 @@ pub fn spend(
     existing: Option<&RustRec>,
     authorised: bool,
     expired: bool,
+    sealed: bool,
     gen: i128,
     tid: Tid,
 ) -> (SpendOut, Option<RustRec>) {
-    let (out, core, pushed) = spend_core(existing.map(RustRec::core), authorised, expired, gen, tid);
+    let (out, core, pushed) = spend_core(
+        existing.map(RustRec::core),
+        authorised,
+        expired,
+        sealed,
+        gen,
+        tid,
+    );
     let rec = core.map(|c| {
         let mut votes = existing.map(|r| r.votes.clone()).unwrap_or_default();
         votes.extend(pushed);
-        RustRec { gen: c.gen, tid: c.tid, vote: c.vote, abstain: c.abstain, votes }
+        RustRec {
+            gen: c.gen,
+            tid: c.tid,
+            vote: c.vote,
+            abstain: c.abstain,
+            votes,
+        }
     });
     (out, rec)
 }
 
 /// `release_inner` from the frozen check on. Returns `Ok(new gen)` or `Err(())` (rejected),
 /// and the fields afterwards; `votes` is unchanged.
-pub fn release_core(existing: Option<Core>, frozen: bool, proof_ok: bool) -> (Result<i128, ()>, Option<Core>) {
+pub fn release_core(
+    existing: Option<Core>,
+    frozen: bool,
+    proof_ok: bool,
+) -> (Result<i128, ()>, Option<Core>) {
     if frozen {
         return (Err(()), existing);
     }
@@ -158,7 +186,11 @@ pub fn release_core(existing: Option<Core>, frozen: bool, proof_ok: bool) -> (Re
 }
 
 /// `release_core` on a whole record.
-pub fn release(existing: Option<&RustRec>, frozen: bool, proof_ok: bool) -> (Result<i128, ()>, Option<RustRec>) {
+pub fn release(
+    existing: Option<&RustRec>,
+    frozen: bool,
+    proof_ok: bool,
+) -> (Result<i128, ()>, Option<RustRec>) {
     let (out, core) = release_core(existing.map(RustRec::core), frozen, proof_ok);
     let rec = core.map(|c| RustRec {
         gen: c.gen,

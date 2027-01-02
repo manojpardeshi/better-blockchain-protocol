@@ -305,6 +305,8 @@ class Episode:
                 op, args = "release", self.release_args(tags)
             else:
                 op, args = "status", [rng.choice(self.w.sigils() + [5, None, [1], "x"])]
+                if rng.random() < 0.5:   # with evidence (SPEC §5.3): a generation, sometimes a bad one
+                    args.append(rng.choice([0, 0, 1, 2, 3, 15, 16, None, -1, 1 << 62, "0", 1.5, True, [0]]))
             try:
                 wire = json.dumps({"op": op, "now": self.now, "args": args})
             except (ValueError, TypeError):
@@ -328,9 +330,10 @@ class Episode:
                     examples[key].append({"tags": tags, "wire": wire[:3000], "py": json.dumps(py)[:400], "rust": json.dumps(ru)[:400]})
                 return
             # Agreed: compare the whole state too.
-            for s in self.w.sigils():
-                pst = canonical(self.py.status(s)).decode()
-                rst = self.rust.call(json.dumps({"op": "status", "now": self.now, "args": [s]}))
+            for s, g in [(s, g) for s in self.w.sigils() for g in (None, 0, 1)]:
+                sargs = [s] if g is None else [s, g]
+                pst = canonical(self.py.status(*sargs)).decode()
+                rst = self.rust.call(json.dumps({"op": "status", "now": self.now, "args": sargs}))
                 if json.dumps(rst.get("ok"), sort_keys=True, separators=(",", ":")) != pst:
                     stats["STATE"] += 1
                     examples[("STATE", op, "", "")].append(

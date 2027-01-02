@@ -25,17 +25,47 @@ import shutil
 import time
 import unittest
 
-from sigil import locks, model
+from sigil import locks, model, paging
 from sigil.charter import MAX_WITNESSES, charter_body, charter_hash, constellation_id, sign_charter
 from sigil.crypto import KeyPair, verify
-from sigil.witnessd import load_key, load_mint
+from sigil.witnessd import load_key, load_mint, load_registry
 
 from tests.integration.compat_harness import (ROOT, Daemon, http, make_tmpdir, new_constellation, requires_rust,
                                        wait_http, witnessd, write_token)
 
 WIRE = os.path.join(ROOT, "docs", "WIRE.md")
 MIB = 1 << 20
+PAGING_CALLS = (("/v0/handover_begin", ["constellation", "version", "charter", "pages", "bytes"]),
+                ("/v0/handover_page", ["handover", "index", "page"]), ("/v0/handover_commit", ["handover"]),
+                ("/v0/snapshot_page", ["capture", "index"]))
 TYPE_FUZZ = [None, 5, "x", [], {}, True, -1]
+
+# Texts at the edges of JSON, each with whether the two witnesses must accept it as a value
+# inside a request. The two parsers are separate code (Python's ``json`` plus ``portable``; the
+# Rust witness's own), so this is what holds them to one language (WIRE.md "Portable JSON").
+NEST = lambda n, leaf=b"": b"[" * n + leaf + b"]" * n  # noqa: E731
+I128_MAX = 2**127 - 1
+JSON_ACCEPTED = [
+    b"null", b"true", b"false", b"0", b"-0", b"-0.0", b"1.5", b"1e5", b"1E+5", b"1e-400", b'""', b"[]", b"{}",
+    b" \t\r\n[ 1 , 2 ] \n", b'{"a":1,"a":2}', b'{"":{"":[]}}',
+    b'"\\" \\\\ \\/ \\b \\f \\n \\r \\t"', b'"\\u0000"', b'"\\u00E9\\uABCD"', b'"\\ud83d\\ude00"',
+    '"\u00e9\U0001f600\u2028"'.encode(), b'"\x7f"',
+    str(I128_MAX).encode(), str(-I128_MAX - 1).encode(), NEST(255), NEST(256), NEST(255, b"1"),
+]
+JSON_REFUSED = [
+    b"", b" ", b"nul", b"nulll", b"True", b"NaN", b"Infinity", b"-Infinity", b"1e400", b"-1e400",
+    b"01", b"-01", b"+1", b".5", b"1.", b"1.e5", b"1e", b"1e+", b"-", b"0x10", b"1_000", b"1 2",
+    str(I128_MAX + 1).encode(), str(-I128_MAX - 2).encode(),
+    b"[1,]", b"[,1]", b"[1", b"[1}", b"]", b"{,}", b'{"a":1,}', b'{"a"}', b'{"a" 1}', b'{"a":}', b"{a:1}", b"{1:2}",
+    b"'a'", b"[1] // c", b"/* c */1", b"{}x",
+    b'"', b'"a', b'"\\', b'"\\x41"', b'"\\U00e9"', b'"\\u"', b'"\\u12"', b'"\\u12g4"', b'"\\u 123"', b'"\\u+123"',
+    '"\\u111\u00e9"'.encode(), '"\\u\U0001f600"'.encode(),
+    b'"\\ud800"', b'"\\udc00"', b'"\\ud800x"', b'"\\ud800\\u0041"', b'"\\ud800\\ud800"', b'"\\ude00\\ud83d"',
+    b'"\x00"', b'"\x1f"', b'"\n"', b'"\t"',
+    b'"\xff"', b'"\x80"', b'"\xc0\xaf"', b'"\xed\xa0\x80"', b'"\xf4\x90\x80\x80"', b'"\xe2\x82"',
+    b"\x0b1", b"\x0c1", b"\xc2\xa01", b"\x001", b"1\x00",
+    NEST(257), NEST(256, b"1"), NEST(5000), b"[" * 5000,
+]
 
 
 def wire_endpoints() -> dict:
@@ -188,7 +218,9 @@ class WireCompatTests(unittest.TestCase):
         shutil.copy(os.path.join(d, "stamped-python.db.stamps.json"), os.path.join(d, "stamped-rust.redb.stamps.json"))
         cls.mint_pub = mint.public
         cls.plain = twin("plain", c["keys"][0])
-        cls.stamped = twin("stamped", c["keys"][1], ["--stamps"])
+        # The scoped stamp token (the desk's) authorises sell_stamp and nothing else.
+        cls.stamp_token, stamp_token_file = write_token(os.path.join(d, "keys"))
+        cls.stamped = twin("stamped", c["keys"][1], ["--stamps", "--stamp-token", stamp_token_file])
         cls.limited = twin("limited", c["keys"][2], ["--rate-limit", "1", "--rate-burst", "3"])
         # A constellation with a successor committee, for the standby calls (no probing).
         s = cls.s = new_constellation(d, "heir", 4, committee=4, dead_man=1)
@@ -234,6 +266,124 @@ class WireCompatTests(unittest.TestCase):
     def seal(self, keys, cid, sigil, gen, tid):
         return model.seal_from_votes([self.vote(k, cid, sigil, gen, tid) for k in keys])
 
+    def certificate(self, keys, cid, sigil, gen, tid, expires, committee=(), version=0):
+        """A release certificate (SPEC 5.8) of charter ``version``."""
+        body = model.release_payload(cid, version, sigil, gen, tid, expires)
+        return {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
+                "sigs": {k.pk: k.sign("unheld", body) for k in keys},
+                "standby": {k.pk: k.sign("unmirrored", body) for k in committee}}
+
+    def release_cases(self, twins, role: str, cid: str, keys, committee, held_sigil, held, p, sigil):
+        """UNHELD and EXPIRE (SPEC 5.8). ``held`` is a request whose binding the pair holds."""
+        r, past = self.rec, int(time.time()) - 60
+        gone = self.req(self.hdr([(sigil, 0)], "d"), sigil, p, exp=past)
+        gone = dict(gone, version=0)
+        tid = model.transition_id(gone["header"])
+        r.send(f"{role} unheld valid", twins, role, "/v0/unheld", {"request": gone}, expect=200)
+        r.send(f"{role} unheld held", twins, role, "/v0/unheld", {"request": held}, expect=403)
+        r.send(f"{role} unheld unexpired", twins, role, "/v0/unheld",
+               {"request": dict(self.req(gone["header"], sigil, p), version=0)}, expect=403)
+        r.send(f"{role} unheld other version", twins, role, "/v0/unheld", {"request": dict(gone, version=1)}, expect=403)
+        r.send(f"{role} unheld unsigned", twins, role, "/v0/unheld",
+               {"request": dict(gone, unlock=locks.empty_unlock(past))}, expect=403)
+        for f in ("version", "sigil", "header", "home", "lock", "salt", "unlock"):
+            r.send(f"{role} unheld without {f}", twins, role, "/v0/unheld",
+                   {"request": {k: v for k, v in gone.items() if k != f}})
+        cert = self.certificate(keys, cid, sigil, 0, tid, past, committee)
+        r.send(f"{role} expire junk", twins, role, "/v0/expire", {"sigil": sigil, "certificate": {"kind": "expired"}},
+               expect=403)
+        r.send(f"{role} expire one signature short", twins, role, "/v0/expire",
+               {"sigil": sigil, "certificate": dict(cert, sigs=dict(list(cert["sigs"].items())[1:]))}, expect=403)
+        if committee:   # a quorum of the committee is not every member of it
+            r.send(f"{role} expire one standby signature short", twins, role, "/v0/expire",
+                   {"sigil": sigil, "certificate": dict(cert, standby=dict(list(cert["standby"].items())[1:]))},
+                   expect=403)
+        r.send(f"{role} expire of another sigil", twins, role, "/v0/expire",
+               {"sigil": held_sigil, "certificate": cert}, expect=403)
+        r.send(f"{role} expire too large", twins, role, "/v0/expire",
+               {"sigil": sigil, "certificate": dict(cert, pad="x" * (65 << 10))}, expect=403)
+        r.send(f"{role} expire valid", twins, role, "/v0/expire", {"sigil": sigil, "certificate": cert}, expect=200)
+        r.send(f"{role} expire again", twins, role, "/v0/expire", {"sigil": sigil, "certificate": cert}, expect=200)
+        body = model.release_payload(cid, 0, sigil, 0, tid, past)
+        final = dict(cert, stored=True, sigs={k.pk: k.sign("stored", body) for k in keys},
+                     standby={k.pk: k.sign("stored_mirror", body) for k in committee})
+        for name, bad in (("junk", {"kind": "expired"}), ("final", final), ("not an object", 7),
+                          ("one signature short", dict(cert, sigs=dict(list(cert["sigs"].items())[1:])))):
+            r.send(f"{role} receipt {name}", twins, role, "/v0/receipt", {"sigil": sigil, "certificate": bad},
+                   expect=403)
+        r.send(f"{role} receipt valid", twins, role, "/v0/receipt", {"sigil": sigil, "certificate": cert}, expect=200)
+        for name, bad in (("statements as receipts", dict(cert, stored=True)),
+                          ("receipts as statements", dict(cert, sigs=final["sigs"], standby=final["standby"])),
+                          ("stored false", dict(final, stored=False)), ("stored one", dict(final, stored=1))):
+            r.send(f"{role} expire {name}", twins, role, "/v0/expire", {"sigil": sigil, "certificate": bad},
+                   expect=403)
+        for name, ok in (("final", final), ("final again", final), ("bare after final", cert)):
+            r.send(f"{role} expire {name}", twins, role, "/v0/expire", {"sigil": sigil, "certificate": ok}, expect=200)
+        # The veto: held, the certificate refuses the authorisation it covers.
+        path = "/v0/spend" if role == "witness" else "/v0/mirror"
+        r.send(f"{role} released", twins, role, path, {"request": gone}, expect=403)
+
+    def paging_cases(self, r, tok: dict, members, snap: dict, v1: dict, s0: str):
+        """A hand-over in pages (docs/WIRE.md) to a second fresh member of version 1; ``members`` are the
+        frozen twins it comes from."""
+        cid, W = self.cid, "witness"
+        AD = self.twin("paged", self.k4, ["--adopt"])
+        for dmn in AD:
+            dmn.start()
+            self.addCleanup(dmn.stop)
+        merged = paging.Merged()
+        merged.add(snap)
+        merged.add({"ab" * 32: [{"kind": "junk", "pad": "é" * 40, "n": 2 ** 80, "f": 0.1}]})
+        pages = merged.pages(300)
+        self.assertGreater(len(pages), 2)
+        body = {"constellation": cid, "version": 1, "charter": charter_hash(v1),
+                "pages": [paging.page_digest(x) for x in pages], "bytes": sum(map(len, pages))}
+
+        def send(name, path, body, expect=None):
+            return r.send(f"paged {name}", AD, W, path, body, headers=tok, expect=expect)
+
+        send("begin unknown version", "/v0/handover_begin", body, 400)    # the chain is not known yet
+        send("gossip", "/v0/gossip", {"charters": {cid: load_registry(self.reg).chain(cid) + [{"body": v1, "sigs": {
+            k.pk: sign_charter(k, v1) for k in self.wkeys[:3]}}]}})
+        for name, over, code in (("version bool", {"version": True}, 400), ("version text", {"version": "1"}, 400),
+                                 ("version zero", {"version": 0}, 400), ("charter upper", {"charter": "AB" * 32}, 403),
+                                 ("another charter", {"charter": "ab" * 32}, 403), ("no pages", {"pages": []}, 400),
+                                 ("page not a digest", {"pages": [1]}, 400), ("bytes float", {"bytes": 2.0}, 400),
+                                 ("bytes zero", {"bytes": 0}, 400), ("bytes over", {"bytes": (1 << 30) + 1}, 400)):
+            send(f"begin {name}", "/v0/handover_begin", dict(body, **over), code)
+        for f in body:
+            send(f"begin without {f}", "/v0/handover_begin", {k: v for k, v in body.items() if k != f})
+        name = send("begin", "/v0/handover_begin", body, 200)["ok"]["handover"]
+        page = [json.loads(x) for x in pages]
+        send("commit early", "/v0/handover_commit", {"handover": name}, 403)
+        send("page", "/v0/handover_page", {"handover": name, "index": 1, "page": page[1]}, 200)
+        send("page again", "/v0/handover_page", {"handover": name, "index": 1, "page": page[1]}, 200)
+        send("page at another index", "/v0/handover_page", {"handover": name, "index": 0, "page": page[1]}, 403)
+        send("page of another name", "/v0/handover_page", {"handover": "ab" * 32, "index": 0, "page": page[0]}, 403)
+        for bad in (True, 0.0, -1, len(pages), "0", None):
+            send(f"page index {bad!r}", "/v0/handover_page", {"handover": name, "index": bad, "page": page[0]}, 400)
+        send("page not an object", "/v0/handover_page", {"handover": name, "index": 0, "page": [page[0]]}, 400)
+        send("commit incomplete", "/v0/handover_commit", {"handover": name}, 403)
+        send("begin resumes", "/v0/handover_begin", body, 200)
+        for i, x in enumerate(page):
+            send(f"page {i}", "/v0/handover_page", {"handover": name, "index": i, "page": x}, 200)
+        send("commit", "/v0/handover_commit", {"handover": name}, 200)
+        send("commit again", "/v0/handover_commit", {"handover": name}, 403)
+        send("begin when adopted", "/v0/handover_begin", body, 200)
+        send("begin for another version", "/v0/handover_begin", dict(body, version=2), 403)
+        send("status", "/v0/status", {"sigil": s0, "gen": 0}, 200)
+        send("size", "/v0/handover_size", {}, 200)
+        for rust_py in members:         # the pages of a frozen member's own snapshot
+            got = http(rust_py.url, "/v0/freeze", {"charter": v1, "page_bytes": 200}, headers=tok)[1]["ok"]
+            self.assertEqual(sorted(got), ["capture", "pages", "sig"], rust_py.kind)
+            first = http(rust_py.url, "/v0/snapshot_page", {"capture": got["capture"], "index": 0}, headers=tok)
+            self.assertEqual((first[0], sorted(first[1]["ok"])), (200, ["capture", "index", "page"]), rust_py.kind)
+        for name, body_, code in (("unknown capture", {"capture": "ab" * 32, "index": 0}, 403),):
+            r.send(f"paged snapshot_page {name}", members, W, "/v0/snapshot_page", body_, headers=tok, expect=code)
+        for bad in (0, -1, True, 1.5, "7"):
+            r.send(f"paged freeze page_bytes {bad!r}", members, W, "/v0/freeze",
+                   {"charter": v1, "page_bytes": bad}, headers=tok, expect=400)
+
     # ------------------------------------------------------------ the run
 
     def test_every_endpoint_matches(self):
@@ -249,7 +399,7 @@ class WireCompatTests(unittest.TestCase):
         tok = {"Authorization": f"Bearer {self.token}"}
         # --- GET endpoints and unknown paths
         for t, role in ((P, W), (ST, W), (SB, S)):
-            for path in ("/v0/info", "/v0/charters", "/v0/proofs", f"/v0/charters/{cid}",
+            for path in ("/v0/info", "/v0/charters", "/v0/proofs", "/v0/bonds", f"/v0/charters/{cid}",
                          f"/v0/charters/{'ab' * 32}", "/v0/charters/not-a-cid", "/v0/charters/",
                          "/v0/charters/a/b", f"/v0/charters/{cid}/", f"/v0/charters/{cid}?x=1"):
                 r.send(f"{role} GET {path}", t, role, path)
@@ -260,19 +410,25 @@ class WireCompatTests(unittest.TestCase):
             r.send(f"{role} GET a POST path", t, role, "/v0/status", method="GET")
         # --- generic cases of every POST endpoint
         for path, fields in (("/v0/spend", ["request"]), ("/v0/release", ["sigil", "proof"]),
-                             ("/v0/status", ["sigil"]), ("/v0/sell_stamp", ["blinded"]),
+                             ("/v0/status", ["sigil"]),
                              ("/v0/heartbeat", ["challenge"]), ("/v0/gossip", ["charters", "proofs", "forks"]),
-                             ("/v0/settle", ["settlement"])):
+                             ("/v0/settle", ["settlement"]), ("/v0/unheld", ["request"]),
+                             ("/v0/expire", ["sigil", "certificate"]), ("/v0/receipt", ["sigil", "certificate"])):
             r.generic(P, W, path, fields)
-        r.generic(ST, W, "/v0/sell_stamp", ["blinded"])
         for path, fields in (("/v0/freeze", ["charter"]), ("/v0/adopt", ["constellation", "version", "snapshots"]),
-                             ("/v0/settled", [])):
+                             ("/v0/settled", []), ("/v0/handover_size", ["checkpoint"]), *PAGING_CALLS):
             r.generic(P, W, path, fields, self.token, admin=True)
+        # sell_stamp is an operator call: the generic cases, on a witness with stamps and without.
+        r.generic(P, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
+        r.generic(ST, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
         for path, fields in (("/v0/mirror", ["request"]), ("/v0/note_release", ["sigil", "entry"]),
-                             ("/v0/status", ["sigil"]), ("/v0/gossip", ["charters", "proofs", "forks"])):
+                             ("/v0/status", ["sigil"]), ("/v0/gossip", ["charters", "proofs", "forks"]),
+                             ("/v0/unheld", ["request"]), ("/v0/expire", ["sigil", "certificate"]),
+                             ("/v0/receipt", ["sigil", "certificate"])):
             r.generic(SB, S, path, fields)
         for path, fields in (("/v0/standby", ["constellation", "version", "snapshots"]),
-                             ("/v0/succeed", ["charter", "sigs"]), ("/v0/probe", ["urls"]), ("/v0/settled", [])):
+                             ("/v0/succeed", ["charter", "sigs"]), ("/v0/probe", ["urls"]), ("/v0/settled", []),
+                             ("/v0/handover_size", ["checkpoint"]), *PAGING_CALLS):
             r.generic(SB, S, path, fields, self.token, admin=True)
         # --- SPEND: every field of a request missing or of the wrong type
         p0, s0 = self.parcel("aa" * 16)
@@ -310,6 +466,14 @@ class WireCompatTests(unittest.TestCase):
         r.send("status unknown", P, W, "/v0/status", {"sigil": "00" * 32}, expect=200)
         r.send("status non-hex", P, W, "/v0/status", {"sigil": "x"})
         r.send("status extra fields", P, W, "/v0/status", {"sigil": s0, "more": [1, 2]})
+        # STATUS with evidence (SPEC 5.3): the stored authorisation, none at another generation, bad gens.
+        r.send("status with gen, bound", P, W, "/v0/status", {"sigil": s0, "gen": 0}, expect=200)
+        r.send("status with gen, other generation", P, W, "/v0/status", {"sigil": s0, "gen": 1}, expect=200)
+        r.send("status with gen, unknown", P, W, "/v0/status", {"sigil": "00" * 32, "gen": 0}, expect=200)
+        r.send("status with null gen", P, W, "/v0/status", {"sigil": s0, "gen": None}, expect=200)
+        for bad in (-1, 1 << 62, "0", True, 1.5, [0], {"g": 0}, 2 ** 70):
+            r.send(f"status with gen {bad!r:.12}", P, W, "/v0/status", {"sigil": s0, "gen": bad}, expect=400)
+        r.send("status with gen, non-hex sigil", P, W, "/v0/status", {"sigil": "x", "gen": 0})
         # --- RELEASE: a swap whose other input was sealed elsewhere (a valid death proof).
         pa, sa = self.parcel("01" * 16)
         px, sx = self.parcel("02" * 16)
@@ -329,6 +493,9 @@ class WireCompatTests(unittest.TestCase):
         r.send("release valid", P, W, "/v0/release", {"sigil": sa, "proof": dp}, expect=200)
         r.send("release again", P, W, "/v0/release", {"sigil": sa, "proof": dp})
         r.send("status after release", P, W, "/v0/status", {"sigil": sa}, expect=200)
+        r.send("status with gen after release (the released vote keeps its evidence)", P, W, "/v0/status",
+               {"sigil": sa, "gen": 0}, expect=200)
+        r.send("status with gen after release, current binding", P, W, "/v0/status", {"sigil": sa, "gen": 1}, expect=200)
         r.send("spend at gen 1 after release", P, W, "/v0/spend",
                {"request": self.req(self.hdr([(sa, 1)], "5"), sa, pa)}, expect=200)
         # --- SETTLE (SPEC 5.7): a binding sealed by three members, then settled.
@@ -355,25 +522,43 @@ class WireCompatTests(unittest.TestCase):
                expect=409)
         r.send("release settled", P, W, "/v0/release", {"sigil": sz, "proof": dp}, expect=403)
         r.send("status settled", P, W, "/v0/status", {"sigil": sz}, expect=200)
+        r.send("status settled with gen", P, W, "/v0/status", {"sigil": sz, "gen": 0}, expect=200)
         r.send("settled list", P, W, "/v0/settled", {}, headers=tok, expect=200)
         r.send("standby settled list", SB, S, "/v0/settled", {}, headers=tok, expect=200)
+        # --- HANDOVER_SIZE: the size of what FREEZE or SUCCEED would hand over, byte for byte alike.
+        for t, role in ((P, W), (SB, S)):
+            for name, body in (("no checkpoint", {}), ("empty checkpoint", {"checkpoint": []}),
+                               ("a checkpoint", {"checkpoint": [[sz, 0, tz], [5], [], 7]}),
+                               ("checkpoint not a list", {"checkpoint": {"a": 1}})):
+                r.send(f"{role} handover_size {name}", t, role, "/v0/handover_size", body, headers=tok)
         # --- HEARTBEAT
         for ch, name in (("hello", "valid"), ("", "empty"), ("c" * 128, "128 chars"), ("c" * 129, "129 chars"),
                          ("é", "non-ascii")):
             r.send(f"heartbeat {name}", P, W, "/v0/heartbeat", {"challenge": ch})
         # --- STAMPS
-        r.send("sell_stamp unstamped", P, W, "/v0/sell_stamp", {"blinded": "abcd"})
+        r.send("sell_stamp unstamped", P, W, "/v0/sell_stamp", {"blinded": "abcd"}, headers=tok)
+        # No token, a wrong one and the scoped one: 403 before the body is read, except the scoped token
+        # which signs; and the scoped token opens no other operator call.
+        stok = {"Authorization": f"Bearer {self.stamp_token}"}
+        r.send("sell_stamp no token", ST, W, "/v0/sell_stamp", {"blinded": "abcd"}, expect=403)
+        r.send("sell_stamp wrong token", ST, W, "/v0/sell_stamp", {"blinded": "abcd"},
+               headers={"Authorization": "Bearer nope"}, expect=403)
+        r.send("sell_stamp stamp token", ST, W, "/v0/sell_stamp", {"blinded": "abcd"}, headers=stok, expect=200)
+        r.send("sell_stamp huge body", ST, W, "/v0/sell_stamp", raw=b'{"pad": "' + b"x" * (2 * MIB) + b'"}',
+               headers=tok, expect=400)
+        for path in ("/v0/freeze", "/v0/adopt", "/v0/settled"):
+            r.send(f"stamp token on {path}", ST, W, path, {}, headers=stok, expect=403)
         for b, name in (("abcd", "valid"), ("0", "zero"), (format(self.mint_pub["n"] + 1, "x"), "over n"),
                         ("zz", "not hex"), ("-1", "negative"), ("0x10", "0x prefix"),
                         ("+10", "plus sign"), (" 10", "whitespace"), ("1_0", "underscore")):
-            r.send(f"sell_stamp {name}", ST, W, "/v0/sell_stamp", {"blinded": b})
+            r.send(f"sell_stamp {name}", ST, W, "/v0/sell_stamp", {"blinded": b}, headers=tok)
         p1, s1 = self.parcel("03" * 16)
         r.send("stamped spend without stamp", ST, W, "/v0/spend", {"request": self.req(self.hdr([(s1, 0)], "6"), s1, p1)})
         r.send("stamped spend junk stamp", ST, W, "/v0/spend",
                {"request": dict(self.req(self.hdr([(s1, 0)], "6"), s1, p1), stamp={"serial": "00", "sig": "01"})})
         from sigil.stamps import buy_stamp
         st = buy_stamp(self.mint_pub, lambda blinded: int(http(ST[1].url, "/v0/sell_stamp",
-                                                               {"blinded": format(blinded, "x")})[1]["ok"], 16))
+                                                               {"blinded": format(blinded, "x")}, headers=tok)[1]["ok"], 16))
         stamped_req = dict(self.req(self.hdr([(s1, 0)], "6"), s1, p1), stamp=st)
         r.send("stamped spend valid", ST, W, "/v0/spend", {"request": stamped_req}, expect=200)
         r.send("stamped spend stamp reused", ST, W, "/v0/spend", {"request": stamped_req}, expect=403)
@@ -411,6 +596,9 @@ class WireCompatTests(unittest.TestCase):
         r.send("gossip unsigned v1", P, W, "/v0/gossip", {"charters": {cid: chain0 + [{"body": v1, "sigs": {}}]}})
         r.send("charters after gossip", P, W, "/v0/charters")
         r.send("proofs after gossip", P, W, "/v0/proofs")
+        # --- release certificates
+        pc, sc = self.parcel("06" * 16)
+        self.release_cases(P, W, cid, self.wkeys, (), s0, dict(good, version=0), pc, sc)
         # --- FREEZE (last for the plain twins: irreversible)
         bad_prev = charter_body(cur["name"], 1, ["aa" * 32], "00" * 32)
         r.send("freeze wrong predecessor", P, W, "/v0/freeze", {"charter": bad_prev}, headers=tok)
@@ -441,7 +629,9 @@ class WireCompatTests(unittest.TestCase):
                {"constellation": cid, "version": 1, "snapshots": [snap, 5, {"x": 3}, {s0: [7]}]}, headers=tok, expect=200)
         r.send("adopt retried", AD, W, "/v0/adopt", {"constellation": cid, "version": 1, "snapshots": []}, headers=tok, expect=200)
         r.send("adopt other version", AD, W, "/v0/adopt", {"constellation": cid, "version": 2, "snapshots": []}, headers=tok)
+        self.paging_cases(r, tok, P, snap, v1, s0)
         r.send("adopt inherited status", AD, W, "/v0/status", {"sigil": s0})
+        r.send("adopt inherited status with gen (the evidence travelled)", AD, W, "/v0/status", {"sigil": s0, "gen": 0})
         r.send("adopt conflicting spend", AD, W, "/v0/spend", {"request": self.req(T2, s0, p0)}, expect=409)
         # --- STANDBY calls
         hc = self.s["cid"]
@@ -479,8 +669,17 @@ class WireCompatTests(unittest.TestCase):
         # status: the bindings of a sigil in the mirror log (several transitions at gen 0), none, junk.
         r.send("standby status mirrored", SB, S, "/v0/status", {"sigil": sh}, expect=200)
         r.send("standby status unknown", SB, S, "/v0/status", {"sigil": "00" * 32}, expect=200)
+        # SPEC §5.3: with gen the member also returns the authorisation behind each binding at that generation.
+        r.send("standby status with gen, mirrored", SB, S, "/v0/status", {"sigil": sh, "gen": 0}, expect=200)
+        r.send("standby status with gen, other generation", SB, S, "/v0/status", {"sigil": sh, "gen": 1}, expect=200)
+        r.send("standby status with gen, unknown", SB, S, "/v0/status", {"sigil": "00" * 32, "gen": 0}, expect=200)
+        r.send("standby status with null gen", SB, S, "/v0/status", {"sigil": sh, "gen": None}, expect=200)
+        for bad in (-1, 1 << 62, "0", True, 1.5, [0]):
+            r.send(f"standby status with gen {bad!r:.12}", SB, S, "/v0/status", {"sigil": sh, "gen": bad}, expect=400)
         for v in TYPE_FUZZ:
             r.send(f"standby status sigil {v!r:.20}", SB, S, "/v0/status", {"sigil": v})
+        pc, sc = self.parcel("07" * 16, cid=hc)
+        self.release_cases(SB, S, hc, self.skeys, self.ckeys, sh, mreq, pc, sc)
         # probe: no URLs, a dead URL, the heir witnesses (alive).
         r.send("probe no urls", SB, S, "/v0/probe", {"urls": []}, headers=tok, expect=200)
         r.send("probe urls not strings", SB, S, "/v0/probe", {"urls": [5]}, headers=tok)
@@ -535,6 +734,33 @@ class WireCompatTests(unittest.TestCase):
             self.assertEqual((code, body["message"]), (403, "bad admin token"), d.kind)
             # GET endpoints are charged too.
             self.assertEqual(http(d.url, "/v0/info")[0], 429, d.kind)
+
+    def test_json_parsers_agree_on_malformed_and_edge_texts(self):
+        d = self.plain
+        sigil = b'"' + b"0" * 64 + b'"'
+
+        def both(raw):
+            answers = [http(x.url, "/v0/status", raw=raw, method="POST")[:2] for x in d]
+            return [(code, (body or {}).get("error")) for code, body in answers]
+
+        wrong = []
+        for text, accepted in [(t, True) for t in JSON_ACCEPTED] + [(t, False) for t in JSON_REFUSED]:
+            # As a field the endpoint ignores: 200 exactly when the whole body was accepted.
+            rust, py = both(b'{"sigil":' + sigil + b',"pad":' + text + b"}")
+            if rust != py or (rust[0] == 200) != accepted or rust[0] not in (200, 400):
+                wrong.append((text[:60], "field", {"rust": rust, "python": py, "accept": accepted}))
+            # As the whole body, which is rarely a valid request: the same refusal.
+            rust, py = both(text)
+            if rust != py:
+                wrong.append((text[:60], "body", {"rust": rust, "python": py}))
+        self.assertEqual(wrong, [])
+
+        # A byte-order mark, or UTF-16: json.loads alone would read these; both daemons want plain
+        # UTF-8 (docs/WIRE.md "Canonical forms").
+        request = '{"sigil":"' + "0" * 64 + '"}'
+        for raw in (b"\xef\xbb\xbf" + request.encode(), request.encode("utf-16"), request.encode("utf-16-le")):
+            rust, py = both(raw)
+            self.assertEqual((rust, py), ((400, "bad_request"), (400, "bad_request")), raw[:12])
 
     def report(self):
         r = self.rec

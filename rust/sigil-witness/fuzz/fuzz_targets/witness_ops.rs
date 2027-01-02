@@ -43,11 +43,32 @@ impl FSpec {
 
 #[derive(Arbitrary, Debug)]
 enum FOp {
-    Spend { si: u8, hi: u8, lock_ok: bool, expired: bool, later: bool },
-    Release { si: u8, spec: FSpec },
-    Status { si: u8 },
-    RawSpend { si: u8, hi: u8, expired: bool, muts: Vec<Mutation>, clock: i16 },
-    RawRelease { si: u8, spec: FSpec, muts: Vec<Mutation> },
+    Spend {
+        si: u8,
+        hi: u8,
+        lock_ok: bool,
+        expired: bool,
+        later: bool,
+    },
+    Release {
+        si: u8,
+        spec: FSpec,
+    },
+    Status {
+        si: u8,
+    },
+    RawSpend {
+        si: u8,
+        hi: u8,
+        expired: bool,
+        muts: Vec<Mutation>,
+        clock: i16,
+    },
+    RawRelease {
+        si: u8,
+        spec: FSpec,
+        muts: Vec<Mutation>,
+    },
     RawReleaseSigil(FVal),
     RawStatus(FVal),
 }
@@ -65,22 +86,44 @@ fuzz_target!(|ops: Vec<FOp>| {
     let mut c = Checker::new(world);
     for op in ops.iter().take(48) {
         match op {
-            FOp::Spend { si, hi, lock_ok, expired, later } => c.step(&Op::Spend {
+            FOp::Spend {
+                si,
+                hi,
+                lock_ok,
+                expired,
+                later,
+            } => c.step(&Op::Spend {
                 si: *si as usize % ns,
                 hi: *hi as usize % nh,
                 lock_ok: *lock_ok,
                 expired: *expired,
-                later: *later,
+                sealed: *expired && *later,
+                later: *later && !*expired,
             }),
-            FOp::Release { si, spec } => c.step(&Op::Release { si: *si as usize % ns, spec: spec.spec() }),
-            FOp::Status { si } => c.step(&Op::Status { si: *si as usize % ns }),
-            FOp::RawSpend { si, hi, expired, muts, clock } => {
+            FOp::Release { si, spec } => c.step(&Op::Release {
+                si: *si as usize % ns,
+                spec: spec.spec(),
+            }),
+            FOp::Status { si } => c.step(&Op::Status {
+                si: *si as usize % ns,
+            }),
+            FOp::RawSpend {
+                si,
+                hi,
+                expired,
+                muts,
+                clock,
+            } => {
                 let si = *si as usize % ns;
                 let mut req = world.spend_request(si, *hi as usize % nh, true, *expired);
                 for m in muts.iter().take(4) {
                     mutate(&mut req, m, pool);
                 }
-                let sigil = req.get("sigil").and_then(Json::as_str).unwrap_or(&world.sigils[si].sigil).to_string();
+                let sigil = req
+                    .get("sigil")
+                    .and_then(Json::as_str)
+                    .unwrap_or(&world.sigils[si].sigil)
+                    .to_string();
                 c.clock.store(NOW as i64 + *clock as i64, Ordering::SeqCst);
                 c.do_spend(&sigil, &req, None);
             }

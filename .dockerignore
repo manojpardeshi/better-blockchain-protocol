@@ -1,0 +1,7 @@
+.git
+.github
+**/target
+**/__pycache__
+.ruff_cache
+research
+bench

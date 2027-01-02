@@ -4,7 +4,7 @@ from unittest import mock
 
 from sigil import InvalidDossier, Network, SealFailed, Wallet
 from sigil import locks, model
-from sigil.swap import atomic_swap
+from tests.swapwarn import atomic_swap_quiet as atomic_swap
 from sigil.validate import Dossier
 
 

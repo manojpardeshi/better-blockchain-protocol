@@ -56,7 +56,7 @@ from sigil import KeyPair, Network, locks, model
 from sigil.charter import quorum, sign_charter
 from sigil.proofs import verify_seal
 from sigil.succession import Standby
-from sigil.witness import CONTESTED, Conflict, Rejected, Witness, authorises
+from sigil.witness import CONTESTED, Conflict, Rejected, authorises
 from tests.adversary import Equivocator
 
 SEEDS = int(os.environ.get("SIGIL_SUCC_SEEDS", "25"))

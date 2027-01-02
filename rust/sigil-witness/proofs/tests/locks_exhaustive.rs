@@ -32,15 +32,27 @@ fn json(l: &L, absent: &str, present: &str) -> Json {
         L::Never => obj([("op", "never".into())]),
         L::SigAbsent => obj([("op", "sig".into()), ("pk", Json::str(absent))]),
         L::SigPresent => obj([("op", "sig".into()), ("pk", Json::str(present))]),
-        L::All(of) => obj([("op", "all".into()), ("of", Json::Arr(of.iter().map(|x| json(x, absent, present)).collect()))]),
-        L::Any(of) => obj([("op", "any".into()), ("of", Json::Arr(of.iter().map(|x| json(x, absent, present)).collect()))]),
+        L::All(of) => obj([
+            ("op", "all".into()),
+            (
+                "of",
+                Json::Arr(of.iter().map(|x| json(x, absent, present)).collect()),
+            ),
+        ]),
+        L::Any(of) => obj([
+            ("op", "any".into()),
+            (
+                "of",
+                Json::Arr(of.iter().map(|x| json(x, absent, present)).collect()),
+            ),
+        ]),
     }
 }
 
 fn spec_eval(l: &L, now: Option<i128>) -> bool {
     match l {
-        L::After(t) => now.map_or(true, |n| n >= *t),
-        L::Before(t) => now.map_or(true, |n| n < *t),
+        L::After(t) => now.is_none_or(|n| n >= *t),
+        L::Before(t) => now.is_none_or(|n| n < *t),
         L::Never | L::SigAbsent => false,
         L::SigPresent => true,
         L::All(of) => of.iter().all(|x| spec_eval(x, now)),
@@ -88,11 +100,24 @@ fn lock_evaluation_is_monotone_in_time_and_matches_the_spec() {
         assert_eq!(untimed, spec_eval(l, None), "{}", j.canonical_string());
         for now in -2..=2 {
             let at = evaluate(&j, &unlock, &sigil, &tid, Some(now), false);
-            assert_eq!(at, spec_eval(l, Some(now)), "{} at {now}", j.canonical_string());
-            assert!(!at || untimed, "not monotone: {} at {now}", j.canonical_string());
+            assert_eq!(
+                at,
+                spec_eval(l, Some(now)),
+                "{} at {now}",
+                j.canonical_string()
+            );
+            assert!(
+                !at || untimed,
+                "not monotone: {} at {now}",
+                j.canonical_string()
+            );
             checked += 1;
         }
         assert_eq!(untimed, evaluate(&j, &unlock, &sigil, &tid, None, true));
     }
-    eprintln!("RESULT: {} locks, {} timed evaluations, all monotone and as specified", locks.len(), checked);
+    eprintln!(
+        "RESULT: {} locks, {} timed evaluations, all monotone and as specified",
+        locks.len(),
+        checked
+    );
 }

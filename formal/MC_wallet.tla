@@ -11,6 +11,10 @@ WSwaps     == {"t2"}
 NoSwaps    == {}
 SymHonestW == Permutations(Honest)
 
+\* Two transitions (MC_wallet_guard*.cfg): enough for "released one, then another".
+WTids2 == {"t1", "t2"}
+WSwaps1 == {"t1"}
+
 \* A larger instance (MC_wallet_big.cfg): four transitions, two of them swaps.
 WTids4  == {"t1", "t2", "t3", "t4"}
 WSwaps4 == {"t2", "t4"}

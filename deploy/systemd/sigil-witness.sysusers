@@ -1,0 +1,3 @@
+# systemd-sysusers: the dedicated, login-less account both units run as.
+#   install -m 0644 sigil-witness.sysusers /etc/sysusers.d/sigil-witness.conf && systemd-sysusers
+u sigil-witness - "Sigil witness" /var/lib/sigil-witness /usr/sbin/nologin

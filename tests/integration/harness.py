@@ -127,7 +127,7 @@ class Constellations(Cluster):
                 with open(w["log"], errors="replace") as f:
                     tail = f.read()[-2000:]
                 if "in use" in tail.lower() or "os error 98" in tail.lower() or "errno 98" in tail.lower():
-                    raise PortConflict(w["name"])
+                    raise PortConflict(f"{w['name']} on port {w['port']}: {tail[-600:]}")
                 raise RuntimeError(f"{w['name']} exited with {p.returncode}:\n{tail}")
             try:
                 with urllib.request.urlopen(self.url(i) + "/v0/info", timeout=1) as r:
@@ -135,7 +135,9 @@ class Constellations(Cluster):
                 if pk == want:
                     return
                 if p is None or p.poll() is not None or time.monotonic() > deadline - timeout / 2:
-                    raise PortConflict(w["name"])  # somebody else's process holds the port
+                    # somebody else's process holds the port
+                    raise PortConflict(f"{w['name']} on port {w['port']}: answered by key {pk[:12]}, "
+                                       f"process {None if p is None else p.poll()}")
             except (OSError, ValueError, KeyError):
                 pass
             if time.monotonic() > deadline:
@@ -172,13 +174,14 @@ class Constellations(Cluster):
         return [self.url(i) for i in idx]
 
     def constellation(self, name: str, kinds: list, *, extra: dict | None = None, committee: list | None = None,
-                      dead_man: int | None = None, start: bool = True) -> tuple[str, list]:
+                      dead_man: int | None = None, start: bool = True,
+                      evidence: bool = False) -> tuple[str, list]:
         """Create (and start) a constellation whose witnesses accept the admin token."""
         args = self.admin()
         for k, v in (extra or {}).items():
             args[k] = args.get(k, []) + list(v)
         cid = self.create(name, kinds, args, committee=committee, dead_man=dead_man,
-                          standby_args=self.admin() if committee else None)
+                          standby_args=self.admin() if committee else None, evidence=evidence)
         idx = self.indices(cid)
         if start:
             self.start_all(idx)

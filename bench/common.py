@@ -8,12 +8,14 @@
 * ``manual_spend`` signs a transition without the wallet's anti-equivocation guard.
 """
 
+import atexit
 import json
 import os
 import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
@@ -21,17 +23,60 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from sigil import locks, model  # noqa: E402
+from sigil import locks  # noqa: E402
 from sigil.locks import keys_in  # noqa: E402
 
 RUST_BIN = os.environ.get("SIGIL_WITNESS_BIN", os.path.join(ROOT, "rust", "target", "release", "sigil-witness"))
 AUTH_TTL = 600  # seconds an owner authorisation may newly bind a sigil
 
 
+_HELD: dict = {}          # port -> the socket reserving it, oldest first
+_HELD_LOCK = threading.Lock()
+_HELD_MAX = 512           # more than any one test run keeps live; the oldest is let go beyond this
+
+
+def _release_held() -> None:
+    for s in list(_HELD.values()):
+        s.close()
+    _HELD.clear()
+
+
+atexit.register(_release_held)
+
+
 def free_port(host: str = "127.0.0.1") -> int:
-    with socket.socket() as s:
-        s.bind((host, 0))
-        return s.getsockname()[1]
+    """A port nobody else will be handed, held until the process ends (or the 512th later call).
+
+    Picking a free port, closing it and binding it later races with every other process on the
+    machine (another test's ``bind(0)``, an outgoing connection's ephemeral port). The socket here
+    stays bound, with ``SO_REUSEADDR`` and never listening, so the OS gives the port to no one
+    else; a daemon that binds it as the daemons do (``SO_REUSEADDR``, as ``http.server`` and
+    Rust's ``TcpListener`` set it on Linux) can still bind and listen on it. For an IPv4 ``host``
+    the hold is on every local address (0.0.0.0): a daemon may be told to listen on all of them,
+    and a client's closed connection from 127.0.0.2 must not have the port either. The same port is
+    never returned twice by this function.
+    """
+    while True:
+        ipv6 = ":" in host
+        s = socket.socket(socket.AF_INET6 if ipv6 else socket.AF_INET)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind((host if ipv6 else "0.0.0.0", 0))
+        port = s.getsockname()[1]
+        with _HELD_LOCK:
+            if port not in _HELD:
+                _HELD[port] = s
+                while len(_HELD) > _HELD_MAX:
+                    _HELD.pop(next(iter(_HELD))).close()
+                return port
+        s.close()
+
+
+def release_port(port: int) -> None:
+    """Let go of a port ``free_port`` held (a test that needs to bind it itself)."""
+    with _HELD_LOCK:
+        s = _HELD.pop(port, None)
+    if s is not None:
+        s.close()
 
 
 def _env() -> dict:
@@ -88,7 +133,7 @@ class Cluster:
         self.registry = os.path.join(self.dir, "registry.json")
 
     def create(self, name: str, kinds: list, extra_args: dict | None = None, committee: list | None = None,
-               dead_man: int | None = None, standby_args: dict | None = None) -> str:
+               dead_man: int | None = None, standby_args: dict | None = None, evidence: bool = False) -> str:
         """Version 0 of a constellation; ``committee`` (kinds) and ``dead_man`` give it a
         successor committee, whose standby members get ``standby_args[kind]``."""
         keys = [os.path.join(self.dir, "keys", f"{name}-{i}.json") for i in range(len(kinds))]
@@ -99,7 +144,8 @@ class Cluster:
             witnessd("keygen", "--out", k)
         succ = ["--committee", *(os.path.splitext(k)[0] + ".pub" for k in ckeys), "--dead-man", str(dead_man)] if ckeys else []
         cid = witnessd("genesis", "--name", name, "--out", self.registry,
-                       "--keys", *(os.path.splitext(k)[0] + ".pub" for k in keys), *succ)
+                       "--keys", *(os.path.splitext(k)[0] + ".pub" for k in keys), *succ,
+                       *(["--evidence"] if evidence else []))
         for i, (k, kind) in enumerate(zip(ckeys, committee or [])):
             self.witnesses.append(self._standby(f"{name}-k{i}", cid, k, kind, (standby_args or {}).get(kind, [])))
         for i, (k, kind) in enumerate(zip(keys, kinds)):
@@ -203,11 +249,41 @@ class Cluster:
         common = ["standby" if w.get("role") == "standby" else "run", "--key", w["key"], "--registry", self.registry,
                   "--constellation", w["cid"], "--store", w["store"], "--host", w.get("listen", self.host),
                   "--port", str(w["port"])]
+        if w.get("listen", self.host) not in ("127.0.0.1", "::1", "localhost"):
+            common.append("--insecure-http")  # a non-loopback test bind: plain HTTP must be asked for
+        if w["kind"] == "rust_old":   # a build from before a protocol change (SIGIL_OLD_WITNESS_BIN), for compatibility tests
+            return [*self.wrap, os.environ["SIGIL_OLD_WITNESS_BIN"], *common, *w["args"]]
         if w["kind"] == "rust":
             return [*self.wrap, RUST_BIN, *common, *w["args"]]
         return [*self.wrap, sys.executable, "-m", "sigil.witnessd", *common, *w["args"]]
 
+    def init_command(self, i: int) -> list:
+        """``init-store`` for process ``i`` (the one-time first-start step); ``--adopt`` / ``--wait`` /
+        ``--stamps`` among its args choose how the store is made, ``run`` ignores them."""
+        w = self.witnesses[i]
+        cmd = ["init-store", "--key", w["key"], "--registry", self.registry, "--constellation", w["cid"],
+               "--store", w["store"]]
+        if w.get("role") == "standby":
+            cmd += ["--standby"] + (["--wait"] if "--wait" in w["args"] else [])
+        else:
+            cmd += (["--adopt"] if "--adopt" in w["args"] else []) + (
+                ["--stamps"] if "--stamps" in w["args"] and "--init-stamps" not in w["args"] else [])
+        if w["kind"] == "rust_old":
+            return [os.environ["SIGIL_OLD_WITNESS_BIN"], *cmd]
+        if w["kind"].startswith("rust"):   # "rust", and the mutated binaries "rustm:<name>"
+            return [RUST_BIN, *cmd]
+        return [sys.executable, "-m", "sigil.witnessd", *cmd]
+
+    def ensure_store(self, i: int) -> None:
+        """Create process ``i``'s store if it has never been started and has none. A restart never
+        creates one (a lost store is refused, docs/OPERATOR_TESTNET.md "Lost store")."""
+        w = self.witnesses[i]
+        if not w.get("initialised") and not os.path.lexists(w["store"]):
+            subprocess.run(self.init_command(i), env=_env(), cwd=ROOT, check=True, capture_output=True, text=True)
+        w["initialised"] = True
+
     def start(self, i: int) -> None:
+        self.ensure_store(i)
         with open(self.witnesses[i]["log"], "a") as log:
             self.procs[i] = subprocess.Popen(self.command(i), env=_env(), cwd=ROOT, stdout=log,
                                              stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)

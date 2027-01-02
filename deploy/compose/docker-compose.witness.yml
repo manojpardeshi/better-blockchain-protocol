@@ -1,0 +1,79 @@
+# ONE operator's ONE Sigil witness (Rust daemon), TLS on the public port, operator calls on a second
+# listener published on this host's loopback only. Each operator of a constellation runs their own
+# copy of this file on their own host with their own key, store, token and certificate; it is not
+# a constellation. See deploy/README.md.
+#
+#   cp .env.example .env && $EDITOR .env          # SIGIL_CONSTELLATION, SIGIL_PUBLIC_HOST
+#   (create ./secrets/{witness-key.json,tls.crt,tls.key,admin-token} and ./config/registry.json; both
+#    directories can be elsewhere: SIGIL_SECRETS_DIR / SIGIL_CONFIG_DIR in .env)
+#   docker compose -f docker-compose.witness.yml run --rm --no-deps witness init-store \
+#       --key=/run/secrets/witness_key --registry=/config/registry.json \
+#       --constellation=$SIGIL_CONSTELLATION --store=/data/witness.redb     # ONCE, first start only
+#   docker compose -f docker-compose.witness.yml up -d
+#
+# The service never creates its store: `run` refuses a missing, empty or foreign store (the default; the
+# old --require-existing-store flag is a no-op), so with `restart: unless-stopped` a restart on a lost
+# volume fails instead of starting a witness with no memory of its votes. init-store is a separate one-time
+# command, deliberately NOT part of `command:` below (deploy/README.md, "First start").
+#
+# State is the named volume `witness-data` (the store is a safety record: `down -v` DESTROYS the
+# witness's memory of its votes; never do it for a key you intend to keep using).
+
+services:
+  witness:
+    image: sigil-witness-rust
+    build:
+      context: ../..
+      dockerfile: Dockerfile.rust
+    restart: unless-stopped
+    stop_signal: SIGTERM
+    stop_grace_period: 30s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp"]
+    command:
+      - run
+      - --key=/run/secrets/witness_key
+      - --registry=/config/registry.json
+      - --constellation=${SIGIL_CONSTELLATION:?set SIGIL_CONSTELLATION in .env}
+      - --store=/data/witness.redb
+      - --host=0.0.0.0
+      - --port=7443
+      - --tls-cert=/run/secrets/tls_cert
+      - --tls-key=/run/secrets/tls_key
+      - --admin-host=0.0.0.0              # inside the container; published on host loopback below
+      - --admin-port=7900
+      - --admin-token=/run/secrets/admin_token
+    ports:
+      - "${SIGIL_BIND:-0.0.0.0}:7443:7443"   # public TLS listener (what the directory publishes)
+      - "127.0.0.1:7900:7900"                # operator listener: this host's loopback only
+    volumes:
+      - witness-data:/data
+      - ${SIGIL_CONFIG_DIR:-./config}:/config:ro
+    secrets: [witness_key, tls_cert, tls_key, admin_token]
+    environment:
+      # The healthcheck below verifies the certificate clients see. Without a public CA, point this at
+      # the constellation's CA bundle (mounted under /config).
+      CURL_CA_BUNDLE: ${SIGIL_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
+    healthcheck:
+      test: ["CMD-SHELL", "curl --fail --silent --max-time 4 --output /dev/null --resolve ${SIGIL_PUBLIC_HOST:?set SIGIL_PUBLIC_HOST in .env}:7443:127.0.0.1 https://${SIGIL_PUBLIC_HOST}:7443/v0/info"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+# File-based secrets, bind-mounted read-only at /run/secrets/<name>. The files must be readable by the
+# container user (uid 10001): `chown 10001 secrets/* && chmod 0400 secrets/*`.
+secrets:
+  witness_key:
+    file: ${SIGIL_SECRETS_DIR:-./secrets}/witness-key.json
+  tls_cert:
+    file: ${SIGIL_SECRETS_DIR:-./secrets}/tls.crt
+  tls_key:
+    file: ${SIGIL_SECRETS_DIR:-./secrets}/tls.key
+  admin_token:
+    file: ${SIGIL_SECRETS_DIR:-./secrets}/admin-token
+
+volumes:
+  witness-data:

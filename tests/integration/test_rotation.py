@@ -77,12 +77,14 @@ class RotationTests(IntegrationCase):
         with self.assertRaises(RuntimeError):
             operator.rotate(R, new_urls, "wrong-token")
         self.assertFalse(any(RemoteWitness(u)._get("info")["frozen"] for u in old_urls))
+        self.assertFalse(any(RemoteWitness(u).retired() for u in old_urls))
         # The operator rotates R; payments in flight elsewhere are unaffected.
         self.assertEqual(operator.rotate(R, new_urls, c.token), 1)
         c.write_chain(R, operator.registry.chain(R))
         for u in old_urls:
             info = RemoteWitness(u)._get("info")
             self.assertTrue(info["frozen"] and info["version"] == 0, u)
+            self.assertTrue(RemoteWitness(u).retired(), u)   # what a wallet freeing a pledge asks
         for u in new_urls:
             self.assertEqual(RemoteWitness(u).version, 1)
 

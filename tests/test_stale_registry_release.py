@@ -391,6 +391,20 @@ class HandoverCountTests(Setup, unittest.TestCase):
         self.bad_reply(standby=True, version=_DROP)
         self.bad_reply(standby=True, fenced=_DROP)
 
+    def test_an_older_daemons_reply_has_neither_field(self):
+        """A daemon from before the fields sends neither: its ``/v0/info`` (``retired``) speaks for it, so a
+        home of older daemons still releases (SPEC §4 rule 3, §5.8), and one that says it is retired does not."""
+        for standby in (False, True):
+            self.make({"n": 4, "dead_man": DEAD} if standby else None)
+            self.pledge()
+            self.expire()
+            w = (self.net.committee(self.X) if standby else self.net.all_witnesses(self.X))[0]
+            self.patch_status(w, version=_DROP, **{"fenced" if standby else "frozen": _DROP})
+            w.retired = lambda: True
+            self.assertFalse(self.bob.unpledge_if_unbound(self.sigil))
+            del w.retired
+            self.assertTrue(self.bob.unpledge_if_unbound(self.sigil))
+
     def test_a_reply_of_another_version_does_not_count(self):
         self.bad_reply(version=1, frozen=False)       # e.g. a re-used key's new process
         self.bad_reply(standby=True, version=1, fenced=False)

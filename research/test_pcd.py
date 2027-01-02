@@ -13,6 +13,7 @@ import copy
 import os
 import random
 import unittest
+import warnings
 
 from research.pcd import (
     HolderPolicy, IdealBackend, InputWitness, ProofObject, ProofRejected, Statement, StepInvalid,
@@ -20,7 +21,7 @@ from research.pcd import (
 )
 from sigil import InvalidDossier, KeyPair, Network, TrustPolicy, Verifier, Wallet, model
 from sigil.charter import Registry, charter_body
-from sigil.swap import atomic_swap
+from sigil.swap import ExperimentalSwapWarning, atomic_swap
 from sigil.validate import Dossier
 
 FUZZ = int(os.environ.get("SIGIL_PCD_FUZZ", "150"))
@@ -50,7 +51,9 @@ class World:
         for _ in range(4):
             self.alice.pay(self.carol, self.usd, 10)
         self.t["merge"] = self.carol.pay(self.alice, self.usd, 155, home=self.Y)  # 5 inputs
-        self.t["swap"] = atomic_swap(self.alice, self.usd, 100, self.bob, self.gold, 5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ExperimentalSwapWarning)  # swaps are experimental (docs/V1_SCOPE.md)
+            self.t["swap"] = atomic_swap(self.alice, self.usd, 100, self.bob, self.gold, 5)
         self.t["mint"] = self.bob.mint(self.gold, 3)
 
     def holder(self, **kw) -> HolderPolicy:

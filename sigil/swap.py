@@ -1,4 +1,11 @@
-"""Atomic multi-party transitions, e.g. a swap between two assets.
+"""EXPERIMENTAL, NOT SUPPORTED IN v1 (docs/V1_SCOPE.md §2): atomic multi-party transitions,
+e.g. a swap between two assets.
+
+``atomic_swap`` takes both wallets in one Python process, so it cannot be used with a real
+counter-party, and no protocol exists for exchanging unlocks between processes. A counter-party
+that stalls can hold the other side's sealed input indefinitely (docs/VERIFICATION.md §5). The
+code stays because the model checkers and conformance tests share its pledge and abort paths;
+using it emits ``ExperimentalSwapWarning``.
 
 One transition consumes inputs from both parties and pays each the other's
 asset. It is valid only when *every* input is sealed to it, so either both
@@ -12,8 +19,14 @@ stalls cannot hold them hostage: we spend our kill switch elsewhere, which is
 a death proof for the swap, and ``Wallet.abort`` frees our inputs.
 """
 
+import warnings
+
 from . import model
 from .wallet import Wallet
+
+
+class ExperimentalSwapWarning(UserWarning):
+    """Swaps are outside the v1 scope: in-process only, no supported cross-process flow."""
 
 
 def _pays(body: dict, address: dict, asset: str, amount: int) -> bool:
@@ -45,6 +58,10 @@ def propose_swap(a: Wallet, a_asset: str, a_amount: int, b: Wallet, b_asset: str
 
 
 def atomic_swap(a: Wallet, a_asset: str, a_amount: int, b: Wallet, b_asset: str, b_amount: int) -> str:
+    warnings.warn(
+        "atomic_swap is experimental and unsupported in Sigil v1: it runs both parties in one process "
+        "and a stalling counter-party can lock the other side's input (docs/V1_SCOPE.md)",
+        ExperimentalSwapWarning, stacklevel=2)
     header, body, terms = propose_swap(a, a_asset, a_amount, b, b_asset, b_amount)
     tid = model.transition_id(header)
     # Each party checks it is paid before signing anything.

@@ -19,12 +19,12 @@ import struct
 import sys
 from dataclasses import asdict
 
-from sigil import locks, model
+from sigil import locks, model, paging
 from sigil.charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, checkpoint_hash, constellation_id, sign_charter,
                            successor_clause)
 from sigil.gossip import GossipStore
-from sigil.crypto import KeyPair, verify
-from sigil.encoding import canonical, digest
+from sigil.crypto import KeyPair
+from sigil.encoding import canonical, digest, hash_preimage
 from sigil.locks import evaluate, well_formed
 from sigil.proofs import proves_dead, verify_equivocation, verify_seal
 from sigil.succession import MAX_MIRROR_TIDS, Standby
@@ -79,6 +79,162 @@ def key_cases() -> list:
         obj = {"i": i, "msg": "vote me", "u": "é\U0001f600"}
         out.append({"py_seed": f"sigil-vector-{i}".encode().hex(), "pk": k.pk,
                     "obj": obj, "sig": k.sign("vote", obj), "unlock_sig": locks.sign_unlock(k, "s" * 64, "t" * 64, 1700000000 + i)})
+    return out
+
+
+# ------------------------------------------------- Ed25519 edge-case verification
+
+_P = 2 ** 255 - 19
+_L = 2 ** 252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, -1, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _add(a, b):
+    (x1, y1), (x2, y2) = a, b
+    t = _D * x1 * x2 * y1 * y2 % _P
+    return ((x1 * y2 + x2 * y1) * pow(1 + t, -1, _P) % _P, (y1 * y2 + x1 * x2) * pow(1 - t, -1, _P) % _P)
+
+
+def _mul(k, a):
+    r = (0, 1)
+    while k:
+        if k & 1:
+            r = _add(r, a)
+        a = _add(a, a)
+        k >>= 1
+    return r
+
+
+def _xrecover(y, sign):
+    """The point with this y (possibly >= p) and x parity ``sign``, or None."""
+    y %= _P
+    x2 = (y * y - 1) * pow(_D * y * y + 1, -1, _P) % _P
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P:
+        x = x * _I % _P
+    if (x * x - x2) % _P:
+        return None
+    if x == 0 and sign:
+        return None
+    return (x, y) if x & 1 == sign else (_P - x, y)
+
+
+def _enc(pt):
+    x, y = pt
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+_B = _xrecover(4 * pow(5, -1, _P) % _P, 0)
+
+
+def _torsion():
+    """The eight torsion points as multiples of one point of order 8 (index 0 is the identity)."""
+    for y in range(2, 5000):
+        pt = _xrecover(y, 0)
+        if pt is None:
+            continue
+        q = _mul(_L, pt)               # lands in the torsion subgroup
+        if _mul(4, q) != (0, 1):       # of order 8
+            return [_mul(k, q) for k in range(8)]
+    raise AssertionError("no point of order 8")
+
+
+def ed25519_edge_cases() -> list:
+    """Raw Ed25519 verdicts of the reference (OpenSSL) on edge-case inputs: non-canonical S,
+    small-order and mixed-order points, non-canonical encodings and wrong lengths."""
+    import hashlib
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.exceptions import InvalidSignature
+
+    def H(*a):
+        return int.from_bytes(hashlib.sha512(b"".join(a)).digest(), "little")
+
+    def py(pk, msg, sig):
+        try:
+            Ed25519PublicKey.from_public_bytes(pk).verify(sig, msg)
+            return True
+        except (InvalidSignature, ValueError):
+            return False
+
+    out = []
+
+    def add(name, pk, msg, sig):
+        out.append({"name": name, "pk": pk.hex(), "msg": msg.hex(), "sig": sig.hex(), "python": py(pk, msg, sig)})
+
+    seed = hashlib.sha512(b"sigil-edge-seed").digest()
+    a = int.from_bytes(seed[:32], "little") & ((1 << 254) - 8) | (1 << 254)
+    prefix = seed[32:]
+    A = _mul(a, _B)
+    pkb = _enc(A)
+
+    def sig_for(msg, key_bytes, a_scalar, noise=b"", torsion=None):
+        r = H(prefix, msg, noise) % _L
+        R = _mul(r, _B)
+        if torsion is not None:
+            R = _add(R, torsion)
+        Rb = _enc(R)
+        k = H(Rb, key_bytes, msg)
+        return Rb + ((r + (k % _L) * a_scalar) % _L).to_bytes(32, "little"), Rb, r, k
+
+    msg = b"edge vector message"
+    good, Rb, r, k = sig_for(msg, pkb, a)
+    S = (r + (k % _L) * a) % _L
+    add("valid", pkb, msg, good)
+    add("wrong message", pkb, b"another message", good)
+    add("empty message", pkb, b"", sig_for(b"", pkb, a)[0])
+    # Non-canonical S.
+    add("S + L (non-canonical s)", pkb, msg, Rb + (S + _L).to_bytes(32, "little"))
+    add("S = L", pkb, msg, Rb + _L.to_bytes(32, "little"))
+    add("S = 2^256 - 1", pkb, msg, Rb + b"\xff" * 32)
+    add("S with bit 253 set", pkb, msg, Rb + (S | (1 << 253)).to_bytes(32, "little"))
+    add("S = 0", pkb, msg, Rb + bytes(32))
+    # Wrong lengths (the hex carries other sizes): rejected before any curve arithmetic.
+    add("signature 63 bytes", pkb, msg, good[:-1])
+    add("signature 65 bytes", pkb, msg, good + b"\x00")
+    add("empty signature", pkb, msg, b"")
+    add("public key 31 bytes", pkb[:-1], msg, good)
+    add("public key 33 bytes", pkb + b"\x00", msg, good)
+    add("empty public key", b"", msg, good)
+    # Points that do not decode.
+    bad_pt = next(y for y in range(2, 100) if _xrecover(y, 0) is None).to_bytes(32, "little")
+    add("public key not on the curve", bad_pt, msg, good)
+    add("R not on the curve", pkb, msg, bad_pt + S.to_bytes(32, "little"))
+    add("public key y = p (non-canonical identity)", _P.to_bytes(32, "little"), msg, good)
+    add("public key all ones", b"\xff" * 32, msg, good)
+
+    tors = _torsion()
+    assert len(tors) == 8, tors
+    # Small-order public keys (canonical encodings, and y + p for the ones with y < 19).
+    keys = []
+    for i, (x, y) in enumerate(tors):
+        keys.append((f"torsion #{i}", _enc((x, y))))
+        if y < 19:
+            keys.append((f"torsion #{i} non-canonical y+p", (y + _P | ((x & 1) << 255)).to_bytes(32, "little")))
+    for label, e in keys:
+        add(f"small-order key ({label}), R=identity S=0", e, msg, _enc((0, 1)) + bytes(32))
+        add(f"small-order key ({label}), R=B S=1", e, msg, _enc(_B) + (1).to_bytes(32, "little"))
+        add(f"small-order key ({label}), R=key S=0", e, msg, e + bytes(32))
+    # Small-order R with a real key: S = k*a makes the cofactored equation hold up to R.
+    for i, t in enumerate(tors):
+        Rt = _enc(t)
+        kk = H(Rt, pkb, msg) % _L
+        add(f"small-order R (torsion #{i}), S = k*a", pkb, msg, Rt + (kk * a % _L).to_bytes(32, "little"))
+    # Mixed-order public key A + T: the cofactorless equation holds only when k = 0 mod 8.
+    for ti in (1, 4, 7):
+        Amb = _enc(_add(A, tors[ti]))
+        for want in (True, False):
+            for n in range(1, 400):
+                m = b"mixed-key-%d" % n
+                s_, Rb_, r_, k_ = sig_for(m, Amb, a)
+                if (k_ % _L % 8 == 0) == want:
+                    break
+            add(f"mixed-order key (A + torsion #{ti}), k {'=' if want else '!='} 0 mod 8", Amb, m, s_)
+    # Mixed-order R + T: [S]B = R + [k]A fails by T (cofactored checks accept it).
+    for ti in (1, 2, 4):
+        add(f"mixed-order R (R + torsion #{ti})", pkb, msg, sig_for(msg, pkb, a, b"mixedR", tors[ti])[0])
+    add("torsion key and torsion R, S=0", _enc(tors[4]), msg, _enc(tors[5]) + bytes(32))
+    add("non-canonical R (identity as y = p + 1), S=0", pkb, msg, (_P + 1).to_bytes(32, "little") + bytes(32))
     return out
 
 
@@ -278,7 +434,7 @@ def witness_script():
             out = {"error": "conflict", "vote": e.vote}
         except Rejected as e:
             out = {"error": "rejected", "message": str(e)}
-        except (ValueError, KeyError, TypeError, AttributeError) as e:
+        except (ValueError, KeyError, TypeError, AttributeError):
             out = {"error": "bad_request"}
         steps.append({"op": op, "now": now, "args": list(args), "expect": out})
         return out
@@ -304,6 +460,8 @@ def witness_script():
     run("spend", 1700000005, r1)                       # same vote again (time unchanged)
     run("spend", 1700000006, r1b)                      # conflict, carries the first vote
     run("status", 1700000007, s1)
+    run("status", 1700000007, s1, 0)                   # SPEC 5.3: with evidence, the stored authorisation of r1
+    run("status", 1700000007, s1, 1)                   # nothing reported at gen 1
     # A two-input transition whose other input (in Y) is sealed elsewhere: dead, so releasable.
     p2 = {"home": X, "lock": locks.sig(owner.pk), "salt": "02" * 16}
     s2 = model.sigil_of(p2)
@@ -323,6 +481,8 @@ def witness_script():
     r4, _, _ = spend_req(p2, [[s2, 1]], [owner], memo="gen1")
     run("spend", 1700000015, r4)                       # vote at gen 1
     run("status", 1700000016, s2)
+    run("status", 1700000016, s2, 0)                   # the released binding's vote keeps its evidence
+    run("status", 1700000016, s2, 1)                   # the current binding at gen 1
     # gen skipping, expiry, time locks, hash locks, multisig, equivocation locks
     p5 = {"home": X, "lock": locks.sig(owner.pk), "salt": "05" * 16}
     s5 = model.sigil_of(p5)
@@ -369,6 +529,37 @@ def witness_script():
     run("spend", 1700000043, spend_req(pc, [[sc, 0]], [owner], hx={"x": [1.5, 1e16, -0.0, 5e-324, "\u00e9\U0001f600", {"b": 1, "a": None}]})[0])
     run("spend", 1700000041, good)
     run("status", 1700000042, "unknown")
+    run("status", 1700000042, "unknown", 0)
+    for bad_gen in (-1, 1 << 62, "0", True, 1.5, [0], {"g": 0}, None):   # null counts as no gen; the rest are bad requests
+        run("status", 1700000042, s1, bad_gen)
+    run("status", 1700000042, [s1], 0)                 # unhashable sigil
+    run("status", 1700000042, p7["salt"], 0)           # a sigil with no record
+    # SPEC 5.1 step 4a, late bind: past the expiry an unbound member binds only on the evidence of a valid
+    # seal of exactly this transition from its own charter version.
+    pl = {"home": X, "lock": locks.sig(owner.pk), "salt": "0d" * 16}
+    sl = model.sigil_of(pl)
+    rl, hl, tl = spend_req(pl, [[sl, 0]], [owner])
+    _, _, tl2 = spend_req(pl, [[sl, 0]], [owner], memo="late-other")
+    late = 1700000900
+    run("spend", late, rl)                                                                  # expired, no evidence
+    good_votes = [vote(k, X, sl, 0, tl) for k in keys[1:4]]
+    run("spend", late, dict(rl, seal=model.seal_from_votes(good_votes[:2])))                # two of three
+    run("spend", late, dict(rl, seal=model.seal_from_votes([good_votes[0]] * 3)))           # one member three times
+    run("spend", late, dict(rl, seal=model.seal_from_votes([vote(k, X, sl, 0, tl2) for k in keys[1:4]])))   # another tid
+    run("spend", late, dict(rl, seal=model.seal_from_votes([vote(k, X, sl, 1, tl) for k in keys[1:4]])))    # another generation
+    run("spend", late, dict(rl, seal=model.seal_from_votes([vote(k, Y, sl, 0, tl) for k in [kp(500 + i) for i in range(3)]])))  # another home
+    run("spend", late, dict(rl, seal=dict(model.seal_from_votes(good_votes), version=1)))   # another version
+    for junk in (7, "x", [], None, {}, dict(model.seal_from_votes(good_votes), votes=3)):
+        run("spend", late, dict(rl, seal=junk))
+    run("spend", late, dict(rl, seal=dict(model.seal_from_votes(good_votes), votes=model.seal_from_votes(good_votes)["votes"] + [{"witness": "00" * 32, "time": 0, "sig": "00" * 64}] * 600)))   # oversized
+    run("status", late, sl)                                                                 # nothing was stored
+    run("spend", late, dict(rl, seal=model.seal_from_votes(good_votes)))                    # the late bind: a vote
+    run("spend", late, dict(rl, seal=model.seal_from_votes(good_votes)))                    # again: the same vote
+    run("spend", late + 1, rl)                                                              # without the seal: the same vote
+    run("status", late, sl)
+    run("status", late, sl, 0)
+    r_other, _, _ = spend_req(pl, [[sl, 0]], [owner], memo="late-other", expires=1700000800)
+    run("spend", late, dict(r_other, seal=model.seal_from_votes(good_votes)))               # bound elsewhere: conflict
     return {"registry": {X: chainX, Y: chainY}, "cid": X, "key_py_seed": "sigil-vector-400".encode().hex(), "steps": steps}
 
 
@@ -387,6 +578,7 @@ class Script:
         self.gossip: dict = {}
         self.spec: dict = {}
         self.steps: list = []
+        self.cut: dict = {}
 
     def add(self, who: str, w: Witness, seed: int, registry: str, adopt: bool = False, stamps: bool = False):
         self.ws[who] = w
@@ -412,6 +604,25 @@ class Script:
             elif op == "adopt":
                 w.adopt(*args)
                 res = {"constellation": w.cid, "version": w.version}  # what /v0/adopt answers
+            elif op in ("freeze_paged", "succeed_paged"):
+                # What /v0/freeze and /v0/succeed answer a caller that takes pages of ``page`` bytes.
+                page, args_ = args[-1], args[:-1]
+                sig, snap = w.freeze(*args_) if op == "freeze_paged" else w.succeed(*args_)
+                got = paging.capture(charter_hash(args_[0]), snap, page)
+                if got is None:
+                    res = {"sig": sig, "snapshot": snap}
+                else:
+                    self.cut[who] = got
+                    res = {"sig": sig, "capture": got[0], "pages": len(got[1])}
+            elif op == "snapshot_page":
+                name, pages = self.cut[who]
+                assert args[0]["capture"] == name
+                res = dict(args[0], page=json.loads(pages[args[0]["index"]]))
+            elif op in ("adopt_pages", "enter_pages"):
+                cid, version, pages = args[:3]
+                staged = paging.Pages([canonical(p) for p in pages])
+                (w.adopt if op == "adopt_pages" else w.enter)(cid, version, staged, *args[3:])
+                res = {"constellation": w.cid, "version": w.version}  # what /v0/handover_commit answers
             elif op == "record":
                 r = w.records.get(args[0])
                 res = asdict(r) if r is not None else None
@@ -547,6 +758,22 @@ def rotation_script():
     seal_aH = model.seal_from_votes([spend(i, TaH, sH, pH) for i in range(3)])  # Ta sealed by a quorum
     spend(3, TbH, sH, pH)                                                       # Tb bound by one
     release(3, sH, {"kind": "seal", "sigil": xH, "gen": 0, "parcel": tgt(pxH), "seal": seal_yH})
+    # L: a release that never reached the evidence. The handover shows the owner's authorisation
+    # of TL0 at gen 0 and of TL1 at gen 1 but not the release between them (as a successor reading
+    # a standby committee's log that never saw it), so the adopter finds both alive: contested.
+    pL, sL = mk("ll")
+    pxL, xL = mk("lx")
+    TL0, TyL, TL1 = hdr([(sL, 0), (xL, 0)], "l1"), hdr([(xL, 0)], "l2"), hdr([(sL, 1)], "l3")
+    seal_yL = model.seal_from_votes([spend(i, TyL, xL, pxL) for i in range(4)])   # x is consumed by Ty: TL0 is dead
+    dpL = {"kind": "seal", "sigil": xL, "gen": 0, "parcel": tgt(pxL), "seal": seal_yL}
+    # M: the same, but both authorisations are at ONE generation. When TM0 is proven dead, TM1 is the
+    # only live binding, yet its sibling was bound at its generation and nothing shows TM1 sealed:
+    # a quorum may have sealed the dead sibling's part of it, so the record stays contested.
+    pM, sM = mk("mm")
+    pxM, xM = mk("mx")
+    TM0, TyM, TM1 = hdr([(sM, 0), (xM, 0)], "m1"), hdr([(xM, 0)], "m2"), hdr([(sM, 0)], "m3")
+    seal_yM = model.seal_from_votes([spend(i, TyM, xM, pxM) for i in range(4)])
+    dpM = {"kind": "seal", "sigil": xM, "gen": 0, "parcel": tgt(pxM), "seal": seal_yM}
     spend(0, TF, sF, pF)                                       # F: gen skipping (bound at gen 2)
     spend(3, TG, sG, pG)                                       # G: bound by o3 alone
 
@@ -572,19 +799,29 @@ def rotation_script():
     # n1: a new key adopting every snapshot, plus junk a lying predecessor could send.
     authA = {"home": X, "lock": pA["lock"], "salt": pA["salt"], "header": TA, "unlock": 5}
     stranger = vote(kp(813), X, sA, 0, "7" * 64)
-    junk = [5, "x", {"zz": "notalist", sA: [7, "e", {"kind": "bind", "auth": authA},
+    unmirrored = {sL: [{"kind": "bind", "gen": 0, "auth": dict(
+                           {k: req(TL0, sL, pL)[k] for k in ("home", "lock", "salt", "unlock")}, header=TL0)},
+                       {"kind": "bind", "gen": 1, "auth": dict(
+                           {k: req(TL1, sL, pL)[k] for k in ("home", "lock", "salt", "unlock")}, header=TL1)}],
+                  sM: [{"kind": "bind", "gen": 0, "auth": dict(
+                           {k: req(TM0, sM, pM)[k] for k in ("home", "lock", "salt", "unlock")}, header=TM0)},
+                       {"kind": "bind", "gen": 0, "auth": dict(
+                           {k: req(TM1, sM, pM)[k] for k in ("home", "lock", "salt", "unlock")}, header=TM1)}]}
+    junk = [5, "x", unmirrored, {"zz": "notalist", sA: [7, "e", {"kind": "bind", "auth": authA},
                                             {"kind": "bind", "auth": None},
                                             {"kind": "release", "tid": model.transition_id(TA), "header": TA, "proof": {}},
                                             {"kind": "vote", "vote": stranger},
                                             {"kind": "vote", "vote": vote(new[0], "other", sA, 0, "7" * 64)},
                                             {"kind": "vote"}, {"kind": "mystery"}]}]
-    n1 = sc.add("n1", Witness(new[0], reg1, lambda: clock[0]), 810, "v1", adopt=True)
+    sc.add("n1", Witness(new[0], reg1, lambda: clock[0]), 810, "v1", adopt=True)
     sc.run("n1", "spend", 1700000300, req(TA, sA, pA))          # not adopted yet: inactive
     sc.run("n1", "adopt", 1700000301, X, 0, snaps)              # not a member of version 0
     sc.run("n1", "adopt", 1700000302, X, 1, snaps + junk)
     for s in (sA, sB, sC, xC, sD, xD, sF, sG, "unknown"):
         sc.run("n1", "record", 1700000303, s)
     sc.run("n1", "spend", 1700000310, req(TA, sA, pA))          # inherited binding: votes under v1
+    sc.run("n1", "status", 1700000310, sA, 0)                   # the evidence travelled with the binding (ADOPT)
+    sc.run("n1", "status", 1700000310, sC, 0)
     sc.run("n1", "spend", 1700000311, req(TB1, sB, pB))         # contested: conflict
     sc.run("n1", "spend", 1700000312, req(hdr([(sB, 1)], "b3"), sB, pB))  # contested: release first
     sc.run("n1", "spend", 1700000313, req(Ta, sD, pD))          # regression 1: Ta is never sealed at (sD,0)
@@ -604,6 +841,24 @@ def rotation_script():
     sc.run("n1", "release", 1700000326, sH, {"kind": "seal", "sigil": sH, "gen": 0, "parcel": tgt(pH), "seal": seal_aH})
     sc.run("n1", "spend", 1700000327, req(TgH, sH, pH))
     sc.run("n1", "spend", 1700000328, req(TaH, sH, pH))
+    sc.run("n1", "record", 1700000329, sL)                     # L: contested, TL0 and TL1 the candidates
+    sc.run("n1", "status", 1700000329, sL, 0)                  # evidence per candidate, whatever its generation
+    sc.run("n1", "status", 1700000329, sL, 1)
+    sc.run("n1", "status", 1700000329, sL)                     # no gen: the plain reply, no evidence
+    sc.run("n1", "spend", 1700000330, req(TL1, sL, pL))         # contested: no vote
+    sc.run("n1", "release", 1700000331, sL, {"kind": "votes", "sigil": xL, "gen": 0, "parcel": tgt(pxL),
+                                              "votes": seal_yL["votes"][:1]})   # below quorum: refused
+    sc.run("n1", "release", 1700000332, sL, dpL)                # TL0 dead: the lone live binding is TL1, the top
+    sc.run("n1", "record", 1700000333, sL)                     # bound to TL1 at gen 1, as ADOPT would have it
+    sc.run("n1", "spend", 1700000334, req(TL0, sL, pL))         # never TL0
+    sc.run("n1", "spend", 1700000335, req(TL1, sL, pL))         # votes TL1
+    sc.run("n1", "release", 1700000336, sL, dpL)                # nothing left to release
+    sc.run("n1", "record", 1700000337, sM)                     # M: contested, TM0 and TM1 the candidates
+    sc.run("n1", "status", 1700000337, sM, 0)                  # two candidates at one generation
+    sc.run("n1", "release", 1700000338, sM, dpM)                # TM0 dead; TM1 alone, but not the top of the evidence
+    sc.run("n1", "record", 1700000339, sM)                     # still contested, TM1 the candidate
+    sc.run("n1", "spend", 1700000340, req(TM1, sM, pM))         # no vote
+    sc.run("n1", "spend", 1700000341, req(TM0, sM, pM))         # no vote
 
     # r3: o3's key re-used in v1. It adopts o0..o2's snapshots and brings its own votes
     # (Network.rotate's re-used-key path), so it abstains where o3 already voted.
@@ -621,6 +876,84 @@ def rotation_script():
     sc.run("r3", "release", 1700000414, sB, {"kind": "seal", "sigil": sB, "gen": 0, "parcel": tgt(pB),
                                               "seal": model.seal_from_votes([o[i].status(sB)["votes"][0] for i in range(3)])})
     sc.run("r3", "record", 1700000415, sB)
+    return sc.done(registries={"v0": {X: chain0}, "v1": {X: reg1.chain(X)}}, cid=X)
+
+
+def paged_script():
+    """A hand-over in pages (docs/WIRE.md): FREEZE and SUCCEED answered in pages by p0 and q0, adopted by
+    n0 (ADOPT) and k0 (STANDBY). The pages are byte for byte the reference's, and the records the same."""
+    old, ko = [kp(900 + i) for i in range(4)], [kp(910 + i) for i in range(4)]
+    new, kn = [kp(920 + i) for i in range(4)], [kp(930 + i) for i in range(4)]
+    body0 = charter_body("paged", 0, [k.pk for k in old], None, successor_clause([k.pk for k in ko], 100))
+    X = constellation_id(body0)
+    chain0 = [{"body": body0, "sigs": {}}]
+    reg0 = Registry()
+    reg0.add_chain(X, chain0)
+    owner = kp(950)
+    exp = 1700000000 + 10 ** 6
+    clock = [1700000000]
+    sc = Script(clock)
+    p0 = sc.add("p0", Witness(old[0], reg0, lambda: clock[0]), 900, "v0")
+    q0 = sc.add_standby("q0", Standby(ko[0], reg0, lambda: clock[0]), 910, "v0")
+    olds = [p0] + [Witness(k, reg0, lambda: clock[0]) for k in old[1:]]
+    heirs = [q0] + [Standby(k, reg0, lambda: clock[0]) for k in ko[1:]]
+    for w in olds:
+        w.join(X, 0)
+    for m in heirs:
+        m.enter(X, 0, [])       # the Rust side stands by for version 0 as it is built
+    sigils = []
+    for i in range(5):
+        parcel = {"home": X, "lock": locks.sig(owner.pk), "salt": f"{i:02x}"}
+        sigil = model.sigil_of(parcel)
+        sigils.append(sigil)
+        header = {"inputs": [[sigil, 0]], "body": f"{i:02x}" * 32}
+        u = locks.empty_unlock(exp)
+        u["sigs"][owner.pk] = locks.sign_unlock(owner, sigil, model.transition_id(header), exp)
+        req = {"sigil": sigil, "header": header, "home": X, "lock": parcel["lock"], "salt": parcel["salt"], "unlock": u}
+        clock[0] = 1700000100 + i
+        got = sc.run("q0", "mirror", clock[0], dict(req, version=0))
+        assert "ok" in got, got
+        acks = [got["ok"]]
+        acks += [m.mirror_bind(dict(req, version=0)) for m in heirs[1:]]
+        sc.run("p0", "spend", clock[0], dict(req, mirror=acks))
+        for w in olds[1:]:
+            w.spend(dict(req, mirror=acks))
+    nxt = charter_body("paged", 1, [k.pk for k in new], charter_hash(body0),
+                       successor_clause([k.pk for k in kn], 100))
+    t = 1700000200
+    first = sc.run("p0", "freeze_paged", t, nxt, 900)["ok"]
+    for i in range(first["pages"]):
+        sc.run("p0", "snapshot_page", t, {"capture": first["capture"], "index": i})
+    sc.run("p0", "freeze_paged", t + 1, nxt, 1 << 20)           # fits one page: whole
+    sigs, snaps = {}, []
+    for w in olds:
+        sig, snap = w.freeze(nxt)
+        sigs[w.pk] = sig
+        snaps.append(snap)
+    # Evidence of a quorum of the committee makes the joint charter; q0's snapshot comes in pages.
+    second = sc.run("q0", "succeed_paged", t + 2, nxt, dict(sigs), 700)["ok"]
+    for i in range(second["pages"]):
+        sc.run("q0", "snapshot_page", t + 2, {"capture": second["capture"], "index": i})
+    for m in heirs:
+        sig, snap = m.succeed(nxt, dict(sigs))
+        sigs[m.pk] = sig
+        snaps.append(snap)
+    reg1 = Registry()
+    reg1.add_chain(X, chain0 + [{"body": nxt, "sigs": sigs}])
+    merged = paging.Merged()
+    for snap in snaps:
+        merged.add(snap)
+    pages = [json.loads(p) for p in merged.pages(600)]           # every sigil spans pages
+    sc.add("n0", Witness(new[0], reg1, lambda: clock[0]), 920, "v1", adopt=True)
+    sc.add_standby("k0", Standby(kn[0], reg1, lambda: clock[0]), 930, "v1", wait=True)
+    sc.run("n0", "adopt_pages", t + 3, X, 1, pages[1:] + pages[:1])     # out of sigil order
+    sc.run("n0", "adopt_pages", t + 4, X, 1, pages)
+    sc.run("n0", "adopt_pages", t + 5, X, 1, pages)              # a retry
+    sc.run("k0", "enter_pages", t + 6, X, 1, pages)
+    for s in sigils:
+        sc.run("n0", "record", t + 7, s)
+        sc.run("n0", "status", t + 7, s, 0)
+    sc.run("k0", "snapshot", t + 8)
     return sc.done(registries={"v0": {X: chain0}, "v1": {X: reg1.chain(X)}}, cid=X)
 
 
@@ -1004,6 +1337,14 @@ def limits_script():
     step("record", s_big)
     step("spend", r_fit)
     step("spend", dict(r_fit, unlock=dict(r_fit["unlock"], pad="0" * 64)))  # padding past the cap
+    step("status", s_fit, 0)                                # an entry at the limit is sent as evidence
+
+    # An authorisation whose signed parts are over the limit: refused by SPEND, and it arrives only by
+    # a handover, which keeps it (it might be sealed) but never sends it in STATUS (SPEC 5.3).
+    p5, s5 = mk("9a" * 16)
+    r5 = req({"inputs": [[s5, 0]], "body": "77" * 32, "note": "n" * W.MAX_AUTH_BYTES}, s5, p5)
+    step("spend", r5)
+    signed_over = {s5: [{"kind": "bind", "gen": 0, "auth": {k_: v for k_, v in r5.items() if k_ != "sigil"}}]}
 
     # A kill switch k sealed once kills every header {[s, g], [k, 0]}.
     pk_, k = mk("ab" * 16)
@@ -1055,9 +1396,30 @@ def limits_script():
     # never count, and the generation cap reads the record, so the owner can still spend.
     p3, s3 = mk("fe" * 16)
     junk = [{s3: [{"kind": "bind", "gen": i, "auth": None} for i in range(2 * W.MAX_GEN)]}]
-    sc.run("m0", "adopt", 1700001000, X, 1, snaps + snaps + junk)
-    for x in (s2, k, s, s3):
+    # A padded handover is stored once per meaning and in bounded form; so is the minimal form of a lock that needs every kind of unlock part, each of them padded.
+    pre, holders, accused = "ab" * 32, [kp(1160 + i) for i in range(3)], kp(1163)
+    pre_hash = hash_preimage(pre)
+    lock = locks.all_of(locks.multi(2, [k_.pk for k_ in holders]), locks.hashlock(pre_hash),
+                        locks.equivocation(accused.pk))
+    p4 = {"home": X, "lock": lock, "salt": "min"}
+    s4 = model.sigil_of(p4)
+    h4 = {"inputs": [[s4, 0]], "body": "55" * 32}
+    u = locks.empty_unlock(exp)
+    for k_ in holders:
+        u["sigs"][k_.pk] = locks.sign_unlock(k_, s4, model.transition_id(h4), exp)
+    u["sigs"][holders[2].pk] = "00" * 64
+    u["preimages"] = {pre_hash: pre, "0" * 64: "00" * MAX_AUTH_BYTES}
+    pa, pb = vote(accused, X, "66" * 32, 0, "7" * 64), vote(accused, X, "66" * 32, 0, "8" * 64)
+    u["equivocations"] = [{"a": 5}, {"a": dict(pa, pad="p"), "b": pb, "pad": "p"}, {"a": pa, "b": pb}]
+    a4 = {"home": X, "lock": lock, "salt": "min", "header": h4, "unlock": dict(u, pad="p"), "pad": "p"}
+    padded = [padded_copies(snaps, s), padded_copies(snaps, s2), {s4: [{"kind": "bind", "auth": a4, "pad": 1}]}, signed_over]
+    sc.run("m0", "adopt", 1700001000, X, 1, padded + snaps + snaps + junk)
+    for x in (s2, k, s, s3, s4):
         sc.run("m0", "record", 1700001001, x)
+    sc.run("m0", "status", 1700001001, s4, 0)
+    sc.run("m0", "record", 1700001001, s5)
+    st = sc.run("m0", "status", 1700001001, s5, 0)["ok"]
+    assert st["tid"] == model.transition_id(r5["header"]) and st["auths"] == []
     sc.run("m0", "spend", 1700001002, req({"inputs": [[s3, 0]], "body": "44" * 32}, s3, p3))
 
     # Gossip: charters over MAX_WITNESSES or MAX_CHARTER_BYTES are dropped.
@@ -1076,6 +1438,23 @@ def limits_script():
         c = genesis_chain(many[:4], name="n" * name_len)
         run("gossip", {"charters": {c[0]: c[1]}})
     return sc.done(registries={"v0": {X: chain0}, "v1": {X: reg1.chain(X)}}, cid=X)
+
+
+def padded_copies(snaps, sigil) -> dict:
+    """A handover of ``sigil`` as a faulty predecessor can pad it (SPEC §5.4): copies of every entry
+    under keys nobody reads, one authorisation past the SPEND cap, and votes with extra keys."""
+    out = []
+    for e in (e for snap in snaps for e in snap.get(sigil, [])):
+        out.append(dict(e, pad=1))
+        if e["kind"] == "bind":
+            a = e["auth"]
+            out.insert(0, dict(e, gen=9, auth=dict(a, unlock=dict(a["unlock"], pad="0" * MAX_AUTH_BYTES,
+                                                                sigs=dict(a["unlock"]["sigs"], zz="00")))))
+        elif e["kind"] == "vote":
+            out.append(dict(e, vote=dict(e["vote"], pad="p")))
+        elif e["kind"] == "release":
+            out.append(dict(e, proof=dict(e["proof"], pad="p" * 9)))
+    return {sigil: out}
 
 
 def succession_script():
@@ -1189,6 +1568,15 @@ def succession_script():
     for i in range(MAX_MIRROR_TIDS + 1):
         step("k0", "mirror", dict(req(hdr([(sC, 0)], "d%d" % i), sC, pC), version=0))
     step("k0", "mirror", dict(req(hdr([(sC, 0)], "d0"), sC, pC), version=0))   # stored: acked again
+    # STATUS of a standby member (SPEC §5.3): the bindings, and with gen the authorisation behind each
+    step("k0", "status", sA)
+    step("k0", "status", sA, 0)                                     # the stored authorisation of TA
+    step("k0", "status", sA, 1)                                     # nothing mirrored at gen 1
+    step("k0", "status", sC, 0)                                     # the cap of transitions per generation
+    step("k0", "status", "unknown", 0)
+    for bad in (-1, 1 << 62, "0", True, 1.5):
+        step("k0", "status", sA, bad)
+    step("k0", "status", [sA], 0)                                   # unhashable sigil
 
     # ---- release entries (k0 holds the binding of T2 only after mirroring it)
     pS, sS = mk("e1")
@@ -1292,6 +1680,54 @@ def succession_script():
     step("w0", "gossip", {"charters": {X: chain0 + [{"body": nxt, "sigs": {k.pk: sign_charter(k, nxt) for k in ws}}]}})
     step("w0", "gossip", {"charters": {X: chain1}})
     step("w0", "charters")
+
+    # ---- MIRROR and expiry (SPEC 5.5): a new binding only while live, or on a seal of exactly it
+    def dated(h, sigil, p, expires):
+        u = locks.empty_unlock(expires)
+        u["sigs"][owner.pk] = locks.sign_unlock(owner, sigil, model.transition_id(h), expires)
+        return {"sigil": sigil, "header": h, "home": X, "lock": p["lock"], "salt": p["salt"], "unlock": u,
+                "version": 1}
+
+    def seal_by(keys, h, sigil, gen=0, version=1, **kw):
+        out = []
+        for k in keys:
+            v = {"constellation": X, "version": version, "witness": k.pk, "sigil": sigil, "gen": gen,
+                 "tid": model.transition_id(h), "time": 5} | kw
+            v["sig"] = k.sign("vote", model.vote_payload(v))
+            out.append(v)
+        return model.seal_from_votes(out)
+
+    pE, sE = mk("h1")
+    E1, E2 = hdr([(sE, 0)], "h1"), hdr([(sE, 0)], "h2")
+    step("c0", "mirror", dated(E1, sE, pE, t[0] + 1))              # its last second
+    old = dated(E2, sE, pE, t[0] - 100)
+    step("c0", "mirror", old)
+    good = seal_by(new[:3], E2, sE)
+    for bad in (7, {}, seal_by(new[:2], E2, sE), seal_by(new[:1] * 3, E2, sE), seal_by(ws[:3], E2, sE),
+                seal_by(new[:3], E1, sE), seal_by(new[:3], E2, sE, gen=1), seal_by(new[:3], E2, sE, version=0),
+                dict(good, constellation="x"), dict(good, version=True), dict(good, pad="x" * (64 << 10))):
+        step("c0", "mirror", dict(old, seal=bad))
+    step("c0", "status", sE)
+    step("c0", "mirror", dict(old, seal=good))
+    step("c0", "mirror", old)                                       # stored: acked again, however late
+    step("c0", "status", sE, 0)
+    # A padded handover is stored once per meaning and in bounded form, by STANDBY and ADOPT alike.
+    sc.add_standby("c3", Standby(k1s[3], reg1, lambda: clock[0]), 1333, "v1", wait=True)
+    # An authorisation whose signed parts are over the limit: a handover keeps it, STATUS never sends it (SPEC 5.3).
+    pO, sO = mk("o1")
+    rO = req(hdr([(sO, 0)], "o1", note="n" * MAX_AUTH_BYTES), sO, pO)
+    over = [{sO: [{"kind": "bind", "gen": 0, "auth": {k: v for k, v in rO.items() if k != "sigil"}}]}]
+    step("c3", "enter", X, 1, [padded_copies(snaps, sA)] + over + snaps)
+    step("c3", "snapshot")
+    step("c3", "status", sA, 0)
+    st = step("c3", "status", sO, 0)["ok"]
+    assert len(st["bindings"]) == 1 and st["auths"] == []
+    sc.add("n1", Witness(new[1], reg1, lambda: clock[0]), 1321, "v1", adopt=True)
+    step("n1", "adopt", X, 1, [padded_copies(snaps, sA)] + over + snaps)
+    step("n1", "record", sA)
+    step("n1", "status", sA, 0)
+    st = step("n1", "status", sO, 0)["ok"]
+    assert st["tid"] is not None and st["auths"] == []
     return sc.done(registries={"v0": {X: chain0}, "v1": {X: chain1}}, cid=X)
 
 
@@ -1387,6 +1823,8 @@ def compaction_script():
         call(i, "settle", cert(TY, [(pY, seal_Y)]))            # x0 settles a binding it never saw
     sc.run("x0", "record", t[0], sA)
     sc.run("x0", "record", t[0], sY)
+    sc.run("x0", "status", t[0], sA, 0)                        # a settled record keeps its log: evidence
+    sc.run("x0", "status", t[0], sY, 0)                        # settled without ever binding: evidence unavailable
     sc.run("x0", "spend", t[0] + 1, req(TA, sA, pA))           # the vote it holds
     sc.run("x0", "spend", t[0] + 2, req(hdr([(sA, 0)], "a2"), sA, pA))   # conflict
     sc.run("x0", "spend", t[0] + 3, req(hdr([(sA, 1)], "a3"), sA, pA))   # conflict (another tid)
@@ -1431,6 +1869,8 @@ def compaction_script():
     sc.run("a0", "settle", t[0] + 7, cert(TL, [(pL, seal_L)]))   # a v0 seal: not X's current version
     sc.run("a0", "settle", t[0] + 7, cert(hdr([(sA, 0)], "a2"), [(pA, seal_A)]))  # never rebinds (a checkpointed sigil)
     sc.run("a0", "status", t[0] + 8, sA)
+    sc.run("a0", "status", t[0] + 8, sA, 0)                    # checkpointed: no log, evidence unavailable
+    sc.run("a0", "status", t[0] + 8, sL, 0)                    # the binding it inherited, with its evidence
     sc.run("a0", "settled_records", t[0] + 9)
     # The extension rule at the next FREEZE.
     nxt2 = charter_body("cmp", 2, [kp(1420).pk], charter_hash(nxt))
@@ -1502,7 +1942,216 @@ def ratelimit_cases():
     return out
 
 
+def desk_advert_cases() -> list:
+    """The signed desk advertisement (``sigil.advert``): the Rust witness signs the same bytes."""
+    from sigil.advert import ADVERT_TAG, FRESH_TAG, advert_payload, sign_fresh
+    out = []
+    for i in range(3):
+        k = kp(100 + i)
+        desk = {"url": f"http://127.0.0.1:{9000 + i}", "pk": kp(200 + i).pk, "asset": "DESKCOIN",
+                "amount": 1 + i, "max_batch": 8 * (i + 1)}
+        stamps = {"n": format(0xabcdef + i, "x"), "e": "10001"} if i != 1 else None
+        payload = advert_payload(k.pk, "c" * 64, i, stamps, desk, 1700000000 + i, 1700000300 + i)
+        out.append({"py_seed": f"sigil-vector-{100 + i}".encode().hex(), "pk": k.pk, "tag": ADVERT_TAG,
+                    "payload": payload, "sig": k.sign(ADVERT_TAG, payload), "fresh_tag": FRESH_TAG,
+                    "fresh": sign_fresh(k, "c" * 64, i, stamps, desk, payload, format(i + 1, "064x"))})
+    return out
+
+
+def evidence_script():
+    """The charter's ``evidence`` flag (SPEC §3.7): FREEZE accepts a successor that carries ``true`` or
+    none (the flag may be dropped), and refuses one whose flag is anything else. Old charter X v0 =
+    e0..e3 (itself flagged); each member freezes for one successor, so each takes one case."""
+    old = [kp(1500 + i) for i in range(4)]
+    new = [kp(1510 + i) for i in range(4)]
+    body0 = charter_body("evid", 0, [k.pk for k in old], None, evidence=True)
+    X = constellation_id(body0)
+    chain0 = [{"body": body0, "sigs": {}}]
+    reg0 = Registry()
+    reg0.add_chain(X, chain0)
+    clock = [1700000000]
+    sc = Script(clock)
+    o = [Witness(k, reg0, lambda: clock[0]) for k in old]
+    for w in o:
+        w.join(X, 0)
+    for i in range(4):
+        sc.add("e%d" % i, o[i], 1500 + i, "v0")
+    good = charter_body("evid", 1, [k.pk for k in new], charter_hash(body0), evidence=True)
+    plain = charter_body("evid", 1, [k.pk for k in new], charter_hash(body0))
+    sc.run("e0", "freeze", 1700000001, good)
+    sc.run("e0", "freeze", 1700000002, good)                         # asked again: the same answer
+    sc.run("e0", "freeze", 1700000003, plain)                        # another successor: refused
+    sc.run("e1", "freeze", 1700000004, plain)                        # the flag dropped: allowed
+    for bad in (False, "true", 1, None, [True]):
+        sc.run("e2", "freeze", 1700000005, dict(good, evidence=bad))   # not a valid flag: refused, still unfrozen
+    sc.run("e3", "freeze", 1700000006, dict(good, extra=True))       # any other key: refused
+    sc.run("e2", "freeze", 1700000007, good)
+    return sc.done(registries={"v0": {X: chain0}}, cid=X)
+
+
+def release_script():
+    """Release certificates (SPEC §5.8): UNHELD, EXPIRE and RECEIPT on a witness and a standby member, the
+    final form made of the receipts, the veto, and the replay refused after the rotation.
+
+    X v0 = w0..w3 with committee k0..k3; v1 is n0 alone. Replayed by the Rust test: w0, k0 and n0. Two
+    authorisations expire at ``exp``: ``sA``'s reaches only w1, ``sH``'s is mirrored to k0 and voted by
+    w0 (both hold it).
+    """
+    ws = [kp(1500 + i) for i in range(4)]
+    ks = [kp(1510 + i) for i in range(4)]
+    new = kp(1520)
+    body0 = charter_body("rel", 0, [k.pk for k in ws], None, successor_clause([k.pk for k in ks], 10 ** 7))
+    X = constellation_id(body0)
+    chain0 = [{"body": body0, "sigs": {}}]
+    reg0 = Registry()
+    reg0.add_chain(X, chain0)
+    clock = [1700000000]
+    sc = Script(clock)
+    w = [Witness(k, reg0, lambda: clock[0]) for k in ws]
+    for x in w:
+        x.join(X, 0)
+    sc.add("w0", w[0], 1500, "v0")
+    m = [Standby(k, reg0, lambda: clock[0]) for k in ks]
+    for x in m:
+        x.enter(X, 0, [])
+    sc.add_standby("k0", m[0], 1510, "v0")
+    owner = kp(1550)
+    exp, late = 1700000100, 1700000200
+
+    def mk(salt):
+        p = {"home": X, "lock": locks.sig(owner.pk), "salt": salt}
+        return p, model.sigil_of(p)
+
+    def req(sigil, p, tag, expires=exp, gen=0, version=0, signer=owner):
+        h = {"inputs": [[sigil, gen]], "body": tag * 32}
+        u = locks.empty_unlock(expires)
+        u["sigs"][signer.pk] = locks.sign_unlock(signer, sigil, model.transition_id(h), expires)
+        return {"sigil": sigil, "header": h, "home": X, "lock": p["lock"], "salt": p["salt"], "unlock": u,
+                "version": version}
+
+    pA, sA = mk("a1")
+    pH, sH = mk("b2")
+    rA, rH = req(sA, pA, "a1"), req(sH, pH, "b2")
+    tA = model.transition_id(rA["header"])
+    acks = [m[0].mirror_bind(rH)] + [x.mirror_bind(rH) for x in m[1:3]]
+    sc.run("w0", "spend", 1700000010, dict(rH, mirror=acks))
+    sc.run("k0", "mirror", 1700000011, rH)
+    sc.run("w0", "unheld", exp, rA)                                   # not expired: exactly at expiry
+    sc.run("k0", "unheld", exp, rA)
+    for who in ("w0", "k0"):
+        for bad in ("not a request", dict(rA, version=1), dict(rA, home="x"), dict(rA, sigil=sH),
+                    req(sA, pA, "a1", signer=kp(1599)), dict(rA, unlock=locks.empty_unlock(exp)),
+                    req(sA, pA, "a1", expires=1 << 62)):
+            sc.run(who, "unheld", late, bad)
+        sc.run(who, "unheld", late, rH)                               # it holds this binding
+        sc.run(who, "unheld", late, rA)
+
+    def cert(sigil, tid, gen=0, expires=exp, version=0, members=ws, standby=ks):
+        body = model.release_payload(X, version, sigil, gen, tid, expires)
+        return {"kind": "expired", "version": version, "gen": gen, "tid": tid, "expires": expires,
+                "sigs": {k.pk: k.sign("unheld", body) for k in members},
+                "standby": {k.pk: k.sign("unmirrored", body) for k in standby}}
+
+    good = cert(sA, tA)
+    forged = dict(good, sigs=dict(good["sigs"], **{ws[0].pk: "00" * 64}))
+    bad = [cert(sA, tA, members=ws[:3]), cert(sA, tA, standby=ks[:2]),
+           cert(sA, tA, standby=ks[:3]),                                        # a quorum is not every member
+           forged, dict(good, expires=exp + 1),
+           dict(good, gen=1), dict(good, version=1), dict(good, gen=True), dict(good, sigs=[]),
+           cert(sA, tA, members=ws + [new]), cert(sA, tA, standby=ks + [new]), "not a certificate",
+           dict(good, pad="x" * (64 << 10))]
+    for who in ("w0", "k0"):
+        for c in bad:
+            sc.run(who, "expire", late, sA, c)
+        sc.run(who, "expire", late, sH, good)                         # another sigil's
+        sc.run(who, "expire", late, 7, good)
+        sc.run(who, "expire", late, sA, good)
+        sc.run(who, "expire", late, sA, good)                         # idempotent
+        sc.run(who, "expire", late, sA, cert(sA, tA, expires=exp - 1))  # covered
+    sc.run("w0", "record", late, sA)
+    # The veto: a certificate held refuses the authorisation it covers, even to a clock on which it is live.
+    sc.run("w0", "spend", exp - 50, rA)
+    sc.run("k0", "mirror", exp - 50, rA)
+
+    def final(sigil, tid, gen=0, expires=exp, version=0):
+        body = model.release_payload(X, version, sigil, gen, tid, expires)
+        return dict(cert(sigil, tid, gen, expires, version), stored=True,
+                    sigs={k.pk: k.sign("stored", body) for k in ws},
+                    standby={k.pk: k.sign("stored_mirror", body) for k in ks})
+
+    done = final(sA, tA)
+    for who in ("w0", "k0"):
+        for c in (done, forged, dict(good, stored=False), dict(good, stored=1), "not a certificate",
+                  cert(sA, tA, members=ws[:3])):
+            sc.run(who, "receipt", late, sA, c)
+        sc.run(who, "receipt", late, sA, good)
+        for c in (dict(done, sigs=good["sigs"]), dict(good, sigs=done["sigs"]), dict(done, stored=False),
+                  dict(done, standby=good["standby"])):                   # statements are not receipts
+            sc.run(who, "expire", late, sA, c)
+        sc.run(who, "expire", late, sA, done)                             # replaces the bare one
+        sc.run(who, "expire", late, sA, done)
+        sc.run(who, "expire", late, sA, good)                             # covered by the final one
+    sc.run("w0", "record", late, sA)
+    # A seal of the certified transition outranks the certificate (it takes every member lying).
+    votes = []
+    for k in ws[:3]:
+        v = {"constellation": X, "version": 0, "witness": k.pk, "sigil": sH, "gen": 0,
+             "tid": model.transition_id(rH["header"]), "time": 5}
+        v["sig"] = k.sign("vote", model.vote_payload(v))
+        votes.append(v)
+
+    nxt = charter_body("rel", 1, [new.pk], charter_hash(body0), None)
+    sigs, snaps = {}, []
+    for i, x in enumerate(w):
+        if i == 0:
+            out = sc.run("w0", "freeze", late + 1, nxt)["ok"]
+            sig, snap = out["sig"], out["snapshot"]
+        else:
+            sig, snap = x.freeze(nxt)
+        sigs[ws[i].pk] = sig
+        snaps.append(snap)
+    for who in ("w0",):
+        sc.run(who, "unheld", late + 2, rA)                           # frozen: signs nothing, keeps nothing
+        sc.run(who, "expire", late + 2, sA, good)
+        sc.run(who, "receipt", late + 2, sA, good)
+    out = sc.run("k0", "succeed", late + 3, nxt, sigs)["ok"]
+    snaps.append(out["snapshot"])
+    sigs[ks[0].pk] = out["sig"]
+    for i in (1, 2):
+        sigs[ks[i].pk] = m[i].succeed(nxt, sigs)[0]
+    reg1 = Registry()
+    reg1.add_chain(X, chain0 + [{"body": nxt, "sigs": sigs}])
+
+    def bind(r):
+        return {"kind": "bind", "gen": r["header"]["inputs"][0][1],
+                "auth": {k: r[k] for k in ("home", "lock", "salt", "unlock", "header")}}
+
+    pB, sB = mk("c3")
+    rB = req(sB, pB, "c3")
+    pC, sC = mk("d4")
+    rC, rC_again = req(sC, pC, "d4"), req(sC, pC, "d4", expires=exp + 10 ** 6)
+    pE, sE = mk("e5")
+    rE, rE_again = req(sE, pE, "e5"), req(sE, pE, "e5", expires=exp + 10 ** 6)
+    tE = model.transition_id(rE["header"])
+    forged_bind = {sA: [bind(rA)], sB: [cert(sB, model.transition_id(rB["header"]), members=ws[:3]), bind(rB)],
+                   sC: [bind(rC_again), final(sC, model.transition_id(rC["header"]))],
+                   sE: [bind(rE), cert(sE, tE)],                          # bare: carried, drops nothing
+                   sH: [final(sH, model.transition_id(rH["header"])),
+                        {"kind": "seal", "seal": model.seal_from_votes(votes)}]}
+    sc.add("n0", Witness(new, reg1, lambda: clock[0]), 1520, "v1", adopt=True)
+    sc.run("n0", "adopt", late + 4, X, 1, snaps + [forged_bind])
+    for x in (sA, sB, sC, sE, sH):
+        sc.run("n0", "record", late + 5, x)
+    sc.run("n0", "spend", late + 6, dict(rE, version=1))              # held, and vetoed
+    sc.run("n0", "spend", late + 6, dict(rE_again, version=1))        # recorded, then voted
+    sc.run("n0", "record", late + 6, sE)
+    sc.run("n0", "spend", late + 6, dict(rA, version=1))              # voided, and expired
+    sc.run("n0", "spend", late + 6, dict(rC_again, version=1))        # a later authorisation is not voided
+    return sc.done(cid=X, registries={"v0": {X: chain0}, "v1": {X: reg1.chain(X)}})
+
+
 def main():
+    from sigil.advert import FRESH_ADVERT_TTL
     vectors = {
         "canonical": canonical_cases(), "keys": key_cases(), "model": model_cases(), "locks": lock_cases(),
         "proofs": proof_cases(), "witness": witness_script(), "rotation": rotation_script(), "rotation_top": rotation_top_scripts(),
@@ -1514,6 +2163,12 @@ def main():
     vectors["ratelimit"] = ratelimit_cases()
     vectors["succession"] = succession_script()
     vectors["compaction"] = compaction_script()
+    vectors["evidence"] = evidence_script()
+    vectors["release_certificate"] = release_script()
+    vectors["paged"] = paged_script()
+    vectors["ed25519_edge"] = ed25519_edge_cases()
+    vectors["desk_advert"] = desk_advert_cases()
+    vectors["desk_advert_ttl"] = FRESH_ADVERT_TTL   # the signed "I answer nonces" mark
     json.dump(vectors, sys.stdout, sort_keys=True, indent=None, separators=(",", ":"))
     sys.stdout.write("\n")
 

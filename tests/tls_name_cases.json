@@ -1,0 +1,726 @@
+{
+ "comment": "Shared by tests/test_tls_names.py and rust/sigil-witness/tests/tls_names.rs; see tests/tls_forge.py for the cert vocabulary. host is the text of the URL host.",
+ "cases": [
+  {
+   "id": "dns_exact",
+   "host": "good.example",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "baseline"
+  },
+  {
+   "id": "ip_exact",
+   "host": "127.0.0.1",
+   "expect": "accept",
+   "cert": {
+    "ip": [
+     "127.0.0.1"
+    ]
+   },
+   "note": "baseline"
+  },
+  {
+   "id": "ipv6_exact",
+   "host": "[::1]",
+   "expect": "accept",
+   "cert": {
+    "ip": [
+     "::1"
+    ]
+   },
+   "note": "baseline"
+  },
+  {
+   "id": "ipv6_long_form",
+   "host": "[0:0:0:0:0:0:0:1]",
+   "expect": "accept",
+   "cert": {
+    "ip": [
+     "::1"
+    ]
+   },
+   "note": "same address, written long"
+  },
+  {
+   "id": "ipv4_mapped_vs_v4",
+   "host": "[::ffff:127.0.0.1]",
+   "expect": "reject",
+   "cert": {
+    "ip": [
+     "127.0.0.1"
+    ]
+   },
+   "note": "a v4-mapped v6 is not the v4 SAN"
+  },
+  {
+   "id": "wrong_host",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "other.example"
+    ]
+   },
+   "note": "valid for another host"
+  },
+  {
+   "id": "wrong_host_ip",
+   "host": "10.1.2.3",
+   "expect": "reject",
+   "cert": {
+    "ip": [
+     "127.0.0.1"
+    ]
+   },
+   "note": "valid for another address"
+  },
+  {
+   "id": "cn_only",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [],
+    "ip": [],
+    "cn": "good.example"
+   },
+   "note": "CN matches, no SAN"
+  },
+  {
+   "id": "cn_only_ip",
+   "host": "127.0.0.1",
+   "expect": "reject",
+   "cert": {
+    "dns": [],
+    "ip": [],
+    "cn": "127.0.0.1"
+   },
+   "note": "CN is the address, no SAN"
+  },
+  {
+   "id": "cn_matches_san_elsewhere",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "other.example"
+    ],
+    "cn": "good.example"
+   },
+   "note": "a SAN exists and names another host; the CN must not be consulted"
+  },
+  {
+   "id": "ip_url_dns_san",
+   "host": "127.0.0.1",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "127.0.0.1"
+    ]
+   },
+   "note": "IP URL, the address only as a dNSName"
+  },
+  {
+   "id": "dns_url_ip_san",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "ip": [
+     "127.0.0.1"
+    ]
+   },
+   "note": "DNS URL, only an IP SAN"
+  },
+  {
+   "id": "wild_one_label",
+   "host": "a.good.example",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "*.good.example"
+    ]
+   },
+   "note": "*.good.example covers one label"
+  },
+  {
+   "id": "wild_apex",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "*.good.example"
+    ]
+   },
+   "note": "*.good.example does not cover good.example"
+  },
+  {
+   "id": "wild_two_labels",
+   "host": "a.b.good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "*.good.example"
+    ]
+   },
+   "note": "a wildcard covers one label only"
+  },
+  {
+   "id": "wild_tld_level",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "*.example"
+    ]
+   },
+   "note": "*.example: a wildcard directly under a top-level name"
+  },
+  {
+   "id": "wild_alone",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "*"
+    ]
+   },
+   "note": "a bare *"
+  },
+  {
+   "id": "wild_not_leftmost",
+   "host": "good.x.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.*.example"
+    ]
+   },
+   "note": "wildcard in a non-leftmost label"
+  },
+  {
+   "id": "wild_partial",
+   "host": "goodx.good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "g*.good.example"
+    ]
+   },
+   "note": "partial wildcard g*"
+  },
+  {
+   "id": "wild_suffix_partial",
+   "host": "xgood.good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "*d.good.example"
+    ]
+   },
+   "note": "partial wildcard *d"
+  },
+  {
+   "id": "wild_vs_ip",
+   "host": "127.0.0.1",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "*.0.0.1"
+    ]
+   },
+   "note": "a wildcard cannot cover an IP address"
+  },
+  {
+   "id": "wild_empty_label",
+   "host": ".good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "*.good.example"
+    ]
+   },
+   "note": "empty leftmost label"
+  },
+  {
+   "id": "wild_double_star",
+   "host": "a.good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "**.good.example"
+    ]
+   },
+   "note": "**"
+  },
+  {
+   "id": "case_host",
+   "host": "GOOD.Example",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "host name case"
+  },
+  {
+   "id": "case_san",
+   "host": "good.example",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "GOOD.EXAMPLE"
+    ]
+   },
+   "note": "SAN case"
+  },
+  {
+   "id": "trailing_dot_host",
+   "host": "good.example.",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "absolute name in the URL: the root label is dropped before verification (RFC 1034 3.1), both stacks accept"
+  },
+  {
+   "id": "trailing_dot_san",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example."
+    ]
+   },
+   "note": "SAN with a trailing dot"
+  },
+  {
+   "id": "nul_in_san",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example\u0000.evil.example"
+    ]
+   },
+   "note": "good.example\u0000.evil.example in the certificate"
+  },
+  {
+   "id": "nul_in_san_suffix",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example\u0000"
+    ]
+   },
+   "note": "SAN is good.example\u0000"
+  },
+  {
+   "id": "nul_in_host",
+   "host": "good.example\u0000.evil.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "host with embedded NUL, cert for the prefix"
+  },
+  {
+   "id": "nul_host_nul_san",
+   "host": "good.example\u0000.evil.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example\u0000.evil.example"
+    ]
+   },
+   "note": "both contain the NUL"
+  },
+  {
+   "id": "control_in_san",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example\u0001"
+    ]
+   },
+   "note": "SAN with a control character"
+  },
+  {
+   "id": "control_in_host",
+   "host": "good.example\u007f",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "host with DEL"
+  },
+  {
+   "id": "space_in_host",
+   "host": "good.example .evil.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example .evil.example"
+    ]
+   },
+   "note": "space in host"
+  },
+  {
+   "id": "idn_unicode_host",
+   "host": "b\u00fccher.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "xn--bcher-kva.example"
+    ]
+   },
+   "note": "U-label in the URL: refused by both stacks (A-labels only; IDNA mapping tables differ between stacks)"
+  },
+  {
+   "id": "idn_alabel",
+   "host": "xn--bcher-kva.example",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "xn--bcher-kva.example"
+    ]
+   },
+   "note": "A-label host, A-label SAN"
+  },
+  {
+   "id": "idn_confusable",
+   "host": "xn--pple-43d.com",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "apple.com"
+    ]
+   },
+   "note": "Cyrillic look-alike of apple.com against the ASCII SAN"
+  },
+  {
+   "id": "expired",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "nb": -7200,
+    "na": -3600
+   },
+   "note": "expired leaf"
+  },
+  {
+   "id": "not_yet_valid",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "nb": 3600,
+    "na": 7200
+   },
+   "note": "valid from an hour ahead"
+  },
+  {
+   "id": "intermediate_ok",
+   "host": "good.example",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "chain": "int"
+   },
+   "note": "leaf by a proper intermediate"
+  },
+  {
+   "id": "intermediate_not_ca",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "chain": "int_not_ca"
+   },
+   "note": "intermediate with basicConstraints cA=false"
+  },
+  {
+   "id": "intermediate_no_basic_constraints",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "chain": "int_no_bc"
+   },
+   "note": "intermediate without basicConstraints"
+  },
+  {
+   "id": "pathlen0_ok",
+   "host": "good.example",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "chain": "pathlen0_ok"
+   },
+   "note": "intermediate pathlen 0, leaf below it"
+  },
+  {
+   "id": "pathlen0_exceeded",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "chain": "pathlen0_deep"
+   },
+   "note": "second intermediate below a pathlen-0 intermediate"
+  },
+  {
+   "id": "expired_intermediate",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "chain": "expired_int"
+   },
+   "note": "expired intermediate"
+  },
+  {
+   "id": "leaf_as_ca",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "chain": "leaf_as_ca"
+   },
+   "note": "an end-entity certificate used as an issuer"
+  },
+  {
+   "id": "eku_client_only",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "eku": "client"
+   },
+   "note": "extended key usage clientAuth only"
+  },
+  {
+   "id": "eku_absent",
+   "host": "good.example",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "eku": "none"
+   },
+   "note": "no extended key usage"
+  },
+  {
+   "id": "eku_any",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "eku": "any"
+   },
+   "note": "anyExtendedKeyUsage is not serverAuth: both stacks refuse"
+  },
+  {
+   "id": "self_signed_leaf_as_anchor",
+   "host": "good.example",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "chain": "self_signed"
+   },
+   "note": "the server's own self-signed certificate is the CA file: a pin, honoured by both"
+  },
+  {
+   "id": "leaf_trusted_directly",
+   "host": "good.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ],
+    "chain": "trust_leaf"
+   },
+   "note": "the CA file holds the leaf; the server presents it with the real root missing; a lone leaf is not a trust anchor in either stack (Python: VERIFY_X509_PARTIAL_CHAIN is cleared)"
+  },
+  {
+   "id": "trailing_dot_ip",
+   "host": "127.0.0.1.",
+   "expect": "reject",
+   "cert": {
+    "ip": [
+     "127.0.0.1"
+    ]
+   },
+   "note": "dotted-quad with a trailing dot is not an address and is refused, not stripped"
+  },
+  {
+   "id": "double_trailing_dot",
+   "host": "good.example..",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "two dots: malformed"
+  },
+  {
+   "id": "trailing_dot_wildcard",
+   "host": "a.good.example.",
+   "expect": "accept",
+   "cert": {
+    "dns": [
+     "*.good.example"
+    ]
+   },
+   "note": "absolute name against a wildcard SAN"
+  },
+  {
+   "id": "trailing_dot_wrong_host",
+   "host": "evil.example.",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "the dot does not make another name match"
+  },
+  {
+   "id": "idn_eszett_host",
+   "host": "stra\u00dfe.example",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "strasse.example"
+    ]
+   },
+   "note": "IDNA 2003 maps the sharp s to ss; no mapping is done, so no match"
+  },
+  {
+   "id": "idn_fullwidth_host",
+   "host": "good\uff0eexample",
+   "expect": "reject",
+   "cert": {
+    "dns": [
+     "good.example"
+    ]
+   },
+   "note": "ideographic/fullwidth full stop is not a dot: refused"
+  }
+ ],
+ "server_names": {
+  "comment": "host (URL text, no brackets) -> the name the handshake verifies, or null when refused. Twin tests: tests/test_tls_names.py (sigil.server.tls_server_name), rust/sigil-witness/tests/tls_names.rs (client::tls_server_name).",
+  "cases": [
+   [
+    "good.example",
+    "good.example"
+   ],
+   [
+    "good.example.",
+    "good.example"
+   ],
+   [
+    "good.example..",
+    null
+   ],
+   [
+    ".",
+    null
+   ],
+   [
+    "",
+    ""
+   ],
+   [
+    "127.0.0.1",
+    "127.0.0.1"
+   ],
+   [
+    "127.0.0.1.",
+    null
+   ],
+   [
+    "::1",
+    "::1"
+   ],
+   [
+    "xn--bcher-kva.example",
+    "xn--bcher-kva.example"
+   ],
+   [
+    "xn--bcher-kva.example.",
+    "xn--bcher-kva.example"
+   ],
+   [
+    "b\u00fccher.example",
+    null
+   ],
+   [
+    "b\u00fccher.example.",
+    null
+   ],
+   [
+    "stra\u00dfe.example",
+    null
+   ],
+   [
+    "good\uff0eexample",
+    null
+   ],
+   [
+    "\u0431\u0443\u043a\u0432\u0430.example",
+    null
+   ],
+   [
+    "Good.Example.",
+    "Good.Example"
+   ],
+   [
+    "a.b.c.",
+    "a.b.c"
+   ],
+   [
+    "localhost.",
+    "localhost"
+   ]
+  ]
+ }
+}

@@ -6,11 +6,11 @@ members = ["sigil-witness", "sigil-bench"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.75"
+rust-version = "1.89"
 
 [workspace.dependencies]
 blake2b_simd = "1"
-ed25519-dalek = { version = "2", features = ["batch", "rand_core"] }
+ed25519-dalek = { version = "3", features = ["batch"] }
 rand = "0.8"
 hex = "0.4"
 redb = "2"
@@ -24,6 +24,13 @@ num-integer = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "service", "http1"] }
 tower-service = "0.3"
+# Server TLS (docs/WIRE.md "Transport security"). The `ring` provider (no C toolchain beyond a
+# compiler, no cmake) and TLS 1.2 + 1.3; certificates and keys are read as PEM by rustls-pki-types.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+# System trust roots for the standby heartbeat prober when no `--ca-file` is given.
+rustls-native-certs = "0.8"
 
 [profile.release]
 debug = false

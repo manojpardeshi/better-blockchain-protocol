@@ -29,12 +29,13 @@ import time
 import unittest
 
 from sigil import Wallet, locks, model, wallet_store
-from sigil.charter import Registry, charter_body, charter_hash
+from sigil.charter import charter_body, charter_hash
 from sigil.crypto import KeyPair
 from sigil.encoding import canonical
 from sigil.server import RemoteNetwork, RemoteWitness
 from sigil.store import WitnessStore
-from sigil.swap import atomic_swap, propose_swap
+from sigil.swap import propose_swap
+from tests.swapwarn import atomic_swap_quiet as atomic_swap
 from sigil.wallet import SealFailed, request_seal
 from sigil.witness import Witness
 from sigil.witnessd import load_key, load_registry

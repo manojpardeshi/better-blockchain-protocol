@@ -13,3 +13,4 @@ ed25519-dalek.workspace = true
 rand.workspace = true
 hex.workspace = true
 clap.workspace = true
+rustls.workspace = true

@@ -47,7 +47,7 @@ import unittest
 
 from sigil import Wallet, model, wallet_store
 from sigil.server import RemoteNetwork
-from sigil.swap import atomic_swap
+from tests.swapwarn import atomic_swap_quiet as atomic_swap
 from sigil.validate import Dossier
 
 from tests.integration.compat_harness import (Cluster, du, http, make_tmpdir, percentiles, proc_stats, requires_rust,

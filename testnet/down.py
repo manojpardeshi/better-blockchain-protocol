@@ -1,4 +1,4 @@
-"""Stop every witness of a local testnet (SIGTERM, then SIGKILL after 10 s).
+"""Stop every witness and stamp desk of a local testnet (SIGTERM, then SIGKILL after 10 s).
 
     python -m testnet.down --dir ./tn
 
@@ -19,7 +19,7 @@ def main(argv=None) -> None:
     if not tn.witnesses:
         raise SystemExit(f"no testnet in {args.dir}")
     tn.stop_all()
-    print(f"stopped {len(tn.witnesses)} witnesses")
+    print(f"stopped {len(tn.witnesses)} witnesses" + (f" and {len(tn.desks())} desks" if tn.desks() else ""))
 
 
 if __name__ == "__main__":

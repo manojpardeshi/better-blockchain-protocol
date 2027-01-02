@@ -47,9 +47,12 @@ pub fn signing_message(tag: &str, obj: &Json) -> Vec<u8> {
     m
 }
 
-/// Hex decoding as Python's `bytes.fromhex` for the common case: either case, even length.
-/// (Python additionally skips ASCII whitespace; refusing it only makes us stricter.)
+/// Canonical hex from the wire (docs/WIRE.md "Canonical forms"; `sigil.encoding.decode_hex`):
+/// lowercase digits, an even number of them, nothing else.
 pub fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
     hex::decode(s).ok()
 }
 
@@ -96,7 +99,10 @@ pub fn verify_many(checks: &[SigCheck], batch: bool) -> Vec<bool> {
             return vec![true; checks.len()];
         }
     }
-    checks.iter().map(|c| verify_message(&c.pk, &c.msg, &c.sig)).collect()
+    checks
+        .iter()
+        .map(|c| verify_message(&c.pk, &c.msg, &c.sig))
+        .collect()
 }
 
 /// An Ed25519 key pair; `pk` is the hex-encoded raw public key.
@@ -139,5 +145,31 @@ impl KeyPair {
 impl std::fmt::Debug for KeyPair {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "KeyPair({}…)", &self.pk[..12])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_canonical_hex_decodes() {
+        assert_eq!(decode_hex(""), Some(vec![]));
+        assert_eq!(decode_hex("00ff"), Some(vec![0, 255]));
+        for bad in [
+            "0",
+            "0F",
+            "aB",
+            " ab",
+            "ab ",
+            "a b",
+            "ab\n",
+            "0xab",
+            "ag",
+            "\u{ff11}\u{ff11}",
+        ] {
+            assert_eq!(decode_hex(bad), None, "{bad:?}");
+        }
+        assert_eq!(hash_preimage("AB"), None);
     }
 }

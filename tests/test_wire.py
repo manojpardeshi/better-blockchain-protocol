@@ -5,13 +5,14 @@ import tempfile
 import unittest
 import urllib.request
 
-from sigil import InvalidDossier, KeyPair, Network, SealFailed, Wallet
+from sigil import KeyPair, Network, SealFailed, Wallet
 from sigil import model
 from sigil.charter import charter_body, constellation_id
 from sigil.server import RemoteNetwork, RemoteWitness, StandbyServer, WitnessServer
 from sigil.store import WitnessStore
-from sigil.swap import atomic_swap
-from sigil.witness import Conflict, Rejected, Witness
+from sigil.witness import Conflict, Witness
+from tests.swapwarn import atomic_swap_quiet as atomic_swap
+from tests.stamp_tools import operator_buy_stamps
 from tests.test_security import manual_spend
 
 
@@ -21,7 +22,7 @@ class WireTests(unittest.TestCase):
         self.sim = Network()
         self.X = self.sim.create_constellation("orion")
         self.Y = self.sim.create_constellation("lyra", stamps=True)
-        self.servers = {cid: [WitnessServer(w).start() for w in self.sim.all_witnesses(cid)]
+        self.servers = {cid: [WitnessServer(w, stamp_token="desk-token").start() for w in self.sim.all_witnesses(cid)]
                         for cid in (self.X, self.Y)}
         self.addCleanup(lambda: [s.stop() for ss in self.servers.values() for s in ss])
         self.net = RemoteNetwork({cid: [s.url for s in ss] for cid, ss in self.servers.items()})
@@ -115,7 +116,7 @@ class WireTests(unittest.TestCase):
             alice.pay(bob, coin, 1)
         # The failed spend's pledge holds the coin until its authorisation expires.
         clock.advance(alice.pledge_ttl + alice.max_skew + 1)
-        alice.buy_stamps(self.Y, 1)
+        operator_buy_stamps(alice, self.Y, 1, "desk-token")
         alice.pay(bob, coin, 1)
 
     def test_conflicts_cross_the_wire(self):

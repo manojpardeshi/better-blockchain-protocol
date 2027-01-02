@@ -23,6 +23,10 @@ Events ==
     \* a contested record binds its last candidate, the top of the evidence, unsealed (#85)
     \cup Step("top", LAMBDA w, s : Same(w) /\ bnd[w][s] = Contested /\ bnd'[w][s] \in Tids
                                   /\ ~Sealed(s, gen'[w][s], bnd'[w][s]))
+    \* the one candidate a contested record has left is bound, though no seal for it exists:
+    \* the lone-survivor rule (ResolveLone or LoneSurvivor; RESOLVE's other branch needs a seal)
+    \cup Step("lonesurv", LAMBDA w, s : Same(w) /\ bnd[w][s] = Contested /\ bnd'[w][s] \in Tids
+                                       /\ ~Sealed(s, gen'[w][s], bnd'[w][s]))
     \* ADOPT inherits a lone live binding / makes the record contested
     \cup Step("lone",      LAMBDA w, s : Moved(w) /\ bnd'[w][s] \in Tids)
     \cup Step("contested", LAMBDA w, s : Moved(w) /\ bnd'[w][s] = Contested)
@@ -39,6 +43,7 @@ NoContestedResolve == ~Happened("resolve")
 NoContestedTop     == ~Happened("top")
 NoLoneInherit      == ~Happened("lone")
 NoAbstain          == ~Happened("abstain")
+NoLoneSurvivor     == ~Happened("lonesurv")
 \* The owner recovers: Tb was sealed at (s,0) by version 0 (and is dead, x
 \* being consumed by Ty, so s is free at generation 1), and after rotation
 \* version 1 seals Tg at (s,1).

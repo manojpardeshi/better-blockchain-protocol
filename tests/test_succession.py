@@ -19,14 +19,14 @@ from unittest import mock
 import sigil.proofs
 from sigil import KeyPair, Network, Wallet, locks, model
 from sigil.charter import (MAX_CHARTER_BYTES, MAX_WITNESSES, Registry, charter_body, charter_hash, constellation_id,
-                           quorum, sign_charter, successor_clause, taken_over, valid_successor, verify_chain)
+                           sign_charter, successor_clause, taken_over, valid_successor, verify_chain)
 from sigil.gossip import GossipStore, fork_signers
 from sigil.proofs import acked_by, verify_ack, verify_seal
 from sigil.server import StandbyServer
 from sigil.succession import MAX_MIRROR_TIDS, Standby, StandbyStore
 from sigil.validate import Dossier, InvalidDossier
 from sigil.wallet import SealFailed, request_seal
-from sigil.witness import MAX_AUTH_BYTES, MAX_GEN, MAX_PROOF_BYTES, Conflict, Rejected, Witness
+from sigil.witness import MAX_AUTH_BYTES, MAX_GEN, MAX_PROOF_BYTES, Conflict, Rejected
 
 DEAD = 3600
 
@@ -495,7 +495,7 @@ class AdversarialTests(unittest.TestCase):
         period and takes over. The home keeps serving clients, but can seal nothing new:
         a payment through the old version fails, through the new one succeeds."""
         h = Home()
-        alice, bob = Wallet("alice", h.net, h.X), Wallet("bob", h.net, h.X)
+        alice = Wallet("alice", h.net, h.X)
         usd = alice.issue("USD", 100)
         old = h.net.witnesses(h.X)
         h.net.clock.advance(DEAD + 1)
@@ -528,7 +528,7 @@ class AdversarialTests(unittest.TestCase):
         self.assertNotIn(s, byz.mirror)
         h.kill_home()
         # It signs at once; the honest members refuse while the dead-man period runs.
-        cur = h.net.registry.latest(h.X)
+        h.net.registry.latest(h.X)
         with self.assertRaises(RuntimeError):
             h.net.succeed(h.X, [KeyPair.generate() for _ in range(4)])
         # The takeover is signed by the Byzantine member (empty snapshot), honest[1] (which

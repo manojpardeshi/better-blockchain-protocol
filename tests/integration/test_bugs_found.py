@@ -181,7 +181,7 @@ class KillSwitchDust(unittest.TestCase):
 
     def test_swaps_do_not_accumulate_kill_switch_parcels(self):
         from sigil import Network
-        from sigil.swap import atomic_swap
+        from tests.swapwarn import atomic_swap_quiet as atomic_swap
         net = Network()
         X = net.create_constellation("x", n=4)
         a, b = Wallet("a", net, X), Wallet("b", net, X)

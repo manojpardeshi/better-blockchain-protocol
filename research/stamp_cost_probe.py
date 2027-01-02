@@ -25,6 +25,8 @@ from sigil.crypto import KeyPair  # noqa: E402
 from sigil.locks import empty_unlock, sig, sign_unlock  # noqa: E402
 from sigil.server import RemoteWitness, WitnessServer  # noqa: E402
 from sigil.stamps import StampMint, blind, unblind, verify_stamp  # noqa: E402
+
+TOKEN = "stamp-cost-probe-token"  # sell_stamp is an operator call (docs/design/PAID_STAMPS.md)
 from sigil.store import WitnessStore  # noqa: E402
 from sigil.witness import Rejected, Witness  # noqa: E402
 
@@ -119,10 +121,10 @@ def _run(count: int, stamp_bits: int, *, http: bool, concurrency: int) -> dict:
             witness = Witness(witness_key, registry, lambda: int(time.time()),
                               stamp_mint=mint, store=store)
             witness.join(cid, 0)
-            server = WitnessServer(witness).start() if http else None
+            server = WitnessServer(witness, stamp_token=TOKEN).start() if http else None
             executor = ThreadPoolExecutor(max_workers=concurrency) if concurrency > 1 else None
             try:
-                target = RemoteWitness(server.url) if server is not None else witness
+                target = RemoteWitness(server.url, admin_token=TOKEN) if server is not None else witness
 
                 def execute(fn, values, latencies_ms=None):
                     def call(value):

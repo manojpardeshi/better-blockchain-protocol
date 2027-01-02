@@ -1,0 +1,8 @@
+# Test-only override for deploy/compose/docker-compose.witness.yml: probe the health check every 3 seconds
+# instead of every 30, so the container smoke test does not sit idle. The check itself (`test:`) is the
+# template's own.
+services:
+  witness:
+    healthcheck:
+      interval: 3s
+      start_period: 2s

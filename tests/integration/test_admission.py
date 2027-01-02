@@ -8,13 +8,16 @@ abusive client is played from 127.0.0.2, the honest wallets from 127.0.0.1.
 import http.client
 import json
 import threading
+import time
 import unittest
 import urllib.parse
 
 from sigil import model, wallet_store
-from sigil.ratelimit import DEFAULT_BURST
+from sigil.ratelimit import DEFAULT_BURST, DEFAULT_RATE
+from sigil.validate import InvalidDossier
 from sigil.wallet import SealFailed, Wallet
 from sigil.witness import Rejected
+from tests.stamp_tools import operator_buy_stamps
 from tests.integration.harness import MIXED, IntegrationCase, bare_client, manual_spend, poll, wait_until
 
 ATTACKER = "127.0.0.2"
@@ -49,11 +52,14 @@ class AdmissionTests(IntegrationCase):
         usd = self.cli("alice", "issue", "USD", "100")["asset"]
 
         # An abusive client exhausts its bucket at every witness, Rust and Python alike.
+        empty_since = {}     # url -> when the request answered 429 was sent: its bucket held under a token then
         for url in urls:
             n = 0
             while True:
+                sent = time.monotonic()
                 code, body, headers = post_from(ATTACKER, url, "/v0/status", {"sigil": "00" * 32})
                 if code == 429:
+                    empty_since[url] = sent
                     break
                 self.assertEqual(code, 200, body)
                 n += 1
@@ -66,13 +72,14 @@ class AdmissionTests(IntegrationCase):
             self.assertEqual((code, body["message"]), (403, "bad admin token"))
 
         # It keeps hammering while the honest wallets pay: they are not affected.
-        stop, counts = threading.Event(), {200: 0, 429: 0}
+        stop = threading.Event()
+        counts = {url: {} for url in urls}       # url -> {status: how often}
 
         def hammer():
             while not stop.is_set():
                 for url in urls:
                     code = post_from(ATTACKER, url, "/v0/status", {"sigil": "00" * 32})[0]
-                    counts[code] = counts.get(code, 0) + 1
+                    counts[url][code] = counts[url].get(code, 0) + 1
 
         t = threading.Thread(target=hammer, daemon=True)
         t.start()
@@ -80,12 +87,36 @@ class AdmissionTests(IntegrationCase):
             for amount in (10, 20, 30):
                 pay, _ = self.cli_pay("alice", "bob", usd, amount)
                 self.cli("bob", "receive", pay, "--deep")
+                for url in urls:     # the quiet client has its own bucket: never refused while the other hammers
+                    code, body, _ = post_from("127.0.0.1", url, "/v0/status", {"sigil": "00" * 32})
+                    self.assertEqual(code, 200, body)
         finally:
             stop.set()
             t.join(30)
-        self.assertGreater(counts[429], 10 * counts[200], counts)
+        self.assertFalse(t.is_alive())
+        # Throttled to its rate: however fast or slow the hammering ran, a bucket that was empty gives at most
+        # what has refilled since. (How many 429s there were depends on the machine; this bound does not.)
+        for url in urls:
+            self.assertEqual(set(counts[url]) - {200, 429}, set(), counts[url])
+            self.assert_at_most_the_rate(url, counts[url].get(200, 0), empty_since[url])
+        # And it is throttled now: asked back to back it is refused again, having had no more than its rate.
+        for url in urls:
+            had = counts[url].get(200, 0)
+            for _ in range(DEFAULT_BURST + 200):
+                if post_from(ATTACKER, url, "/v0/status", {"sigil": "00" * 32})[0] == 429:
+                    break
+                had += 1
+            else:
+                self.fail(f"{url} never refused the hammering client again")
+            self.assert_at_most_the_rate(url, had, empty_since[url])
         self.assertEqual((self.cli_balance("alice", usd), self.cli_balance("bob", usd)), (40, 60))
         self.check_invariants({w: self.load_wallet(w) for w in ("alice", "bob")})
+
+    def assert_at_most_the_rate(self, url: str, served: int, empty_since: float) -> None:
+        """A token bucket that held under one token at ``empty_since`` has served at most one more than the
+        tokens refilled since (read after the last reply, so the bound is never too small)."""
+        elapsed = time.monotonic() - empty_since
+        self.assertLessEqual(served, int(1 + DEFAULT_RATE * elapsed), f"{url}: {served} served in {elapsed:.2f} s")
 
     def test_wallet_over_its_own_limit_fails_cleanly_and_recovers(self):
         T, idx = self.open_constellation("tight", MIXED, extra={"rust": ["--rate-limit", "5", "--rate-burst", "15"],
@@ -95,14 +126,29 @@ class AdmissionTests(IntegrationCase):
         bob = Wallet("bob", net, T)
         usd = alice.issue("USD", 1000)
         paid = 0
+        undelivered = []     # sealed payments the payee refused (shed) when shown them: (tid, ref)
         for _ in range(40):                           # far faster than 5 requests per second
+            # Alice and Bob share one source address, hence one bucket at each witness, so the bucket
+            # can run dry inside Alice's seal (SealFailed, a pledge) or inside Bob's own unspent check.
+            # A shed answer is "not now" (docs/WIRE.md "Client behaviour"): Bob then refuses closed and
+            # takes nothing, and the sealed payment is shown to him again later. Which call meets the
+            # empty bucket depends on timing, so both are the wallet running over its limit.
+            addr = bob.address()
+            refs, outputs = alice.payment_outputs(usd, 1, addr)
             try:
-                alice.pay(bob, usd, 1)
-                paid += 1
+                tid = alice.transact(refs, outputs)
             except SealFailed:
                 break
+            alice.represent_releases([tid])
+            try:
+                bob.receive(alice.dossier.ancestry([tid], have=bob.held_history()), [model.ref(tid, 0)])
+                paid += 1
+            except InvalidDossier as e:
+                self.assertIn("too few of the parcel's witnesses answered", str(e))
+                undelivered.append(tid)
         else:
             self.fail("the wallet was never rate limited")
+        self.assertEqual(bob.balance(usd), paid)     # a refused receipt took nothing
         self.assertGreaterEqual(paid, 1)
         self.assertEqual(len(alice.pending), 1)      # the failed payment is a pledge, kept
         (tid,) = alice.pending
@@ -110,6 +156,9 @@ class AdmissionTests(IntegrationCase):
         # Once the authorisation has expired (and the buckets refilled), the next payment first
         # settles the pledge: it completes the partly bound payment or drops an unbound one.
         wait_until(expires + alice.max_skew + 1, "the pledge to expire")
+        # A full bucket takes burst / rate seconds to refill (docs/WIRE.md "Admission control"): wait
+        # that long, so the payments below start with their whole allowance, whatever the load.
+        wait_until(time.time() + 15 / 5 + 1, "the buckets to refill")
         for url in self.c.urls(idx):
             poll(lambda url=url: _answers(url), timeout=30, interval=0.2, what=f"{url} to admit us again")
         alice.pay(bob, usd, 1)
@@ -117,6 +166,9 @@ class AdmissionTests(IntegrationCase):
         self.assertEqual(alice.pending, {})
         live = {h["sigil"] for h in alice.holdings.values()}
         self.assertFalse(live & set(alice.pledged), "no parcel left pledged")
+        for done in undelivered:                      # shown again now the buckets have refilled
+            bob.receive(alice.dossier.ancestry([done], have=bob.held_history()), [model.ref(done, 0)])
+            paid += 1
         for done in alice.completed:                  # a completed retry is handed to the payee
             bob.receive(alice.dossier.ancestry([done]), [model.ref(done, 0)])
             paid += 1
@@ -137,7 +189,7 @@ class AdmissionTests(IntegrationCase):
         (s, (_g, _tid, expires)), = alice.pledged.items()
         self.assertTrue(all(w.status(s)["tid"] is None for w in net.witnesses(S)))
         # alice buys two blind stamps from every witness; they survive a wallet restart.
-        alice.buy_stamps(S, 2)
+        operator_buy_stamps(alice, S, 2, c.token)
         wallet_store.save(alice, adir)
         alice = wallet_store.load(adir, self.net({S: c.urls(idx)}))
         self.assertEqual(sorted(len(v) for v in alice.stamps.values()), [2, 2, 2, 2])
@@ -160,34 +212,10 @@ class AdmissionTests(IntegrationCase):
                 w.spend(dict(reqs[0], stamp=spare[w.pk][0]))
             self.assertIn("stamp", str(e.exception))
             self.assertIsNone(w.status(reqs[0]["sigil"])["tid"])
-        bob.buy_stamps(S, 1)
+        operator_buy_stamps(bob, S, 1, c.token)
         bob.pay(alice, usd, 3)
         self.assertEqual((alice.balance(usd), bob.balance(usd)), (88, 12))
         self.check_invariants({"alice": alice, "bob": bob})
-
-    def test_cli_wallet_pays_in_a_stamped_constellation(self):
-        """BUG (CLI, medium: CLI unusable against stamp-requiring witnesses): the command-line
-        wallet has no way to obtain stamps, so it can never pay when the home's witnesses run
-        with ``--stamps`` (the deployment SPEC §5.6 recommends wherever stamps can be paid for).
-
-        Scenario: S's witnesses (Rust and Python) require a stamp with every SPEND. ``Wallet``
-        can buy them (``buy_stamps``) and ``wallet_store`` persists them, but ``sigil/cli.py``
-        exposes no command for it, and ``pay`` does not buy any: every witness answers "missing
-        or spent stamp", ``pay`` fails with SealFailed and the parcel stays pledged until the
-        authorisation expires.
-
-        Suggested fix: a ``buy-stamps CID COUNT`` command (``Wallet.buy_stamps`` + save), and/or
-        have ``pay`` buy one stamp per witness that advertises a stamp key in ``/v0/info`` when
-        the wallet holds none for it.
-        """
-        S, idx = self.c.constellation("stamped", MIXED, extra={"rust": ["--stamps"], "python": ["--stamps"]})
-        self.write_directory({S: self.c.urls(idx)})
-        for who in ("alice", "bob"):
-            self.cli(who, "init", "--home", S, "--name", who)
-        usd = self.cli("alice", "issue", "USD", "100")["asset"]
-        self.cli("alice", "buy-stamps", S, "2")
-        pay, _ = self.cli_pay("alice", "bob", usd, 10)
-        self.cli("bob", "receive", pay)
 
 
 def _answers(url: str) -> bool:

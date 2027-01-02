@@ -22,6 +22,7 @@ import urllib.parse
 
 from sigil import model, wallet_store
 from sigil.wallet import SealFailed, Wallet
+from tests.stamp_tools import operator_buy_stamps
 from tests.integration.harness import MIXED, IntegrationCase, bare_client, manual_spend, poll, wait_until
 
 ATTACKER = "127.0.0.2"
@@ -167,7 +168,7 @@ class AdmissionUnderLoad(IntegrationCase):
         alice = Wallet("alice", self.net({S: c.urls(idx)}), S, pledge_ttl=2, max_skew=1)
         bob = Wallet("bob", self.net({S: c.urls(idx)}), S)
         usd = alice.issue("USD", 100)
-        alice.buy_stamps(S, 2)
+        operator_buy_stamps(alice, S, 2, c.token)
         wallet_store.save(alice, adir)            # the backup: two stamps per witness
         alice.pay(bob, usd, 10)
         for i in (idx[0], idx[1]):                # a Rust and a Python witness crash and restart
@@ -182,7 +183,7 @@ class AdmissionUnderLoad(IntegrationCase):
         with self.assertRaises((SealFailed, ValueError)):
             restored.pay(bob, usd, 1)
         # The live wallet buys new stamps and pays on.
-        alice.buy_stamps(S, 1)
+        operator_buy_stamps(alice, S, 1, c.token)
         expires = max((e for _g, _t, e in alice.pledged.values()), default=0)
         wait_until(expires + alice.max_skew + 1, "pledges to expire")
         alice.pay(bob, usd, 1)
