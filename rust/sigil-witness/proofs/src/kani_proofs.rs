@@ -1280,6 +1280,15 @@ struct Depth {
     object: bool,
 }
 
+impl kani::Arbitrary for Depth {
+    fn any() -> Depth {
+        Depth {
+            depth: kani::any(),
+            object: kani::any(),
+        }
+    }
+}
+
 impl Sink for Depth {
     fn depth(&self) -> usize {
         self.depth
@@ -2002,7 +2011,9 @@ fn plain_run_end_stops_at_an_ascii_byte() {
 // checked with the ones it calls replaced by a model that asserts what the callee requires and
 // assumes what the callee's own harness asserts. The predicates below are shared between the two.
 
-use sigil_witness::json::contract::{ended, escape_post, failed_inside, number_post};
+use sigil_witness::json::contract::{
+    drive_post, escape_post, nesting, number_post, step_post, step_pre, string_post, string_pre,
+};
 use sigil_witness::json::{drive, Fail};
 
 /// Far more than the server reads (the request limit is 1 MiB).
@@ -2064,61 +2075,16 @@ fn utf8_fact_holds_for_every_str_of_up_to_6_bytes() {
     }
 }
 
-/// What `string_body` is called with: just after an ASCII byte (the quote). Assumed by its
-/// harness and asserted by its model.
-fn string_pre(s: &[u8], i: usize) -> bool {
-    1 <= i && i <= s.len() && s[i - 1] < 0x80
-}
-
-/// What `step` is called with: a position and a state that satisfies the invariant. Assumed by its
-/// harness and asserted by its model.
-fn step_pre(s: &[u8], i: usize, expect: Expect, max_depth: usize, sink: &impl Sink) -> bool {
-    i <= s.len() && state_ok(expect, sink, max_depth)
-}
-
-fn string_post(s: &[u8], i: usize, r: &Result<usize, Fail>) -> bool {
-    match r {
-        Ok(end) => ended(s, i, *end) && s[*end - 1] == b'"',
-        Err(f) => failed_inside(s.len(), i, f),
-    }
-}
-
-fn step_post(
-    s: &[u8],
-    i: usize,
-    expect: Expect,
-    max_depth: usize,
-    (before, sink): (usize, &impl Sink),
-    r: &Result<Option<(usize, Expect)>, Fail>,
-) -> bool {
-    let after = sink.depth();
-    // One token opens or closes at most one container.
-    let depth = after <= before.saturating_add(1) && before <= after.saturating_add(1);
-    depth
-        && match r {
-            Ok(Some((j, next))) => ended(s, i, *j) && state_ok(*next, sink, max_depth),
-            Ok(None) => expect == Expect::AfterValue && after == 0,
-            Err(f) => failed_inside(s.len(), i, f),
-        }
-}
-
-fn any_fail() -> Fail {
-    // No control flow reads the message.
-    Fail {
-        what: "",
-        at: kani::any(),
-    }
-}
-
 // Two kinds of link between a function's harness and the harness of its caller:
 //
 // * `number_end` and `escape` carry Kani function contracts (json.rs): `proof_for_contract` checks
 //   the function against its contract, `stub_verified` replaces calls by that contract.
-// * `string_body` and `step` are replaced by hand-written models (Kani's contract checking did not
-//   get through them). A model and its harness share one precondition function (`*_pre`, asserted
-//   by the model, assumed by the harness) and one postcondition function (`*_post`, assumed of an
-//   arbitrary result by the model, asserted by the harness), so they cannot drift apart. What Kani
-//   does not check is that a model changes the sink in every way the function may; see each.
+// * `string_body`, `step` and `drive` are replaced by models that do what a contract's
+//   replacement does: assert the precondition, havoc the WHOLE sink (so the model covers every
+//   write the function can make to it), and assume the postconditions of an arbitrary result. The
+//   function's harness assumes the same `*_pre` and asserts the same `*_post` (json.rs), so they
+//   cannot drift apart. Kani 0.68's own contracts do not get through these functions
+//   (docs/VERIFY_RUST.md section 2.2).
 
 /// `number_end` for any input and start in it: it ends further on, inside the input, just after a
 /// digit, or fails inside it. Also covers the loop of `digits_end`.
@@ -2172,21 +2138,28 @@ fn json_string_body_of_any_length() {
     kani::cover!(matches!(r, Ok(end) if end - i > 1000), "a long string");
 }
 
-fn string_model(src: &str, i: usize, _out: &mut impl Sink) -> Result<usize, Fail> {
+/// `string_body`, as its harness above checks it: called only under `string_pre`; it may change
+/// anything in the sink but the nesting (the whole sink is havocked and only that assumed of it);
+/// any result that satisfies `string_post`. What a Kani contract's replacement does, written out:
+/// Kani 0.68's own does not get through this function (docs/VERIFY_RUST.md section 2.2).
+fn string_model<S: Sink>(src: &str, i: usize, out: &mut S) -> Result<usize, Fail> {
     let s = src.as_bytes();
     assert!(string_pre(s, i));
+    let before = nesting(out);
+    *out = kani::any();
+    kani::assume(nesting(out) == before);
     let r = if kani::any() {
         Ok(kani::any())
     } else {
-        Err(any_fail())
+        Err(kani::any())
     };
     kani::assume(string_post(s, i, &r));
     r
 }
 
 /// One step from ANY state satisfying the invariant, at any position of input of any length, with
-/// any depth limit and any number of containers open: no panic; `step_post`. `number_end` and
-/// `string_body` are their models (the two harnesses above discharge them).
+/// any depth limit and any number of containers open: no panic; `step_post`. `number_end` is its
+/// contract and `string_body` its model (the two harnesses above check them).
 #[kani::proof]
 #[kani::unwind(8)]
 #[kani::stub(sigil_witness::json::utf8_fact, assume_utf8_fact)]
@@ -2208,9 +2181,6 @@ fn json_step_of_any_length() {
     kani::assume(step_pre(s.as_bytes(), i, expect, max_depth, &sink));
     let (before, object) = (sink.depth, sink.object);
     let r = step(s, i, expect, max_depth, &mut sink);
-    // A step that leaves the depth as it was leaves the innermost container as it was
-    // (`step_model` changes the sink by one `open` or `close`, or not at all).
-    assert!(sink.depth != before || before == 0 || sink.object == object);
     assert!(step_post(
         s.as_bytes(),
         i,
@@ -2224,35 +2194,28 @@ fn json_step_of_any_length() {
     kani::cover!(matches!(r, Ok(Some((j, _))) if j - i > 1000), "a long step");
 }
 
-/// Model of `step`. It changes the sink as `json_step_of_any_length` asserts a step does: the same
-/// containers, or one more of either kind, or one less (and then the kind outside is any).
-fn step_model(
+/// `step`, as `json_step_of_any_length` checks it: called only under `step_pre`; the sink may be
+/// anything afterwards that `step_post` allows.
+fn step_model<S: Sink>(
     src: &str,
     i: usize,
     expect: Expect,
     max_depth: usize,
-    out: &mut impl Sink,
+    out: &mut S,
 ) -> Result<Option<(usize, Expect)>, Fail> {
     let s = src.as_bytes();
     assert!(step_pre(s, i, expect, max_depth, out));
     let before = out.depth();
+    // Not `usize::MAX` containers: no `Vec` of frames can hold that many (assumed; the harness
+    // of `step` assumes the same).
     kani::assume(before < usize::MAX);
     // Only a havocked state reaches this: the loop is checked from any turn, not only the first.
     kani::cover!(before > 1000 && i > 1000, "a turn deep in a long input");
-    match kani::any::<u8>() % 3 {
-        0 => {}
-        1 => {
-            out.open(kani::any());
-        }
-        _ => {
-            kani::assume(before > 0);
-            out.close();
-        }
-    }
+    *out = kani::any();
     let r = match kani::any::<u8>() % 3 {
         0 => Ok(Some((kani::any(), any_expect()))),
         1 => Ok(None),
-        _ => Err(any_fail()),
+        _ => Err(kani::any()),
     };
     kani::assume(step_post(s, i, expect, max_depth, (before, out), &r));
     r
@@ -2272,6 +2235,7 @@ fn json_drive_of_any_length() {
         object: false,
     };
     let r = drive(s, kani::any(), &mut sink);
+    assert!(drive_post(s.len(), &sink, &r));
     kani::cover!(r.is_ok() && s.len() > 1000, "a long text is accepted");
     kani::cover!(r.is_err(), "a text is refused");
     match r {
@@ -2685,4 +2649,268 @@ map_set_harnesses! {
     map_set_is_a_sorted_insert_0: 0;
     map_set_is_a_sorted_insert_1: 1;
     map_set_is_a_sorted_insert_2: 2;
+}
+
+// ------------------------------------------- `Map`'s lookup and insert, for a symbolic number of members
+//
+// `Map::find`/`get` are `json::position`/`lookup` with `x.as_str().cmp(k)`, and `Map::insert` is
+// `find` and then `json::place`. The three are generic; here they run on lists of `u8` pairs of a
+// symbolic length up to [`MAP_MEMBERS`] (lookup) and [`MAP_MEMBERS_INSERT`] (insert). The keys are
+// not read: the comparison answers by WHERE the key is (`Less` before some place `p`, `Equal` at
+// `p` if the key is there, `Greater` after), which is every answer `x.cmp(k)` can give over
+// members sorted by unique keys (`String`'s order is total: assumed of std).
+
+use sigil_witness::json::{lookup, place, position};
+
+type Pair = (u8, u8);
+
+/// The most members the lookup and insert harnesses below give an object. (CBMC's time grows
+/// fast with it; the objects the protocol itself defines have at most 10 or so.)
+const MAP_MEMBERS: usize = 1 << 10;
+const MAP_MEMBERS_INSERT: usize = 32;
+
+/// A list of `len <= most` pairs of any bytes, with room for one more. Its memory is of one
+/// size whatever `len` is: CBMC does far worse with a symbolic one.
+fn any_list(len: usize, most: usize) -> std::mem::ManuallyDrop<Vec<Pair>> {
+    let mut list = std::mem::ManuallyDrop::new(Vec::<Pair>::with_capacity(most + 1));
+    // SAFETY: for Kani, which gives memory that was not written any value: any bytes are pairs.
+    unsafe { list.set_len(len) };
+    list
+}
+
+fn by_place(list: &[Pair], p: usize, found: bool) -> impl Fn(&u8) -> std::cmp::Ordering {
+    // Where the key of pair `p` is (`p == len`: where it would be).
+    let at =
+        (list.as_ptr().wrapping_add(p) as *const u8).wrapping_add(std::mem::offset_of!(Pair, 0));
+    move |k: &u8| match (k as *const u8).cmp(&at) {
+        std::cmp::Ordering::Equal if !found => std::cmp::Ordering::Greater,
+        o => o,
+    }
+}
+
+/// `len`, the place `p` of the key in a list of that length, and whether it is there.
+fn any_place(most: usize) -> (usize, usize, bool) {
+    let len: usize = kani::any();
+    kani::assume(len <= most);
+    let p: usize = kani::any();
+    let found: bool = kani::any();
+    kani::assume(p <= len && (!found || p < len));
+    (len, p, found)
+}
+
+/// Lookup among up to 1,024 sorted members: the place of the key, found or not, and its value.
+#[kani::proof]
+#[kani::unwind(19)]
+fn map_lookup_of_up_to_1024_members() {
+    let (len, p, found) = any_place(MAP_MEMBERS);
+    let list = any_list(len, MAP_MEMBERS);
+    let at = position(&list, by_place(&list, p, found));
+    assert!(at == if found { Ok(p) } else { Err(p) });
+    let v = lookup(&list, by_place(&list, p, found));
+    assert!(v.is_some() == found);
+    if found {
+        assert!(std::ptr::eq(v.unwrap(), &list[p].1));
+    }
+    kani::cover!(
+        found && len > 1000 && p > 500,
+        "found deep in a long object"
+    );
+    kani::cover!(!found && p == len && len > 1000, "after the last member");
+}
+
+/// Insert or replace among up to 32 members: the old members, in order, and the new one at
+/// its place, the old value of a replaced key returned.
+#[kani::proof]
+#[kani::unwind(4)]
+fn map_insert_of_up_to_32_members() {
+    let (len, p, found) = any_place(MAP_MEMBERS_INSERT);
+    let mut list = any_list(len, MAP_MEMBERS_INSERT);
+    // Any one member of the result, by the member of the old list it must be.
+    let j: usize = kani::any();
+    kani::assume(j < len);
+    let old = list[j];
+    let (k, v): (u8, u8) = (kani::any(), kani::any());
+    let at = if found { Ok(p) } else { Err(p) };
+    let out = place(&mut list, at, k, v);
+    if found {
+        assert!(list.len() == len);
+        assert!(list[p].1 == v);
+        if j == p {
+            assert!(out == Some(old.1) && list[j].0 == old.0);
+        } else {
+            assert!(list[j] == old);
+        }
+    } else {
+        assert!(out.is_none() && list.len() == len + 1);
+        assert!(list[p] == (k, v));
+        assert!(list[if j < p { j } else { j + 1 }] == old);
+    }
+    kani::cover!(!found && len > 16 && j > p, "a member moved up");
+    kani::cover!(found && j == p, "a member replaced");
+}
+
+// ------------------------------------------- `Tree` with ANY number of containers open
+
+/// Every method of `Tree` that reads the open containers, with ANY number of them open: only the
+/// innermost two are initialised (the rest of the memory holds anything), so these also show that
+/// no method goes further down. `depth`/`in_object` change as `Depth`'s do. One harness per
+/// method: together CBMC runs out of memory.
+fn deep<F: FnOnce(usize, [bool; 2], &mut dyn DynSink)>(f: F) {
+    let below: usize = kani::any();
+    kani::assume(below <= sigil_witness::json::KANI_DEEPEST - 2);
+    let top: [bool; 2] = kani::any();
+    let mut t = std::mem::ManuallyDrop::new(sigil_witness::json::kani_deep_tree(below, &top));
+    kani::cover!(below > 10, "about as deep as a request may nest");
+    f(below + 2, top, &mut *t);
+}
+
+/// `Sink` for a `dyn` reference (`Sink` itself can be havocked, so is not object safe).
+trait DynSink {
+    fn nest(&self) -> (usize, bool);
+    fn opened(&mut self, object: bool);
+    fn closed(&mut self);
+    fn scalar(&mut self, v: Option<bool>);
+    fn string(&mut self, c: char, key: bool);
+}
+
+impl<S: Sink> DynSink for S {
+    fn nest(&self) -> (usize, bool) {
+        (self.depth(), self.in_object())
+    }
+    fn opened(&mut self, object: bool) {
+        self.open(object)
+    }
+    fn closed(&mut self) {
+        self.close()
+    }
+    fn scalar(&mut self, v: Option<bool>) {
+        self.null_or_bool(v)
+    }
+    fn string(&mut self, c: char, key: bool) {
+        self.run("a");
+        self.escaped(c);
+        self.end_string(key);
+    }
+}
+
+macro_rules! deep_tree_harnesses {
+    ($($name:ident: $body:expr;)*) => {
+        $(
+            #[kani::proof]
+            #[kani::unwind(6)]
+            #[kani::stub(sigil_witness::json::Map::of_members, any_map)]
+            #[kani::stub(std::ptr::drop_in_place, leak_in_place)]
+            fn $name() {
+                deep($body);
+            }
+        )*
+    };
+}
+
+deep_tree_harnesses! {
+    tree_any_depth_reads: |n, top: [bool; 2], t| assert_eq!(t.nest(), (n, top[1]));
+    tree_any_depth_opens: |n, _, t| {
+        let object: bool = kani::any();
+        t.opened(object);
+        assert_eq!(t.nest(), (n + 1, object));
+    };
+    tree_any_depth_closes: |n, top: [bool; 2], t| {
+        t.closed();
+        assert_eq!(t.nest(), (n - 1, top[0]));
+    };
+    tree_any_depth_takes_a_scalar: |n, top: [bool; 2], t| {
+        t.scalar(kani::any());
+        assert_eq!(t.nest(), (n, top[1]));
+    };
+    tree_any_depth_takes_a_string: |n, top: [bool; 2], t| {
+        t.string(kani::any(), kani::any());
+        assert_eq!(t.nest(), (n, top[1]));
+    };
+}
+
+// ------------------------------------------- `Tree::number` on a number text of any length
+
+/// Stub of `i128::from_str`: any integer, or an error.
+fn any_i128(_s: &str) -> Result<i128, std::num::ParseIntError> {
+    if kani::any() {
+        Ok(kani::any())
+    } else {
+        Err(u8::from_str_radix("", 10).unwrap_err())
+    }
+}
+
+/// Stub of `f64::from_str`: any float, finite or not, or an error.
+fn any_f64_or_error(_s: &str) -> Result<f64, std::num::ParseFloatError> {
+    if kani::any() {
+        Ok(kani::any())
+    } else {
+        Err("".parse::<f32>().unwrap_err())
+    }
+}
+
+/// `Tree::number` on a text of ANY length, at the top level or in a container: no panic, and the
+/// nesting stays. What `str::parse` makes of the text is std's (stubbed to any answer).
+#[kani::proof]
+#[kani::unwind(6)]
+#[kani::stub(<i128 as std::str::FromStr>::from_str, any_i128)]
+#[kani::stub(<f64 as std::str::FromStr>::from_str, any_f64_or_error)]
+#[kani::stub(std::ptr::drop_in_place, leak_in_place)]
+fn tree_number_takes_a_text_of_any_length() {
+    let text = any_str();
+    let float: bool = kani::any();
+    let object: bool = kani::any();
+    for n in 0..2 {
+        let kinds = [object];
+        let mut t = std::mem::ManuallyDrop::new(sigil_witness::json::kani_tree(&kinds[..n]));
+        let r = t.number(text, float);
+        assert_eq!(t.depth(), n);
+        kani::cover!(r.is_ok() && float && text.len() > 1000, "a long float");
+        kani::cover!(r.is_err() && !float, "an integer out of range");
+    }
+}
+
+// ------------------------------------------- `parse` itself, for input of any length
+
+/// Model of `core::str::from_utf8`, whose loop CBMC cannot run over a symbolic length: the same
+/// bytes as a `str`, or an error. ASSUMED: it does not panic, and an `Ok` is its input. That an
+/// `Ok` is UTF-8 is what the `utf8_fact` harnesses are about.
+fn model_from_utf8(v: &[u8]) -> Result<&str, std::str::Utf8Error> {
+    if kani::any() {
+        // Used by the code under test only to be passed to `drive`, which is its contract here.
+        Ok(unsafe { std::str::from_utf8_unchecked(v) })
+    } else {
+        Err(std::str::from_utf8_mut(&mut [0xff]).unwrap_err())
+    }
+}
+
+/// `drive`, as `json_drive_of_any_length` checks it: called with no container open; it may leave
+/// the sink anything at all (here: havocked, which covers what it writes); the result satisfies
+/// `drive_post`. Written out, not a Kani contract: with one on `drive`, whose loop has a loop
+/// contract, goto-instrument runs out of memory (docs/VERIFY_RUST.md section 2.2).
+fn drive_model<S: Sink>(src: &str, _max_depth: usize, out: &mut S) -> Result<(), Fail> {
+    assert!(out.depth() == 0);
+    *out = kani::any();
+    let r = if kani::any() {
+        Ok(())
+    } else {
+        Err(kani::any())
+    };
+    kani::assume(drive_post(src.len(), out, &r));
+    r
+}
+
+/// `json::parse_with_depth`, which `parse` calls with `MAX_DEPTH`, on ANY bytes of ANY length up
+/// to [`ANY_LEN`], any depth limit: no panic. `drive` is its model, which
+/// `json_drive_of_any_length` checks (over `Depth`; `tree_is_a_sink_*` are about `Tree`).
+#[kani::proof]
+#[kani::unwind(8)]
+#[kani::stub(std::str::from_utf8, model_from_utf8)]
+#[kani::stub(sigil_witness::json::drive, drive_model)]
+#[kani::stub(std::ptr::drop_in_place, leak_in_place)]
+fn parse_of_any_length() {
+    let input = any_str().as_bytes();
+    let r = sigil_witness::json::parse_with_depth(input, kani::any());
+    kani::cover!(r.is_ok() && input.len() > 1000, "a long text is read");
+    kani::cover!(r.is_err(), "a text is refused");
+    std::mem::forget(r);
 }
