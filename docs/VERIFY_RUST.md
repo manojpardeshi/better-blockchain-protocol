@@ -342,7 +342,10 @@ the shared function, which is what a contract would give.
 * `step`: its `proof_for_contract` passes only with `s[i..].starts_with(word)` rewritten (`memcmp`
   fails the write-set check: "Check that sc1 is assignable") and takes 400 s; with
   `stub_verified(step)` inside `drive`'s loop contract, `goto-instrument` runs out of memory at 9.5 GB.
-* `drive`: with a contract on it, `goto-instrument` runs out of memory at 9.5 GB.
+* `drive`: with a contract on it (and `stub_verified(step)` in its harness), `goto-instrument` runs out
+  of memory at 9.5 GB; a contract on `drive` with `step` as a model was not tried.
+
+These are observations on this code, not reduced to standalone examples.
 
 So the induction that used to be argued is machine-checked: `parse` over any input up to 2^40 bytes
 (the server reads at most 1 MiB) does not panic. **What it still rests on:** (a) the three models
