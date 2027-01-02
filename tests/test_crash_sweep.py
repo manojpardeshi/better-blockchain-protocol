@@ -266,6 +266,12 @@ class AdoptSweep(Sweep, unittest.TestCase):
             self.assertNotIn("ok", answers[1]["answer"])
 
 
+class PagedAdoptSweep(AdoptSweep):
+    """The same hand-over arriving in pages: adopted whole or not at all."""
+
+    scenario = "paged_adopt"
+
+
 class StampSweep(Sweep, unittest.TestCase):
     """Stamp redemption (docs/WIRE.md "Stamps"): a stamp is a bearer token redeemable once.
 
@@ -308,7 +314,7 @@ class MutantsAreCaught(unittest.TestCase):
 
     def test_each_mutant_fails_its_scenario(self):
         sweeps = {"spend": SpendSweep, "release": ReleaseSweep, "freeze": FreezeSweep, "settle": SettleSweep,
-                  "adopt": AdoptSweep, "stamp": StampSweep}
+                  "adopt": AdoptSweep, "paged_adopt": PagedAdoptSweep, "stamp": StampSweep}
         for name, (scenario, _mutation) in MUTANTS.items():
             with self.subTest(mutant=name):
                 cls = sweeps[scenario]

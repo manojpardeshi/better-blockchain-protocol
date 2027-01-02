@@ -50,11 +50,11 @@ impl Map {
     }
 
     fn find(&self, k: &str) -> Result<usize, usize> {
-        self.0.binary_search_by(|(x, _)| x.as_str().cmp(k))
+        position(&self.0, |x| x.as_str().cmp(k))
     }
 
     pub fn get(&self, k: &str) -> Option<&Json> {
-        self.find(k).ok().map(|i| &self.0[i].1)
+        lookup(&self.0, |x| x.as_str().cmp(k))
     }
 
     pub fn get_mut(&mut self, k: &str) -> Option<&mut Json> {
@@ -74,13 +74,8 @@ impl Map {
 
     /// Insert or replace (the previous value is returned, as `BTreeMap::insert` does).
     pub fn insert(&mut self, k: String, v: Json) -> Option<Json> {
-        match self.find(&k) {
-            Ok(i) => Some(std::mem::replace(&mut self.0[i].1, v)),
-            Err(i) => {
-                self.0.insert(i, (k, v));
-                None
-            }
-        }
+        let at = self.find(&k);
+        place(&mut self.0, at, k, v)
     }
 
     pub fn remove(&mut self, k: &str) -> Option<Json> {
@@ -107,6 +102,36 @@ impl Map {
 
     pub fn values(&self) -> impl DoubleEndedIterator<Item = &Json> + ExactSizeIterator + Clone {
         self.0.iter().map(|(_, v)| v)
+    }
+}
+
+// The steps of `Map`'s lookup and insert, apart and generic so that Kani can check them for a
+// symbolic number of members (it cannot make up a list of `String`s of symbolic length).
+
+/// Where the member that `cmp` calls `Equal` is (`Ok`), or where it would go (`Err`), among
+/// members sorted so that `cmp` answers `Less`, then at most one `Equal`, then `Greater`.
+#[doc(hidden)]
+pub fn position<K, V>(
+    members: &[(K, V)],
+    cmp: impl Fn(&K) -> std::cmp::Ordering,
+) -> Result<usize, usize> {
+    members.binary_search_by(|(k, _)| cmp(k))
+}
+
+#[doc(hidden)]
+pub fn lookup<K, V>(members: &[(K, V)], cmp: impl Fn(&K) -> std::cmp::Ordering) -> Option<&V> {
+    position(members, cmp).ok().map(|i| &members[i].1)
+}
+
+/// Replace the value at `Ok(i)`, or insert `(k, v)` at `Err(i)`.
+#[doc(hidden)]
+pub fn place<K, V>(members: &mut Vec<(K, V)>, at: Result<usize, usize>, k: K, v: V) -> Option<V> {
+    match at {
+        Ok(i) => Some(std::mem::replace(&mut members[i].1, v)),
+        Err(i) => {
+            members.insert(i, (k, v));
+            None
+        }
     }
 }
 
@@ -515,12 +540,12 @@ impl kani::Arbitrary for Fail {
     }
 }
 
-/// The postconditions of the lexing steps, for Kani only: the contracts of `number_end` and
-/// `escape` below, and what the harnesses and models of proofs/src/kani_proofs.rs assert and
-/// assume of the others.
+/// The pre- and postconditions of the parser's steps, for Kani only: the contracts of
+/// `number_end` and `escape` below, and what the harnesses and models of `string_body`, `step`
+/// and `drive` assert and assume (proofs/src/kani_proofs.rs).
 #[cfg(kani)]
 pub mod contract {
-    use super::Fail;
+    use super::{state_ok, Expect, Fail, Sink};
 
     /// A failure is at or after the start and inside the input.
     pub fn failed_inside(len: usize, i: usize, f: &Fail) -> bool {
@@ -546,7 +571,68 @@ pub mod contract {
             Err(f) => failed_inside(s.len(), i, f),
         }
     }
+
+    /// What `string_body` is called with: just after an ASCII byte (the quote).
+    pub fn string_pre(s: &[u8], i: usize) -> bool {
+        1 <= i && i <= s.len() && s[i - 1] < 0x80
+    }
+
+    pub fn string_post(s: &[u8], i: usize, r: &Result<usize, Fail>) -> bool {
+        match r {
+            Ok(end) => ended(s, i, *end) && s[*end - 1] == b'"',
+            Err(f) => failed_inside(s.len(), i, f),
+        }
+    }
+
+    /// What of a sink the parser reads back: the number of open containers, and whether the
+    /// innermost is an object (`false` when none is open).
+    pub fn nesting(out: &impl Sink) -> (usize, bool) {
+        let depth = out.depth();
+        (depth, depth > 0 && out.in_object())
+    }
+
+    /// What `step` is called with: a position and a state that satisfies the invariant.
+    pub fn step_pre(s: &[u8], i: usize, expect: Expect, max_depth: usize, out: &impl Sink) -> bool {
+        i <= s.len() && state_ok(expect, out, max_depth)
+    }
+
+    /// The text is complete, with every container closed, or a step failed inside it.
+    pub fn drive_post(len: usize, out: &impl Sink, r: &Result<(), Fail>) -> bool {
+        match r {
+            Ok(()) => out.depth() == 0,
+            Err(f) => f.at <= len,
+        }
+    }
+
+    /// `before` is the depth the step was called with.
+    pub fn step_post(
+        s: &[u8],
+        i: usize,
+        expect: Expect,
+        max_depth: usize,
+        (before, out): (usize, &impl Sink),
+        r: &Result<Option<(usize, Expect)>, Fail>,
+    ) -> bool {
+        let after = out.depth();
+        // One token opens or closes at most one container.
+        let depth = after <= before.saturating_add(1) && before <= after.saturating_add(1);
+        depth
+            && match r {
+                Ok(Some((j, next))) => ended(s, i, *j) && state_ok(*next, out, max_depth),
+                Ok(None) => expect == Expect::AfterValue && after == 0,
+                Err(f) => failed_inside(s.len(), i, f),
+            }
+    }
 }
+
+/// Under Kani a sink can be havocked: what a model of a function that writes to one does to it,
+/// so that the model covers every write. Nothing in the witness build.
+#[cfg(kani)]
+pub use kani::Arbitrary as SinkBound;
+#[cfg(not(kani))]
+pub trait SinkBound {}
+#[cfg(not(kani))]
+impl<T> SinkBound for T {}
 
 fn fail<T>(what: &'static str, at: usize) -> Result<T, Fail> {
     Err(Fail { what, at })
@@ -687,7 +773,7 @@ pub fn escape(src: &str, i: usize) -> Result<(char, usize), Fail> {
 
 /// Where the parser puts what it reads. [`Tree`] builds the [`Json`]; the Kani harnesses give
 /// [`step`] one that only keeps the nesting depth.
-pub trait Sink {
+pub trait Sink: SinkBound {
     /// How many arrays and objects are open.
     fn depth(&self) -> usize;
     /// Whether the innermost of them is an object (asked only when `depth() > 0`).
@@ -919,6 +1005,18 @@ impl Tree {
     }
 }
 
+/// Any tree the parser's result can be read from, for the model of [`drive`]: `parse` reads
+/// `done` alone after it.
+#[cfg(kani)]
+impl kani::Arbitrary for Tree {
+    fn any() -> Tree {
+        Tree {
+            done: Json::Int(kani::any()),
+            ..Tree::default()
+        }
+    }
+}
+
 impl Sink for Tree {
     fn depth(&self) -> usize {
         self.open.len()
@@ -989,6 +1087,38 @@ pub fn kani_tree(objects: &[bool]) -> impl Sink {
             }
         })
         .collect();
+    Tree {
+        open,
+        ..Tree::default()
+    }
+}
+
+/// The most containers [`kani_deep_tree`] has open (with many more CBMC runs out of memory).
+#[cfg(kani)]
+pub const KANI_DEEPEST: usize = 16;
+
+/// For Kani only: a [`Tree`] with any number of containers open up to [`KANI_DEEPEST`], of which only the innermost
+/// are initialised, of the kinds in `top` (outermost first). The memory of the ones below them
+/// holds anything, so a method that read or wrote one of them would be caught.
+#[cfg(kani)]
+pub fn kani_deep_tree(below: usize, top: &[bool]) -> impl Sink {
+    let n = below + top.len();
+    assert!(n <= KANI_DEEPEST);
+    // Of one size, whatever `below` is: CBMC runs out of memory on a symbolic one.
+    let mut open: Vec<Frame> = Vec::with_capacity(KANI_DEEPEST + 1);
+    for (i, &object) in top.iter().enumerate() {
+        // SAFETY: `below + i < n < capacity`.
+        unsafe {
+            open.as_mut_ptr().add(below + i).write(if object {
+                Frame::Obj(Vec::new(), String::new())
+            } else {
+                Frame::Arr(Vec::new())
+            })
+        };
+    }
+    // SAFETY: for Kani; the first `below` are never to be read (that is what is checked) and
+    // the tree is never dropped.
+    unsafe { open.set_len(n) };
     Tree {
         open,
         ..Tree::default()

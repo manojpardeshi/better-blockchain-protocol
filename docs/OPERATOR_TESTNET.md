@@ -564,10 +564,24 @@ for releases made by this version onwards.
 
 ### A home with many sigils
 
-`cli check-home CID --admin-token FILE` estimates the next hand-over against
-the 256 MiB an adopter accepts, and warns from half of it. A rotation or
-takeover over the limit is refused before anything is frozen
+`cli check-home CID --admin-token FILE` estimates the next hand-over and warns
+from half of the limit. The limit is 256 MiB (about 110,000 unsettled sigils at
+four members) in one request, and 1 GiB (about 470,000) in pages, which
+`rotate` and `succeed` use when the hand-over is over 8 MiB and **every** new
+member and standby member runs a build that announces `paged-handover`
+(`check-home` lists who lacks it; upgrade the new processes first). A rotation
+or takeover over the limit is refused before anything is frozen
 (docs/design/HANDOVER_SIZE.md).
+
+Give an adopter memory for the whole home: about 11 kB per unsettled sigil for
+the Rust witness and 9 kB for the Python one (measured at 300,000 sigils, pages:
+3.4 GB and 2.6 GB peak). A staged hand-over lives in memory only: if a member
+restarts before the commit, run the hand-over again, it starts over. A
+rotation also needs the charters that release evidence cites, including other
+constellations'; the driver takes them from the old members and gives them to
+the new ones, and stops before anything is frozen if it cannot ("no member
+serves the charter of", "cannot be given the charters"): restore that member or
+add the chain to the new members' registry files, then run it again.
 
 ### Recover a partial rotation
 
@@ -580,6 +594,12 @@ keys and endpoints, `dead_man` period and `compact` setting. That object keeps
 the original successor body and checkpoint for the retry. Creating a new object
 can produce a different charter hash if `/v0/settled` answers have changed;
 members already frozen for the first hash will refuse it.
+
+Completing a takeover that `succeed` left half signed is a `rotate` to the same
+new members, committee, `dead_man` and `evidence`. `succeed` never compacts, so
+that body has no new checkpoint: `rotate` asks the fenced standby members first,
+and if too few could sign the compacted body it completes the uncompacted one.
+If they signed something else, it says so and freezes nobody.
 
 If `rotate` raises `RotationIncomplete`, the signed version is already in force;
 finish its pending adoption instead of proposing another rotation. Keep the

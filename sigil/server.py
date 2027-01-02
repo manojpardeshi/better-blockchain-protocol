@@ -22,10 +22,12 @@ listener; the clients verify server certificates (system trust, or ``cafile``) a
 have no option to skip that.
 """
 
+import copy
 import ipaddress
 import hmac
 import http.client
 import json
+import logging
 import os
 import secrets
 import socket
@@ -36,12 +38,13 @@ from http.server import ThreadingHTTPServer
 
 from .advert import (FRESH_ADVERT_TTL, NONCE, check_advert, check_fresh, declares_fresh, sign_advert,
                      sign_fresh)
-from . import configfiles
+from . import configfiles, paging
 from .charter import (Registry, charter_body, charter_hash, checkpoint_hash, quorum, serves_evidence,
                       successor_clause)
 from .crypto import verify
 from .encoding import ADMIN_DEPTH, MAX_DEPTH, is_hash, load_wire_json, portable
 from .gossip import GossipStore
+from .charter import faults
 from .handover import preflight, report
 from .httpframe import BodyError, StrictHandler
 from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CONNECTIONS, MAX_CONNECTIONS,
@@ -49,8 +52,7 @@ from .ratelimit import (DEFAULT_BURST, DEFAULT_RATE, IDLE_TIMEOUT, MAX_CLIENT_CO
                         ConnectionLimiter, FORWARDED_HEADER, RateLimiter, TrustedProxies, client_key, is_loopback)
 from .network import plan_checkpoint, settled_answers
 from .stamps import parse_hex
-from .succession import merge_snapshots
-from .witness import FEATURES, MAX_STATUS_AUTHS, Conflict, Rejected, Unsupported, Witness
+from .witness import FEATURES, MAX_STATUS_AUTHS, Conflict, Rejected, Unsupported, Witness, cited_homes
 
 MAX_BODY = 1 << 20
 MAX_ADMIN_BODY = 256 << 20  # ADOPT carries every predecessor's evidence; read only once authorised
@@ -58,8 +60,9 @@ MAX_RESPONSE = 16 << 20   # largest gossip snapshot a client reads from one witn
 # ``sell_stamp`` is an operator call too (docs/WIRE.md "Stamps are sold through a desk"): it is
 # the only one a scoped ``stamp_token`` authorises, so the stamp desk never holds a token that
 # can also freeze or adopt.
-ADMIN_METHODS = ("freeze", "adopt", "settled", "handover_size", "sell_stamp")
+ADMIN_METHODS = ("freeze", "adopt", "settled", "handover_size", "sell_stamp", *paging.METHODS)
 SCOPED_METHODS = ("sell_stamp",)
+logger = logging.getLogger(__name__)
 MAX_BONDS_FILE = 4 << 20  # GET /v0/bonds: the largest bonds document served or read (docs/design/BONDS.md 3.2)
 
 
@@ -293,6 +296,8 @@ class WitnessServer:
                                   if self.limiter is not None else None)
         self.proxies = TrustedProxies(trusted_proxies)  # --trusted-proxy: whose X-Forwarded-For is believed
         self._caller = threading.local()   # the client of the unstamped seal request this thread serves
+        self.staging = paging.Staging()    # the hand-over in pages being received (docs/WIRE.md)
+        self.paged = paging.Slot()         # the FREEZE or SUCCEED snapshot being fetched in pages
         self._lock = threading.Lock()
         self._closing = threading.Event()
         # Gossip shares the witness's registry: a verified rotation learned
@@ -399,7 +404,7 @@ class WitnessServer:
                     # sell_stamp carries one number: even authorised, it is never read at admin size.
                     big = admin and method not in SCOPED_METHODS
                     n = self.declared_length()
-                    if n > (MAX_ADMIN_BODY if big else MAX_BODY):
+                    if n > (paging.BODY_LIMITS.get(method, MAX_ADMIN_BODY) if big else MAX_BODY):
                         raise ValueError("body too large")
                     try:
                         body = load_wire_json(self.read_body(n, patient=big) or b"{}")
@@ -567,8 +572,11 @@ class WitnessServer:
         if method == "sell_stamp":
             return format(w.sell_stamp(parse_hex(body["blinded"])), "x")
         if method == "freeze":
+            target = _page_bytes(body)
             sig, snapshot = w.freeze(body["charter"], body.get("checkpoint"))
-            return {"sig": sig, "snapshot": snapshot}
+            return self._snapshot_reply(w, body["charter"], sig, snapshot, target)
+        if method in paging.METHODS:
+            return self._paged(w, method, body)
         if method == "settled":
             return w.settled_records()
         if method == "handover_size":
@@ -583,6 +591,67 @@ class WitnessServer:
             raise Rejected("already a member of a charter version: ADOPT runs once, on a fresh witness")
         w.adopt(cid, version, snapshots, body.get("checkpoint"))
         return {"constellation": w.cid, "version": w.version}
+
+    # ------------------------------------------------------- hand-over in pages (docs/WIRE.md)
+
+    def _snapshot_reply(self, member, charter, sig: str, snapshot: dict, target: int | None) -> dict:
+        """The answer of FREEZE or SUCCEED: ``{sig, snapshot}``, or, if the caller takes pages and the
+        snapshot is larger than one, ``{sig, capture, pages}``. The pages are cut now and held; they are
+        given out only while the member's state is what it was when they were cut."""
+        cut = None if target is None else paging.capture(charter_hash(charter), snapshot, target)
+        if cut is None:
+            return {"sig": sig, "snapshot": snapshot}
+        name, pages = cut
+        self.paged.put({"id": name, "rev": member.rev, "pages": pages}, sum(map(len, pages)))
+        return {"sig": sig, "capture": name, "pages": len(pages)}
+
+    def _paged(self, member, method: str, body: dict):
+        """``snapshot_page`` and ``handover_begin``/``_page``/``_commit`` (the caller holds the lock and has
+        checked the token)."""
+        if method == "snapshot_page":
+            name, index = body["capture"], body["index"]
+            held = self.paged.get()
+            if held is not None and held["rev"] != member.rev:
+                self.paged.clear()      # something was stored since: a page would not show it
+                held = None
+            if held is None or held["id"] != name:
+                raise Rejected("that snapshot is not held any more: ask for it again")
+            if not (_is_int(index) and 0 <= index < len(held["pages"])):
+                raise ValueError("index must be the number of a page of the snapshot")
+            return {"capture": name, "index": index, "page": json.loads(held["pages"][index])}
+        if method == "handover_page":
+            return self.staging.page(body)
+        if method == "handover_begin":
+            cid, version = body["constellation"], body["version"]
+            if not (is_hash(cid) and _is_int(version)):
+                raise ValueError("constellation or version malformed")
+            if self._joined(member, cid, version):
+                return {"adopted": True, "constellation": cid, "version": version}
+            self._check_named(member, cid, version, body["charter"])
+            return dict(self.staging.begin(body), adopted=False)
+        cid, version, pages = self.staging.complete(body["handover"])
+        if not self._joined(member, cid, version):
+            self._join(member, cid, version, pages, body.get("checkpoint"))
+        self.staging.clear()
+        return {"constellation": cid, "version": version}
+
+    def _joined(self, w, cid: str, version: int) -> bool:
+        """Is the witness already of this version (a retried ADOPT)? Of any other, it refuses."""
+        if w.cid is None:
+            return False
+        if (w.cid, w.version) == (cid, version):
+            return True
+        raise Rejected("already a member of a charter version: ADOPT runs once, on a fresh witness")
+
+    def _check_named(self, w, cid: str, version: int, charter: str) -> None:
+        body = w.registry.charter(cid, version)
+        if body is None or w.pk not in body["witnesses"]:
+            raise ValueError("not a member of this charter")
+        if charter_hash(body) != charter:
+            raise Rejected("the hand-over is for another charter of this version")
+
+    def _join(self, w, cid: str, version: int, snapshots, checkpoint) -> None:
+        w.adopt(cid, version, snapshots, checkpoint)
 
     def start(self) -> "WitnessServer":
         self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -606,9 +675,11 @@ class WitnessServer:
             self.admin_listener.server_close()
         self.httpd.shutdown()
         self.httpd.server_close()
+        self.staging.clear()
+        self.paged.clear()
 
 
-STANDBY_ADMIN_METHODS = ("standby", "succeed", "probe", "settled", "handover_size")
+STANDBY_ADMIN_METHODS = ("standby", "succeed", "probe", "settled", "handover_size", *paging.METHODS)
 
 
 class StandbyServer(WitnessServer):
@@ -640,6 +711,26 @@ class StandbyServer(WitnessServer):
         self.members = list(members or [])
         self.probe_every = probe_every
         self._stopping = threading.Event()
+
+    def _joined(self, s, cid: str, version: int) -> bool:
+        """Does the member already stand by for this version (a retried STANDBY)? It only moves forward."""
+        if s.cid is None:
+            return False
+        if (s.cid, s.version) == (cid, version):
+            return True
+        if s.cid != cid or version <= s.version:
+            raise Rejected("already standing by for another version")
+        return False
+
+    def _check_named(self, s, cid: str, version: int, charter: str) -> None:
+        body = s.registry.charter(cid, version)
+        if body is None or s.pk not in (body.get("successor") or {}).get("committee", ()):
+            raise ValueError("not a member of this version's successor committee")
+        if charter_hash(body) != charter:
+            raise Rejected("the hand-over is for another charter of this version")
+
+    def _join(self, s, cid: str, version: int, snapshots, checkpoint) -> None:
+        s.enter(cid, version, snapshots, checkpoint)
 
     def info(self, nonce: str | None = None) -> dict:    # no desk, so nothing to sign for a nonce
         return dict(self.standby.info(), frozen=False, stamps=None, features=FEATURES)
@@ -709,8 +800,11 @@ class StandbyServer(WitnessServer):
                 s.enter(body["constellation"], body["version"], body["snapshots"], body.get("checkpoint"))
                 return {"constellation": s.cid, "version": s.version}
             if method == "succeed":
+                target = _page_bytes(body)
                 sig, snapshot = s.succeed(body["charter"], body.get("sigs"), body.get("checkpoint"))
-                return {"sig": sig, "snapshot": snapshot}
+                return self._snapshot_reply(s, body["charter"], sig, snapshot, target)
+            if method in paging.METHODS:
+                return self._paged(s, method, body)
             if method == "settled":
                 return s.settled_records()
             if method == "handover_size":
@@ -732,6 +826,16 @@ class StandbyServer(WitnessServer):
     def stop(self) -> None:
         self._stopping.set()
         super().stop()
+
+
+def _page_bytes(body: dict) -> int | None:
+    """The ``page_bytes`` of a FREEZE or SUCCEED: the size of page the caller takes a larger snapshot in."""
+    n = body.get("page_bytes")
+    if n is None:
+        return None
+    if not (_is_int(n) and n >= 1):
+        raise ValueError("page_bytes must be a positive integer")
+    return min(n, paging.PAGE_BYTES)
 
 
 def _pub_out(pub: dict) -> dict:
@@ -873,17 +977,36 @@ def _cited_homes(snapshots) -> set:
     for snap in snapshots:
         for log in (snap.values() if isinstance(snap, dict) else ()):
             for e in (log if isinstance(log, list) else ()):
-                proof = e.get("proof") if isinstance(e, dict) and e.get("kind") == "release" else None
-                if not isinstance(proof, dict):
-                    continue
-                for x in (proof.get("parcel"), proof.get("seal")):
-                    c = x.get("home", x.get("constellation")) if isinstance(x, dict) else None
-                    if isinstance(c, str):
-                        out.add(c)
-                for v in (proof.get("votes") if isinstance(proof.get("votes"), list) else []):
-                    if isinstance(v, dict) and isinstance(v.get("constellation"), str):
-                        out.add(v["constellation"])
+                out |= cited_homes(e)
     return out
+
+
+def _accepts(pk: str, members: list, have: dict, charter: dict):
+    """Does ``sig`` count as the signature on ``charter`` of the member ``pk``, not yet counted? Evidence is
+    taken only from members whose signature does."""
+    def accept(sig) -> bool:
+        return pk in members and pk not in have and isinstance(sig, str) and verify(pk, "charter", charter, sig)
+    return accept
+
+
+class _Collected(paging.Merged):
+    """The predecessors' snapshots as the rotation driver collects them: their union, the constellations
+    their release entries cite, and (for the soak test's measurements) those that came whole."""
+
+    def __init__(self):
+        super().__init__()
+        self.homes: set = set()
+        self.whole: list = []
+
+    def add(self, snapshot) -> None:
+        self.homes |= _cited_homes([snapshot])
+        super().add(snapshot)
+
+    def take(self, snapshot: dict) -> None:
+        """A snapshot that came whole (``{}`` for one that went here page by page)."""
+        if snapshot:
+            self.add(snapshot)
+            self.whole.append(snapshot)
 
 
 class RemoteWitness:
@@ -1111,15 +1234,16 @@ class RemoteWitness:
         cap = self.max_response if cap is None else min(cap, self.max_response)
         return self._request("GET", f"/v0/{path}", None, {}, path, cap, REPLY_DEADLINE * self.timeout)
 
-    def _call(self, method: str, body: dict):
+    def _call(self, method: str, body: dict, *, raw: bytes | None = None, budget: float | None = None):
         headers = {"Content-Type": "application/json"}
         admin = method in self.admin_methods
         if admin and self.admin_token is not None:
             headers["Authorization"] = f"Bearer {self.admin_token}"
         cap = MAX_ADMIN_BODY if admin else min(MAX_REPLY, self.max_response)
-        budget = (ADMIN_DEADLINE if admin else REPLY_DEADLINE) * self.timeout
-        return self._request("POST", f"/v0/{method}", json.dumps(body).encode(), headers, method, cap, budget,
-                             self.admin_url if admin else None)
+        if budget is None:
+            budget = (ADMIN_DEADLINE if admin else REPLY_DEADLINE) * self.timeout
+        return self._request("POST", f"/v0/{method}", json.dumps(body).encode() if raw is None else raw, headers,
+                             method, cap, budget, self.admin_url if admin else None)
 
     def _error(self, e: _Error, get: bool = False):
         """Raise what an error reply means: ``Conflict``, ``Rejected``, or ``Unreachable`` if malformed.
@@ -1278,7 +1402,82 @@ class RemoteWitness:
         body = {"charter": next_charter}
         if checkpoint:
             body["checkpoint"] = checkpoint
-        return self._sig_snapshot("freeze", self._call("freeze", body))
+        return self._fetch_snapshot("freeze", body)
+
+    # Where ``freeze`` and ``succeed`` put a snapshot that comes in pages: ``(Merged, accept)``, set by the
+    # rotation driver for one call. Without it they ask for, and answer, the whole snapshot in one reply.
+    sink = None
+
+    def _fetch_snapshot(self, method: str, body: dict) -> tuple[str, dict]:
+        """``(signature, snapshot)`` of a FREEZE or SUCCEED. With a ``sink``, a snapshot larger than a page
+        goes there page by page (if ``accept(signature)``: else none of it is read) and ``{}`` is returned."""
+        paged = self.sink is not None and paging.FEATURE in getattr(self, "features", [])
+        if paged:
+            body = dict(body, page_bytes=paging.PAGE_BYTES)
+        for attempt in range(3):
+            out = self._call(method, body)
+            if not (paged and isinstance(out, dict) and "capture" in out):
+                return self._sig_snapshot(method, out)
+            sig, name, n = out.get("sig"), out.get("capture"), out.get("pages")
+            if not (isinstance(sig, str) and is_hash(name) and _is_int(n) and 1 <= n <= paging.MAX_PAGES):
+                raise self._malformed(method)
+            merged, accept = self.sink
+            if not accept(sig):
+                return sig, {}
+            try:
+                self._fetch_pages(name, n, merged)
+            except Unreachable:
+                raise
+            except Rejected:
+                # Something was stored at the member since, or it restarted. What was read is evidence all
+                # the same; ask again for the whole, so that nothing it holds now is missing.
+                if attempt == 2:
+                    raise
+                continue
+            return sig, {}
+        raise AssertionError("unreachable")
+
+    def _fetch_pages(self, name: str, n: int, merged) -> None:
+        size = 0
+        for index in range(n):
+            out = self._call("snapshot_page", {"capture": name, "index": index})
+            page = out.get("page") if isinstance(out, dict) else None
+            if not (isinstance(page, dict) and out.get("capture") == name and out.get("index") == index
+                    and all(isinstance(v, list) for v in page.values())):
+                raise self._malformed("snapshot_page")
+            page = portable_snapshot(page)
+            before = merged.size
+            merged.add(page)
+            size += merged.size - before
+            if size > paging.MAX_HANDOVER_BYTES:
+                raise Unreachable(f"{self.url}: its snapshot is larger than a hand-over may be")
+
+    def handover(self, cid: str, version: int, charter: str, pages: list, checkpoint: list | None = None) -> None:
+        """ADOPT (a standby member: STANDBY) in pages: ``pages`` are the canonical bytes of snapshots in
+        sorted sigil order (``paging.Merged.pages``). The member joins with all of them or not at all; a
+        call that fails leaves what it staged, and calling again sends the rest."""
+        digests = [paging.page_digest(p) for p in pages]
+        size = sum(map(len, pages))
+        name = paging.handover_id(cid, version, charter, digests, size)
+        out = self._call("handover_begin", {"constellation": cid, "version": version, "charter": charter,
+                                            "pages": digests, "bytes": size})
+        if isinstance(out, dict) and out.get("adopted") is True:
+            return self._membership("handover_begin", out)
+        staged = out.get("staged") if isinstance(out, dict) else None
+        if not (isinstance(staged, list) and out.get("handover") == name):
+            raise self._malformed("handover_begin")
+        for index, page in enumerate(pages):
+            if index not in staged:
+                self._call("handover_page", {}, raw=b'{"handover":"%s","index":%d,"page":%s}'
+                           % (name.encode(), index, page))
+        body = {"handover": name}
+        if checkpoint:
+            body["checkpoint"] = checkpoint
+        # The commit works through the whole hand-over: give it as long as its size asks for.
+        # Nothing comes back until it is done, so the socket's own timeout must be that long too.
+        patient = copy.copy(self)
+        patient.timeout = budget = ADMIN_DEADLINE * self.timeout + size / paging.STAGE_RATE
+        self._membership("handover_commit", patient._call("handover_commit", body, budget=budget))
 
     def adopt(self, cid: str, version: int, snapshots: list, checkpoint: list | None = None) -> None:
         body = {"constellation": cid, "version": version, "snapshots": snapshots}
@@ -1389,7 +1588,7 @@ class RemoteStandby(RemoteWitness):
         body = {"charter": next_charter, "sigs": sigs or {}}
         if checkpoint:
             body["checkpoint"] = checkpoint
-        return self._sig_snapshot("succeed", self._call("succeed", body))
+        return self._fetch_snapshot("succeed", body)
 
     def probe(self, urls: list) -> int:
         out = self._call("probe", {"urls": list(urls)})
@@ -1424,6 +1623,34 @@ class RemoteStandby(RemoteWitness):
         if not isinstance(fenced, bool):
             raise self._malformed("info")
         return fenced
+
+
+def _fenced(standbys: list, committee: list) -> list:
+    """Those of ``standbys`` in ``committee`` that say they have signed a successor."""
+    out = []
+    for m in standbys:
+        try:
+            if m.pk in committee and m.retired():
+                out.append(m)
+        except Rejected:
+            continue
+    return out
+
+
+def _refuses(fenced: list, committee: list, nxt: dict, ck: list) -> bool:
+    """Do so many of ``fenced`` refuse to sign ``nxt`` that no quorum of ``committee`` can? Asking a member
+    that is fenced changes nothing: it answers for the successor it signed and refuses any other."""
+    refused = set()
+    for m in fenced:
+        try:
+            m.sink = (_Collected(), lambda _sig: False)     # a signature is enough: read no pages
+            m.succeed(nxt, {}, ck)
+        except Rejected as e:
+            if "already signed a different successor" in str(e):
+                refused.add(m.pk)
+        finally:
+            m.sink = None
+    return bool(refused) and len(set(committee)) - len(refused) < quorum(len(committee))
 
 
 def _gate_evidence(cur: dict, evidence: bool | None, joining: list):
@@ -1673,29 +1900,55 @@ class RemoteNetwork:
                 mirrors.append(RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url)))
             except Rejected:
                 continue
-        # Before anything is frozen: a hand-over that does not fit one ADOPT would strand the home.
-        preflight(olds, len(cur["witnesses"]), mirrors, len(committee), ck or [], MAX_ADMIN_BODY)
-        sigs, snapshots = {}, []
+        # A standby member that has signed a successor signs no other. Find out before anything is frozen:
+        # members frozen for a body it refuses could never complete it.
+        fenced = _fenced(mirrors, committee)
+        blocked = _refuses(fenced, committee, nxt, ck)
+        if blocked and compact:
+            # ``succeed`` never compacts, so a takeover it left half signed has the body without compaction.
+            kept = _gate_checkpoint(plan_checkpoint(cur, settled_answers(olds + mirrors), compact=False),
+                                    cur, new + standbys)
+            body = dict(nxt)
+            body.pop("checkpoint", None)
+            if kept:
+                body["checkpoint"] = checkpoint_hash(kept)
+            if not _refuses(fenced, committee, body, kept):
+                logger.warning("standby members have signed the successor without compaction: completing that one")
+                ck, nxt, blocked = kept, body, False
+                plans[plan_key] = (ck, nxt)
+        if blocked:
+            plans.pop(plan_key, None)
+            raise RuntimeError("standby members have already signed a different successor and sign no other: "
+                               "nothing was frozen. Complete that one: the same new members, committee, dead_man "
+                               "and evidence (compact=False if it was a takeover by succeed)")
+        # Before anything is frozen: a hand-over that cannot be delivered would strand the home, and so would
+        # a new member without the charters its release evidence cites.
+        adopters = [w for w in new if w.pk not in cur["witnesses"]] + standbys
+        got = preflight(olds, len(cur["witnesses"]), mirrors, len(committee), ck or [], MAX_ADMIN_BODY,
+                        adopters=new + standbys, paged_limit=paging.MAX_HANDOVER_BYTES)
+        self._charters_first(cid, cur, got, olds + mirrors, adopters)
+        sigs, collected = {}, _Collected()
         for w in olds:
+            accept = _accepts(w.pk, cur["witnesses"], sigs, nxt)
             try:
+                w.sink = (collected, accept)
                 sig, snap = w.freeze(nxt, ck)
             except Rejected:  # includes Unreachable
                 continue
-            if (w.pk in cur["witnesses"] and w.pk not in sigs and isinstance(sig, str)
-                    and verify(w.pk, "charter", nxt, sig)):
+            if accept(sig):
                 sigs[w.pk] = sig
-                snapshots.append(snap)
+                collected.take(snap)
         if len(sigs) < quorum(len(cur["witnesses"])):
             raise RuntimeError("not enough live witnesses to rotate")
         frozen = set(sigs)
         if cur.get("successor") is not None:
-            csigs = self._committee_sign(cid, cur, nxt, dict(sigs), snapshots, token, ck)
+            csigs = self._committee_sign(cid, cur, nxt, dict(sigs), collected, token, ck)
             if len(csigs) < quorum(len(cur["successor"]["committee"])):
                 raise RuntimeError("not enough live standby members to sign the rotation")
             sigs.update(csigs)
         try:
-            return self._install(cid, chain, cur, nxt, sigs, snapshots, new, frozen, standbys,
-                                 list(new_urls), list(committee_urls or []), ck)
+            return self._install(cid, chain, cur, nxt, sigs, collected, new, frozen, standbys,
+                                 list(new_urls), list(committee_urls or []), ck, olds + mirrors)
         finally:
             plans.pop(plan_key, None)
 
@@ -1731,7 +1984,9 @@ class RemoteNetwork:
             except Rejected:
                 continue
         # Before the dry run, not after it: nothing slow may come between that answer and SUCCEED.
-        preflight([], len(cur["witnesses"]), mirrors, len(committee), ck or [], MAX_ADMIN_BODY, succession=True)
+        got = preflight([], len(cur["witnesses"]), mirrors, len(committee), ck or [], MAX_ADMIN_BODY,
+                        succession=True, adopters=new + standbys, paged_limit=paging.MAX_HANDOVER_BYTES)
+        self._charters_first(cid, cur, got, mirrors, new + standbys)
         # Two phases: a member that signs fences at once (SPEC §5.5), so asking members one by
         # one could fence a minority and leave a live home unable to collect an ack quorum.
         # First ask each (read-only) whether it considers the version dead; send SUCCEED only
@@ -1749,19 +2004,20 @@ class RemoteNetwork:
                 agree.add(m.pk)
         if len(agree) < quorum(len(committee)):
             raise RuntimeError("not enough standby members agree the version is dead")
-        snapshots: list = []
-        sigs = self._committee_sign(cid, cur, nxt, {}, snapshots, token, ck)
+        collected = _Collected()
+        sigs = self._committee_sign(cid, cur, nxt, {}, collected, token, ck)
         if len(sigs) < quorum(len(committee)):
             if sigs:
                 # Those members signed and fenced: they never acknowledge anything for this version again,
                 # so a home without a quorum of acknowledgements cannot vote until this successor exists.
                 raise RuntimeError(f"only {len(sigs)} of {quorum(len(committee))} standby members needed signed "
                                    "this successor and are now fenced; the home cannot vote until this same "
-                                   "successor (same new members and committee) is completed, by a retry or "
-                                   "cooperatively by a rotation to them; never abandon it (SPEC §5.5)")
+                                   "successor (same new members, committee, dead_man and evidence) is completed, "
+                                   "by a retry of succeed or cooperatively by rotate with compact=False; never "
+                                   "abandon it (SPEC §5.5)")
             raise RuntimeError("not enough standby members agree the version is dead")
-        return self._install(cid, chain, cur, nxt, sigs, snapshots, new, set(), standbys,
-                             list(new_urls), list(committee_urls or []), ck)
+        return self._install(cid, chain, cur, nxt, sigs, collected, new, set(), standbys,
+                             list(new_urls), list(committee_urls or []), ck, mirrors)
 
     def handover_report(self, cid: str, admin_token) -> dict:
         """How large the next hand-over of ``cid`` would be (``sigil/handover.py``); changes nothing."""
@@ -1778,7 +2034,8 @@ class RemoteNetwork:
                 except Rejected:
                     continue
             groups.append(group)
-        return report(groups[0], len(cur["witnesses"]), groups[1], len(committee), [], MAX_ADMIN_BODY)
+        return report(groups[0], len(cur["witnesses"]), groups[1], len(committee), [], MAX_ADMIN_BODY,
+                      paging.MAX_HANDOVER_BYTES)
 
     def probe(self, cid: str, admin_token) -> int:
         """Have each standby challenge members; return a count only if all answered."""
@@ -1803,62 +2060,150 @@ class RemoteNetwork:
         standbys = [RemoteStandby(u, self.timeout, admin_token=token(u), **self._tls(u)) for u in urls]
         return standbys, successor_clause([m.pk for m in standbys], dead_man)
 
-    def _committee_sign(self, cid, cur, nxt, member_sigs, snapshots, token, ck=None) -> dict:
+    def _committee_sign(self, cid, cur, nxt, member_sigs, collected, token, ck=None) -> dict:
         out = {}
         committee = cur["successor"]["committee"]
         for url in self.committees.get(cid, []):
             try:
                 m = RemoteStandby(url, self.timeout, admin_token=token(url), **self._tls(url))
+                accept = _accepts(m.pk, committee, out, nxt)
+                m.sink = (collected, accept)
                 sig, snap = m.succeed(nxt, member_sigs, ck)
             except Rejected:  # includes Unreachable
                 continue
-            if (m.pk in committee and m.pk not in out and isinstance(sig, str)
-                    and verify(m.pk, "charter", nxt, sig)):
+            if accept(sig):
                 out[m.pk] = sig
-                snapshots.append(snap)
+                collected.take(snap)
         return out
 
-    def _install(self, cid, chain, cur, nxt, sigs, snapshots, new, frozen, standbys, new_urls,
-                 committee_urls, ck=None) -> int:
+    # ------------------------------------------------- the charters release evidence cites
+    # An adopter or standby member keeps a release entry only if it can verify its death proof, which needs
+    # the charter of the constellation the proof is from. Without it the binding stays and the coin is stuck.
+
+    def _fetch_chains(self, cids, sources: list) -> dict:
+        """``{cid: chain}`` for those of ``cids`` that we or one of ``sources`` can serve: the longest chain
+        that verifies and extends what we know. Nothing here is trusted by this network's wallets."""
+        out = {}
+        for c in sorted(cids):
+            known = Registry()
+            best = self.registry.chain(c)
+            try:
+                known.add_chain(c, best)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            for src in sources:
+                try:
+                    known.add_chain(c, src.chain(c))     # longer, valid, and no fork: taken
+                except (Rejected, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+            if known.chain(c):
+                out[c] = known.chain(c)
+        return out
+
+    def _give_chains(self, url: str, chains: dict, cited) -> str | None:
+        """Gossip ``chains`` to the daemon at ``url``. What stops it from holding those of ``cited``, or None.
+        A failure that concerns none of them is only logged: ADOPT refuses a version it does not know."""
+        items = list(chains.items())
+        try:
+            client = RemoteWitness(url, self.timeout, **self._tls(url))
+            for k in range(0, len(items), 32):
+                client.gossip({"charters": dict(items[k:k + 32])})
+            missing = [c for c in cited if len(client.chain(c)) < len(chains[c])]
+        except Rejected as e:       # includes Unreachable
+            if cited:
+                return str(e)
+            logger.warning("%s did not take the new charter: %s", url, e)
+            return None
+        if missing:
+            return "did not take the charter of " + ", ".join(c[:12] for c in missing)
+        return None
+
+    def _charters_first(self, cid: str, cur: dict, reports: tuple, sources: list, adopters: list) -> None:
+        """Before anything is frozen or fenced: get the chains the members say their release evidence cites,
+        and give them to the new members. Raises ``RuntimeError`` if that cannot be done.
+
+        A constellation that only *f* or fewer members name and nobody serves is a faulty member's word
+        against the rest, and does not block."""
+        committee = cur["successor"]["committee"] if cur.get("successor") is not None else []
+        named: dict = {}
+        for group, bound in zip(reports, (faults(len(cur["witnesses"])), faults(len(committee)) if committee else 0)):
+            count: dict = {}
+            for r in group:
+                for c in set(r["homes"]):
+                    count[c] = count.get(c, 0) + 1
+            for c, k in count.items():
+                if c != cid:
+                    named[c] = named.get(c, False) or k > bound
+        chains = self._fetch_chains(named, sources)
+        absent = [c for c, many in named.items() if c not in chains]
+        needed = [c for c in absent if named[c]]
+        if needed:
+            raise RuntimeError("no member serves the charter of " + ", ".join(c[:12] for c in sorted(needed))
+                               + ", which release evidence of this home cites: nothing was frozen or fenced")
+        for c in sorted(absent):
+            logger.warning("no charter for %s, which a member's release evidence names", c[:12])
+        if chains:
+            for m in adopters:
+                why = self._give_chains(m.url, chains, list(chains))
+                if why is not None:
+                    raise RuntimeError(f"{m.url} cannot be given the charters release evidence cites ({why}): "
+                                       "nothing was frozen or fenced")
+
+    def _install(self, cid, chain, cur, nxt, sigs, collected, new, frozen, standbys, new_urls,
+                 committee_urls, ck=None, sources=()) -> int:
         new_chain = chain + [{"body": nxt, "sigs": sigs}]
         self.registry.add_chain(cid, new_chain)
-        # Everyone involved learns the new version (gossip admits it only if it verifies).
+        # Everyone involved learns the new version (gossip admits it only if it verifies), and the chains the
+        # handed-over death proofs cite.
         everyone = self.urls.get(cid, []) + new_urls + self.committees.get(cid, []) + committee_urls
-        # ... and the chains the handed-over death proofs cite: an adopter or standby member can
-        # only verify (and so keep) a release whose evidence comes from a chain it knows.
-        cited = {c: self.registry.chain(c) for c in _cited_homes(snapshots) if c != cid and self.registry.chain(c)}
-        items = list(cited.items())
-        batches = [{cid: new_chain}] + [dict(items[k:k + 32]) for k in range(0, len(items), 32)]
+        cited = self._fetch_chains(collected.homes - {cid}, list(sources))
+        for c in sorted(collected.homes - {cid} - set(cited)):
+            logger.warning("no charter for %s, which handed-over release evidence cites", c[:12])
+        chains = {cid: new_chain, **cited}
+        unready = {}
         for url in dict.fromkeys(everyone):
-            for chains in batches:
-                try:
-                    RemoteWitness(url, self.timeout, **self._tls(url)).gossip({"charters": chains})
-                except Rejected:
-                    pass
+            why = self._give_chains(url, chains, list(cited))
+            if why is not None:
+                unready[url] = why
+                logger.warning("%s did not get the charters of version %s: %s", url, nxt["version"], why)
         pending = []
-        merged = [merge_snapshots(snapshots)]     # what an adopter takes from them, sent once
+        joiners = []
         for w in new:
             if w.pk in cur["witnesses"] and w.pk not in frozen:
                 pending.append(w.url)  # a re-used key must bring its own votes (SPEC §5.4)
                 continue
+            joiners.append((w, w.adopt))
+        joiners += [(m, m.enter) for m in standbys]
+        # Pages only if every one of them takes pages and one request would be more than a page.
+        chunked = (collected.size > paging.PAGE_BYTES
+                   and all(paging.FEATURE in getattr(m, "features", []) for m, _ in joiners))
+        pages = merged = None
+        if chunked:
+            pages = collected.pages(max(paging.PAGE_BYTES, collected.size // (paging.MAX_PAGES // 2)))
+        elif joiners:
+            merged = [collected.snapshot()]     # what an adopter takes from them, sent once
+        for m, join in joiners:
+            if m.url.rstrip("/") in [u.rstrip("/") for u in unready]:
+                pending.append(m.url)           # joining without them would drop evidence for good
+                continue
             try:
-                w.adopt(cid, nxt["version"], merged, ck)
-            except Rejected:
-                pending.append(w.url)
-        for m in standbys:
-            try:
-                m.enter(cid, nxt["version"], merged, ck)
-            except Rejected:
+                if chunked:
+                    m.handover(cid, nxt["version"], charter_hash(nxt), pages, ck)
+                else:
+                    join(cid, nxt["version"], merged, ck)
+            except Rejected as e:
+                logger.warning("%s has not joined version %s: %s", m.url, nxt["version"], e)
                 pending.append(m.url)
         for url in everyone:
             self._clients.pop(url, None)
             self._standbys.pop(url, None)
         self.urls[cid] = new_urls
         self.committees[cid] = committee_urls
-        self.last_handover = (snapshots, ck or [])  # for measurements (the soak test)
+        self.last_handover = (collected.whole, ck or [])  # for measurements (the soak test)
         if pending:
             e = RotationIncomplete(nxt["version"], pending)
             e.checkpoint = ck  # what a late ADOPT must be given with the snapshots
+            e.handover = collected
             raise e
         return nxt["version"]
 

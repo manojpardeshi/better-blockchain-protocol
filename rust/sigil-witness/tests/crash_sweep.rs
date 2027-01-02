@@ -61,9 +61,10 @@ use std::time::{Duration, Instant};
 use axum::body::{to_bytes, Body};
 use axum::http::Request;
 use axum::Router;
-use sigil_witness::charter::Registry;
+use sigil_witness::charter::{charter_hash, Registry};
 use sigil_witness::crypto::KeyPair;
 use sigil_witness::json::{obj, parse, Json};
+use sigil_witness::paging::{page_digest, Source};
 use sigil_witness::stamps::StampKey;
 use sigil_witness::store::{dump_state, Store};
 use sigil_witness::succession::Standby;
@@ -72,7 +73,11 @@ use sigil_witness::witness::{Error, Witness};
 use tower_service::Service;
 
 /// `(script, witness under test)`: every member of the golden scripts that writes to its store.
-const TARGETS: [(&str, &str); 16] = [
+const TARGETS: [(&str, &str); 19] = [
+    // A hand-over in pages: FREEZE answered in pages, ADOPT and STANDBY from staged pages.
+    ("paged", "p0"),
+    ("paged", "n0"),
+    ("paged", "k0"),
     ("rotation", "o0"),
     ("rotation", "n1"),
     ("rotation", "r3"),
@@ -92,7 +97,8 @@ const TARGETS: [(&str, &str); 16] = [
 ];
 
 /// Per script, the target whose power-loss sweeps run by default (all of them with SIGIL_CRASH_FULL=1).
-const POWER_TARGETS: [(&str, &str); 6] = [
+const POWER_TARGETS: [(&str, &str); 7] = [
+    ("paged", "n0"),
     ("rotation", "o0"),
     ("compaction", "a0"),
     ("succession", "k0"),
@@ -102,7 +108,14 @@ const POWER_TARGETS: [(&str, &str); 6] = [
 ];
 
 /// `(mutant, script, witness, model, what it breaks)`.
-const MUTANTS: [(&str, &str, &str, &str, &str); 8] = [
+const MUTANTS: [(&str, &str, &str, &str, &str); 9] = [
+    (
+        "two_txns",
+        "paged",
+        "n0",
+        "kill",
+        "a paged ADOPT written as several transactions",
+    ),
     (
         "reply_before_commit",
         "stamps",
@@ -215,6 +228,12 @@ fn steps_of<'a>(script: &'a Json, wut: &str) -> Vec<&'a Json> {
 
 // ------------------------------------------------------------------------------ the member under test
 
+/// The pages of an `adopt_pages` or `enter_pages` step, as staged: canonical bytes.
+fn page_bytes(pages: &Json) -> Vec<Arc<Vec<u8>>> {
+    let pages = pages.as_arr().expect("pages");
+    pages.iter().map(|p| Arc::new(p.canonical())).collect()
+}
+
 enum Member {
     W(Arc<Witness>),
     S(Arc<Standby>),
@@ -291,6 +310,67 @@ impl Who {
         }
     }
 
+    /// The charter this member's registry has for `(cid, version)`, as its hash.
+    fn charter_of(&self, cid: &Json, version: &Json) -> String {
+        let reg = match &self.m {
+            Member::W(w) => w.registry(),
+            Member::S(s) => s.registry(),
+        };
+        let v = version.as_int().unwrap();
+        charter_hash(&reg.charter(cid.as_str().unwrap(), v).unwrap().body)
+    }
+
+    /// `handover_begin`, every `handover_page` and `handover_commit`: the reply that ends it.
+    async fn paged_calls(&self, app: &Router, b: &Json) -> (u16, String) {
+        let (cid, version) = (b.get("constellation").unwrap(), b.get("version").unwrap());
+        let pages = b.get("pages").and_then(Json::as_arr).unwrap();
+        let data: Vec<Vec<u8>> = pages.iter().map(Json::canonical).collect();
+        let begin = obj([
+            ("constellation", cid.clone()),
+            ("version", version.clone()),
+            ("charter", Json::str(self.charter_of(cid, version))),
+            (
+                "pages",
+                Json::Arr(data.iter().map(|p| Json::str(page_digest(p))).collect()),
+            ),
+            (
+                "bytes",
+                Json::Int(data.iter().map(Vec::len).sum::<usize>() as i128),
+            ),
+        ]);
+        let (code, reply) = http(app, "handover_begin", &begin).await;
+        let ok = match decode(&reply) {
+            Ok(v) => v,
+            Err(_) => return (code, reply),
+        };
+        if ok.get("adopted") == Some(&Json::Bool(true)) {
+            let done = obj([("constellation", cid.clone()), ("version", version.clone())]);
+            return (code, obj([("ok", done)]).canonical_string());
+        }
+        let name = ok.get("handover").unwrap().clone();
+        for (i, page) in pages.iter().enumerate() {
+            let body = obj([
+                ("handover", name.clone()),
+                ("index", Json::Int(i as i128)),
+                ("page", page.clone()),
+            ]);
+            let (code, reply) = http(app, "handover_page", &body).await;
+            if code != 200 {
+                return (code, reply);
+            }
+        }
+        let mut commit = vec![("handover".to_string(), name)];
+        if let Some(ck) = b.get("checkpoint") {
+            commit.push(("checkpoint".to_string(), ck.clone()));
+        }
+        http(
+            app,
+            "handover_commit",
+            &Json::Obj(commit.into_iter().collect()),
+        )
+        .await
+    }
+
     /// The call `op` as a library call (waiting for its batch to be durable, as the handler does).
     fn call(&self, op: &str, a: &[Json]) -> Result<Json, Error> {
         let (r, seq) = match &self.m {
@@ -301,6 +381,15 @@ impl Who {
                 "heartbeat" => w.heartbeat(&a[0]),
                 "freeze" => w.freeze_with(&a[0], a.get(1)),
                 "adopt" => w.adopt_with(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3)),
+                "adopt_pages" => {
+                    let pages = page_bytes(&a[2]);
+                    w.adopt_from(&a[0], &a[1], Source::Pages(&pages), a.get(3))
+                }
+                "freeze_paged" => {
+                    let page = a[1].as_int().unwrap() as usize;
+                    w.freeze_paged(&a[0], None, Some(page))
+                }
+                "snapshot_page" => w.snapshot_page(&a[0]),
                 "settle" => w.settle(&a[0]),
                 "settled_records" => (Ok(w.settled_records()), 0),
                 "record" => (
@@ -319,6 +408,15 @@ impl Who {
             },
             Member::S(m) => match op {
                 "enter" => m.enter(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3)),
+                "enter_pages" => {
+                    let pages = page_bytes(&a[2]);
+                    m.enter_from(&a[0], &a[1], Source::Pages(&pages), a.get(3))
+                }
+                "succeed_paged" => {
+                    let page = a[2].as_int().unwrap() as usize;
+                    m.succeed_paged(&a[0], a.get(1), None, Some(page))
+                }
+                "snapshot_page" => m.snapshot_page(&a[0]),
                 "mirror" => m.mirror_bind(&a[0]),
                 "note_release" => m.note_release(&a[0], &a[1]),
                 "observe" => (Ok(Json::Bool(m.observe(&a[0], a[1].as_str().unwrap()))), 0),
@@ -373,6 +471,28 @@ impl Who {
                 ];
                 ("adopt", o(opt(kv, "checkpoint", a.get(3))))
             }
+            // Not one call: `paged_calls` sends the pages and commits them.
+            (Member::W(_), "adopt_pages") | (Member::S(_), "enter_pages") => {
+                let kv = vec![
+                    ("constellation", a[0].clone()),
+                    ("version", a[1].clone()),
+                    ("pages", a[2].clone()),
+                ];
+                ("handover", o(opt(kv, "checkpoint", a.get(3))))
+            }
+            (Member::W(_), "freeze_paged") => (
+                "freeze",
+                o(vec![
+                    ("charter", a[0].clone()),
+                    ("page_bytes", a[1].clone()),
+                ]),
+            ),
+            (Member::S(_), "succeed_paged") => {
+                let mut body = vec![("charter", a[0].clone()), ("page_bytes", a[2].clone())];
+                body.push(("sigs", a[1].clone()));
+                ("succeed", o(body))
+            }
+            (_, "snapshot_page") => ("snapshot_page", a[0].clone()),
             (Member::W(_), "settle") => ("settle", o(vec![("settlement", a[0].clone())])),
             (Member::W(_), "settled_records") | (Member::S(_), "settled_records") => {
                 ("settled", o(vec![]))
@@ -526,6 +646,7 @@ fn child_entry() {
             step.get("args").and_then(Json::as_arr).unwrap(),
         );
         let (code, body) = match who.wire(op, a) {
+            Some(("handover", b)) => rt.block_on(who.paged_calls(&app, &b)),
             Some((method, b)) => rt.block_on(http(&app, method, &b)),
             None => {
                 let _ = who.call(op, a);
@@ -844,7 +965,8 @@ fn verify(base: &Base, run: &Run, o: &Outcome) -> Vec<String> {
             step.get("args").and_then(Json::as_arr).unwrap(),
         );
         if idx < j {
-            if is_pure(op) {
+            // A paged FREEZE or SUCCEED is repeated too: the pages it cut are only in memory.
+            if is_pure(op) || matches!(op, "freeze_paged" | "succeed_paged") {
                 let _ = who.call(op, a); // rebuild what a member keeps in memory
             }
             continue;

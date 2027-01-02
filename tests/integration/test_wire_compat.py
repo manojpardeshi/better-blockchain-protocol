@@ -25,16 +25,19 @@ import shutil
 import time
 import unittest
 
-from sigil import locks, model
+from sigil import locks, model, paging
 from sigil.charter import MAX_WITNESSES, charter_body, charter_hash, constellation_id, sign_charter
 from sigil.crypto import KeyPair, verify
-from sigil.witnessd import load_key, load_mint
+from sigil.witnessd import load_key, load_mint, load_registry
 
 from tests.integration.compat_harness import (ROOT, Daemon, http, make_tmpdir, new_constellation, requires_rust,
                                        wait_http, witnessd, write_token)
 
 WIRE = os.path.join(ROOT, "docs", "WIRE.md")
 MIB = 1 << 20
+PAGING_CALLS = (("/v0/handover_begin", ["constellation", "version", "charter", "pages", "bytes"]),
+                ("/v0/handover_page", ["handover", "index", "page"]), ("/v0/handover_commit", ["handover"]),
+                ("/v0/snapshot_page", ["capture", "index"]))
 TYPE_FUZZ = [None, 5, "x", [], {}, True, -1]
 
 # Texts at the edges of JSON, each with whether the two witnesses must accept it as a value
@@ -320,6 +323,67 @@ class WireCompatTests(unittest.TestCase):
         path = "/v0/spend" if role == "witness" else "/v0/mirror"
         r.send(f"{role} released", twins, role, path, {"request": gone}, expect=403)
 
+    def paging_cases(self, r, tok: dict, members, snap: dict, v1: dict, s0: str):
+        """A hand-over in pages (docs/WIRE.md) to a second fresh member of version 1; ``members`` are the
+        frozen twins it comes from."""
+        cid, W = self.cid, "witness"
+        AD = self.twin("paged", self.k4, ["--adopt"])
+        for dmn in AD:
+            dmn.start()
+            self.addCleanup(dmn.stop)
+        merged = paging.Merged()
+        merged.add(snap)
+        merged.add({"ab" * 32: [{"kind": "junk", "pad": "é" * 40, "n": 2 ** 80, "f": 0.1}]})
+        pages = merged.pages(300)
+        self.assertGreater(len(pages), 2)
+        body = {"constellation": cid, "version": 1, "charter": charter_hash(v1),
+                "pages": [paging.page_digest(x) for x in pages], "bytes": sum(map(len, pages))}
+
+        def send(name, path, body, expect=None):
+            return r.send(f"paged {name}", AD, W, path, body, headers=tok, expect=expect)
+
+        send("begin unknown version", "/v0/handover_begin", body, 400)    # the chain is not known yet
+        send("gossip", "/v0/gossip", {"charters": {cid: load_registry(self.reg).chain(cid) + [{"body": v1, "sigs": {
+            k.pk: sign_charter(k, v1) for k in self.wkeys[:3]}}]}})
+        for name, over, code in (("version bool", {"version": True}, 400), ("version text", {"version": "1"}, 400),
+                                 ("version zero", {"version": 0}, 400), ("charter upper", {"charter": "AB" * 32}, 403),
+                                 ("another charter", {"charter": "ab" * 32}, 403), ("no pages", {"pages": []}, 400),
+                                 ("page not a digest", {"pages": [1]}, 400), ("bytes float", {"bytes": 2.0}, 400),
+                                 ("bytes zero", {"bytes": 0}, 400), ("bytes over", {"bytes": (1 << 30) + 1}, 400)):
+            send(f"begin {name}", "/v0/handover_begin", dict(body, **over), code)
+        for f in body:
+            send(f"begin without {f}", "/v0/handover_begin", {k: v for k, v in body.items() if k != f})
+        name = send("begin", "/v0/handover_begin", body, 200)["ok"]["handover"]
+        page = [json.loads(x) for x in pages]
+        send("commit early", "/v0/handover_commit", {"handover": name}, 403)
+        send("page", "/v0/handover_page", {"handover": name, "index": 1, "page": page[1]}, 200)
+        send("page again", "/v0/handover_page", {"handover": name, "index": 1, "page": page[1]}, 200)
+        send("page at another index", "/v0/handover_page", {"handover": name, "index": 0, "page": page[1]}, 403)
+        send("page of another name", "/v0/handover_page", {"handover": "ab" * 32, "index": 0, "page": page[0]}, 403)
+        for bad in (True, 0.0, -1, len(pages), "0", None):
+            send(f"page index {bad!r}", "/v0/handover_page", {"handover": name, "index": bad, "page": page[0]}, 400)
+        send("page not an object", "/v0/handover_page", {"handover": name, "index": 0, "page": [page[0]]}, 400)
+        send("commit incomplete", "/v0/handover_commit", {"handover": name}, 403)
+        send("begin resumes", "/v0/handover_begin", body, 200)
+        for i, x in enumerate(page):
+            send(f"page {i}", "/v0/handover_page", {"handover": name, "index": i, "page": x}, 200)
+        send("commit", "/v0/handover_commit", {"handover": name}, 200)
+        send("commit again", "/v0/handover_commit", {"handover": name}, 403)
+        send("begin when adopted", "/v0/handover_begin", body, 200)
+        send("begin for another version", "/v0/handover_begin", dict(body, version=2), 403)
+        send("status", "/v0/status", {"sigil": s0, "gen": 0}, 200)
+        send("size", "/v0/handover_size", {}, 200)
+        for rust_py in members:         # the pages of a frozen member's own snapshot
+            got = http(rust_py.url, "/v0/freeze", {"charter": v1, "page_bytes": 200}, headers=tok)[1]["ok"]
+            self.assertEqual(sorted(got), ["capture", "pages", "sig"], rust_py.kind)
+            first = http(rust_py.url, "/v0/snapshot_page", {"capture": got["capture"], "index": 0}, headers=tok)
+            self.assertEqual((first[0], sorted(first[1]["ok"])), (200, ["capture", "index", "page"]), rust_py.kind)
+        for name, body_, code in (("unknown capture", {"capture": "ab" * 32, "index": 0}, 403),):
+            r.send(f"paged snapshot_page {name}", members, W, "/v0/snapshot_page", body_, headers=tok, expect=code)
+        for bad in (0, -1, True, 1.5, "7"):
+            r.send(f"paged freeze page_bytes {bad!r}", members, W, "/v0/freeze",
+                   {"charter": v1, "page_bytes": bad}, headers=tok, expect=400)
+
     # ------------------------------------------------------------ the run
 
     def test_every_endpoint_matches(self):
@@ -352,7 +416,7 @@ class WireCompatTests(unittest.TestCase):
                              ("/v0/expire", ["sigil", "certificate"]), ("/v0/receipt", ["sigil", "certificate"])):
             r.generic(P, W, path, fields)
         for path, fields in (("/v0/freeze", ["charter"]), ("/v0/adopt", ["constellation", "version", "snapshots"]),
-                             ("/v0/settled", []), ("/v0/handover_size", ["checkpoint"])):
+                             ("/v0/settled", []), ("/v0/handover_size", ["checkpoint"]), *PAGING_CALLS):
             r.generic(P, W, path, fields, self.token, admin=True)
         # sell_stamp is an operator call: the generic cases, on a witness with stamps and without.
         r.generic(P, W, "/v0/sell_stamp", ["blinded"], self.token, admin=True)
@@ -364,7 +428,7 @@ class WireCompatTests(unittest.TestCase):
             r.generic(SB, S, path, fields)
         for path, fields in (("/v0/standby", ["constellation", "version", "snapshots"]),
                              ("/v0/succeed", ["charter", "sigs"]), ("/v0/probe", ["urls"]), ("/v0/settled", []),
-                             ("/v0/handover_size", ["checkpoint"])):
+                             ("/v0/handover_size", ["checkpoint"]), *PAGING_CALLS):
             r.generic(SB, S, path, fields, self.token, admin=True)
         # --- SPEND: every field of a request missing or of the wrong type
         p0, s0 = self.parcel("aa" * 16)
@@ -565,6 +629,7 @@ class WireCompatTests(unittest.TestCase):
                {"constellation": cid, "version": 1, "snapshots": [snap, 5, {"x": 3}, {s0: [7]}]}, headers=tok, expect=200)
         r.send("adopt retried", AD, W, "/v0/adopt", {"constellation": cid, "version": 1, "snapshots": []}, headers=tok, expect=200)
         r.send("adopt other version", AD, W, "/v0/adopt", {"constellation": cid, "version": 2, "snapshots": []}, headers=tok)
+        self.paging_cases(r, tok, P, snap, v1, s0)
         r.send("adopt inherited status", AD, W, "/v0/status", {"sigil": s0})
         r.send("adopt inherited status with gen (the evidence travelled)", AD, W, "/v0/status", {"sigil": s0, "gen": 0})
         r.send("adopt conflicting spend", AD, W, "/v0/spend", {"request": self.req(T2, s0, p0)}, expect=409)

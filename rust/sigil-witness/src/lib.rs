@@ -26,6 +26,7 @@ pub mod gossip;
 pub mod json;
 pub mod locks;
 pub mod model;
+pub mod paging;
 pub mod probe_url;
 pub mod proofs;
 pub mod ratelimit;

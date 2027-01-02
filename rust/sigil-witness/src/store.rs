@@ -136,6 +136,7 @@ struct Shared {
 pub struct Store {
     tx: Mutex<Option<mpsc::Sender<Batch>>>,
     submitted: Mutex<u64>,
+    rev: std::sync::atomic::AtomicU64,
     shared: Arc<Shared>,
     writer: Mutex<Option<thread::JoinHandle<()>>>,
     memory: bool,
@@ -168,6 +169,7 @@ impl Store {
             Arc::new(Store {
                 tx: Mutex::new(Some(tx)),
                 submitted: Mutex::new(0),
+                rev: Default::default(),
                 shared,
                 writer: Mutex::new(Some(writer)),
                 memory: false,
@@ -181,6 +183,7 @@ impl Store {
         Arc::new(Store {
             tx: Mutex::new(None),
             submitted: Mutex::new(0),
+            rev: Default::default(),
             shared: Arc::new(Shared {
                 progress: Mutex::new(Progress {
                     durable: 0,
@@ -204,6 +207,10 @@ impl Store {
         let mut n = self.submitted.lock().expect("store lock");
         *n += 1;
         let seq = *n;
+        if entries.iter().any(|(kind, _, _)| kind != "charter") {
+            // What a snapshot held for paging is checked against (`crate::paging`).
+            self.rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if self.memory {
             self.mark_durable(seq);
             return seq;
@@ -221,6 +228,11 @@ impl Store {
         }
         crate::failpoint!("submit:after_enqueue");
         seq
+    }
+
+    /// How many submitted batches changed more than charter chains.
+    pub fn rev(&self) -> u64 {
+        self.rev.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The newest sequence number handed out so far.
@@ -374,8 +386,8 @@ fn open_database(path: &Path) -> Result<Database, String> {
     Database::create(path).map_err(|e| format!("cannot open store: {e}"))
 }
 
-/// The raw table of the store at `path` (`kind\0key` to canonical value), for the crash sweep.
-#[cfg(feature = "failpoints")]
+/// The raw table of the store at `path` (`kind\0key` to canonical value), for the crash sweep
+/// and `dump-store`.
 pub fn dump_state(
     path: impl AsRef<Path>,
 ) -> Result<std::collections::BTreeMap<String, Vec<u8>>, String> {

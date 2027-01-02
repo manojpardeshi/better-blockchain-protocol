@@ -87,6 +87,7 @@ python3 bench/bench_costs.py stampkey|corpus|stampmicro|desk|storegrowth|fillsto
 python3 bench/bench_connections.py --reps 5                                                # the connection-per-request figures
 python3 bench/bench_release.py --kind rust|python [--committee 4]                          # releasing a pledge
 python3 bench/bench_handover.py --sigils 1000,10000,100000                                 # size and cost of a hand-over
+python3 bench/bench_handover.py --sigils 300000 --how paged                                # ... in pages
 ```
 
 ## Methodology
@@ -255,6 +256,14 @@ rare (only an abandoned payment needs one) and no round trip was removed.
 
 `bench/bench_handover.py`; the table, the limit (about 114 000 unsettled sigils at four members)
 and what the reference does about it are in [design/HANDOVER_SIZE.md](design/HANDOVER_SIZE.md).
+
+Four members, Rust / Python adopter, one run each on a shared 4-vCPU sandbox (load 3 to 13). Pages of 8 MiB
+(WIRE.md "Hand-over in pages").
+
+| sigils | one request: ADOPT s | one request: peak RSS | pages: ADOPT s | pages: peak RSS |
+|---:|---:|---:|---:|---:|
+| 100 000 | 11 / 33 | 1.8 / 1.3 GB | 19 / 39 | 1.2 / 0.9 GB |
+| 300 000 | over 256 MiB, refused | — | 65 / 123 | 3.4 / 2.6 GB |
 
 ### Seal and death-proof verification
 

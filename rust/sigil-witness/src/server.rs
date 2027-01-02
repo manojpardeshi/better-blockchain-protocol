@@ -52,9 +52,9 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body, HttpBody};
 use axum::extract::{ConnectInfo, Path, RawQuery, Request, State};
@@ -67,9 +67,11 @@ use axum::Router;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 pub use tokio_rustls::TlsAcceptor;
 
+use crate::charter::{charter_hash, is_hash};
 use crate::config;
 use crate::framing;
 use crate::json::{obj, parse, parse_with_depth, Json, MAX_DEPTH};
+use crate::paging::{self, Source, Staging};
 use crate::ratelimit::{
     client_key, ConnectionGuard, ConnectionLimiter, RateLimiter, TrustedProxies, IDLE_TIMEOUT,
     MAX_CONNECTIONS, STAMPLESS_CLIENT_BURST, STAMPLESS_CLIENT_RATE,
@@ -80,12 +82,31 @@ use crate::witness::{Error, Outcome, Witness};
 pub const MAX_BODY: usize = 1 << 20;
 /// ADOPT carries every predecessor's evidence.
 pub const MAX_ADMIN_BODY: usize = 256 << 20;
-pub const ADMIN_METHODS: [&str; 5] = ["freeze", "adopt", "settled", "handover_size", "sell_stamp"];
+pub const ADMIN_METHODS: [&str; 9] = [
+    "freeze",
+    "adopt",
+    "settled",
+    "handover_size",
+    "sell_stamp",
+    "handover_begin",
+    "handover_page",
+    "handover_commit",
+    "snapshot_page",
+];
 /// The operator calls the scoped stamp token authorises.
 pub const SCOPED_METHODS: [&str; 1] = ["sell_stamp"];
 /// A standby member's operator calls (SPEC §5.5).
-pub const STANDBY_ADMIN_METHODS: [&str; 5] =
-    ["standby", "succeed", "probe", "settled", "handover_size"];
+pub const STANDBY_ADMIN_METHODS: [&str; 9] = [
+    "standby",
+    "succeed",
+    "probe",
+    "settled",
+    "handover_size",
+    "handover_begin",
+    "handover_page",
+    "handover_commit",
+    "snapshot_page",
+];
 
 pub fn reply(code: StatusCode, v: &Json) -> Response {
     (
@@ -150,6 +171,8 @@ fn result_response(r: Result<Json, Error>) -> Response {
 #[derive(Clone)]
 struct App {
     w: Arc<Witness>,
+    /// The hand-over in pages being received (docs/WIRE.md).
+    staging: Arc<Mutex<Staging>>,
     admin_token: Option<Arc<str>>,
     stamp_token: Option<Arc<str>>,
     /// The signed bonds document served at `GET /v0/bonds`, re-read on every request.
@@ -250,6 +273,7 @@ pub fn router_with_bonds(
         .fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) })
         .with_state(App {
             w,
+            staging: Default::default(),
             admin_token: admin_token.map(Arc::from),
             stamp_token: stamp_token.map(Arc::from),
             bonds: bonds.map(Arc::from),
@@ -488,6 +512,180 @@ async fn read_large(
     }
 }
 
+/// The `page_bytes` of a FREEZE or SUCCEED: the size of page the caller takes a larger snapshot in.
+fn page_bytes(body: &Json) -> Result<Option<usize>, Response> {
+    match body.get("page_bytes") {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Int(n)) if *n >= 1 => Ok(Some((*n).min(paging::PAGE_BYTES as i128) as usize)),
+        Some(_) => Err(bad_request("page_bytes must be a positive integer")),
+    }
+}
+
+/// A member that a paged hand-over can bring into a charter version: a witness (ADOPT) or a
+/// standby member (STANDBY).
+trait Joiner {
+    /// Is it already of this version (a retried call)? An error if it can never join it.
+    fn joined(&self, cid: &str, version: i128) -> Result<bool, Error>;
+    /// Is it named by that version, and is that version's charter `charter`?
+    fn check_named(&self, cid: &str, version: i128, charter: &Json) -> Result<(), Error>;
+    fn join(
+        &self,
+        cid: &str,
+        version: i128,
+        from: Source<'_>,
+        checkpoint: Option<&Json>,
+    ) -> Outcome;
+}
+
+impl Joiner for Witness {
+    fn joined(&self, cid: &str, version: i128) -> Result<bool, Error> {
+        match self.cid() {
+            None => Ok(false),
+            Some(c) if c == cid && self.version() == Some(version) => Ok(true),
+            Some(_) => Err(Error::Rejected(
+                "already a member of a charter version: ADOPT runs once, on a fresh witness".into(),
+            )),
+        }
+    }
+
+    fn check_named(&self, cid: &str, version: i128, charter: &Json) -> Result<(), Error> {
+        match self.registry().charter(cid, version) {
+            Some(c) if c.is_member(&self.pk) => same_charter(&c.body, charter),
+            _ => Err(Error::BadRequest("not a member of this charter".into())),
+        }
+    }
+
+    fn join(
+        &self,
+        cid: &str,
+        version: i128,
+        from: Source<'_>,
+        checkpoint: Option<&Json>,
+    ) -> Outcome {
+        self.adopt_from(&Json::str(cid), &Json::Int(version), from, checkpoint)
+    }
+}
+
+impl Joiner for Standby {
+    fn joined(&self, cid: &str, version: i128) -> Result<bool, Error> {
+        match self.member() {
+            None => Ok(false),
+            Some((c, v)) if c == cid && v == version => Ok(true),
+            Some((c, v)) if c != cid || version <= v => Err(Error::Rejected(
+                "already standing by for another version".into(),
+            )),
+            Some(_) => Ok(false),
+        }
+    }
+
+    fn check_named(&self, cid: &str, version: i128, charter: &Json) -> Result<(), Error> {
+        match self.registry().charter(cid, version) {
+            Some(c) if c.successor.as_ref().is_some_and(|k| k.is_member(&self.pk)) => {
+                same_charter(&c.body, charter)
+            }
+            _ => Err(Error::BadRequest(
+                "not a member of this version's successor committee".into(),
+            )),
+        }
+    }
+
+    fn join(
+        &self,
+        cid: &str,
+        version: i128,
+        from: Source<'_>,
+        checkpoint: Option<&Json>,
+    ) -> Outcome {
+        self.enter_from(&Json::str(cid), &Json::Int(version), from, checkpoint)
+    }
+}
+
+fn same_charter(body: &Json, named: &Json) -> Result<(), Error> {
+    if named.as_str() == Some(charter_hash(body).as_str()) {
+        Ok(())
+    } else {
+        Err(Error::Rejected(
+            "the hand-over is for another charter of this version".into(),
+        ))
+    }
+}
+
+/// `handover_begin`, `_page` and `_commit` (docs/WIRE.md "Hand-over in pages"). One at a time:
+/// the staging lock is held across the commit.
+fn handover(w: &dyn Joiner, staging: &Arc<Mutex<Staging>>, method: &str, body: &Json) -> Outcome {
+    let mut held = staging.lock().expect("staging lock");
+    let now = Instant::now();
+    let answer = |cid: &str, version: i128, more: Option<bool>| {
+        let mut out = vec![
+            ("constellation".to_string(), Json::str(cid)),
+            ("version".to_string(), Json::Int(version)),
+        ];
+        if let Some(adopted) = more {
+            out.push(("adopted".to_string(), Json::Bool(adopted)));
+        }
+        Json::Obj(out.into_iter().collect())
+    };
+    let field = |k: &str| {
+        body.get(k)
+            .ok_or_else(|| Error::BadRequest(format!("'{k}'")))
+    };
+    let mut seq = 0;
+    let result = (|| match method {
+        "handover_begin" => {
+            let (cid, version) = (field("constellation")?, field("version")?);
+            let (Some(cid), &Json::Int(version)) = (cid.as_str().filter(|_| is_hash(cid)), version)
+            else {
+                return Err(Error::BadRequest(
+                    "constellation or version malformed".into(),
+                ));
+            };
+            if w.joined(cid, version)? {
+                return Ok(answer(cid, version, Some(true)));
+            }
+            w.check_named(cid, version, field("charter")?)?;
+            let (name, staged) = held.begin(body, now)?;
+            // An abandoned hand-over does not stay in memory.
+            expire_staging(staging.clone(), held.idle());
+            Ok(obj([
+                ("handover", Json::str(name)),
+                ("staged", Json::Arr(staged)),
+                ("adopted", Json::Bool(false)),
+            ]))
+        }
+        "handover_page" => held.page(body, now),
+        _ => {
+            let (cid, version, pages) = held.complete(field("handover")?, now)?;
+            if !w.joined(&cid, version)? {
+                let (r, s) = w.join(&cid, version, Source::Pages(&pages), body.get("checkpoint"));
+                seq = s;
+                r?;
+            }
+            held.clear();
+            Ok(answer(&cid, version, None))
+        }
+    })();
+    (result, seq)
+}
+
+/// Sweep the staging until it holds nothing.
+fn expire_staging(staging: Arc<Mutex<Staging>>, idle: Duration) {
+    let Ok(rt) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    rt.spawn(async move {
+        let step = idle.min(Duration::from_secs(30));
+        loop {
+            tokio::time::sleep(step).await;
+            // Busy means in use.
+            if let Ok(mut s) = staging.try_lock() {
+                if s.sweep(Instant::now()) {
+                    return;
+                }
+            }
+        }
+    });
+}
+
 /// Check the token of an operator call (before its body is read), then read and parse the body:
 /// a JSON object of at most [`MAX_BODY`] bytes ([`MAX_ADMIN_BODY`] for an operator call).
 async fn read_body(
@@ -504,7 +702,11 @@ async fn read_body(
     // evidence is given more time, in proportion to its length (`framing::large_body_deadline`).
     // `sell_stamp` carries one number.
     let big = admin && !SCOPED_METHODS.contains(&method);
-    let limit = if big { MAX_ADMIN_BODY } else { MAX_BODY };
+    let limit = if big {
+        paging::body_limit(method).unwrap_or(MAX_ADMIN_BODY)
+    } else {
+        MAX_BODY
+    };
     // The head's check left at most ten ASCII digits.
     let declared = headers
         .get(header::CONTENT_LENGTH)
@@ -662,13 +864,18 @@ async fn call(
         "heartbeat" => field(&body, "challenge").map(|c| w.heartbeat(c)),
         "sell_stamp" => field(&body, "blinded").map(|b| w.sell_stamp(b)),
         "gossip" => blocking(move || w.gossip(&body)).await,
-        "freeze" => match field(&body, "charter") {
-            Ok(c) => {
+        "freeze" => match (field(&body, "charter"), page_bytes(&body)) {
+            (Ok(c), Ok(page)) => {
                 let (c, ck) = (c.clone(), body.get("checkpoint").cloned());
-                blocking(move || w.freeze_with(&c, ck.as_ref())).await
+                blocking(move || w.freeze_paged(&c, ck.as_ref(), page)).await
             }
-            Err(r) => Err(r),
+            (Err(r), _) | (_, Err(r)) => Err(r),
         },
+        "snapshot_page" => blocking(move || w.snapshot_page(&body)).await,
+        "handover_begin" | "handover_page" | "handover_commit" => {
+            let staging = app.staging.clone();
+            blocking(move || handover(&*w, &staging, &method, &body)).await
+        }
         "adopt" => {
             let checked = field(&body, "constellation")
                 .and_then(|_| field(&body, "version"))
@@ -722,6 +929,7 @@ async fn call(
 #[derive(Clone)]
 struct StandbyApp {
     s: Arc<Standby>,
+    staging: Arc<Mutex<Staging>>,
     admin_token: Option<Arc<str>>,
     /// Member URLs `/v0/probe` challenges when its body names none.
     members: Arc<Vec<String>>,
@@ -750,6 +958,7 @@ pub fn standby_router(
         .fallback(|| async { error(StatusCode::NOT_FOUND, "bad_request", "unknown path", None) })
         .with_state(StandbyApp {
             s,
+            staging: Default::default(),
             admin_token: admin_token.map(Arc::from),
             members: Arc::new(members),
         });
@@ -869,17 +1078,22 @@ async fn sb_call(
                 Err(r) => Err(r),
             }
         }
-        "succeed" => match field(&body, "charter") {
-            Ok(c) => {
+        "succeed" => match (field(&body, "charter"), page_bytes(&body)) {
+            (Ok(c), Ok(page)) => {
                 let (c, sigs, ck) = (
                     c.clone(),
                     body.get("sigs").cloned(),
                     body.get("checkpoint").cloned(),
                 );
-                blocking(move || s.succeed(&c, sigs.as_ref(), ck.as_ref())).await
+                blocking(move || s.succeed_paged(&c, sigs.as_ref(), ck.as_ref(), page)).await
             }
-            Err(r) => Err(r),
+            (Err(r), _) | (_, Err(r)) => Err(r),
         },
+        "snapshot_page" => blocking(move || s.snapshot_page(&body)).await,
+        "handover_begin" | "handover_page" | "handover_commit" => {
+            let staging = app.staging.clone();
+            blocking(move || handover(&*s, &staging, &method, &body)).await
+        }
         "probe" => {
             let urls: Option<Vec<String>> = match body.get("urls") {
                 None => Some(app.members.as_ref().clone()),

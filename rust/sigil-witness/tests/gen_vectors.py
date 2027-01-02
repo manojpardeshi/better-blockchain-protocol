@@ -19,7 +19,7 @@ import struct
 import sys
 from dataclasses import asdict
 
-from sigil import locks, model
+from sigil import locks, model, paging
 from sigil.charter import (MAX_CHARTER_BYTES, Registry, charter_body, charter_hash, checkpoint_hash, constellation_id, sign_charter,
                            successor_clause)
 from sigil.gossip import GossipStore
@@ -578,6 +578,7 @@ class Script:
         self.gossip: dict = {}
         self.spec: dict = {}
         self.steps: list = []
+        self.cut: dict = {}
 
     def add(self, who: str, w: Witness, seed: int, registry: str, adopt: bool = False, stamps: bool = False):
         self.ws[who] = w
@@ -603,6 +604,25 @@ class Script:
             elif op == "adopt":
                 w.adopt(*args)
                 res = {"constellation": w.cid, "version": w.version}  # what /v0/adopt answers
+            elif op in ("freeze_paged", "succeed_paged"):
+                # What /v0/freeze and /v0/succeed answer a caller that takes pages of ``page`` bytes.
+                page, args_ = args[-1], args[:-1]
+                sig, snap = w.freeze(*args_) if op == "freeze_paged" else w.succeed(*args_)
+                got = paging.capture(charter_hash(args_[0]), snap, page)
+                if got is None:
+                    res = {"sig": sig, "snapshot": snap}
+                else:
+                    self.cut[who] = got
+                    res = {"sig": sig, "capture": got[0], "pages": len(got[1])}
+            elif op == "snapshot_page":
+                name, pages = self.cut[who]
+                assert args[0]["capture"] == name
+                res = dict(args[0], page=json.loads(pages[args[0]["index"]]))
+            elif op in ("adopt_pages", "enter_pages"):
+                cid, version, pages = args[:3]
+                staged = paging.Pages([canonical(p) for p in pages])
+                (w.adopt if op == "adopt_pages" else w.enter)(cid, version, staged, *args[3:])
+                res = {"constellation": w.cid, "version": w.version}  # what /v0/handover_commit answers
             elif op == "record":
                 r = w.records.get(args[0])
                 res = asdict(r) if r is not None else None
@@ -856,6 +876,84 @@ def rotation_script():
     sc.run("r3", "release", 1700000414, sB, {"kind": "seal", "sigil": sB, "gen": 0, "parcel": tgt(pB),
                                               "seal": model.seal_from_votes([o[i].status(sB)["votes"][0] for i in range(3)])})
     sc.run("r3", "record", 1700000415, sB)
+    return sc.done(registries={"v0": {X: chain0}, "v1": {X: reg1.chain(X)}}, cid=X)
+
+
+def paged_script():
+    """A hand-over in pages (docs/WIRE.md): FREEZE and SUCCEED answered in pages by p0 and q0, adopted by
+    n0 (ADOPT) and k0 (STANDBY). The pages are byte for byte the reference's, and the records the same."""
+    old, ko = [kp(900 + i) for i in range(4)], [kp(910 + i) for i in range(4)]
+    new, kn = [kp(920 + i) for i in range(4)], [kp(930 + i) for i in range(4)]
+    body0 = charter_body("paged", 0, [k.pk for k in old], None, successor_clause([k.pk for k in ko], 100))
+    X = constellation_id(body0)
+    chain0 = [{"body": body0, "sigs": {}}]
+    reg0 = Registry()
+    reg0.add_chain(X, chain0)
+    owner = kp(950)
+    exp = 1700000000 + 10 ** 6
+    clock = [1700000000]
+    sc = Script(clock)
+    p0 = sc.add("p0", Witness(old[0], reg0, lambda: clock[0]), 900, "v0")
+    q0 = sc.add_standby("q0", Standby(ko[0], reg0, lambda: clock[0]), 910, "v0")
+    olds = [p0] + [Witness(k, reg0, lambda: clock[0]) for k in old[1:]]
+    heirs = [q0] + [Standby(k, reg0, lambda: clock[0]) for k in ko[1:]]
+    for w in olds:
+        w.join(X, 0)
+    for m in heirs:
+        m.enter(X, 0, [])       # the Rust side stands by for version 0 as it is built
+    sigils = []
+    for i in range(5):
+        parcel = {"home": X, "lock": locks.sig(owner.pk), "salt": f"{i:02x}"}
+        sigil = model.sigil_of(parcel)
+        sigils.append(sigil)
+        header = {"inputs": [[sigil, 0]], "body": f"{i:02x}" * 32}
+        u = locks.empty_unlock(exp)
+        u["sigs"][owner.pk] = locks.sign_unlock(owner, sigil, model.transition_id(header), exp)
+        req = {"sigil": sigil, "header": header, "home": X, "lock": parcel["lock"], "salt": parcel["salt"], "unlock": u}
+        clock[0] = 1700000100 + i
+        got = sc.run("q0", "mirror", clock[0], dict(req, version=0))
+        assert "ok" in got, got
+        acks = [got["ok"]]
+        acks += [m.mirror_bind(dict(req, version=0)) for m in heirs[1:]]
+        sc.run("p0", "spend", clock[0], dict(req, mirror=acks))
+        for w in olds[1:]:
+            w.spend(dict(req, mirror=acks))
+    nxt = charter_body("paged", 1, [k.pk for k in new], charter_hash(body0),
+                       successor_clause([k.pk for k in kn], 100))
+    t = 1700000200
+    first = sc.run("p0", "freeze_paged", t, nxt, 900)["ok"]
+    for i in range(first["pages"]):
+        sc.run("p0", "snapshot_page", t, {"capture": first["capture"], "index": i})
+    sc.run("p0", "freeze_paged", t + 1, nxt, 1 << 20)           # fits one page: whole
+    sigs, snaps = {}, []
+    for w in olds:
+        sig, snap = w.freeze(nxt)
+        sigs[w.pk] = sig
+        snaps.append(snap)
+    # Evidence of a quorum of the committee makes the joint charter; q0's snapshot comes in pages.
+    second = sc.run("q0", "succeed_paged", t + 2, nxt, dict(sigs), 700)["ok"]
+    for i in range(second["pages"]):
+        sc.run("q0", "snapshot_page", t + 2, {"capture": second["capture"], "index": i})
+    for m in heirs:
+        sig, snap = m.succeed(nxt, dict(sigs))
+        sigs[m.pk] = sig
+        snaps.append(snap)
+    reg1 = Registry()
+    reg1.add_chain(X, chain0 + [{"body": nxt, "sigs": sigs}])
+    merged = paging.Merged()
+    for snap in snaps:
+        merged.add(snap)
+    pages = [json.loads(p) for p in merged.pages(600)]           # every sigil spans pages
+    sc.add("n0", Witness(new[0], reg1, lambda: clock[0]), 920, "v1", adopt=True)
+    sc.add_standby("k0", Standby(kn[0], reg1, lambda: clock[0]), 930, "v1", wait=True)
+    sc.run("n0", "adopt_pages", t + 3, X, 1, pages[1:] + pages[:1])     # out of sigil order
+    sc.run("n0", "adopt_pages", t + 4, X, 1, pages)
+    sc.run("n0", "adopt_pages", t + 5, X, 1, pages)              # a retry
+    sc.run("k0", "enter_pages", t + 6, X, 1, pages)
+    for s in sigils:
+        sc.run("n0", "record", t + 7, s)
+        sc.run("n0", "status", t + 7, s, 0)
+    sc.run("k0", "snapshot", t + 8)
     return sc.done(registries={"v0": {X: chain0}, "v1": {X: reg1.chain(X)}}, cid=X)
 
 
@@ -2067,6 +2165,7 @@ def main():
     vectors["compaction"] = compaction_script()
     vectors["evidence"] = evidence_script()
     vectors["release_certificate"] = release_script()
+    vectors["paged"] = paged_script()
     vectors["ed25519_edge"] = ed25519_edge_cases()
     vectors["desk_advert"] = desk_advert_cases()
     vectors["desk_advert_ttl"] = FRESH_ADVERT_TTL   # the signed "I answer nonces" mark

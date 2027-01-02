@@ -385,22 +385,22 @@ MUTANTS = {
     ),
     "map-insert-drops-the-member-0": (
         "json.rs",
-        "                self.0.insert(i, (k, v));\n",
-        "                let _ = (i, k, v);\n",
+        "            members.insert(i, (k, v));\n",
+        "            let _ = (i, k, v);\n",
         "inserting a new key keeps nothing",
         "kani:map_set_is_a_sorted_insert_0",
     ),
     "map-insert-drops-the-member-1": (
         "json.rs",
-        "                self.0.insert(i, (k, v));\n",
-        "                let _ = (i, k, v);\n",
+        "            members.insert(i, (k, v));\n",
+        "            let _ = (i, k, v);\n",
         "inserting a new key keeps nothing",
         "kani:map_set_is_a_sorted_insert_1",
     ),
     "map-insert-drops-the-member-2": (
         "json.rs",
-        "                self.0.insert(i, (k, v));\n",
-        "                let _ = (i, k, v);\n",
+        "            members.insert(i, (k, v));\n",
+        "            let _ = (i, k, v);\n",
         "inserting a new key keeps nothing",
         "kani:map_set_is_a_sorted_insert_2",
     ),
@@ -432,6 +432,76 @@ MUTANTS = {
         "the sink of parse takes an array for an object",
         "kani:tree_is_a_sink_with_3_open",
     ),
+    "map-lookup-reads-the-member-before": (
+        "json.rs",
+        'position(members, cmp).ok().map(|i| &members[i].1)',
+        'position(members, cmp).ok().map(|i| &members[i.saturating_sub(1)].1)',
+        "a lookup answers with the member before the key's",
+        "kani:map_lookup_of_up_to_1024_members",
+    ),
+    "map-new-member-goes-last": (
+        "json.rs",
+        'members.insert(i, (k, v));',
+        'members.push((k, v));',
+        "a new member goes at the end, not at its place",
+        "kani:map_insert_of_up_to_32_members",
+    ),
+    "tree-kind-read-from-too-low": (
+        "json.rs",
+        'matches!(self.open.last(), Some(Frame::Obj(..)))',
+        'matches!(\n            self.open.get(self.open.len().wrapping_sub(1).min(3)),\n            Some(Frame::Obj(..))\n        )',
+        "past four open containers the kind of the fourth is reported",
+        "kani:tree_any_depth_reads",
+    ),
+    "tree-open-stops-at-eight": (
+        "json.rs",
+        '        self.open.push(if object {',
+        '        if self.open.len() >= 8 {\n            return;\n        }\n        self.open.push(if object {',
+        "no ninth container is opened",
+        "kani:tree_any_depth_opens",
+    ),
+    "tree-close-drops-to-four": (
+        "json.rs",
+        '        match self.open.pop() {\n            Some(Frame::Arr(a)) => self.value(Json::Arr(a)),',
+        '        if self.open.len() > 8 {\n            self.open.truncate(4);\n        }\n        match self.open.pop() {\n            Some(Frame::Arr(a)) => self.value(Json::Arr(a)),',
+        "closing deep inside drops containers",
+        "kani:tree_any_depth_closes",
+    ),
+    "tree-deep-scalar-closes": (
+        "json.rs",
+        '        self.value(v.into());',
+        '        self.value(v.into());\n        if self.open.len() > 8 {\n            self.open.pop();\n        }',
+        "a literal deep inside closes a container",
+        "kani:tree_any_depth_takes_a_scalar",
+    ),
+    "tree-deep-key-closes": (
+        "json.rs",
+        '    fn escaped(&mut self, c: char) {\n',
+        '    fn escaped(&mut self, c: char) {\n        if self.open.len() > 8 {\n            self.open.pop();\n        }\n',
+        "an escape deep inside closes a container",
+        "kani:tree_any_depth_takes_a_string",
+    ),
+    "integer-out-of-range-panics": (
+        "json.rs",
+        'let n = text.parse::<i128>().map_err(|_| "integer out of range")?;',
+        'let n = text.parse::<i128>().unwrap();',
+        "an integer past i128 panics",
+        "kani:tree_number_takes_a_text_of_any_length",
+    ),
+    "error-position-underflows": (
+        "json.rs",
+        'drive(text, max_depth, &mut tree).map_err(|e| error(e.what, e.at))?;',
+        'drive(text, max_depth, &mut tree).map_err(|e| error(e.what, e.at - 1))?;',
+        "a failure at the first byte panics",
+        "kani:parse_of_any_length",
+    ),
+    "string-opens-a-container": (
+        "json.rs",
+        '                out.escaped(c);\n',
+        '                out.escaped(c);\n                out.open(false);\n',
+        "an escape opens a container, which the model of the string scanner rules out",
+        "kani:json_string_body_of_any_length",
+    ),
 }
 
 
@@ -440,9 +510,11 @@ EQUIVALENT = {"conflict-revotes"}
 
 def kani_flags(harness):
     """The flags kani.sh gives some harnesses (flags_for there)."""
-    if harness.endswith("_of_any_length"):
+    if harness.startswith("json_") and harness.endswith("_of_any_length"):
         return ["-Z", "loop-contracts", "--cbmc-args", "--object-bits", "8"]
-    if harness.startswith(("tree_is_a_sink_", "map_set_")):
+    if harness.startswith("tree_any_depth_"):
+        return ["--cbmc-args", "--object-bits", "12", "--max-field-sensitivity-array-size", "4096"]
+    if harness.startswith(("tree_is_a_sink_", "tree_number_", "map_set_", "parse_of_")):
         return ["--cbmc-args", "--object-bits", "12", "--max-field-sensitivity-array-size", "4096"]
     if harness.startswith("votes_of_seal_whole_"):
         return ["--cbmc-args", "--object-bits", "12", "--max-field-sensitivity-array-size", "4096"]

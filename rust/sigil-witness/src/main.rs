@@ -194,6 +194,12 @@ enum Cmd {
         #[arg(long, value_name = "P", requires = "admin_token")]
         admin_port: Option<u16>,
     },
+    /// Print a stopped witness's or standby member's store as one JSON object (`kind key` to the
+    /// stored canonical value), to compare stores or inspect one.
+    DumpStore {
+        #[arg(long)]
+        store: String,
+    },
     /// Serve a witness.
     Run {
         #[arg(long)]
@@ -273,6 +279,21 @@ enum Cmd {
     },
 }
 
+fn dump_store(path: &str) -> Result<(), String> {
+    // Opening a missing path would create a store.
+    if !std::path::Path::new(path).is_file() {
+        return Err(format!("{path}: no such store"));
+    }
+    let mut out = Vec::new();
+    for (key, value) in sigil_witness::store::dump_state(path)? {
+        let value = String::from_utf8(value).map_err(|_| "corrupt store value".to_string())?;
+        out.push((key.replacen('\0', " ", 1), Json::Str(value)));
+    }
+    let out = Json::Obj(out.into_iter().collect());
+    println!("{}", String::from_utf8_lossy(&out.canonical()));
+    Ok(())
+}
+
 /// The stamp-desk advertisement of `--desk-config` ([`config::parse_desk_config`]).
 fn load_desk_config(path: &str) -> Result<Json, String> {
     config::load(
@@ -304,6 +325,7 @@ fn main() {
     let cli = Cli::parse();
     let r = match cli.cmd {
         Cmd::Keygen { out } => keygen(&out),
+        Cmd::DumpStore { store } => dump_store(&store),
         Cmd::Genesis {
             name,
             keys,

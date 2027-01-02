@@ -30,6 +30,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
 
 use crate::charter::{
     charter_hash, quorum, short, Registry, Successor, MAX_CHARTER_BYTES, MAX_WITNESSES,
@@ -38,6 +39,7 @@ use crate::crypto::{verify, KeyPair};
 use crate::gossip::{check_message, CowRegistry, GossipStore};
 use crate::json::{obj, Json};
 use crate::model::{ack_payload, release_payload, transition_id};
+use crate::paging::{self, Source};
 use crate::proofs::{
     proves_dead, release_cert_key, verify_heartbeat, verify_seal, RELEASE_STANDBY, STORED_STANDBY,
 };
@@ -103,27 +105,6 @@ impl State {
     }
 }
 
-/// `_members_snapshot_union`: the union of snapshot logs as ADOPT reads it. Malformed parts (a
-/// snapshot that is not an object, a log that is not a list, an entry that is not an object) are
-/// skipped, and each distinct entry (by its canonical encoding) is kept once, in the order first
-/// seen per sigil.
-fn snapshot_union(snapshots: &[Json]) -> HashMap<String, Vec<Json>> {
-    let mut out: HashMap<String, (Vec<Json>, HashSet<Vec<u8>>)> = HashMap::new();
-    for snap in snapshots {
-        let Some(m) = snap.as_obj() else { continue };
-        for (sigil, log) in m {
-            let Some(log) = log.as_arr() else { continue };
-            let (kept, seen) = out.entry(sigil.clone()).or_default();
-            for e in log.iter().filter(|e| e.as_obj().is_some()) {
-                if seen.insert(e.canonical()) {
-                    kept.push(e.clone());
-                }
-            }
-        }
-    }
-    out.into_iter().map(|(s, (log, _))| (s, log)).collect()
-}
-
 /// `_bindings`: the `(sigil, gen, tid)` of every bind entry of a mirror log that verifies.
 fn bindings(mirror: &HashMap<String, Vec<Json>>, batch: bool) -> HashSet<(String, i128, String)> {
     let mut out = HashSet::new();
@@ -187,6 +168,8 @@ pub struct Standby {
     registry: RwLock<Arc<Registry>>,
     gossip: Mutex<GossipStore>,
     state: Mutex<State>,
+    /// The SUCCEED snapshot being fetched in pages (taken under `state`'s lock, never before it).
+    paged: Mutex<Option<paging::Capture>>,
     pub store: Arc<Store>,
     clock: Clock,
     /// Use Ed25519 batch verification for death proofs and gossip.
@@ -285,6 +268,7 @@ impl Standby {
             registry: RwLock::new(Arc::new(registry)),
             gossip: Mutex::new(GossipStore::default()),
             state: Mutex::new(st),
+            paged: Mutex::new(None),
             store,
             clock,
             batch_verify: false,
@@ -349,7 +333,18 @@ impl Standby {
         snapshots: &[Json],
         checkpoint: Option<&Json>,
     ) -> Outcome {
-        let r = self.enter_inner(cid, version, snapshots, checkpoint);
+        self.enter_from(cid, version, Source::Snapshots(snapshots), checkpoint)
+    }
+
+    /// [`Standby::enter`] from the snapshots of a request or the pages of a paged one.
+    pub fn enter_from(
+        &self,
+        cid: &Json,
+        version: &Json,
+        from: Source<'_>,
+        checkpoint: Option<&Json>,
+    ) -> Outcome {
+        let r = self.enter_inner(cid, version, from, checkpoint);
         (r, self.store.last_submitted())
     }
 
@@ -357,7 +352,7 @@ impl Standby {
         &self,
         cid: &Json,
         version: &Json,
-        snapshots: &[Json],
+        from: Source<'_>,
         checkpoint: Option<&Json>,
     ) -> Result<Json, Error> {
         let Json::Int(version) = *version else {
@@ -399,9 +394,10 @@ impl Standby {
             .charter(cid, version)
             .map(|c| c.witnesses.iter().cloned().collect())
             .unwrap_or_default();
-        let mirror: HashMap<String, Vec<Json>> = snapshot_union(snapshots)
-            .into_iter()
-            .filter_map(|(s, log)| {
+        let mut mirror: HashMap<String, Vec<Json>> = HashMap::new();
+        // A paged hand-over comes a page at a time; every sigil is whole in one group.
+        from.for_each_group(|evidence| {
+            mirror.extend(evidence.into_iter().filter_map(|(s, (log, _))| {
                 let ev = classify_evidence(
                     &s,
                     log,
@@ -414,8 +410,8 @@ impl Standby {
                 );
                 let kept = compact_evidence(&s, ev.kept, &ev.dead, self.batch_verify);
                 (!kept.is_empty()).then_some((s, kept))
-            })
-            .collect();
+            }));
+        })?;
         let since = self.now();
         let mut entries: Vec<Entry> = Vec::with_capacity(mirror.len() + 2);
         // The charter chain of the version we stand by for: a restart from an older registry
@@ -866,7 +862,28 @@ impl Standby {
     /// With a checkpoint in `next`, `checkpoint` is its set: it must keep every entry of our
     /// version's set (the extension rule, SPEC §5.7), and equal it for a dead-man takeover.
     pub fn succeed(&self, next: &Json, sigs: Option<&Json>, checkpoint: Option<&Json>) -> Outcome {
-        let r = self.succeed_inner(next, sigs, checkpoint);
+        self.succeed_paged(next, sigs, checkpoint, None)
+    }
+
+    /// SUCCEED for a caller that takes a snapshot larger than `page` bytes in pages: then the
+    /// answer is `{sig, capture, pages}` and `snapshot_page` gives them.
+    pub fn succeed_paged(
+        &self,
+        next: &Json,
+        sigs: Option<&Json>,
+        checkpoint: Option<&Json>,
+        page: Option<usize>,
+    ) -> Outcome {
+        let r = self.succeed_inner(next, sigs, checkpoint, page);
+        (r, self.store.last_submitted())
+    }
+
+    /// `snapshot_page` of the snapshot the last paged SUCCEED holds.
+    pub fn snapshot_page(&self, body: &Json) -> Outcome {
+        // Under the state lock, so that no change lands between the check and the answer.
+        let _st = self.state.lock().expect("state lock");
+        let mut slot = self.paged.lock().expect("paging lock");
+        let r = paging::snapshot_page(&mut slot, body, self.store.rev(), Instant::now());
         (r, self.store.last_submitted())
     }
 
@@ -875,6 +892,7 @@ impl Standby {
         next: &Json,
         sigs: Option<&Json>,
         checkpoint: Option<&Json>,
+        page: Option<usize>,
     ) -> Result<Json, Error> {
         let mut st = self.state.lock().expect("state lock");
         let Some((cid, version)) = st.member.clone() else {
@@ -944,21 +962,40 @@ impl Standby {
                         ("charter", Json::str(&h)),
                     ]),
                 )]);
-                st.fenced_for = Some(h);
+                st.fenced_for = Some(h.clone());
+            }
+        }
+        let sig = self.kp.sign("charter", next);
+        let handed = || st.mirror.iter().filter(|(s, _)| !nxt.contains_key(*s));
+        if let Some(target) = page {
+            // Canonical bytes straight away: no second copy of the mirror log.
+            let mut logs: Vec<(String, Vec<Vec<u8>>)> = handed()
+                .map(|(s, log)| (s.clone(), log.iter().map(Json::canonical).collect()))
+                .collect();
+            logs.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut slot = self.paged.lock().expect("paging lock");
+            if let Some((name, pages)) = paging::hold(
+                &mut slot,
+                &h,
+                self.store.rev(),
+                &logs,
+                target,
+                Instant::now(),
+            ) {
+                return Ok(obj([
+                    ("sig", Json::str(sig)),
+                    ("capture", Json::str(name)),
+                    ("pages", Json::Int(pages as i128)),
+                ]));
             }
         }
         let snapshot = Json::Obj(
-            st.mirror
-                .iter()
-                .filter(|(s, _)| !nxt.contains_key(*s))
+            handed()
                 .map(|(s, log)| (s.clone(), Json::Arr(log.clone())))
                 .collect(),
         );
         drop(st);
-        Ok(obj([
-            ("sig", Json::str(self.kp.sign("charter", next))),
-            ("snapshot", snapshot),
-        ]))
+        Ok(obj([("sig", Json::str(sig)), ("snapshot", snapshot)]))
     }
 
     fn snapshot_locked(st: &State) -> Json {
@@ -1153,9 +1190,9 @@ impl Standby {
     /// HANDOVER_SIZE: what SUCCEED would hand over (`succession.handover_size`).
     pub fn handover_size(&self, checkpoint: Option<&Json>) -> Outcome {
         let st = self.state.lock().expect("state lock");
-        if st.member.is_none() {
+        let Some((own, _)) = st.member.as_ref() else {
             return (rejected("not standing by"), 0);
-        }
+        };
         let mut size = match HandoverSize::new(checkpoint) {
             Ok(s) => s,
             Err(e) => return (Err(e), 0),
@@ -1164,7 +1201,7 @@ impl Standby {
             size.add(sigil, log.iter());
         }
         (
-            Ok(size.reply(st.fenced_for.is_some())),
+            Ok(size.reply(st.fenced_for.is_some(), own)),
             self.store.last_submitted(),
         )
     }
