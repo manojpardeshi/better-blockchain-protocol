@@ -1445,12 +1445,11 @@ LEMMA CNextInv == CInv /\ [CNext]_cvars => CInv'
               E \in SUBSET Names : CAdopt(w, v, F, XB, XD, XS, NG, D, E)
         BY <1>7
     <2> DEFINE EBf == [s \in Sigils |-> EvB(v - 1, F, XB, s) \ D[s]]
-               EDf == [s \in Sigils |-> EvD(v - 1, F, XD, s)]
     <2>2. /\ v >= 1 /\ v - 1 \in Vers
           /\ F \subseteq Members[v - 1] /\ Cardinality(F) >= Quorum[v - 1]
           /\ F \cap Honest \subseteq fr[v - 1]
           /\ XB \in [Sigils -> SUBSET (Nat \X Tids)]
-          /\ AdoptCore(w, v, EBf, EDf, XS, NG)
+          /\ AdoptCore(w, v, EBf, XD, XS, NG)
           /\ E \subseteq Names /\ \A h \in F \cap Honest : nsb[v - 1][h] \subseteq E
           /\ nlog' = [nlog EXCEPT ![v][w] = E]
           /\ UNCHANGED <<rc, rs, nmlog, nsb, nfm>>

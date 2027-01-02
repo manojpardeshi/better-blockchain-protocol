@@ -164,7 +164,9 @@ CFence(m, v) ==
     /\ UNCHANGED <<rc, rs, nlog, nmlog, nsb>>
 
 \* ADOPT after a rotation: the base preconditions; the evidence without a void set D; the names of the
-\* honest snapshots are carried (E: those, and any other, which only veto).
+\* honest snapshots are carried (E: those, and any other, which only veto).  Unlike the base ADOPT, the
+\* dead transitions the adopter applies are ANY set XD with death proofs, not at least those of the
+\* snapshots: a member that cannot verify a death proof is covered (the base step is XD = the union).
 CAdopt(w, v, F, XB, XD, XS, NG, D, E) ==
     /\ v \in Vers /\ v >= 1 /\ v - 1 \in Vers
     /\ F \subseteq Members[v - 1]
@@ -175,7 +177,7 @@ CAdopt(w, v, F, XB, XD, XS, NG, D, E) ==
     /\ \A s \in Sigils : \A t \in XD[s] : DeathProof(t)
     /\ DropOK(v, D)
     /\ AdoptCore(w, v, [s \in Sigils |-> EvB(v - 1, F, XB, s) \ D[s]],
-                       [s \in Sigils |-> EvD(v - 1, F, XD, s)], XS, NG)
+                       XD, XS, NG)
     /\ E \subseteq Names
     /\ \A h \in F \cap Honest : nsb[v - 1][h] \subseteq E
     /\ nlog' = [nlog EXCEPT ![v][w] = E]
@@ -530,23 +532,6 @@ LEMMA CEvBType ==
     <2>1. PICK h \in F \cap Honest : b \in sb[v][h][s] BY <1>3
     <2>. QED BY <2>1 DEF BaseC, TypeOK
 <1>. QED BY <1>1, <1>2, <1>3
-
-
-LEMMA CEvDType ==
-    ASSUME BaseC, NEW v \in Vers, NEW F, NEW XD, XD \in [Sigils -> SUBSET Tids],
-           \A s \in Sigils : \A t \in XD[s] : DeathProof(t)
-    PROVE  /\ [s \in Sigils |-> EvD(v, F, XD, s)] \in [Sigils -> SUBSET Tids]
-           /\ \A s \in Sigils : \A t \in EvD(v, F, XD, s) : t \in Tids /\ DeathProof(t)
-<1>1. \A s \in Sigils : \A t \in EvD(v, F, XD, s) : t \in Tids /\ DeathProof(t)
-    <2> SUFFICES ASSUME NEW s \in Sigils, NEW t \in EvD(v, F, XD, s) PROVE t \in Tids /\ DeathProof(t)
-        OBVIOUS
-    <2>1. t \in UNION { sd[v][h][s] : h \in F \cap Honest } \/ t \in XD[s] BY DEF EvD
-    <2>2. CASE t \in XD[s] BY <2>2
-    <2>3. CASE t \in UNION { sd[v][h][s] : h \in F \cap Honest }
-        <3>1. PICK h \in F \cap Honest : t \in sd[v][h][s] BY <2>3
-        <3>. QED BY <3>1 DEF BaseC, TypeOK, SnapDead
-    <2>. QED BY <2>1, <2>2, <2>3
-<1>. QED BY <1>1
 
 
 LEMMA CEvMType ==

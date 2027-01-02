@@ -857,7 +857,6 @@ LEMMA AdoptBase ==
            CAdopt(w0, v0, F0, XB, XD, XS, NG, D, E)
     PROVE  BaseC'
 <1> DEFINE EBf == [s \in Sigils |-> EvB(v0 - 1, F0, XB, s) \ D[s]]
-           EDf == [s \in Sigils |-> EvD(v0 - 1, F0, XD, s)]
 <1>a. /\ v0 \in Vers /\ v0 >= 1 /\ v0 - 1 \in Vers
       /\ F0 \subseteq Members[v0 - 1]
       /\ Cardinality(F0) >= Quorum[v0 - 1]
@@ -866,18 +865,14 @@ LEMMA AdoptBase ==
       /\ XD \in [Sigils -> SUBSET Tids]
       /\ \A s \in Sigils : \A t \in XD[s] : DeathProof(t)
       /\ DropOK(v0, D)
-      /\ AdoptCore(w0, v0, EBf, EDf, XS, NG)
+      /\ AdoptCore(w0, v0, EBf, XD, XS, NG)
       /\ rc' = rc /\ rs' = rs
     BY DEF CAdopt
 <1>0. [s \in Sigils |-> EvB(v0 - 1, F0, XB, s)] \in [Sigils -> SUBSET (Nat \X Tids)]
     BY <1>a, CEvBType
 <1>1. EBf \in [Sigils -> SUBSET (Nat \X Tids)] BY <1>0
-<1>2. /\ EDf \in [Sigils -> SUBSET Tids]
-      /\ \A s \in Sigils : \A t \in EvD(v0 - 1, F0, XD, s) : t \in Tids /\ DeathProof(t)
-    BY <1>a, CEvDType
-<1>3. \A s \in Sigils : \A t \in EDf[s] : DeathProof(t) BY <1>2
 <1>4. StepCovers(EBf, v0) BY <1>a, EvBStep
-<1>. QED BY <1>a, <1>1, <1>2, <1>3, <1>4, CAdoptCoreInv
+<1>. QED BY <1>a, <1>1, <1>4, CAdoptCoreInv
 
 LEMMA AdoptSBase ==
     ASSUME BaseC, NEW w0 \in Honest, NEW v0, NEW T0, NEW XB, NEW XD, NEW XS, NEW NG, NEW D, NEW E,

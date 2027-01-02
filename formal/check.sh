@@ -327,7 +327,7 @@ elif [[ $opt_in == 1 ]]; then
         # The certificate safety proof's TLC instances (CI job certificate-proof): the proved spec on small
         # instances, one mutant per rule of SPEC 5.8, and reachability probes.
         CONFIGS+=(MC_certsafe.cfg MC_certsafe_pair.cfg MC_certsafe_succ.cfg MC_certsafe_byz.cfg
-                  MC_certsafe_guided.cfg
+                  MC_certsafe_guided.cfg MC_certsafe_old2.cfg MC_certsafe_old3_mutant.cfg
                   MC_certsafe_nohistory_mutant.cfg MC_certsafe_frozen_mutant.cfg MC_certsafe_version_mutant.cfg
                   MC_certsafe_witness_drop.cfg MC_certsafe_witness_moved.cfg)
     fi

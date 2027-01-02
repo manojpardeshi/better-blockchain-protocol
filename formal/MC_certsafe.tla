@@ -19,7 +19,7 @@
 EXTENDS SigilCertSafety, TLC
 
 CONSTANTS MaxGen, NVers, M0, M1, M2, K0, K1, K2,
-          h1, h2, h3, r1, r2, ta, tb, tc, u1, u2, tt, a, b, c, z, d, m, p
+          Old, h1, h2, h3, r1, r2, ta, tb, tc, u1, u2, tt, a, b, c, z, d, m, p
 
 MCVers      == 0..(NVers - 1)
 MCMembers   == [v \in MCVers |-> IF v = 0 THEN M0 ELSE IF v = 1 THEN M1 ELSE M2]
@@ -60,6 +60,12 @@ SplitHeader == [x \in SplitTids |-> {<<"s", 0>>}]
 (* ---- the mutations ------------------------------------------------------ *)
 AnyHistory(w, s, x) == TRUE
 AnyFrozen(w)        == TRUE
+\* the rule before (the build before certificate-history): a member signs unless its record holds the
+\* binding NOW or its key once voted it; a binding it only inherited, and released since, is forgotten
+HeldNow(w, s, x)    == /\ ~(bnd[w][s] = x[2] /\ gen[w][s] = x[1])
+                       /\ \A v \in Vers : ~HV(v, w, s, x[1], x[2])
+\* the members in Old run that older build; the others have the history rule
+OldHistory(w, s, x) == IF w \in Old THEN HeldNow(w, s, x) ELSE x \notin lg[w][s]
 AnyVersion(cv, v)   == TRUE
 
 (* ---- the machine -------------------------------------------------------- *)
@@ -75,9 +81,11 @@ CarryT(v, T) == UNION { nfm[v][x] : x \in T \cap Honest }
 \* a quorum with a faulty member in it may show one binding that nobody held
 Forged(F) == {NoD} \cup (IF F \cap Byz # {}
                          THEN { [s \in Sigils |-> {<<0, x>>}] : x \in Tids } ELSE {})
+\* the dead transitions an adopter applies: all the snapshots show, or none (it cannot verify them)
+Deads(v, F) == { [s \in Sigils |-> EvD(v - 1, F, [x \in Sigils |-> {}], s)], [s \in Sigils |-> {}] }
 MCAdopt(w, v) ==
     \/ \E F \in Quorumed(v - 1), D \in Drops(v), NG \in [Sigils -> G] : \E XB \in Forged(F) :
-           CAdopt(w, v, F, XB, [s \in Sigils |-> {}], NoD, NG, D, CarryF(v - 1, F))
+           \E XD \in Deads(v, F) : CAdopt(w, v, F, XB, XD, NoD, NG, D, CarryF(v - 1, F))
     \/ \E T \in KQuorumed(v - 1), D \in Drops(v), NG \in [Sigils -> G] :
            CAdoptS(w, v, T, NoD, [s \in Sigils |-> {}], NoD, NG, D, CarryT(v - 1, T))
 MCStandby(x, v) ==
@@ -117,7 +125,7 @@ MCSpec == CInit /\ [][MCNext]_cvars
 (* then does d adopt.  The steps are CNext's, in any order.                 *)
 GAdopt(w, v, F) ==
     \E D \in Drops(v), NG \in [Sigils -> G] :
-        CAdopt(w, v, F, NoD, [s \in Sigils |-> {}], NoD, NG, D, CarryF(v - 1, F))
+        \E XD \in Deads(v, F) : CAdopt(w, v, F, NoD, XD, NoD, NG, D, CarryF(v - 1, F))
 GNext ==
     \/ CSpend(a, "s", u1) \/ CSpend(b, "s", u2)
     \/ CByzVote(z, 0, "s", 0, u1)
@@ -131,6 +139,20 @@ GNext ==
     \/ GAdopt(d, 1, {a, c, z})
     \/ CSpend(d, "s", tt)
 GSpec == CInit /\ [][GNext]_cvars
+
+(* ---- the guided machine: old builds among the certifying members ------- *)
+(* v0 = {p} -> v1 = {a,b,c,z} -> v2 = {d}.  ta spends s and r, tb spends r, *)
+(* tc spends s.  v0 seals ta at s and tb at r, so ta is dead.  v1 inherits  *)
+(* ta, releases it at s by the death proof, and certifies it: v1's members  *)
+(* never voted it, so only the history rule makes them refuse.  v2 (which   *)
+(* may be unable to verify the death proof) adopts and votes tc at s.       *)
+HNext ==
+    \/ CSpend(p, "s", ta) \/ CSpend(p, "r", tb) \/ CFreeze(p)
+    \/ \E w \in {a, b, c} :
+           \/ MCAdopt(w, 1) \/ CRelease(w, "s") \/ Receipt(w, "s", <<0, ta>>) \/ CFreeze(w)
+    \/ MCAdopt(d, 2)
+    \/ CSpend(d, "s", tc)
+HSpec == CInit /\ [][HNext]_cvars
 
 (* ---- probes: each must be VIOLATED (the situation is reached) ----------- *)
 \* an adopter drops, under a final certificate, a binding its evidence holds
