@@ -581,7 +581,7 @@ generation per instance, checkpoint compaction together with the late bind, and 
 
 The machine and invariant are in `SigilCertSafety.tla`; the proof continues in `SigilCertSafetyVotes.tla`,
 `SigilCertSafetyHandover.tla` and `SigilCertSafetyProofs.tla` (a chain of `EXTENDS`; split only because one module of
-all the obligations runs tlapm out of memory on a 16 GB machine). 6,060 obligations (123, 2,009, 1,648, 2,280), about
+all the obligations runs tlapm out of memory on a 16 GB machine). 6,039 obligations (109, 2,009, 1,641, 2,280), about
 20 minutes on 4 cores, peak about 8 GB of system memory.
 
 One machine, one inductive invariant: the succession machine of §1c (votes, seals, death proofs, SPEND, RELEASE,
