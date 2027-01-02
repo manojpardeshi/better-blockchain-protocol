@@ -227,6 +227,7 @@ jobs:
         run: >-
           cargo test --release --locked --manifest-path rust/sigil-witness/proofs/Cargo.toml
           --test wallet_assumptions --test late_bind_guard --test votes_of_seal_exhaustive
+          --test map_exhaustive
           --test locks_exhaustive --test parser_exhaustive --test status_reported_exhaustive
       - name: Golden vectors still match the Python reference
         run: PYTHONPATH=. python rust/sigil-witness/tests/gen_vectors.py | cmp - rust/sigil-witness/tests/vectors.json

@@ -3,13 +3,16 @@
 #
 #   proofs/kani.sh [-t SECONDS] harness...     run these harnesses
 #   proofs/kani.sh [-t SECONDS] --completing   the harnesses docs/VERIFY_RUST.md section 2 records as completing
-#   proofs/kani.sh [-t SECONDS] --all          every harness (the rest are recorded as not completing)
+#   proofs/kani.sh [-t SECONDS] --stretch      the harnesses that do not complete ("stretch")
+#   proofs/kani.sh [-t SECONDS] --all          both
 #
 # Exit status is 1 if any harness FAILED (except the bug-1 documentation harness) or errored, or
 # if a harness expected to complete timed out or ran out of memory.
-# The `slow` harnesses (votes_of_seal over `Json`, the whole parser) did not finish in 400-1200 s when
-# last tried (docs/VERIFY_RUST.md section 2.3; the compositional harnesses of sections 2.1 and 2.2
-# and exhaustive tests stand in for them); `parse_unicode_escape_finds_bug_1` documents
+# The `stretch` harnesses (votes_of_seal over `Json`, the whole parser in one run) did not finish in
+# 400-1200 s when last tried (docs/VERIFY_RUST.md section 2.3; the compositional harnesses of
+# sections 2.1 and 2.2 and exhaustive tests stand in for them). They are kept to see whether a newer
+# Kani gets through them: a timeout or running out of memory does not fail the run, a FAILED or
+# broken one does. `parse_unicode_escape_finds_bug_1` documents
 # bug 1 (fixed), so a run that finishes is now SUCCESSFUL. Logs go to kani-logs/.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -48,22 +51,29 @@ completing=(quorum_intersection_all_n quorum_of_empty_charter_is_one init_satisf
             tree_is_a_sink_with_3_open seal_value_of_json_is_the_model_s
             fields_of_map_reads_a_seal fields_of_map_reads_a_short_seal fields_of_map_reads_an_entry
             fields_of_map_reads_a_short_entry fields_of_map_reads_an_override
-            map_set_is_a_sorted_insert_0 map_set_is_a_sorted_insert_1 map_set_is_a_sorted_insert_2)
-slow=(votes_of_seal_shapes_own_none votes_of_seal_shapes_own_w votes_of_seal_shapes_own_t
+            map_set_is_a_sorted_insert_0 map_set_is_a_sorted_insert_1 map_set_is_a_sorted_insert_2
+            map_lookup_of_up_to_1024_members map_insert_of_up_to_32_members
+            tree_any_depth_reads tree_any_depth_opens
+            tree_any_depth_closes tree_any_depth_takes_a_scalar tree_any_depth_takes_a_string
+            tree_number_takes_a_text_of_any_length
+            parse_of_any_length)
+stretch=(votes_of_seal_shapes_own_none votes_of_seal_shapes_own_w votes_of_seal_shapes_own_t
       votes_of_seal_shapes_own_wt votes_of_seal_shapes_own_s votes_of_seal_shapes_own_ws
       votes_of_seal_shapes_own_ts votes_of_seal_shapes_own_wts
       parse_no_panic_4 parse_unicode_escape_finds_bug_1)
 case "${1:-}" in
     --completing) set -- "${completing[@]}" ;;
-    --all) set -- "${completing[@]}" "${slow[@]}" ;;
-    "") echo "usage: $0 [-t SECONDS] --completing | --all | harness..." >&2; exit 2 ;;
+    --stretch) set -- "${stretch[@]}" ;;
+    --all) set -- "${completing[@]}" "${stretch[@]}" ;;
+    "") echo "usage: $0 [-t SECONDS] --completing | --stretch | --all | harness..." >&2; exit 2 ;;
 esac
 # Flags some harnesses need (docs/VERIFY_RUST.md section 2; mutants.py has the same table). CBMC's
 # default of 16 object bits makes it run out of memory on these; with too few it says so and fails.
 flags_for() {
     case "$1" in
         json_*_of_any_length) echo "-Z loop-contracts --cbmc-args --object-bits 8" ;;
-        tree_is_a_sink_*|map_set_*) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
+        tree_is_a_sink_*|tree_number_*|map_set_*|parse_of_any_length) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
+        tree_any_depth_*) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
         votes_of_seal_whole_*) echo "--cbmc-args --object-bits 12 --max-field-sensitivity-array-size 4096" ;;
     esac
 }

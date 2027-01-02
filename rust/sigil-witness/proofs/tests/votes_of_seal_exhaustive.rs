@@ -103,3 +103,42 @@ fn entries_never_override_the_seal_and_must_be_exact() {
     }
     println!("{n} seals of one or two entries");
 }
+
+/// Seals of up to 12 entries (the harnesses over the real `collect_votes` stop at 4): all good,
+/// or any one of them any other shape. Every vote, once, in order.
+#[test]
+fn a_seal_of_many_entries_gives_every_vote_in_order_or_nothing() {
+    let mut common = Map::new();
+    for (i, k) in COMMON.iter().enumerate() {
+        common.insert(k.to_string(), value(0, 100 + i as i128));
+    }
+    for n in 0..=12usize {
+        let good: Vec<Json> = (0..n)
+            .map(|i| entry(0b111, COMMON.len(), 0, 1000 * (i as i128 + 1)))
+            .collect();
+        let seal = |entries: Vec<Json>| {
+            let mut s = common.clone();
+            s.insert("votes".into(), Json::Arr(entries));
+            Json::Obj(s)
+        };
+        let votes = votes_of_seal(&seal(good.clone())).expect("good entries");
+        assert_eq!(votes.len(), n);
+        for (v, e) in votes.iter().zip(&good) {
+            for k in OWN {
+                assert_eq!(v.get(k), e.get(k));
+            }
+        }
+        for at in 0..n {
+            for mask in 0..8 {
+                for extra in 0..6 {
+                    if (mask, extra) == (0b111, COMMON.len()) {
+                        continue;
+                    }
+                    let mut entries = good.clone();
+                    entries[at] = entry(mask, extra, 0, 5);
+                    assert!(votes_of_seal(&seal(entries)).is_none());
+                }
+            }
+        }
+    }
+}
