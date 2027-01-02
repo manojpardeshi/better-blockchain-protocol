@@ -81,7 +81,7 @@ module is non-vacuous and that its invariant holds on reachable states.
 
 `SigilRotProofs.tla` proves the same safety theorems **under charter rotation**,
 for any number of charter versions (keys may be re-used across versions),
-witnesses per version, sigils, transitions and generations: **3,771 proof
+witnesses per version, sigils, transitions and generations: **3,772 proof
 obligations, checked by tlapm 1.6.0-pre with `--strict`** (see the tlapm build
 note below), none omitted.
 Run it with `SIGIL_ROT_PROOF=1 formal/check.sh`, which also runs its TLC
@@ -100,7 +100,8 @@ moves forward; it may stay unfrozen in an old version (an ex-member that keeps
 voting), FREEZE there, and ADOPT any later version it is a member of. Per sigil
 it keeps the record of `sigil/witness.py` (gen, tid or NoTid or Contested,
 candidates, abstain, the log of bind/release/seal entries) and performs SPEND,
-RELEASE, the contested RELEASE, the seal-settled contested RELEASE (W9), the
+RELEASE, the contested RELEASE, its settlement on a last candidate that is sealed
+(W9) or the top of the evidence (W12, `ResolveLone`), the
 lone-survivor binding (`LoneSurvivor`: a contested record whose releases left one
 candidate binds to it when the record's own log, read as ADOPT reads it, has it
 as the one live binding at the top, SPEC §5.2 step 2), FREEZE and ADOPT with
@@ -132,17 +133,21 @@ proof was re-run after the change (`SIGIL_ROT_PROOF=1 formal/check.sh`).
 
 TLC instances of the proved spec (`MC_rotp*.cfg`; `MC_rotp_cex.cfg`, the proved rule on
 the Bugs 3/4 instance, is opt-in via `SIGIL_TLC_EXTRA` as it takes over 20 minutes) check that it is non-vacuous
-(recovery after rotation, abstention, contested release, lone inheritance and
-seal settlement are all reachable) and that each condition of the rule is
+(recovery after rotation, abstention, contested release, lone inheritance,
+seal settlement and settlement on the top of the evidence are all reachable) and that each condition of the rule is
 needed: removing the own-vote condition, the seal-settlement condition or the
-`top <= g + 1` guard, or using the first sibling rule, is caught. The lone-survivor
-step has its own probe (`MC_rotp_witness_lonesurv`: reached, 66,601 states) and three
+`top <= g + 1` guard, or the top-of-the-evidence guard of W12 (all of it, or only its strictness at the
+candidate's own generation), or using the first sibling rule, is caught. The lone-survivor
+step has its own probe (`MC_rotp_witness_lonesurv`: reached, 28,587 states) and three
 mutants, each caught: without the top-of-evidence condition
-(`MC_rotp_lone_notop_mutant`, `OneSealAcrossVersions` violated, 39,382 states), binding
+(`MC_rotp_lone_notop_mutant`, `OneSealAcrossVersions` violated, 47,344 states), binding
 next to a dead sibling of its own generation with no seal
-(`MC_rotp_lone_samegen_mutant`, `OneSealAcrossVersions`, 38,705 states) and without the
-own-vote condition (`MC_rotp_lone_noown_mutant`, `HonestNoEquiv`, 153,908 states). The
+(`MC_rotp_lone_samegen_mutant`, `OneSealAcrossVersions`, 50,189 states) and without the
+own-vote condition (`MC_rotp_lone_noown_mutant`, `HonestNoEquiv`, 186,012 states). The
 proved spec with the new step holds on `MC_rotp.cfg` (192,080 distinct states, depth 21).
+`ResolveLone` (W12, a branch of `ResolveContested`) and `LoneSurvivor` overlap on a record with
+one candidate: the first reads the record (candidates, generation, own votes), the second its log,
+and only the second takes a dead sealed sibling without the seal branch. The witnesses try both.
 
 **tlapm build.** The `tlapm-1.6.0-pre` tarball is a rolling release and upstream rebuilt it
 after the pin in `formal/check.sh` was taken (its SHA-256 is now `a4805d30cfee…`, the pin is
@@ -155,7 +160,9 @@ the lone-survivor change** (5 timeouts there, 6 with it at the default limit, 3 
 The pinned build is no longer downloadable, so these proofs were **not re-checked with it**;
 CI works from its cache of the pinned build. A cold cache fails the hash check by design.
 Before the pin or the cache keys are changed, the three steps need a build-independent proof
-(VERIFICATION §6, `formal/check.sh` header).
+(VERIFICATION §6, `formal/check.sh` header). After the merge with the issue #85 fix the same
+steps time out with that build (6 of 3,772 here, 8 of 4,526 in `SigilSuccProofs.tla`) and no
+others, as on the commit before the merge.
 
 ### 1c. Safety under constellation succession, unbounded (`formal/SigilSuccProofs.tla`)
 
@@ -163,7 +170,7 @@ Before the pin or the cache keys are changed, the three steps need a build-indep
 constellation succession** (dead-man takeover, [SPEC §5.5](SPEC.md)), for any
 number of charter versions, witnesses per version, successor-committee members,
 sigils, transitions and generations, with keys re-used across versions and
-committees: **4,525 proof obligations (4,208 before the lone-survivor step), checked by
+committees: **4,526 proof obligations (4,208 before the lone-survivor step), checked by
 tlapm 1.6.0-pre with `--strict`**, none omitted. The 970–994 s timing (about 16 minutes, from
 an empty fingerprint cache on 4 cores) is for the pinned build and the 4,208-obligation proof;
 with the rebuilt tarball the same proof takes about 7 minutes and **8 type-preservation
@@ -239,8 +246,9 @@ TLC instances of the proved spec (`MC_succ*.cfg`, formal/README.md): instances A
 committee, then its succession; 8,196 states) hold; removing mirror before vote,
 the fence, the committee quorum of a succession, or the history a committee
 must stand by with, is each caught; and probes show lone inheritance, contested
-records, late votes by the old quorum, successor seals and recovery through a
-succession are reachable. Instance B (`MC_succ.cfg`) is opt-in: it does not
+records, settlement of one on the top of its evidence without a seal (W12), late
+votes by the old quorum, successor seals and recovery through a succession are
+reachable. Instance B (`MC_succ.cfg`) is opt-in: it does not
 finish within the CI budget.
 
 The proof found one problem, in itself: the first complete draft stated four
@@ -589,10 +597,10 @@ but checks the same configs. All of these run from `formal/check.sh`.
 | `MC_rot` | `MC_rot.tla` | **charter rotation**: Safety, cross-version Lemma 1 (`OneSealAcrossVersions`) and honest non-equivocation across FREEZE/ADOPT, with the *fixed* ADOPT | 2 versions of C (n=4 q=3 each), sigils s,x, gens 0..1, eager Byz | hold | 44,746 (depth 19) |
 | `MC_rot_mutant` | `MC_rot.tla` | the **old** ADOPT (before the Bug 1 fix) | same | **violated (expected)** — reproduces the double-spend of §4, Bug 1 | ~4k (depth 10) |
 | `MC_rot_sibling` | `MC_rot.tla` | the **implemented** ADOPT (`AdoptMode = "sibling"`, SPEC §5.4 / `witness.py`): same-generation siblings make the sigil contested; contested release | same | hold | 77,392 |
-| `MC_rot_sibling4` | `MC_rot.tla` | as above, plus `Tg = {(s,1)}` (recovery spend at gen 1) | same + Tg | hold | 157,441 |
+| `MC_rot_sibling4` | `MC_rot.tla` | as above, plus `Tg = {(s,1)}` (recovery spend at gen 1) | same + Tg | hold | 172,997 |
 | `MC_rot_sibling_v1_mutant` | `MC_rot.tla` | the first sibling rule (`AdoptMode = "sibling_v1"`) on an instance where a sealed generation lies above a lone binding | Ty, Tb, Tu, Tg | **violated (expected)**, Bugs 3/4 | — |
 | `MC_rot_sibling_top` | `MC_rot.tla` | the implemented rule (top of the evidence) on the same instance | Ty, Tb, Tu, Tg | opt-in (`SIGIL_TLC_EXTRA`): the state space exceeds the CI budget; `MC_rotp_cex` checks this instance in the proved spec, and `SigilRotProofs.tla` proves the rule for every instance | — |
-| `MC_rot_sibling_witness`, `…_witness2`, `…_witness3` | `MC_rot.tla` | non-vacuity: Tg completes after rotation; a contested record is released; a contested record is settled by a seal | same + Tg | **violated (expected)** | — |
+| `MC_rot_sibling_witness`, `…_witness2`, `…_witness3` | `MC_rot.tla` | non-vacuity: Tg completes after rotation; a contested record is released; a contested record is settled by a seal where the seal is needed (`ResolveLone` does not apply; with the seal branch removed the probe holds over all 34,023 states) | same + Tg | **violated (expected)** | — |
 | `MC_ckpt` | `MC_ckpt.tla` (on `SigilRotProofs` via `MC_rotp`) | **compaction** (SPEC §5.7): settlement on completion certificates, an adversarial driver choosing any checkpoint set per charter, the signer rules at FREEZE, checkpointed sigils left out of snapshots and adopted from the set; Safety, cross-version Lemma 1, sound death proofs, honest non-equivocation, `CkSound`, `StatusSound` (what STATUS reports for a settled or checkpointed record is a real complete binding) and `SettledHeld` (SETTLE never changes a binding) | 3 versions (v0 n=4 q=3 with eager Byz, v1 and v2 n=1), sigil s, Ta={(s,0)}, Tg={(s,1)}, gens 0..1 | hold | 3,808 (depth 19) |
 | `MC_ckpt_reuse` | `MC_ckpt.tla` | as `MC_ckpt`, with h1's key re-used in all three versions (it adopts with its own earlier votes) | v0 = {h1,h2,h3,z}, v1 = v2 = {h1} | hold | 5,666 (depth 17) |
 | `MC_ckpt_ks` *(opt-in)*, `MC_ckpt_sib` *(opt-in)* | `MC_ckpt.tla` | as `MC_ckpt`, on the kill-switch instance (Tb={(s,0),(x,0)}, Ty={(x,0)}) and on the four-transition rotation instance | sigils s, x | opt-in (`SIGIL_TLC_EXTRA`): more than 1.2 M distinct states after 18 min with no violation, not run to completion | — |
@@ -994,6 +1002,9 @@ the model level, and the fixed design is model-checked (`MC_wallet`,
   dossier to any current member that reports the sigil contested. Model-checked
   as `ResolveContested` in `formal/SigilRot.tla` (`MC_rot_sibling*`, with
   non-vacuity config `MC_rot_sibling_witness3`).
+* **W12.** RELEASE of a CONTESTED record binds the last candidate left when it is
+  the top of the evidence, the wallet presents its death proofs to contested
+  records, and a contested STATUS keeps a pledge (issue #85, below).
 
 | # | Severity | Where | Bug | Impact | Test |
 |---|---|---|---|---|---|
@@ -1010,6 +1021,7 @@ the model level, and the fixed design is model-checked (`MC_wallet`,
 | W9 | medium | wallet × witness ADOPT | a pledge legitimately released under SPEC §4 rule 3 plus one Byzantine witness's genuine (expired) bind in its FREEZE evidence makes the sigil CONTESTED after rotation, forever | deep confirmation of the legitimate payment fails forever (or the sigil is frozen if the rotation came first) | `RotationFindings` |
 | W10 | low | `Wallet.receive` | two parcels paid to one address share a sigil; both are credited | `balance` overstates; only one is spendable | `ReceiveLockTests.test_two_parcels_on_one_sigil_are_not_both_credited` |
 | W11 | high | `Wallet.unpledge_if_unbound` (SPEC §4 rule 3); `Standby.mirror_bind` | a wallet whose registry and directory are a version behind its home asks the members of a version that already handed over; they answer "unbound" from their own records while the successor bound the pledge before it expired. Also (older): a late MIRROR after a clean sweep is inherited by the next version | the wallet releases a pledge a successor quorum voted for, or that a successor later seals, and may sign a second tid at the same generation (rule 1) (issue #81, below) | `tests/test_stale_registry_release.py`, `MC_walletrot_stale_mutant`, `MC_walletrot_mirror_mutant` |
+| W12 | medium | witness RELEASE of a CONTESTED record (SPEC §5.2); `Wallet._represent_release`, `unpledge_if_unbound` | a handover that sees an aborted binding at *g* without its release, and the owner's next binding at *g*+1, makes the sigil CONTESTED. The wallet did not present its death proof (it skipped members already at *g*+1), and presenting it left the later binding a lone candidate that could be neither voted nor proven dead. Also: rule 3 read "contested" as "unbound" | the payment stays pending for ever, renewing its authorisation; or, without a committee, the wallet releases a pledge every member still holds as a live candidate (issue #85, below) | `tests/test_contested_recovery.py` |
 
 Also noted: `wallet_store.load` dropped `pledge_ttl` and `max_skew` (now
 saved); `finalise` never deletes the pledges of consumed inputs (harmless);
@@ -1018,6 +1030,62 @@ size, so a directory listing one member twice would let it skip a member
 (`MC_wallet_status_mutant` shows why every member must answer); and STATUS
 answers are unauthenticated, so both rule-3 releases and deep confirmation
 are only as strong as the transport.
+
+**W12: a payment contested after a handover (issue #85).** The December 8 chaos
+run ended with an ordinary payment pending at generation 1 and all four members
+of the succeeded home reporting the sigil contested, with no votes. A coin only
+reaches generation 1 when its generation-0 transition A was aborted. If every
+member or standby member whose evidence a handover uses missed that release, ADOPT
+finds A at 0 and the payment B at 1 both alive and, correctly, does not choose.
+Nothing then cleared the record: the wallet held A's death proof but re-presented
+it only to members *below* generation 1, and a RELEASE of A left B a lone
+candidate, for which no death proof can exist (nothing else is bound there) and no
+seal can be made (a contested record never votes). Each settlement pass found B
+neither unbound nor dead and re-authorised it, so its expiry moved for ever. The
+archive does not name the candidates, so that A and B were these two is an
+inference; the state reproduces exactly (`tests/test_contested_recovery.py`,
+and over HTTP in `tests/integration/test_succession.py`).
+
+The fix makes the order of evidence irrelevant: after a RELEASE, a last candidate
+that is the top of the evidence is bound, which is the record ADOPT makes when it
+has the release (`LoneOK`). It is safe for the same reason: every other logged
+binding is dead and *below* it, so no generation that may hold a seal is
+re-opened, and the own-vote and abstention conditions are ADOPT's. The proved
+specs have it as `ResolveLone` in `ResolveContested` (`SigilRotProofs.tla`,
+`SigilSuccProofs.tla`, both re-checked); `MC_rotp_lone_mutant` drops the guard
+and is caught. The wallet presents all its death proofs of the coin to contested
+members, and to the committee again before the next binding is mirrored.
+`MC_rotp_lone_sibling_mutant` drops only the strictness at the candidate's own
+generation and is caught too.
+Rule 3 now counts a contested reply at the pledge's generation or above as a
+possible binding (a contested record's generation is never below a candidate's,
+so one below it cannot hold the pledge; `SigilWalletRot.tla`, `Clean1`; that model has one generation, so the resolution itself is covered by
+the tests, not by it).
+
+A witness upgraded from before this rule may already have released A and hold B as
+a lone candidate, which no RELEASE names any more. So the same check runs on every
+contested record a witness loads from its store. It cannot touch a record ADOPT
+left contested on purpose: with one candidate at *g* alive, ADOPT does that only
+for another binding at or above *g*, which is then dead and puts the record's
+generation above *g*, or for an own vote above *g*, and both are stored in the
+record. The log is unchanged, so FREEZE hands over the same evidence.
+
+*Still stuck:* two live bindings at the *same* generation, neither sealed. An
+honest owner gets there only if rule 3 released a pledge a Byzantine member hid
+(W9) and the home handed over before the second transition sealed. Also a payment
+B that *sealed* before a handover in which every signer missed A's release: B's
+seal does not kill A, a candidate at a lower generation, so RELEASE refuses it,
+and the payer forgets A's death proof once B is final. Receivers then cannot
+deep-confirm B. In a home with a successor committee the payer tells the committee
+again before B is mirrored, so for a takeover both that round and the one at the
+abort must be lost. Without a committee one outage is enough: a single member that
+bound A is down during the abort and the payment, and a rotation follows. No
+further witness rule is needed: A's death proof, presented after the handover,
+binds B at every member and deep confirmation passes (checked by hand on the
+rotation case). The wallet now keeps the proof after B is final (the last 256 spent
+sigils) and shows it again before it hands a payment over and when a payee reports a failed
+deep confirmation (`Wallet.represent_releases`, `tests/test_represent_releases.py`). What
+stays is a payer that is gone or has dropped the proof: the dossier does not carry it.
 
 **W11: release on a stale view of the home (issue #81).** The December 7
 nightly chaos run (seed 3, `d85ee10`) reported S6: four distinct honest
@@ -1695,7 +1763,7 @@ code, and now runs as a regression test.
 | e2e | a spent payment was re-credited while most of its home was down | `receive` fails closed: a quorum must answer, and a parcel the dossier shows consumed is refused |
 | e2e | the CLI could not spend in a home with a committee, or buy stamps | the directory takes a `committees` map; `buy-stamps` command |
 | e2e | a payment completed by a retry was never handed out | `pay` writes its payment file and lists it under `completed` |
-| e2e | an abort was lost across a succession when the committee missed the release | the wallet keeps the death proof and presents it again to members still bound below the new generation |
+| e2e | an abort was lost across a succession when the committee missed the release | the wallet keeps the death proof and presents it again to members still bound below the new generation (and, since issue #85, to contested ones and to the committee) |
 | e2e | `address --home` accepted untrusted constellations | refused; `trust` command |
 | soak | FREEZE froze for good for a malformed successor body | FREEZE checks the body can become a valid version *v*+1 (Python and Rust) |
 | soak | the Rust daemons answered `GET /v0/<name>` with an empty 405 | a JSON 404 `bad_request` |

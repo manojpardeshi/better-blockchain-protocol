@@ -891,7 +891,8 @@ blocking pool were added after the work above. They are **tested, not verified**
   (`ReleaseCand`, `ResolveContested`, `LoneSurvivor`) on the shipped functions, by the Kani
   harnesses of §2 marked *new* (`lone_top`, `votes_not_above`, `abstains_at`, `after_kills`,
   `skip_own_votes`; they were extracted unchanged from `release_inner`, `sealed_candidate` and
-  `lone_survivor` so that the harnesses run the shipped code). What the checked log entries mean
+  `lone_survivor` so that the harnesses run the shipped code). `lone_candidate`, the record-only
+  form of the same test (VERIFICATION W12), calls `votes_not_above`; it has no harness of its own. What the checked log entries mean
   (`select_evidence`), the lone survivor's decision (`lone_choice`) and the choice among the
   outcomes in `release_inner` (`release_outcome`) are proved too, as is how the first pass of
   `classify_evidence` turns check results into findings (`classify_entry`) and, by composition,
@@ -904,7 +905,7 @@ blocking pool were added after the work above. They are **tested, not verified**
   candidate-removing RELEASE as a whole. The bounded exhaustive check starts from a CONTESTED record
   without candidates, so it never exercises a successful contested RELEASE. The differential
   driver and the fuzz targets do not generate FREEZE, ADOPT, stamps or gossip. The rotation
-  safety argument for ADOPT rests on the reference's TLA+ model (`formal/MC_rot_sibling*.cfg`)
+  safety argument for ADOPT and the contested RELEASE rests on the reference's TLA+ model (`formal/MC_rot_sibling*.cfg`)
   plus the vectors that pin the Rust code to the reference; there is no mechanised link
   between the Rust ADOPT and that model.
 * **Concurrency to keep in mind:** membership, the frozen flag and the records share one

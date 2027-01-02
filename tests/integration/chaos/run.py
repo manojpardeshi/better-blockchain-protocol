@@ -1681,6 +1681,19 @@ class ChaosRun:
                     sts.append([rw.pk[:8], repr(e)[:80]])
             out["status"] = sts
             out["registry_versions"] = len(w.network.registry.chain(h["parcel"]["home"]))
+            # STATUS does not name the candidates of a contested record (issue #85). The home's
+            # standby members inherit the same evidence and list every binding in it; what this
+            # wallet aborted or released itself says where a competing one came from.
+            mirrored = []
+            for m in w.network.committee(h["parcel"]["home"]):
+                try:
+                    mirrored.append([m.pk[:8], m.status(s)["bindings"]])
+                except Exception as e:  # noqa: BLE001
+                    mirrored.append([m.pk[:8], repr(e)[:80]])
+            out["committee_bindings"] = mirrored
+            last = w.aborted.get(s)
+            out["aborted"] = [] if last is None else [[a["gen"], a["tid"]] for a in last.get("earlier", []) + [last]]
+            out["released"] = [[r.gen, r.tid] for r in self.released if r.sigil == s]
         return out
 
     def _settle_swaps(self) -> None:

@@ -448,6 +448,14 @@ fn rotation_top_scripts_match_reference() {
     }
 }
 
+/// RELEASE of a contested record binds the last candidate left if it is the top of the
+/// evidence (issue #85), and only then.
+#[test]
+fn rotation_late_release_script_matches_reference() {
+    let v = vectors();
+    replay_script(v.get("rotation_late_release").unwrap(), None);
+}
+
 /// Charter chains, forks, equivocation proofs and the per-message caps of `/v0/gossip`.
 #[test]
 fn gossip_script_matches_reference() {

@@ -172,9 +172,10 @@ Learn == installed /\ view = 0 /\ view' = 1
 \* Wallet.unpledge_if_unbound (SPEC 4 rule 3) against the version the wallet knows.  Every
 \* member and standby member answers; Byzantine members say "unbound, not frozen".  A frozen
 \* member still answers from its record.  With the fix, more than F members reporting frozen
-\* keep the pledge (a successor needs a quorum of signers).
+\* keep the pledge (a successor needs a quorum of signers).  A contested record may hold t
+\* (issue #85): it does not count as clean.
 Clean0(w, t) == bound0[w] # t /\ <<w, t>> \notin votes
-Clean1(w, t) == bound1[w] # t /\ <<w, t>> \notin votes
+Clean1(w, t) == bound1[w] \notin {t, Contested} /\ <<w, t>> \notin votes
 Sweep0(t) == /\ \A w \in H0 : Clean0(w, t)
              /\ \A k \in K0 : t \notin mirror0[k]
              /\ CheckVersion => Cardinality({ w \in H0 : frozen[w] }) <= F

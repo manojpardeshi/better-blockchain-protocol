@@ -215,6 +215,13 @@ ResolveTop(w, s, b) ==
     /\ gen[w][s] <= b[1] + 1
 (* ... and only if the key's own votes are at most at b's generation       *)
 (* (`all(v["gen"] <= g for v in rec.votes)`).                              *)
+(* The last candidate left needs no seal if it is the top of the evidence  *)
+(* (witness.py _lone_candidate): the others are dead and BELOW it, and the *)
+(* record's gen did not pass it.  This is the record ADOPT makes when the  *)
+(* evidence already holds the releases (LoneOK).                           *)
+ResolveLone(w, s, b) ==
+    /\ \A c \in cand[w][s] \ {b} : c[1] < b[1]
+    /\ gen[w][s] <= b[1]
 ResolveOK(w, s, b) == \A o \in Own(w, s) : o[1] <= b[1]
 
 (* The evidence ADOPT of v+1 reads for sigil s: the union of the snapshots *)
@@ -286,13 +293,14 @@ ReleaseCand(w, s, c, ng) ==
 (* ResolveOK: bind the record to b at its generation.  (The code kills the *)
 (* other candidates with that same seal, so they are AT b's generation;    *)
 (* the spec allows any death proofs, a superset.)                          *)
+(* Or, without a seal, ResolveLone: b is the top of the evidence.          *)
 ResolveContested(w, s, b) ==
     /\ act[w] /\ ~frz[w]
     /\ bnd[w][s] = Contested
     /\ b \in cand[w][s]
-    /\ Sealed(s, b[1], b[2])
     /\ \A c \in cand[w][s] \ {b} : DeathProof(c[2])
-    /\ ResolveTop(w, s, b)
+    /\ \/ Sealed(s, b[1], b[2]) /\ ResolveTop(w, s, b)
+       \/ ResolveLone(w, s, b)
     /\ ResolveOK(w, s, b)
     /\ gen'  = [gen  EXCEPT ![w][s] = b[1]]
     /\ bnd'  = [bnd  EXCEPT ![w][s] = b[2]]
@@ -1826,7 +1834,7 @@ LEMMA ReleaseCandInv ==
 <1>. QED BY <1>T, <1>VS, <1>AS, <1>NE, <1>CS, <1>AB, <1>OV, <1>CV, <1>RD, <1>LO, <1>LD,
             <1>SD, <1>VL, <1>FA, <1>FS, <1>SV, <1>EL, <1>SE, <1>LI, <1>VJ, <1>SN DEF Inv
 
-(* ------------------------------------- W9: a seal settles a contested record *)
+(* ---------- W9 and issue #85: a contested record settles on its last candidate *)
 LEMMA ResolveInv ==
     ASSUME Inv, NEW w0 \in Honest, NEW s0 \in Sigils, NEW b, ResolveContested(w0, s0, b)
     PROVE  Inv'
@@ -1838,11 +1846,14 @@ LEMMA ResolveInv ==
       /\ VoteJust /\ SealedNormal
     BY DEF Inv
 <1>a. /\ act[w0] /\ ~frz[w0] /\ bnd[w0][s0] = Contested /\ b \in cand[w0][s0]
-      /\ Sealed(s0, b[1], b[2])
-      /\ \A c \in others : DeathProof(c[2]) /\ c[1] <= b[1]
-      /\ gen[w0][s0] <= b[1] + 1
+      /\ \/ /\ Sealed(s0, b[1], b[2])
+            /\ \A c \in others : c[1] <= b[1]
+            /\ gen[w0][s0] <= b[1] + 1
+         \/ /\ \A c \in others : c[1] < b[1]
+            /\ gen[w0][s0] <= b[1]
+      /\ \A c \in others : DeathProof(c[2])
       /\ \A o \in Own(w0, s0) : o[1] <= b[1]
-    BY DEF ResolveContested, ResolveTop, ResolveOK
+    BY DEF ResolveContested, ResolveTop, ResolveLone, ResolveOK
 <1>post. /\ gen'  = [gen  EXCEPT ![w0][s0] = b[1]]
          /\ bnd'  = [bnd  EXCEPT ![w0][s0] = b[2]]
          /\ cand' = [cand EXCEPT ![w0][s0] = {}]
@@ -1870,7 +1881,7 @@ LEMMA ResolveInv ==
 <1>nm. \A v, w, s, g, t : NormalVote(v, w, s, g, t)' <=> NormalVote(v, w, s, g, t)
     BY <1>post DEF NormalVote
 <1>sl. \A s, g, t : Sealed(s, g, t)' <=> Sealed(s, g, t) BY <1>post DEF Sealed
-<1>nsb. NSealed(s0, b[1], b[2]) BY <1>a, <1>b, <1>i DEF SealedNormal
+<1>nsb. Sealed(s0, b[1], b[2]) => NSealed(s0, b[1], b[2]) BY <1>b, <1>i DEF SealedNormal
 <1>T. TypeOK'
     <2>1. gen' \in [Honest -> [Sigils -> Nat]] BY <1>i, <1>post, <1>b DEF TypeOK
     <2>2. bnd' \in [Honest -> [Sigils -> Tids \cup {NoTid, Contested}]] BY <1>i, <1>post, <1>b DEF TypeOK
@@ -1947,8 +1958,10 @@ LEMMA ResolveInv ==
               \/ /\ b2[1] = gen[w0][s0] /\ bnd[w0][s0] \in Tids /\ DeathProof(b2[2])
                  /\ NSealed(s0, gen[w0][s0], bnd[w0][s0])
             BY <2>0, <2>1, <1>i DEF LogOK
-        (* Every logged bind other than b is dead and at most at b's generation. *)
-        <3>2. b2 = b \/ (DeathProof(b2[2]) /\ b2[1] <= b[1])
+        (* Every logged bind other than b is dead and below b's generation, or *)
+        (* at it if b is sealed.                                                *)
+        <3>2. b2 = b \/ (/\ DeathProof(b2[2]) /\ b2[1] <= b[1]
+                         /\ b2[1] = b[1] => Sealed(s0, b[1], b[2]))
             <4>1. CASE DeathProof(b2[2]) /\ b2[1] < gen[w0][s0]
                 BY <4>1, <2>t, <1>a, <1>b, <1>gn
             <4>2. CASE bnd[w0][s0] = Contested /\ b2 \in cand[w0][s0] /\ b2[1] <= gen[w0][s0]
@@ -1959,7 +1972,7 @@ LEMMA ResolveInv ==
         <3>5. CASE b2 # b /\ b2[1] = b[1]
             <4>1. DeathProof(b2[2]) BY <3>2, <3>5
             <4>2. b2[2] # b[2] BY <3>5, <2>t, <1>b
-            <4>3. NSealed(s0, b[1], b[2])' BY <1>nsb, <1>ns
+            <4>3. NSealed(s0, b[1], b[2])' BY <3>2, <3>5, <1>nsb, <1>ns
             <4>. QED BY <3>5, <4>1, <4>2, <4>3, <3>g, <3>n, <1>dp, <1>b, <2>1
         <3>. QED BY <3>2, <3>3, <3>4, <3>5, <2>t, <1>b
     <2>2. CASE ~(w = w0 /\ s = s0)

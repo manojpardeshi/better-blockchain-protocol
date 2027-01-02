@@ -230,11 +230,14 @@ class HarnessPledgeDiagnostics(unittest.TestCase):
             run = ChaosRun(Config(seed=1), workdir=directory)
             run.payee_of["payment"] = "recipient"
             witness = Mock(pk="member", status=Mock(return_value={"gen": 1, "tid": None, "votes": []}))
-            net = SimpleNamespace(all_witnesses=lambda home: [witness],
+            standby = Mock(pk="standby", status=Mock(return_value={"bindings": [[0, "swap"], [1, "payment"]]}))
+            run.released.append(SimpleNamespace(sigil="coin", gen=1, tid="dropped"))
+            net = SimpleNamespace(all_witnesses=lambda home: [witness], committee=lambda home: [standby],
                                   registry=SimpleNamespace(chain=lambda home: [{}, {}]))
             wallet = SimpleNamespace(name="alice", network=net, holdings={"r": {"sigil": "coin", "parcel": {"home": "home"}}},
                                      pending={"payment": {"settling": True, "header": {}, "body": {}}},
                                      pledged={"coin": (1, "payment", 100)}, kill_switches=set(),
+                                     aborted={"coin": {"gen": 0, "tid": "swap", "earlier": []}},
                                      clock=lambda: 103, max_skew=3, authorise=Mock())
             with patch("tests.integration.chaos.run.mirror_acks") as mirror:
                 result = run._diagnose(wallet, "coin", 1, "payment")
@@ -243,6 +246,10 @@ class HarnessPledgeDiagnostics(unittest.TestCase):
             witness.spend.assert_not_called()
             witness.status.assert_called_once_with("coin")
             self.assertEqual(result["status"], [["member", 1, "", []]])
+            standby.status.assert_called_once_with("coin")
+            standby.mirror_bind.assert_not_called()
+            self.assertEqual(result["committee_bindings"], [["standby", [[0, "swap"], [1, "payment"]]]])
+            self.assertEqual((result["aborted"], result["released"]), ([[0, "swap"]], [[1, "dropped"]]))
             self.assertEqual(result["registry_versions"], 2)
             self.assertEqual(result["recovery_seals"]["attempts"], [])
             self.assertTrue(result["settling"])
