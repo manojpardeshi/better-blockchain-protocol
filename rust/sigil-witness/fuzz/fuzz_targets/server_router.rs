@@ -114,7 +114,7 @@ fn fx() -> &'static Fx {
     })
 }
 
-const BASES: [&str; 14] = [
+const BASES: [&str; 18] = [
     "/v0/info",
     "/v0/charters",
     "/v0/charters/abc",
@@ -129,6 +129,10 @@ const BASES: [&str; 14] = [
     "/v0/adopt",
     "/v0/heartbeat",
     "/v0/nonesuch",
+    "/v0/handover_begin",
+    "/v0/handover_page",
+    "/v0/handover_commit",
+    "/v0/snapshot_page",
 ];
 
 const SUFFIXES: [&str; 6] = ["", "/", "%2f", "?x=1", "?m=%73", "/.."];

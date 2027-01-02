@@ -63,6 +63,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "paging_body"
+path = "fuzz_targets/paging_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "server_router"
 path = "fuzz_targets/server_router.rs"
 test = false

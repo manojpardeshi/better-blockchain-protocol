@@ -41,9 +41,10 @@ from .crypto import KeyPair
 from .encoding import canonical
 from .model import ack_payload, release_payload, transition_id
 from .proofs import RELEASE_STANDBY, STORED_STANDBY, proves_dead, release_cert_key, verify_heartbeat
+from .paging import Pages, union_groups, union_into
 from .store import WitnessStore, charter_entries, restore_charters
 from .witness import (MAX_AUTH_BYTES, MAX_CERT_BYTES, MAX_GEN, MAX_GEN_VALUE, MAX_PROOF_BYTES, MAX_STATUS_AUTHS,
-                      MAX_STATUS_SCAN, Rejected, _bind_key, _encoding, _too_big, authorises, classify_evidence,
+                      MAX_STATUS_SCAN, Rejected, _bind_key, _too_big, authorises, classify_evidence,
                       compact_evidence, covered, handover_size, release_request, seals_binding, reply_auths, vetoed,
                       with_certificate, FEATURES, _retired_ok)
 
@@ -81,25 +82,14 @@ class StandbyStore(WitnessStore):
 
 
 def _members_snapshot_union(snapshots) -> dict:
-    """The union of snapshot logs, as ADOPT reads it: malformed parts are skipped, and
-    each distinct entry (by ``enc``) is kept once, in the order first seen. Honest
-    predecessors hand over the same entries, so keeping repeats would multiply a
-    sigil's log by the number of signers at every handover."""
-    out: dict[str, list] = {}
-    seen: dict[str, set] = {}
+    """The union of snapshot logs, as ADOPT reads it (``paging.union_into``): malformed parts are skipped,
+    and each distinct entry (by ``enc``) is kept once, in the order first seen. Honest predecessors hand over
+    the same entries, so keeping repeats would multiply a sigil's log by the number of signers at every
+    handover."""
+    out: dict = {}
+    seen: dict = {}
     for snap in snapshots:
-        if not isinstance(snap, dict):
-            continue
-        for sigil, log in snap.items():
-            if not (isinstance(sigil, str) and isinstance(log, list)):
-                continue
-            kept, have = out.setdefault(sigil, []), seen.setdefault(sigil, set())
-            for e in log:
-                if isinstance(e, dict):
-                    k = _encoding(e)
-                    if k not in have:
-                        have.add(k)
-                        kept.append(e)
+        union_into(out, seen, snap)
     return out
 
 
@@ -149,6 +139,7 @@ class Standby:
         self._by_sigil: dict[str, set] = {}     # sigil -> {(gen, tid)} of self.mirrored
         self._tids: dict[tuple, int] = {}      # (sigil, gen) -> how many of them
         self.fenced_for: str | None = None     # hash of the one successor we signed
+        self.rev = 0                           # state changes persisted in this process (``_persist``)
         self.heard: dict[str, int] = {}        # member pk -> when it last answered our challenge
         self.since: int | None = None          # start of our observation window
         self.checkpoint: list = []             # our version's checkpoint set (SPEC §5.7)
@@ -183,6 +174,8 @@ class Standby:
             self.fenced_for = f["charter"]
 
     def _persist(self, *entries) -> None:
+        if any(kind != "charter" for kind, _key, _value in entries):
+            self.rev += 1   # what a snapshot held for paging is checked against (``sigil.paging``)
         if self.store is not None:
             self.store.append(list(entries))
 
@@ -236,7 +229,7 @@ class Standby:
         standby members' for a succession, none for version 0. A member only moves
         forward, and acts for one version at a time.
         """
-        if not isinstance(snapshots, list):
+        if not isinstance(snapshots, (list, Pages)):
             raise ValueError("snapshots must be a list")
         if not _is_int(version):
             raise ValueError("version must be an integer")
@@ -252,10 +245,11 @@ class Standby:
         # predecessor added would otherwise be handed on to every later committee.
         mirror = {}
         members = set(self.registry.charter(cid, version)["witnesses"])
-        for sigil, log in _members_snapshot_union(snapshots).items():
-            ev = classify_evidence(sigil, log, cid, self.registry, members=members, below=version)
-            if ev.kept:
-                mirror[sigil] = compact_evidence(sigil, ev.kept, ev.dead)
+        for evidence, _seen in union_groups(snapshots):     # a paged handover: a page at a time
+            for sigil, log in evidence.items():
+                ev = classify_evidence(sigil, log, cid, self.registry, members=members, below=version)
+                if ev.kept:
+                    mirror[sigil] = compact_evidence(sigil, ev.kept, ev.dead)
         since = int(self.clock())
         saved = dict(self._charters_saved)
         charters = []
@@ -561,7 +555,8 @@ class Standby:
         """HANDOVER_SIZE: what SUCCEED would hand over (``Witness.handover_size``)."""
         if self.cid is None:
             raise Rejected("not standing by")
-        return dict(handover_size(self.mirror.items(), checkpoint), retired=self.fenced_for is not None)
+        return dict(handover_size(self.mirror.items(), checkpoint, self.cid),
+                    retired=self.fenced_for is not None)
 
     def settled_records(self) -> dict:
         """SETTLED (SPEC §5.7): a standby member only knows its version's checkpoint."""

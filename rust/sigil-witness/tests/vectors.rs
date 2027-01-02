@@ -11,6 +11,7 @@ use sigil_witness::crypto::{
 use sigil_witness::json::{parse, parse_str, Json};
 use sigil_witness::locks::{evaluate, well_formed};
 use sigil_witness::model::{sigil_of, transition_id, unlock_message};
+use sigil_witness::paging::Source;
 use sigil_witness::proofs::{proves_dead, verify_equivocation, verify_seal};
 use sigil_witness::stamps::{full_domain_hash, StampKey};
 use sigil_witness::store::Store;
@@ -318,6 +319,12 @@ fn check_outcome(i: usize, step: &Json, got: Result<Json, Error>) {
 
 /// Replay a multi-witness script (`Script` in gen_vectors.py): every witness and standby member
 /// is built as the reference built it, every call must give the reference's answer, byte for byte.
+/// The pages of an `adopt_pages` or `enter_pages` step, as staged: canonical bytes.
+fn page_bytes(pages: &Json) -> Vec<Arc<Vec<u8>>> {
+    let pages = pages.as_arr().expect("pages");
+    pages.iter().map(|p| Arc::new(p.canonical())).collect()
+}
+
 fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
     let regs = script.get("registries").unwrap();
     let cid = s(script, "cid");
@@ -377,6 +384,16 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
         if let Some(m) = sbs.get(s(step, "who")) {
             let got = match s(step, "op") {
                 "enter" => m.enter(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3)).0,
+                "enter_pages" => {
+                    let pages = page_bytes(&a[2]);
+                    m.enter_from(&a[0], &a[1], Source::Pages(&pages), a.get(3))
+                        .0
+                }
+                "succeed_paged" => {
+                    let page = a[2].as_int().unwrap() as usize;
+                    m.succeed_paged(&a[0], a.get(1), None, Some(page)).0
+                }
+                "snapshot_page" => m.snapshot_page(&a[0]).0,
                 "mirror" => m.mirror_bind(&a[0]).0,
                 "note_release" => m.note_release(&a[0], &a[1]).0,
                 "unheld" => m.unheld(&a[0]).0,
@@ -405,6 +422,16 @@ fn replay_script(script: &Json, stamp_key: Option<&Json>) -> usize {
             "status" => w.status_at(&a[0], a.get(1)).0,
             "heartbeat" => w.heartbeat(&a[0]).0,
             "freeze" => w.freeze_with(&a[0], a.get(1)).0,
+            "freeze_paged" => {
+                let page = a[1].as_int().unwrap() as usize;
+                w.freeze_paged(&a[0], None, Some(page)).0
+            }
+            "snapshot_page" => w.snapshot_page(&a[0]).0,
+            "adopt_pages" => {
+                let pages = page_bytes(&a[2]);
+                w.adopt_from(&a[0], &a[1], Source::Pages(&pages), a.get(3))
+                    .0
+            }
             "adopt" => {
                 w.adopt_with(&a[0], &a[1], a[2].as_arr().unwrap(), a.get(3))
                     .0
@@ -559,6 +586,15 @@ fn limits_script_matches_reference() {
 /// heartbeats and the dead man, cooperative and dead-man SUCCEED with the fence, the STANDBY
 /// handover of the next version (kept as a set), ADOPT from the committee's mirror logs, the gate
 /// under the next committee, and gossip of a committee-signed chain (a forged one is dropped).
+/// A hand-over in pages: the pages FREEZE and SUCCEED cut are the reference's, and ADOPT and
+/// STANDBY from pages leave its records.
+#[test]
+fn paged_script_matches_reference() {
+    let v = vectors();
+    let n = replay_script(v.get("paged").unwrap(), None);
+    assert!(n > 30, "{n} steps");
+}
+
 #[test]
 fn succession_script_matches_reference() {
     let v = vectors();

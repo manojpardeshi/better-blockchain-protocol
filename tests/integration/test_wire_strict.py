@@ -239,6 +239,25 @@ class WireStrictTests(unittest.TestCase):
             r = dict(self.req(exp=past), version=v)
             self.both(f"unheld version {name}", self.plain, "/v0/unheld", {"request": r}, code)
 
+    def test_paged_handover_forms(self):
+        auth = {"Authorization": f"Bearer {self.token}"}
+        cid = self.cid
+        body = {"constellation": cid, "version": 0, "charter": "ab" * 32, "pages": ["cd" * 32], "bytes": 2}
+
+        def call(name, path, body, code):
+            self.both(f"paged {name}", self.plain, path, body, code, headers=auth)
+
+        call("begin a joined version", "/v0/handover_begin", body, 200)
+        for name, over, code in (("constellation upper", {"constellation": cid.upper()}, 400),
+                                 ("constellation padded", {"constellation": " " + cid}, 400),
+                                 ("version float", {"version": 0.0}, 400), ("version bool", {"version": False}, 400),
+                                 ("another version", {"version": 1}, 403)):
+            call(f"begin {name}", "/v0/handover_begin", dict(body, **over), code)
+        for name, handover in spellings("ab" * 32).items():
+            call(f"page handover {name}", "/v0/handover_page", {"handover": handover, "index": 0, "page": {}}, 403)
+            call(f"commit handover {name}", "/v0/handover_commit", {"handover": handover}, 403)
+            call(f"capture {name}", "/v0/snapshot_page", {"capture": handover, "index": 0}, 403)
+
     def test_certificates_seals_and_proofs(self):
         P, cid, keys = self.plain, self.cid, self.wkeys
         past = int(time.time()) - 60

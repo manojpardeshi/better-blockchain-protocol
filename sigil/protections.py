@@ -30,6 +30,8 @@ PROTECTIONS = {
                                "a quorum (WIRE.md \"Canonical forms\")"),
     "frozen-statements": ("all", "a member frozen or fenced by a rotation or takeover that did not complete signs no "
                                  "release statement, so releases wait until it completes (SPEC §5.8)"),
+    "paged-handover": ("all", "a hand-over over 256 MiB cannot be delivered, so a rotation or takeover of a large "
+                              "home is refused (docs/design/HANDOVER_SIZE.md)"),
 }
 # Missing these costs liveness only: they never make a home exposed.
 LIVENESS = {"frozen-statements"}
