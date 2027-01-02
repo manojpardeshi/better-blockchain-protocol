@@ -117,8 +117,10 @@ OLD_WITNESS = {
     "f5ddf572bab64fc5c5c2efe52eb60c8ed25e85a6": [
         "tests.integration.test_release_certificate_daemons.AHomeFromBeforeTheHistoryRule",
     ],
-    # Before a frozen or fenced member signed release statements (SPEC 5.8).
+    # Before a final certificate stopped dropping bindings at versions not later than its own, and before a
+    # frozen or fenced member signed release statements (SPEC 5.8).
     "5972adc6d41d5b9d3cdce00cfb7348c6df995b43": [
+        "tests.integration.test_release_certificate_daemons.AHomeFromBeforeCertificateVersions",
         "tests.integration.test_incomplete_rotation_daemons.AFrozenOlderMember",
     ],
 }
