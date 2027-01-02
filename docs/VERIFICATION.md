@@ -149,7 +149,7 @@ proved spec with the new step holds on `MC_rotp.cfg` (192,080 distinct states, d
 one candidate: the first reads the record (candidates, generation, own votes), the second its log,
 and only the second takes a dead sealed sibling without the seal branch. The witnesses try both.
 
-**tlapm build.** The `tlapm-1.6.0-pre` tarball is a rolling release and upstream rebuilt it
+**tlapm build.** (The certificate proof of §1f was written and checked with the pinned build, `tlapm` 1.6.0-pre, SHA-256 `99db29f119cb…`; it has not been tried with any other.) The `tlapm-1.6.0-pre` tarball is a rolling release and upstream rebuilt it
 after the pin in `formal/check.sh` was taken (its SHA-256 is now `a4805d30cfee…`, the pin is
 `99db29f119cb…`). With the rebuilt tarball, run locally, `SigilRotProofs.tla` checks
 except for **three type-preservation steps** (`TypeOK'` conjuncts of `<1>T`, in the proofs of
@@ -564,7 +564,7 @@ on. Nothing in it excluded adopters of superseded versions.
   reliably) holds. `MC_certh_block*.cfg` is a small instance of the proved statement, refuted with drops of any version.
 * *Argued:* that the rule holds back nothing that has to be dropped (a certificate of w applies at every version above w;
   an honest adopter is never handed one of its own version while it adopts, since that needs its statement), that the
-  threshold for old builds is f at every size, and the composition with the rest into one seal per coin.
+  threshold for old builds is f at every size. The composition with the rest into one seal per coin is §1f.
 * *Tests:* `ACertificateOfALaterVersion` (`tests/test_certificate_double_seal.py`), `Superseded` and
   `AHomeFromBeforeCertificateVersions` (daemon tests, the latter against commit 5972adc), mutants `certver_*`. The
   contested-record reading (`_lone_survivor`) is tested in Python only, and no model covers it.
@@ -573,10 +573,63 @@ The code: `tests/test_certificate_double_seal.py` (the double seal by rotation a
 member, the veto, the final form; all fail on the previous rule) and daemon tests in
 `tests/integration/test_release_certificate_daemons.py` (Rust, Python, mixed homes).
 
-*What it does not cover.* A TLAPS proof of one seal per sigil with certificates in one machine (the history rule's two
-theorems above are its new part; the composition is argued). Clocks and skew (`SigilExpiry.tla`, single version; the standby member's clock is assumed to
+*What it does not cover.* (The one-machine proof of one seal per sigil with certificates is §1f.) Clocks and skew (`SigilExpiry.tla`, single version; the standby member's clock is assumed to
 lag the holder's by at most `skew`, as a witness's is), signing a released transition again, more than one coin or
 generation per instance, checkpoint compaction together with the late bind, and the code itself (tests).
+
+### 1f. One seal per sigil with release certificates, unbounded (`formal/SigilCertSafety*.tla`)
+
+The machine and invariant are in `SigilCertSafety.tla`; the proof continues in `SigilCertSafetyVotes.tla`,
+`SigilCertSafetyHandover.tla` and `SigilCertSafetyProofs.tla` (a chain of `EXTENDS`; split only because one module of
+all the obligations runs tlapm out of memory on a 16 GB machine). 6,060 obligations (123, 2,009, 1,648, 2,280), about
+20 minutes on 4 cores, peak about 8 GB of system memory.
+
+One machine, one inductive invariant: the succession machine of §1c (votes, seals, death proofs, SPEND, RELEASE,
+contested records, FREEZE, ADOPT after a rotation or a takeover, MIRROR, STANDBY, FENCE; forged handover evidence
+arbitrary) plus release certificates. It does not change `SigilSuccProofs.tla` or the three certificate modules; it
+imports the former's definitions and static lemmas and restates the invariant, because a drop breaks the base
+Lineage conjunct.
+
+**Proved** (TLAPS, `--strict`, any number of versions, members n ≥ 3f+1 per version and per committee, standby
+members, sigils, transitions and generations; `SIGIL_CERT_PROOF=1`, CI job `certificate-proof`):
+
+* `CSpecSafety`: no sigil is consumed by two complete transitions;
+* `CSpecOneSealAcrossVersions`: one sealed transition per sigil and generation, across all versions;
+* `CSpecDeathProofsSound`: no transition has both a death proof and all its seals;
+* `CSpecHonestNoEquiv`;
+* `CSpecFinalNeverSealed`: no version, earlier or later, seals what a final certificate names.
+
+Certificates in the machine: a storage receipt needs the history rule (`HistoryOK`, `SHistoryOK`) and a member that is
+not frozen (a standby member not fenced); a certificate is final when every honest member and standby member of its
+version signed one; ADOPT, STANDBY, takeover and the contested record's re-read may drop any set of bindings that a
+final certificate of a **strictly earlier** version names; handovers carry the names in the honest snapshots; any key may
+store any name as a veto at any time (so every bare certificate, including the `retired_ok` statements of frozen and
+fenced members, is covered, whatever its statements say); a vote or mirror ack for a stored name needs a seal.
+
+**Assumptions**: those of §1c (`HonestByzDisjoint`, `VersType`, `MembersType`/`Finite`/`Nonempty`, `QuorumType`,
+`CommitteeType`/`Finite`, `KQuorumType`, `TidsNoTid`, `ContestedFresh`, `VersionsFaultBounded`,
+`CommitteesFaultBounded`, `HeaderType`); the new module adds none.
+
+**Not in the machine**: an authorisation's expiry, so signing the same transition again after a certificate of it (the
+veto here lasts for ever); the UNHELD statements' own conditions and the holder's (any name can be stored or
+receipted under the two receipt rules); that a released pledge is never voted for while a hand-over is incomplete
+(the bound of f frozen, f_k fenced members, `MC_lrotz*`: a different property, model-checked); size limits;
+checkpoints and SETTLE; builds that predate a rule (thresholds: model-checked, below and §1e); the late bind's clock
+(§1e, `SigilLateRotAll.tla`); that the code refines the machine (tests).
+
+**Model-checked** (`formal/MC_certsafe*`, the proved spec itself with quantifiers narrowed; see the module's header):
+
+| config | instance | expected |
+|---|---|---|
+| `MC_certsafe`, `_pair`, `_succ`, `_byz` | three versions of one member; two coins; a committee; v0 of four with one faulty key | `CInv` and the theorems hold |
+| `_guided` | the steps of the late-adopter trace of §1e (v0 of four, committee at v1) | hold |
+| `_nohistory_mutant` | a receipt for a binding the log holds | `OneSealAcrossVersions` violated |
+| `_frozen_mutant` | a frozen member signs a receipt | `OneSealAcrossVersions` violated |
+| `_version_mutant` | a certificate drops whatever its version | `DeathProofsSound` violated |
+| `_witness_drop`, `_witness_moved` | probes: an adopter drops a forged binding under a final certificate; the coin is then sealed elsewhere | reached |
+
+With the three rules in place, the proof shows a final certificate can only drop bindings that no seal rests on; in
+the TLC instances the drop that occurs is of evidence a faulty member added.
 
 ---
 
@@ -2206,7 +2259,7 @@ bugs reproduced and fixed (§4b).
 ```sh
 # TLAPS unbounded proof + all bounded TLC models with mutation tests (~8 min):
 formal/check.sh
-# The five opt-in modes below run only their own proofs and instances, none of the default run's.
+# The six opt-in modes below run only their own proofs and instances, none of the default run's.
 # the rotation proof and its instances (~40 min), the succession proof and its instances (~20 min):
 SIGIL_ROT_PROOF=1 formal/check.sh
 SIGIL_SUCC_PROOF=1 formal/check.sh
@@ -2216,6 +2269,8 @@ SIGIL_LATE_PROOF=1 formal/check.sh
 SIGIL_LATE_PROOF=1 SIGIL_TLC_EXTRA="MC_lrot_forge.cfg MC_lrot_promote.cfg MC_lrot_witness_revived.cfg MC_lrotp_2t.cfg" formal/check.sh
 # further release-certificate instances, TLC only (MC_lrote*, MC_lrotf*, MC_lrotg*, MC_lrotm*, MC_lroth*, MC_certh*):
 SIGIL_CERT_CHECK=1 formal/check.sh
+# one seal per sigil with release certificates (SigilCertSafety.tla, MC_certsafe*):
+SIGIL_CERT_PROOF=1 formal/check.sh
 # the wallet-guard proof (SigilWalletProofs.tla, 354 obligations) and its instances (~10 min):
 SIGIL_WALLET_PROOF=1 formal/check.sh
 # just the proof:

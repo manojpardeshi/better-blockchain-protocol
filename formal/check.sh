@@ -12,9 +12,10 @@
 #   SIGIL_WALLET_PROOF=1 formal/check.sh    only the wallet-guard proof and its TLC instances
 #   SIGIL_LATE_PROOF=1 formal/check.sh      only the late-bind-under-rotation proofs and their TLC instances
 #   SIGIL_CERT_CHECK=1 formal/check.sh      only the further release-certificate TLC instances (no proof)
-# The default run and the five opt-in modes share no proof and no TLC config: CI runs each in its own job
-# (formal, rotation-proof, succession-proof, wallet-proof, late-bind-proof, certificate-check), and all six
-# together are the whole check. Every run ends with the time each step took, longest first.
+#   SIGIL_CERT_PROOF=1 formal/check.sh      only the one-seal-per-sigil proof with certificates and its TLC instances
+# The default run and the six opt-in modes share no proof and no TLC config: CI runs each in its own job
+# (formal, rotation-proof, succession-proof, wallet-proof, late-bind-proof, certificate-check,
+# certificate-proof), and all seven together are the whole check. Every run ends with the time each step took, longest first.
 #
 # Two tools:
 #   * TLAPS (tlapm) machine-checks formal/SigilProofs.tla: an UNBOUNDED proof
@@ -36,6 +37,9 @@
 #     stored by every honest member and standby of its version is never followed by a seal (the veto).
 #     SigilCertHistory.tla (same mode, seconds) proves, for every size, that such a certificate never names a
 #     transition that any version sealed, given that nobody signs for a binding its log ever held.
+#     SigilCertSafety{,Votes,Handover,Proofs}.tla (SIGIL_CERT_PROOF=1, about 20 minutes) prove, for every size and number of versions, one seal per
+#     sigil for the succession machine with release certificates and the three rules of SPEC 5.8 (history,
+#     frozen statements, certificate versions); what it leaves out is listed in its header.
 #   * TLC exhaustively checks the bounded models (the original witness model,
 #     the proof's own non-vacuity instance, charter rotation, owner-signed
 #     expiry, deep confirmation and the wallet state machine) on small
@@ -49,6 +53,7 @@
 #   MC_lrotd*  -> MC_lrotd.tla (certificates with late adopters, three versions, partial or late store)
 #   MC_lrote*  -> MC_lrote.tla   MC_lrotf* -> MC_lrotf.tla (old daemons)   MC_lrotg* -> MC_lrotg.tla (stuck coin)
 #   MC_lrotm*  -> MC_lrotm.tla (a dead two-input transition)   MC_lrote_big.cfg is opt-in (SIGIL_TLC_EXTRA)
+#   MC_certsafe* -> MC_certsafe.tla (SigilCertSafety, needs TLAPS libs)
 #   MC_certh*  -> MC_certh.tla (SigilCertHistory: the signers' history rule)
 #   MC_lroth*  -> MC_lroth.tla (a certificate of a later version than an adopter's; SigilCertBlock.tla)
 #   MC_certh_block* -> MC_certh_block.tla (SigilCertBlock on two ids)
@@ -181,7 +186,7 @@ prove() {   # machine-check one TLAPS proof module
 # proofs and instances instead of the default ones (CI runs each in its own job;
 # several may be set together).
 opt_in=0
-for flag in "${SIGIL_ROT_PROOF:-0}" "${SIGIL_SUCC_PROOF:-0}" "${SIGIL_WALLET_PROOF:-0}" "${SIGIL_LATE_PROOF:-0}" "${SIGIL_CERT_CHECK:-0}"; do
+for flag in "${SIGIL_ROT_PROOF:-0}" "${SIGIL_SUCC_PROOF:-0}" "${SIGIL_WALLET_PROOF:-0}" "${SIGIL_LATE_PROOF:-0}" "${SIGIL_CERT_CHECK:-0}" "${SIGIL_CERT_PROOF:-0}"; do
     if [[ "$flag" == "1" ]]; then opt_in=1; fi
 done
 if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
@@ -204,6 +209,14 @@ if [[ $# -eq 0 && "${SIGIL_SKIP_TLAPS:-0}" != "1" ]]; then
         fi
         if [[ "${SIGIL_WALLET_PROOF:-0}" == "1" ]]; then
             prove SigilWalletProofs.tla
+        fi
+        if [[ "${SIGIL_CERT_PROOF:-0}" == "1" ]]; then
+            # one proof in four modules: tlapm checks a module's own obligations, and one module of all of
+            # them runs out of a 16 GB machine
+            prove SigilCertSafety.tla
+            prove SigilCertSafetyVotes.tla
+            prove SigilCertSafetyHandover.tla
+            prove SigilCertSafetyProofs.tla
         fi
     elif [[ "$(uname -s)-$(uname -m)" == "Linux-x86_64" ]]; then
         # On the platform tlapm supports, a missing prover is a failure, never
@@ -310,6 +323,14 @@ elif [[ $opt_in == 1 ]]; then
                   MC_lrotz_witness_frozen.cfg MC_lrotz_witness_fenced.cfg MC_lrotz_witness_rival.cfg
                   MC_lrotz_witness_succ_rival.cfg)
     fi
+    if [[ "${SIGIL_CERT_PROOF:-0}" == "1" ]]; then
+        # The certificate safety proof's TLC instances (CI job certificate-proof): the proved spec on small
+        # instances, one mutant per rule of SPEC 5.8, and reachability probes.
+        CONFIGS+=(MC_certsafe.cfg MC_certsafe_pair.cfg MC_certsafe_succ.cfg MC_certsafe_byz.cfg
+                  MC_certsafe_guided.cfg
+                  MC_certsafe_nohistory_mutant.cfg MC_certsafe_frozen_mutant.cfg MC_certsafe_version_mutant.cfg
+                  MC_certsafe_witness_drop.cfg MC_certsafe_witness_moved.cfg)
+    fi
     CONFIGS+=(${SIGIL_TLC_EXTRA:-})
 else
     CONFIGS=(MC.cfg MC_all.cfg MC_lazy.cfg MC_mutant.cfg
@@ -354,6 +375,7 @@ module_for() {   # map a config name to its TLA module
         MC_lrotp_witness*) echo MC_lrotpw.tla ;;
         MC_lrotp*)  echo MC_lrotp.tla ;;
         MC_certh_block*) echo MC_certh_block.tla ;;
+        MC_certsafe*) echo MC_certsafe.tla ;;
         MC_certh*)  echo MC_certh.tla ;;
         MC_lrotm*)  echo MC_lrotm.tla ;;
         MC_lrotg*)  echo MC_lrotg.tla ;;
@@ -376,9 +398,9 @@ for cfg in "${CONFIGS[@]}"; do
     name="$(basename "$cfg" .cfg)"
     case "$cfg" in /*) cfgpath="$cfg" ;; *) cfgpath="$HERE/$cfg" ;; esac
     module="$(module_for "$name")"
-    # MC_proofs*, MC_rotp*, MC_ckpt*, MC_succ*, MC_lrot* and MC_certh* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
+    # MC_proofs*, MC_rotp*, MC_ckpt*, MC_succ*, MC_lrot*, MC_certh* and MC_certsafe* extend the TLAPS standard library (FiniteSetTheorems, TLAPS).
     libarg=()
-    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* || "$name" == MC_walletp* || "$name" == MC_lrot* || "$name" == MC_certh* ]]; then
+    if [[ "$name" == MC_proofs* || "$name" == MC_rotp* || "$name" == MC_succ* || "$name" == MC_ckpt* || "$name" == MC_walletp* || "$name" == MC_lrot* || "$name" == MC_certh* || "$name" == MC_certsafe* ]]; then
         if [[ -d "$STDLIB" ]] || ensure_tlapm; then
             libarg=("-DTLA-Library=$STDLIB")
         else
