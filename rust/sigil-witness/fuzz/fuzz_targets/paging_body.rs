@@ -43,7 +43,11 @@ fuzz_target!(|data: &[u8]| {
         for p in &pages {
             assert_eq!(parse(p).expect("a page is JSON").canonical(), **p);
         }
-        assert_eq!(union(Source::Pages(&pages)), Some(want), "pages lose nothing");
+        assert_eq!(
+            union(Source::Pages(&pages)),
+            Some(want),
+            "pages lose nothing"
+        );
     }
     let raw: Vec<Arc<Vec<u8>>> = bodies.iter().map(|b| Arc::new(b.to_vec())).collect();
     union(Source::Pages(&raw));
@@ -84,5 +88,8 @@ fuzz_target!(|data: &[u8]| {
     if let Ok((_, _, got)) = &done {
         assert!(got.len() == pages.len() && got.iter().zip(&canon).all(|(a, b)| **a == *b));
     }
-    assert_eq!(done.is_ok(), accepted && (size & 1 == 0 || pages.is_empty()));
+    assert_eq!(
+        done.is_ok(),
+        accepted && (size & 1 == 0 || pages.is_empty())
+    );
 });
