@@ -703,6 +703,12 @@ class Witness:
         self.frozen = bool(state["frozen"])
         self.frozen_for = state["frozen"] if isinstance(state["frozen"], str) else None
         self.records = {s: Record(**r) for s, r in state["records"].items()}
+        # A witness from before RELEASE bound a lone candidate left it contested, having used
+        # the only proof that names it. Nothing is written: the stored record gives the same
+        # answer on every load, and the next change of the record stores it.
+        for rec in self.records.values():
+            if rec.tid == CONTESTED:
+                self._bind_lone(rec)
         if self.stamps is not None:
             self.stamps.mark_redeemed(state["stamps"])
 
@@ -990,8 +996,9 @@ class Witness:
         participant's parcel from being stuck when a counter-party in a
         multi-input transition equivocates on *their* input.
 
-        A CONTESTED record drops each candidate that ``proof`` kills, and is
-        released once none is left.
+        A CONTESTED record drops each candidate that ``proof`` kills. It is
+        released once none is left, and bound to the last one left if that is
+        the top of its evidence (what ADOPT does when it has the release).
         """
         if self.cid is None or self.frozen:
             raise Rejected("witness not active")
@@ -1036,21 +1043,54 @@ class Witness:
             rec.log.append({"kind": "seal", "gen": g, "tid": t, "seal": proof["seal"]})
             rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
             rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
-        elif (lone := self._lone_survivor(sigil, rec)) is not None:
-            # The proofs left one live binding, the top of the evidence: exactly what ADOPT
-            # would have made of the same evidence together with these releases (SPEC §5.4),
-            # so bind to it. Otherwise a record contested by a release that was never
-            # mirrored could never be voted on again, though nothing is left to contest.
-            g, t, h = lone
-            rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
-            rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
-        elif not rec.candidates:
+        elif not (self._bind_lone(rec) or self._bind_survivor(sigil, rec)) and not rec.candidates:
             rec.tid = None
             if rec.votes:  # a re-used key skips every generation it voted at (abstention)
                 rec.gen = max(rec.gen, max(v["gen"] for v in rec.votes) + 1)
         self._persist(self._rec(sigil, rec))
         self.records[sigil] = rec
         return rec.gen
+
+    @classmethod
+    def _bind_lone(cls, rec: Record) -> bool:
+        """Bind contested ``rec`` to its lone candidate, if it has one (SPEC §5.2).
+
+        Exactly the record ADOPT makes when the evidence already holds the releases
+        (SPEC §5.4), so a release that missed the handover leaves nothing stuck: the
+        owner's later binding could be neither voted nor proven dead while contested.
+        """
+        lone = cls._lone_candidate(rec)
+        if lone is None:
+            return False
+        g, t, h = lone
+        rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
+        rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
+        return True
+
+    @staticmethod
+    def _lone_candidate(rec: Record):
+        """The one candidate left, if it is the top of the evidence (SPEC §5.4), else None.
+
+        ``rec.gen`` is at least every kept binding's generation, and one past every dead
+        one's, so ``rec.gen <= g`` says that every other binding was below ``g``. A dead
+        sibling at ``g`` or above leaves the record contested: it may have been sealed there.
+        ADOPT leaves one candidate contested only for such a binding or for an own vote above
+        ``g``, and stores both, so no record it left contested on purpose passes here.
+        """
+        if len(rec.candidates) != 1:
+            return None
+        g = rec.candidates[0][0]
+        return rec.candidates[0] if rec.gen <= g and all(v["gen"] <= g for v in rec.votes) else None
+
+    def _bind_survivor(self, sigil: str, rec: Record) -> bool:
+        """``_bind_lone`` for what only the record's log shows: bind contested ``rec`` to ``_lone_survivor``."""
+        lone = self._lone_survivor(sigil, rec)
+        if lone is None:
+            return False
+        g, t, h = lone
+        rec.gen, rec.tid, rec.header, rec.candidates = g, t, h, []
+        rec.abstain = any(v["gen"] == g and v["tid"] != t for v in rec.votes)
+        return True
 
     def _lone_survivor(self, sigil: str, rec: Record):
         """The one live binding of a contested record, if ADOPT would have inherited it.

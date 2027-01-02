@@ -1232,10 +1232,14 @@ impl Witness {
         }
         let mut records = HashMap::with_capacity(loaded.records.len());
         for (s, r) in &loaded.records {
-            records.insert(
-                s.clone(),
-                Record::from_json(r).ok_or_else(|| format!("corrupt record for {s}"))?,
-            );
+            let mut rec = Record::from_json(r).ok_or_else(|| format!("corrupt record for {s}"))?;
+            // A witness from before RELEASE bound a lone candidate left it contested, having
+            // used the only proof that names it. Nothing is written: the stored record gives
+            // the same answer on every load, and the next change of the record stores it.
+            if rec.tid.as_deref() == Some(CONTESTED) {
+                bind_lone(&mut rec);
+            }
+            records.insert(s.clone(), rec);
         }
         Ok(Witness {
             pk: kp.pk.clone(),
@@ -2009,16 +2013,21 @@ impl Witness {
                 // have made of the same evidence together with these releases (SPEC §5.4), so
                 // bind to it. Otherwise a record contested by a release that was never mirrored
                 // could never be voted on again, though nothing is left to contest.
+                // The record alone shows it (``lone_candidate``), or its log does (``lone_survivor``:
+                // a verified seal settles a dead sibling at the candidate's generation).
                 || {
-                    lone_survivor(
-                        &rec,
-                        home.as_deref(),
-                        &registry,
-                        self.batch_verify,
-                        &self.pk,
-                        sigil,
-                        version,
-                    )
+                    let gen = after_kills(rec.gen, killed.iter().map(|(g, _, _)| *g));
+                    lone_candidate(&rec, gen).or_else(|| {
+                        lone_survivor(
+                            &rec,
+                            home.as_deref(),
+                            &registry,
+                            self.batch_verify,
+                            &self.pk,
+                            sigil,
+                            version,
+                        )
+                    })
                 },
                 rec.candidates.is_empty(),
                 rec.votes
@@ -2050,16 +2059,7 @@ impl Witness {
                 }
             };
             if let Some((g, t, h)) = bind {
-                rec.abstain = abstains_at(
-                    g,
-                    t.as_str(),
-                    rec.votes.iter().map(|v| {
-                        (
-                            v.get("gen").and_then(Json::as_int),
-                            v.get("tid").and_then(Json::as_str),
-                        )
-                    }),
-                );
+                rec.abstain = voted_other(&rec, g, &t);
                 rec.gen = g;
                 rec.tid = Some(t);
                 rec.header = Some(h);
@@ -2920,6 +2920,55 @@ impl Witness {
     }
 }
 
+/// Did our key vote another transition than `t` at `g`? (`abstains_at` over `rec.votes`.)
+fn voted_other(rec: &Record, g: i128, t: &str) -> bool {
+    abstains_at(
+        g,
+        t,
+        rec.votes.iter().map(|v| {
+            (
+                v.get("gen").and_then(Json::as_int),
+                v.get("tid").and_then(Json::as_str),
+            )
+        }),
+    )
+}
+
+/// Bind contested `rec` to its lone candidate, if it has one (SPEC §5.2; witness.py
+/// `_bind_lone`): exactly the record ADOPT makes when the evidence already holds the releases
+/// (SPEC §5.4), so a release that missed the handover leaves nothing stuck.
+fn bind_lone(rec: &mut Record) -> bool {
+    let Some((g, t, h)) = lone_candidate(rec, rec.gen) else {
+        return false;
+    };
+    rec.abstain = voted_other(rec, g, &t);
+    rec.gen = g;
+    rec.tid = Some(t);
+    rec.header = Some(h);
+    rec.candidates.clear();
+    true
+}
+
+/// The one candidate left of a contested record at generation `gen`, if it is the top of the
+/// evidence (SPEC §5.4; witness.py `_lone_candidate`). `gen` is at least every kept binding's
+/// generation, and one past every dead one's, so `gen <= g` says that every other binding was
+/// below `g`. A dead sibling at `g` or above leaves the record contested: it may have been
+/// sealed there. ADOPT leaves one candidate contested only for such a binding or for an own vote
+/// above `g`, and stores both, so no record it left contested on purpose passes here.
+fn lone_candidate(rec: &Record, gen: i128) -> Option<Candidate> {
+    let [c] = rec.candidates.as_slice() else {
+        return None;
+    };
+    let ok = gen <= c.0
+        && votes_not_above(
+            c.0,
+            rec.votes
+                .iter()
+                .map(|v| v.get("gen").and_then(Json::as_int)),
+        );
+    ok.then(|| c.clone())
+}
+
 /// The candidate `proof` shows sealed, if it would be the only one left (witness.py
 /// `_sealed_candidate`). Only when nothing at a higher generation has been passed over
 /// (`gen <= g + 1` once the killed candidates are counted): binding back to `g` must not
@@ -2963,7 +3012,7 @@ fn sealed_candidate(
 }
 
 // The pure rules of the contested RELEASE and the lone-survivor binding, extracted from
-// `release_inner`, `sealed_candidate` and `lone_survivor` so that the Kani harnesses in
+// `release_inner`, `sealed_candidate`, `lone_candidate` and `lone_survivor` so that the Kani harnesses in
 // `proofs/src/kani_proofs.rs` check the shipped code itself (behaviour-preserving extraction).
 
 /// The generation of a contested record after the candidates at `killed` generations died: each
@@ -3035,7 +3084,8 @@ pub fn seal_names(
 pub enum Release<C> {
     /// Bind to the candidate the proof's seal shows sealed (TLA+ `ResolveContested`).
     Sealed(C),
-    /// Bind to the lone survivor of the evidence (TLA+ `LoneSurvivor`).
+    /// Bind to the lone candidate left at the top of the evidence (TLA+ `LoneSurvivor`, and
+    /// `ResolveContested` through `ResolveLone`).
     Lone(C),
     /// No candidate is left: unbound at this generation (TLA+ the last `ReleaseCand`).
     Unbound(i128),
